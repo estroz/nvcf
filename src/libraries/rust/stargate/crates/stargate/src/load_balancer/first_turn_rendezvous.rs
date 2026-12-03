@@ -1,0 +1,1695 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! First-turn placement: the `first-turn-rendezvous` load balancer.
+//!
+//! Implements SDD 3.4 D-SG-12 (SRD SEL-05, SEL-06, SEL-07, SEL-15) on the
+//! existing `LoadBalancer` trait, as D-SG-13 requires, together with the
+//! affinity precedence of D-SG-32, the continuing-turn drain rule of D-SG-23
+//! and the ramp weight of D-SG-25. Each candidate `RoutedClusterSnapshot` is
+//! one pool: in the new design the pool ID is the snapshot's `cluster_id`
+//! (SDD 3.3, D-SG-07).
+//!
+//! # Decision, in order
+//!
+//! 1. Hint (D-SG-12 step 1, D-SG-32): when `LoadBalancerRequest::last_cluster`
+//!    names a candidate that is eligible, use it. Label `hint`. Eligible means
+//!    not already tried and not hard-full, and for drains (D-SG-23, D-SG-09):
+//!    a continuing turn (`continuing_turn`) may use a draining pool until its
+//!    deadline; any other request (a new conversation, or unknown) only a pool
+//!    that is not draining.
+//! 2. Conversation key (D-SG-12 step 2): rank pools by capacity-weighted
+//!    rendezvous hashing on `LoadBalancerRequest::conversation_key`, with the
+//!    same scorer and hash layout as `pulsar`.
+//!    - A continuing turn takes the first pool in that order that is not
+//!      hard-full and not past its drain deadline. Draining pools stay
+//!      eligible until the deadline (D-SG-23).
+//!    - A new conversation takes the first pool that is not draining, whose
+//!      admission is open and whose load is within the bound
+//!      (`load_bound_factor` times its capacity-weighted share, consistent
+//!      hashing with bounded loads). If none is, it spills: the least-loaded
+//!      of the first `top_d` open pools in the order, else the least-loaded
+//!      of the first `top_d` new-full pools; never a hard-full or draining
+//!      pool. Label `spill`.
+//!    - Labels `home` (rank 1 of the order) and `walk` (a later rank).
+//! 3. No key, or step 2 found no pool (every ranked pool is tried,
+//!    hard-full or draining, or none has a capacity weight): delegate to the
+//!    configured fallback algorithm, default `power-of-n`. Label `fallback`.
+//!
+//! Retries exclude pools already tried (D-SG-04) at every step.
+//!
+//! When every pool is hard-full, placement does not refuse by itself: the
+//! fallback algorithm decides, so the request queues, waits or is refused
+//! exactly as with that algorithm and its wait budget (D-SG-16: refuse only
+//! when the expected wait exceeds the wait budget).
+//!
+//! # Determinism (SRD SEL-06)
+//!
+//! The order depends only on the key, the routing key, the model, each pool's
+//! `cluster_id` and its weight, never on candidate order or replica-local
+//! state, so every Stargate replica computes the same order from the same pool
+//! set. Removing a pool moves only the keys whose home it was; adding one
+//! moves only keys to it. Load, admission and drain only gate pools while
+//! walking that order.
+//!
+//! The weight is the most stable capacity a pool reports: a declared pool
+//! capacity when one exists (seam `pool_declared_capacity`, none today),
+//! else `max_input_tps`, which Pylon keeps fixed for a model generation.
+//! Unlike `pulsar`, the `last-mean-input-tps` weight mode is not offered.
+//! Caveat: a pool that reports no `max_input_tps` (older Pylons and relays,
+//! or before the first max-eligible sample) falls back to
+//! `last_mean_input_tps`, a live measurement that replicas sample at
+//! different times. While such a pool is in the set, keys near its boundary
+//! can rank differently across replicas and over time, and a conversation
+//! that moves pays a full re-prefill. Rolling updates that change a pool's
+//! `max_input_tps` (D-SG-26) re-home keys the same way.
+//!
+//! # Cost (SRD PER-03, D-PERF-01)
+//!
+//! One decision is O(N) in the candidate count: one pass for the load totals,
+//! one hashing pass, and one pass to compute the chosen rank. It allocates the
+//! scorer's hash buffer and one `Vec<Option<f64>>` of scores; the `top_d`
+//! spill sets are fixed stack arrays. Nothing is cached across requests.
+//!
+//! # Deviations and seams
+//!
+//! Design note: pool admission (`open`, `new-full`, `hard-full`) is not yet in
+//! the snapshots; the pool control stream (D-PRL-*) will publish it. Until
+//! then `provisional_admission` derives it from engine stats. Replace that one
+//! function when the field exists.
+//!
+//! Design note: drain state and deadline (D-SG-23) are not in the snapshots
+//! yet. `pool_drain_state` reports every pool as serving. Wiring it changes
+//! the hint step and the keyed step as D-SG-23 requires (see above). It does
+//! not change keyless requests, or requests that step 2 hands to the
+//! fallback: the fallback algorithms know nothing about drains, so draining
+//! pools must also leave the D-SG-09 eligibility filter for new sessions
+//! before candidates reach any load balancer.
+//!
+//! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07) is
+//! not in the snapshots yet. `pool_in_local_region` treats every pool as
+//! local. The keyed step already runs on local pools first and widens to all
+//! pools in scope only when no local pool has headroom (a `home` or `walk`
+//! placement); with no region data the widening pass never runs. Restricting
+//! the rendezvous set to one region keeps the relative order of its pools, so
+//! widening does not break determinism. Continuing turns follow the same
+//! local-first rule, as the SDD 3.4 text reads ("Candidates are the eligible
+//! pools in the receiving Stargate's region"). The cost: a conversation placed
+//! in another region (because its own had no headroom) moves back to its
+//! local home on the next turn, and so does one whose receiving region
+//! changes. SDD Appendix D (section 5) argues the candidate set should not
+//! depend on the receiving region; that conflict is open in the SDD.
+//!
+//! Design note: the ramp weight (D-SG-25) is not in the snapshots yet.
+//! `pool_ramp_weight` returns `1.0`; the decision already multiplies each
+//! pool's capacity by it, and a weight of `0` removes the pool from the order.
+//!
+//! Design note: the D-SG-12 register title mentions sticky spill on a
+//! secondary key k2 (SDD Appendix D). This slice implements the SDD 3.4 text:
+//! a spilled conversation stays on its spill pool through the last-pool hint
+//! (step 1), and there is no k2.
+//!
+//! Design note: SDD 3.4 does not say where a new conversation goes when no
+//! pool is within the bound. This slice spills among open pools first, then
+//! new-full pools (coordinator decision), using the `top_d` least-loaded rule
+//! of SDD Appendix D.
+//!
+//! Design note: a pool without positive finite capacity has no rendezvous
+//! score, as in `pulsar`; it can still be the hint pool. When no pool in scope
+//! reports capacity, or total capacity is not finite, the keyed step cannot
+//! rank, so the fallback algorithm chooses (label `fallback`).
+//!
+//! Design note: the fallback is built with its algorithm's default settings;
+//! D-SG-13's per-model tuning of the load policy is not available inside
+//! `first-turn-rendezvous` yet.
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::sync::Arc;
+
+use super::pulsar::{PulsarScorer, compare_ranked_candidate, pulsar_weight};
+use super::{
+    FirstTurnRendezvousAlgorithmConfig, LastClusterHint, LoadBalancer, LoadBalancerAlgorithmConfig,
+    LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, MAX_FIRST_TURN_TOP_D,
+    PlacementLabel, PulsarRendezvousWeight, create_load_balancer_with_config,
+};
+use crate::routing_state::RoutedClusterSnapshot;
+
+/// Provisional hard-full threshold (Proposed, not derived from any SDD
+/// value): a pool with no free engine slot whose queue-time estimate for the
+/// request priority exceeds this many milliseconds is hard-full. Hard-full
+/// only steers placement away from the pool; when every pool is hard-full the
+/// fallback algorithm still decides, so this threshold never refuses a
+/// request by itself. It is the same order of magnitude as Pylon's
+/// queue-mismatch minimum delta (`DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS`,
+/// 10 s), but Pylon's rule is different: Pylon rejects only when its own
+/// estimate exceeds Stargate's by at least that delta and by at least 4x.
+pub const PROVISIONAL_HARD_FULL_QUEUE_MS: u64 = 10_000;
+
+/// D-SG-12 (SRD SEL-05, SEL-06): a pool's coarse admission state, as the
+/// research for D-SG-12 recommends (SDD Appendix D): one bit every replica
+/// sees the same way, instead of each replica's own load estimate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Admission {
+    /// Takes new conversations and continuing turns.
+    Open,
+    /// Takes continuing turns only; new conversations walk on.
+    NewFull,
+    /// Takes nothing; every request walks on, and the hint is ignored.
+    HardFull,
+}
+
+/// D-SG-12 (SRD SEL-05): provisional admission state of `candidate` for a
+/// request of `priority`, derived from engine stats until the pool control
+/// stream publishes the real field.
+///
+/// Rule:
+/// - `max_engine_concurrency == 0` (not reported) or a free engine slot
+///   (`num_running_queries < max_engine_concurrency`): `Open`. An unreported
+///   maximum never counts as full, as in the other algorithms.
+/// - No free slot and a queue-time estimate above
+///   `PROVISIONAL_HARD_FULL_QUEUE_MS`: `HardFull`. The estimate is the
+///   published per-priority estimate, else queued input tokens over
+///   `last_mean_input_tps` (`queue_time_estimate_ms_for_priority`).
+/// - No free slot otherwise, including a missing estimate: `NewFull`. Missing
+///   data never escalates a pool to hard-full (SRD SEL-04).
+///
+/// `num_running_queries` includes Stargate's pending local reservations, so a
+/// burst from this replica fills the pool before its stats catch up.
+pub fn provisional_admission(candidate: &RoutedClusterSnapshot, priority: u32) -> Admission {
+    let stats = &candidate.stats;
+    if stats.max_engine_concurrency == 0 || stats.num_running_queries < stats.max_engine_concurrency
+    {
+        return Admission::Open;
+    }
+    match crate::queue_estimate::queue_time_estimate_ms_for_priority(stats, priority) {
+        Some(queue_ms) if queue_ms > PROVISIONAL_HARD_FULL_QUEUE_MS => Admission::HardFull,
+        _ => Admission::NewFull,
+    }
+}
+
+/// D-SG-23 (SRD MDL-07, UC-3): a pool's drain state for placement.
+// Only tests construct the draining states until snapshots carry the drain.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DrainState {
+    /// Not draining.
+    Serving,
+    /// Draining, before its deadline: continuing turns only.
+    Draining,
+    /// Draining, past its deadline: nothing; continuing turns move to the
+    /// next pool in their order and pay one cache miss.
+    PastDeadline,
+}
+
+/// D-SG-23 seam: drain state of `candidate`. Snapshots carry no drain state
+/// yet, so every pool is `Serving`.
+fn pool_drain_state(_candidate: &RoutedClusterSnapshot) -> DrainState {
+    DrainState::Serving
+}
+
+/// D-SG-12 (SRD SEL-07) seam: whether `candidate` is in the receiving
+/// Stargate's region. Snapshots carry no region yet, so every pool is local.
+fn pool_in_local_region(_candidate: &RoutedClusterSnapshot) -> bool {
+    true
+}
+
+/// D-SG-12 (SRD SEL-06) seam: a declared, stable pool capacity that takes
+/// precedence over measured throughput for the rendezvous weight. Pools do
+/// not declare one yet, so `None`.
+fn pool_declared_capacity(_candidate: &RoutedClusterSnapshot) -> Option<f64> {
+    None
+}
+
+/// Weight mode for the measured capacity: `max_input_tps`, falling back to
+/// `last_mean_input_tps` only when the maximum is absent (see the module's
+/// Determinism section).
+const MEASURED_CAPACITY: PulsarRendezvousWeight = PulsarRendezvousWeight::MaxInputTps;
+
+/// D-SG-25 (SRD MDL-03) seam: the declared ramp weight from 0.0 to 1.0 that
+/// multiplies the pool's rendezvous weight. Not declared yet, so `1.0`.
+fn pool_ramp_weight(_candidate: &RoutedClusterSnapshot) -> f64 {
+    1.0
+}
+
+/// The per-pool signals placement reads that snapshots do not carry yet.
+/// Production uses the seam functions above; tests substitute their own.
+#[derive(Clone, Copy)]
+pub(super) struct PoolSignals {
+    pub(super) admission: fn(&RoutedClusterSnapshot, u32) -> Admission,
+    pub(super) drain: fn(&RoutedClusterSnapshot) -> DrainState,
+    pub(super) in_local_region: fn(&RoutedClusterSnapshot) -> bool,
+    pub(super) ramp_weight: fn(&RoutedClusterSnapshot) -> f64,
+    pub(super) declared_capacity: fn(&RoutedClusterSnapshot) -> Option<f64>,
+}
+
+impl Default for PoolSignals {
+    fn default() -> Self {
+        Self {
+            admission: provisional_admission,
+            drain: pool_drain_state,
+            in_local_region: pool_in_local_region,
+            ramp_weight: pool_ramp_weight,
+            declared_capacity: pool_declared_capacity,
+        }
+    }
+}
+
+/// D-SG-12 (SRD SEL-05, SEL-06, SEL-07, SEL-15): first-turn placement.
+pub(super) struct FirstTurnRendezvousLoadBalancer {
+    settings: FirstTurnRendezvousAlgorithmConfig,
+    fallback: Arc<dyn LoadBalancer>,
+    signals: PoolSignals,
+}
+
+impl_display!(FirstTurnRendezvousLoadBalancer, "first-turn-rendezvous");
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scope {
+    Local,
+    All,
+}
+
+/// Result of the keyed step (D-SG-12 step 2) in one scope.
+enum Keyed {
+    Chosen(LoadBalancerCandidateChoice),
+    /// Every ranked pool is tried, hard-full or (for new conversations)
+    /// draining.
+    NoEligiblePool,
+    /// No pool in scope has a rendezvous weight, or total weight is not
+    /// finite.
+    Unranked,
+}
+
+/// Result of one placement before the fallback algorithm runs.
+enum Placement {
+    Chosen(LoadBalancerCandidateChoice),
+    /// No candidates at all.
+    Refused,
+    Delegate,
+}
+
+impl FirstTurnRendezvousLoadBalancer {
+    pub(super) fn from_algorithm_config(
+        config: &LoadBalancerAlgorithmConfig,
+    ) -> anyhow::Result<Self> {
+        let settings = config
+            .first_turn_rendezvous_settings()
+            .cloned()
+            .unwrap_or_default();
+        settings.validate().map_err(anyhow::Error::msg)?;
+        // The fallback uses its algorithm's defaults. Request requirements
+        // and input-work admission come from this algorithm's own config,
+        // which the proxy checks before choosing.
+        let fallback_config = LoadBalancerAlgorithmConfig::from(settings.fallback);
+        let fallback = create_load_balancer_with_config(&fallback_config)?;
+        Ok(Self {
+            settings,
+            fallback,
+            signals: PoolSignals::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_signals(mut self, signals: PoolSignals) -> Self {
+        self.signals = signals;
+        self
+    }
+
+    /// D-SG-12 (SRD SEL-06): rendezvous weight, the most stable capacity the
+    /// pool reports (declared, else `max_input_tps`, else
+    /// `last_mean_input_tps`) times the D-SG-25 ramp weight.
+    fn weight(&self, candidate: &RoutedClusterSnapshot) -> Option<f64> {
+        let capacity = (self.signals.declared_capacity)(candidate)
+            .filter(|capacity| *capacity > 0.0 && capacity.is_finite())
+            .or_else(|| pulsar_weight(MEASURED_CAPACITY, candidate))?;
+        let weight = capacity * (self.signals.ramp_weight)(candidate).clamp(0.0, 1.0);
+        (weight > 0.0 && weight.is_finite()).then_some(weight)
+    }
+
+    /// Whether a continuing turn may use `candidate`: not tried, not
+    /// hard-full, not past its drain deadline (D-SG-12, D-SG-23).
+    fn takes_continuing_turn(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidate: &RoutedClusterSnapshot,
+    ) -> bool {
+        !request.excludes_cluster(&candidate.cluster_id)
+            && (self.signals.admission)(candidate, request.priority) != Admission::HardFull
+            && (self.signals.drain)(candidate) != DrainState::PastDeadline
+    }
+
+    /// D-SG-12 step 1, D-SG-23 (SRD SEL-05, MDL-07): whether the last-pool
+    /// hint may use `candidate`. A continuing turn may use a draining pool
+    /// until its deadline; any other request (a new conversation, or
+    /// unknown) only a pool that is not draining.
+    fn takes_hint(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidate: &RoutedClusterSnapshot,
+    ) -> bool {
+        self.takes_continuing_turn(request, candidate)
+            && (request.continuing_turn || (self.signals.drain)(candidate) == DrainState::Serving)
+    }
+
+    fn in_scope(&self, scope: Scope, candidate: &RoutedClusterSnapshot) -> bool {
+        scope == Scope::All || (self.signals.in_local_region)(candidate)
+    }
+
+    fn place(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> Placement {
+        if candidates.is_empty() {
+            return Placement::Refused;
+        }
+
+        // D-SG-12 step 1, D-SG-32 (SRD SEL-05): the last-pool hint wins
+        // while its pool can take the turn. It is advisory: without it only
+        // cache hits change (SEL-06).
+        let hint_index = request
+            .last_cluster
+            .and_then(LastClusterHint::last_cluster_id)
+            .and_then(|id| {
+                candidates
+                    .iter()
+                    .position(|candidate| candidate.cluster_id == id)
+            });
+        if let Some(index) = hint_index
+            && self.takes_hint(request, &candidates[index])
+        {
+            let rank_depth = request
+                .conversation_key
+                .and_then(|key| self.rank_in_order(key, request, candidates, index))
+                .unwrap_or(1);
+            return Placement::Chosen(choice(index, rank_depth, PlacementLabel::Hint));
+        }
+
+        // D-SG-12 step 3: no key, the per-model load policy chooses.
+        let Some(key) = request.conversation_key else {
+            return Placement::Delegate;
+        };
+
+        // D-SG-12 step 2 (SRD SEL-07): local pools first; all pools in scope
+        // only when no local pool has headroom.
+        let local = self.place_by_key(key, request, candidates, Scope::Local);
+        if matches!(&local, Keyed::Chosen(choice) if has_headroom(choice))
+            || candidates
+                .iter()
+                .all(|candidate| (self.signals.in_local_region)(candidate))
+        {
+            return local.into_placement();
+        }
+        match self.place_by_key(key, request, candidates, Scope::All) {
+            Keyed::Chosen(choice) if has_headroom(&choice) => Placement::Chosen(choice),
+            widened => match local {
+                Keyed::Chosen(choice) => Placement::Chosen(choice),
+                Keyed::NoEligiblePool | Keyed::Unranked => widened.into_placement(),
+            },
+        }
+    }
+
+    /// D-SG-12 step 2 (SRD SEL-06, SEL-15): walk the key's capacity-weighted
+    /// rendezvous order within `scope`. O(N): no sort, one score vector.
+    fn place_by_key(
+        &self,
+        key: u64,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+        scope: Scope,
+    ) -> Keyed {
+        // Load bound inputs: total in-flight load and total weight of the
+        // ranked pools in scope, tried and full pools included, since they
+        // still hold their share of the work.
+        let mut total_load = 0.0;
+        let mut total_weight = 0.0;
+        for candidate in candidates {
+            if self.in_scope(scope, candidate)
+                && let Some(weight) = self.weight(candidate)
+            {
+                total_load += pool_load(candidate);
+                total_weight += weight;
+            }
+        }
+        // Guard the bound arithmetic: absurd capacities can overflow the sum.
+        if total_weight <= 0.0 || !total_weight.is_finite() || !total_load.is_finite() {
+            return Keyed::Unranked;
+        }
+
+        let hex = conversation_key_hex(key);
+        let mut scorer = scorer_for_key(request, &hex);
+        let mut scores = Vec::with_capacity(candidates.len());
+        let mut continuing: Option<Ranked> = None;
+        let mut bounded: Option<Ranked> = None;
+        // D-SG-12 (SRD SEL-05): spill to open pools first, then
+        // new-full pools, never hard-full or draining ones.
+        let mut spill_open = TopD::new(self.settings.top_d);
+        let mut spill_new_full = TopD::new(self.settings.top_d);
+        for (index, candidate) in candidates.iter().enumerate() {
+            let weight = self
+                .in_scope(scope, candidate)
+                .then(|| self.weight(candidate))
+                .flatten();
+            let score = weight.and_then(|weight| scorer.score_with_weight(candidate, weight));
+            scores.push(score);
+            let (Some(weight), Some(score)) = (weight, score) else {
+                continue;
+            };
+            let ranked = Ranked { score, index };
+
+            if request.continuing_turn {
+                // D-SG-12, D-SG-23 (SRD SEL-05): a continuing turn stays on
+                // the first pool that can take it; draining pools qualify
+                // until their deadline.
+                if self.takes_continuing_turn(request, candidate) {
+                    keep_better(&mut continuing, ranked, candidates);
+                }
+                continue;
+            }
+
+            // D-SG-23 (SRD MDL-07): draining pools take no new conversations.
+            let admission = (self.signals.admission)(candidate, request.priority);
+            if request.excludes_cluster(&candidate.cluster_id)
+                || admission == Admission::HardFull
+                || (self.signals.drain)(candidate) != DrainState::Serving
+            {
+                continue;
+            }
+            if admission == Admission::Open {
+                spill_open.offer(ranked, candidates);
+            } else {
+                spill_new_full.offer(ranked, candidates);
+            }
+            // D-SG-12 (SRD SEL-05): bounded load for new conversations.
+            if admission == Admission::Open
+                && within_load_bound(
+                    pool_load(candidate),
+                    weight,
+                    total_load,
+                    total_weight,
+                    self.settings.load_bound_factor,
+                )
+            {
+                keep_better(&mut bounded, ranked, candidates);
+            }
+        }
+
+        let chosen = if request.continuing_turn {
+            continuing.map(|ranked| (ranked, None))
+        } else {
+            let weight = |candidate: &RoutedClusterSnapshot| self.weight(candidate);
+            bounded.map(|ranked| (ranked, None)).or_else(|| {
+                spill_open
+                    .least_loaded(candidates, weight)
+                    .or_else(|| spill_new_full.least_loaded(candidates, weight))
+                    .map(|ranked| (ranked, Some(PlacementLabel::Spill)))
+            })
+        };
+        let Some((ranked, label)) = chosen else {
+            return Keyed::NoEligiblePool;
+        };
+        let rank_depth = rank_of(&scores, candidates, ranked);
+        let label = label.unwrap_or(if rank_depth == 1 {
+            PlacementLabel::Home
+        } else {
+            PlacementLabel::Walk
+        });
+        Keyed::Chosen(choice(ranked.index, rank_depth, label))
+    }
+
+    /// 1-based rank of `index` in the key's order over all candidates, or
+    /// `None` when it has no rendezvous weight. Used for the hint's rank depth.
+    fn rank_in_order(
+        &self,
+        key: u64,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+        index: usize,
+    ) -> Option<usize> {
+        let hex = conversation_key_hex(key);
+        let mut scorer = scorer_for_key(request, &hex);
+        let target = &candidates[index];
+        let target_score = scorer.score_with_weight(target, self.weight(target)?)?;
+        let mut rank = 1;
+        for candidate in candidates {
+            if let Some(score) = self
+                .weight(candidate)
+                .and_then(|weight| scorer.score_with_weight(candidate, weight))
+                && compare_ranked_candidate(score, candidate, target_score, target).is_lt()
+            {
+                rank += 1;
+            }
+        }
+        Some(rank)
+    }
+}
+
+impl LoadBalancer for FirstTurnRendezvousLoadBalancer {
+    fn choose_candidate(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> Option<LoadBalancerCandidateChoice> {
+        match self.place(request, candidates) {
+            Placement::Chosen(choice) => Some(choice),
+            Placement::Refused => None,
+            Placement::Delegate => self
+                .fallback
+                .choose_candidate(request, candidates)
+                .map(label_fallback),
+        }
+    }
+
+    /// Keeps the fallback algorithm's timed waits (for example
+    /// `wait-and-widen`) for keyless requests.
+    fn decide(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> LoadBalancerDecision {
+        match self.place(request, candidates) {
+            Placement::Chosen(choice) => LoadBalancerDecision::Selected(choice),
+            Placement::Refused => LoadBalancerDecision::Unavailable,
+            Placement::Delegate => match self.fallback.decide(request, candidates) {
+                LoadBalancerDecision::Selected(choice) => {
+                    LoadBalancerDecision::Selected(label_fallback(choice))
+                }
+                other => other,
+            },
+        }
+    }
+}
+
+impl fmt::Debug for FirstTurnRendezvousLoadBalancer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FirstTurnRendezvousLoadBalancer")
+            .field("settings", &self.settings)
+            .field("fallback", &self.fallback.to_string())
+            .finish()
+    }
+}
+
+impl Keyed {
+    fn into_placement(self) -> Placement {
+        match self {
+            Self::Chosen(choice) => Placement::Chosen(choice),
+            // D-SG-12 step 3, D-SG-16 (SRD OVL-01): with no eligible or ranked
+            // pool the load policy decides, with its own wait and refusal
+            // semantics, instead of refusing here.
+            Self::NoEligiblePool | Self::Unranked => Placement::Delegate,
+        }
+    }
+}
+
+/// A keyed choice has headroom when it did not spill: the region-widening
+/// rule (SRD SEL-07) widens only when the local region has none.
+fn has_headroom(choice: &LoadBalancerCandidateChoice) -> bool {
+    matches!(
+        choice.placement,
+        Some(PlacementLabel::Home | PlacementLabel::Walk)
+    )
+}
+
+fn choice(
+    candidate_index: usize,
+    rank_depth: usize,
+    label: PlacementLabel,
+) -> LoadBalancerCandidateChoice {
+    LoadBalancerCandidateChoice {
+        candidate_index,
+        rank_depth,
+        selected_after_kv_free_tokens_skip: false,
+        placement: Some(label),
+    }
+}
+
+fn label_fallback(mut choice: LoadBalancerCandidateChoice) -> LoadBalancerCandidateChoice {
+    choice.placement = Some(PlacementLabel::Fallback);
+    choice
+}
+
+/// In-flight requests on the pool, including this replica's pending
+/// reservations (D-SG-07 sums replica shares into `num_running_queries`).
+fn pool_load(candidate: &RoutedClusterSnapshot) -> f64 {
+    candidate.stats.num_running_queries as f64
+}
+
+/// Consistent hashing with bounded loads (Mirrokni, Thorup, Zadimoghaddam):
+/// a pool may take one more request while `load + 1` stays within
+/// `ceil(factor * (total_load + 1) * weight / total_weight)`, its
+/// capacity-weighted share of all work including this request. The ceiling
+/// lets an idle fleet place one request on any pool.
+fn within_load_bound(
+    load: f64,
+    weight: f64,
+    total_load: f64,
+    total_weight: f64,
+    factor: f64,
+) -> bool {
+    // Divide first: `weight / total_weight` is in (0, 1], so the product
+    // stays finite for any finite factor and load. A non-finite bound (only
+    // from non-finite inputs) never admits.
+    let allowed = (factor * (total_load + 1.0) * (weight / total_weight)).ceil();
+    allowed.is_finite() && load + 1.0 <= allowed
+}
+
+/// The conversation key as 16 lowercase hex digits, without allocating. The
+/// scorer hashes these bytes in Pulsar's `cache_affinity_key` slot, so a
+/// `pulsar` request whose cache-affinity key is this hex ranks pools the same
+/// way.
+fn conversation_key_hex(key: u64) -> [u8; 16] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0; 16];
+    for (position, digit) in hex.iter_mut().enumerate() {
+        let shift = 60 - 4 * position;
+        *digit = DIGITS[((key >> shift) & 0xf) as usize];
+    }
+    hex
+}
+
+fn scorer_for_key(request: &LoadBalancerRequest<'_>, hex: &[u8; 16]) -> PulsarScorer {
+    let hex = std::str::from_utf8(hex).expect("hex digits are ASCII");
+    PulsarScorer::for_affinity_key(None, request.routing_target, Some(hex), MEASURED_CAPACITY)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Ranked {
+    score: f64,
+    index: usize,
+}
+
+/// True when `a` comes before `b` in the rendezvous order.
+fn ranks_before(a: Ranked, b: Ranked, candidates: &[RoutedClusterSnapshot]) -> bool {
+    compare_ranked_candidate(a.score, &candidates[a.index], b.score, &candidates[b.index]).is_lt()
+}
+
+fn keep_better(best: &mut Option<Ranked>, ranked: Ranked, candidates: &[RoutedClusterSnapshot]) {
+    if best.is_none_or(|current| ranks_before(ranked, current, candidates)) {
+        *best = Some(ranked);
+    }
+}
+
+/// 1-based position of `chosen` among the scored candidates.
+fn rank_of(scores: &[Option<f64>], candidates: &[RoutedClusterSnapshot], chosen: Ranked) -> usize {
+    1 + scores
+        .iter()
+        .enumerate()
+        .filter(|(index, score)| {
+            score.is_some_and(|score| {
+                ranks_before(
+                    Ranked {
+                        score,
+                        index: *index,
+                    },
+                    chosen,
+                    candidates,
+                )
+            })
+        })
+        .count()
+}
+
+/// The first `d` eligible pools of the rendezvous order, kept in a fixed
+/// array so a decision does not allocate per candidate.
+struct TopD {
+    entries: [Option<Ranked>; MAX_FIRST_TURN_TOP_D],
+    len: usize,
+    d: usize,
+}
+
+impl TopD {
+    fn new(d: usize) -> Self {
+        Self {
+            entries: [None; MAX_FIRST_TURN_TOP_D],
+            len: 0,
+            d: d.clamp(1, MAX_FIRST_TURN_TOP_D),
+        }
+    }
+
+    fn offer(&mut self, ranked: Ranked, candidates: &[RoutedClusterSnapshot]) {
+        if self.len < self.d {
+            self.entries[self.len] = Some(ranked);
+            self.len += 1;
+            return;
+        }
+        // Replace the last-ranked entry when the new one ranks before it.
+        let mut worst = 0;
+        for slot in 1..self.len {
+            if ranks_before(self.at(worst), self.at(slot), candidates) {
+                worst = slot;
+            }
+        }
+        if ranks_before(ranked, self.at(worst), candidates) {
+            self.entries[worst] = Some(ranked);
+        }
+    }
+
+    fn at(&self, slot: usize) -> Ranked {
+        self.entries[slot].expect("slots below len are filled")
+    }
+
+    /// The entry with the lowest load per unit weight; ties go to the
+    /// earlier rank, so the choice is the same on every replica that sees the
+    /// same loads.
+    fn least_loaded(
+        &self,
+        candidates: &[RoutedClusterSnapshot],
+        weight: impl Fn(&RoutedClusterSnapshot) -> Option<f64>,
+    ) -> Option<Ranked> {
+        let mut best: Option<(f64, Ranked)> = None;
+        for slot in 0..self.len {
+            let ranked = self.at(slot);
+            let candidate = &candidates[ranked.index];
+            let Some(weight) = weight(candidate) else {
+                continue;
+            };
+            let relative_load = pool_load(candidate) / weight;
+            let better = match best {
+                None => true,
+                Some((best_load, best_ranked)) => match relative_load.total_cmp(&best_load) {
+                    Ordering::Less => true,
+                    Ordering::Equal => ranks_before(ranked, best_ranked, candidates),
+                    Ordering::Greater => false,
+                },
+            };
+            if better {
+                best = Some((relative_load, ranked));
+            }
+        }
+        best.map(|(_, ranked)| ranked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    use rand::rngs::StdRng;
+    use rand::seq::SliceRandom;
+    use rand::{Rng, SeedableRng};
+    use stargate_proto::pb::{InferenceServerStatus, ModelStats};
+
+    use super::*;
+    use crate::load_balancer::expression::RoutingExpression;
+    use crate::load_balancer::pulsar::pulsar_ranked_indices;
+    use crate::load_balancer::{
+        LoadBalancerAlgorithm, LoadBalancerAlgorithmSettings, LoadBalancerConfig,
+        LoadBalancerRouter,
+    };
+    use crate::routing_state::RoutingTargetKey;
+
+    const CONCURRENCY: u64 = 100;
+
+    fn pool(id: &str, capacity: f64) -> RoutedClusterSnapshot {
+        RoutedClusterSnapshot {
+            cluster_id: id.to_owned(),
+            stats: ModelStats {
+                last_mean_input_tps: capacity,
+                max_input_tps: Some(capacity),
+                max_engine_concurrency: CONCURRENCY,
+                ..ModelStats::default()
+            },
+            rtt: Duration::from_millis(1),
+            snapshot_updated_at: Instant::now(),
+            status: InferenceServerStatus::Active,
+            active_backend_count: 1,
+        }
+    }
+
+    fn pools(ids: &[&str]) -> Vec<RoutedClusterSnapshot> {
+        ids.iter().map(|id| pool(id, 1000.0)).collect()
+    }
+
+    fn set_running(candidates: &mut [RoutedClusterSnapshot], id: &str, running: u64) {
+        candidates
+            .iter_mut()
+            .find(|candidate| candidate.cluster_id == id)
+            .expect("pool exists")
+            .stats
+            .num_running_queries = running;
+    }
+
+    /// No free slot and a queue estimate far above the hard-full threshold.
+    fn make_hard_full(candidates: &mut [RoutedClusterSnapshot], id: &str) {
+        let candidate = candidates
+            .iter_mut()
+            .find(|candidate| candidate.cluster_id == id)
+            .expect("pool exists");
+        candidate.stats.num_running_queries = CONCURRENCY;
+        candidate.stats.queued_input_size = (candidate.stats.last_mean_input_tps as u64) * 60; // 60 s of work
+    }
+
+    /// No free slot, short queue.
+    fn make_new_full(candidates: &mut [RoutedClusterSnapshot], id: &str) {
+        set_running(candidates, id, CONCURRENCY);
+    }
+
+    fn target() -> RoutingTargetKey {
+        RoutingTargetKey::new(Some("rk".to_owned()), "model-a")
+    }
+
+    fn request<'a>(target: &'a RoutingTargetKey, key: Option<u64>) -> LoadBalancerRequest<'a> {
+        LoadBalancerRequest {
+            routing_target: target,
+            cache_affinity_key: None,
+            input_tokens: Some(100),
+            priority: 0,
+            received_at: Instant::now(),
+            request_slo: None,
+            excluded_cluster_ids: None,
+            last_cluster: None,
+            conversation_key: key,
+            continuing_turn: false,
+        }
+    }
+
+    fn balancer() -> FirstTurnRendezvousLoadBalancer {
+        balancer_with(FirstTurnRendezvousAlgorithmConfig::default())
+    }
+
+    fn balancer_with(
+        settings: FirstTurnRendezvousAlgorithmConfig,
+    ) -> FirstTurnRendezvousLoadBalancer {
+        let mut config =
+            LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous);
+        config.settings = LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings);
+        FirstTurnRendezvousLoadBalancer::from_algorithm_config(&config).expect("valid config")
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Picked {
+        id: String,
+        label: PlacementLabel,
+        rank: usize,
+    }
+
+    fn pick(
+        lb: &FirstTurnRendezvousLoadBalancer,
+        request: &LoadBalancerRequest<'_>,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> Option<Picked> {
+        lb.choose_candidate(request, candidates)
+            .map(|choice| Picked {
+                id: candidates[choice.candidate_index].cluster_id.clone(),
+                label: choice
+                    .placement
+                    .expect("first-turn-rendezvous labels every choice"),
+                rank: choice.rank_depth,
+            })
+    }
+
+    /// The key's order as Pulsar computes it for a cache-affinity key equal
+    /// to the key's hex: the reference for every walk below.
+    fn pulsar_order(key: u64, candidates: &[RoutedClusterSnapshot]) -> Vec<String> {
+        let target = target();
+        let hex = conversation_key_hex(key);
+        let hex = std::str::from_utf8(&hex).unwrap();
+        let request = LoadBalancerRequest {
+            cache_affinity_key: Some(hex),
+            ..request(&target, None)
+        };
+        pulsar_ranked_indices(
+            None,
+            PulsarRendezvousWeight::MaxInputTps,
+            &request,
+            candidates,
+        )
+        .into_iter()
+        .map(|index| candidates[index].cluster_id.clone())
+        .collect()
+    }
+
+    fn home(
+        lb: &FirstTurnRendezvousLoadBalancer,
+        key: u64,
+        candidates: &[RoutedClusterSnapshot],
+    ) -> String {
+        let target = target();
+        let request = LoadBalancerRequest {
+            continuing_turn: true,
+            ..request(&target, Some(key))
+        };
+        pick(lb, &request, candidates).expect("a pool is chosen").id
+    }
+
+    /// First key whose order starts with `id`.
+    fn key_homed_on(id: &str, candidates: &[RoutedClusterSnapshot]) -> u64 {
+        (0..10_000u64)
+            .find(|key| pulsar_order(*key, candidates)[0] == id)
+            .expect("some key homes on every pool")
+    }
+
+    #[test]
+    fn conversation_key_hex_is_fixed_width_lowercase() {
+        assert_eq!(&conversation_key_hex(0), b"0000000000000000");
+        assert_eq!(&conversation_key_hex(0xdead_beef), b"00000000deadbeef");
+        assert_eq!(&conversation_key_hex(u64::MAX), b"ffffffffffffffff");
+    }
+
+    // D-SG-12 (SRD SEL-06): the order is Pulsar's capacity-weighted rendezvous
+    // order, so walking it follows that ranking pool by pool.
+    #[test]
+    fn walks_the_pulsar_rendezvous_order() {
+        let lb = balancer();
+        let target = target();
+        let mut candidates = pools(&["a", "b", "c", "d", "e"]);
+        candidates[1] = pool("b", 3000.0);
+        for key in [1, 42, 0xfeed, u64::MAX] {
+            let order = pulsar_order(key, &candidates);
+            let mut full = candidates.clone();
+            for (depth, expected) in order.iter().enumerate() {
+                let request = LoadBalancerRequest {
+                    continuing_turn: true,
+                    ..request(&target, Some(key))
+                };
+                let picked = pick(&lb, &request, &full).expect("a pool is chosen");
+                assert_eq!(picked.id, *expected, "key {key} depth {depth}");
+                assert_eq!(picked.rank, depth + 1);
+                let label = if depth == 0 {
+                    PlacementLabel::Home
+                } else {
+                    PlacementLabel::Walk
+                };
+                assert_eq!(picked.label, label);
+                make_hard_full(&mut full, expected);
+            }
+            // D-SG-16 (SRD OVL-01): every pool hard-full does not refuse
+            // here; the fallback algorithm decides with its wait semantics.
+            for continuing_turn in [false, true] {
+                let request = LoadBalancerRequest {
+                    continuing_turn,
+                    ..request(&target, Some(key))
+                };
+                let picked = pick(&lb, &request, &full).expect("power-of-n still queues");
+                assert_eq!(picked.label, PlacementLabel::Fallback);
+                assert!(matches!(
+                    lb.decide(&request, &full),
+                    LoadBalancerDecision::Selected(_)
+                ));
+            }
+        }
+    }
+
+    // D-SG-12 step 1, D-SG-32 (SRD SEL-05): the hint wins over the key's home.
+    #[test]
+    fn hint_wins_while_its_pool_can_take_the_turn() {
+        let lb = balancer();
+        let target = target();
+        let mut candidates = pools(&["a", "b", "c"]);
+        let key = key_homed_on("a", &candidates);
+        let order = pulsar_order(key, &candidates);
+        let hint = LastClusterHint::new(Some(order[2].clone()));
+        let hinted = LoadBalancerRequest {
+            last_cluster: Some(&hint),
+            ..request(&target, Some(key))
+        };
+        assert_eq!(
+            pick(&lb, &hinted, &candidates),
+            Some(Picked {
+                id: order[2].clone(),
+                label: PlacementLabel::Hint,
+                rank: 3
+            })
+        );
+
+        // New-full does not stop the hint: the session continues there.
+        make_new_full(&mut candidates, &order[2]);
+        assert_eq!(
+            pick(&lb, &hinted, &candidates).unwrap().label,
+            PlacementLabel::Hint
+        );
+
+        // Hard-full, tried or unknown hints fall through to the key.
+        make_hard_full(&mut candidates, &order[2]);
+        assert_eq!(pick(&lb, &hinted, &candidates).unwrap().id, "a");
+        let candidates = pools(&["a", "b", "c"]);
+        let tried = HashSet::from([order[2].clone()]);
+        let retry = LoadBalancerRequest {
+            excluded_cluster_ids: Some(&tried),
+            ..hinted.clone()
+        };
+        assert_eq!(
+            pick(&lb, &retry, &candidates).unwrap().label,
+            PlacementLabel::Home
+        );
+        let stale = LastClusterHint::new(Some("gone".to_owned()));
+        let stale_request = LoadBalancerRequest {
+            last_cluster: Some(&stale),
+            ..request(&target, Some(key))
+        };
+        assert_eq!(pick(&lb, &stale_request, &candidates).unwrap().id, "a");
+
+        // Without a key the hint still applies, with rank depth 1.
+        let keyless = LoadBalancerRequest {
+            last_cluster: Some(&hint),
+            ..request(&target, None)
+        };
+        assert_eq!(
+            pick(&lb, &keyless, &candidates),
+            Some(Picked {
+                id: order[2].clone(),
+                label: PlacementLabel::Hint,
+                rank: 1
+            })
+        );
+    }
+
+    // D-SG-12 (SRD SEL-05): a continuing turn stays home through new-full and
+    // load above the bound; only hard-full moves it.
+    #[test]
+    fn continuing_turn_stays_home_until_hard_full() {
+        let lb = balancer();
+        let target = target();
+        let mut candidates = pools(&["a", "b", "c"]);
+        let key = key_homed_on("a", &candidates);
+        let continuing = LoadBalancerRequest {
+            continuing_turn: true,
+            ..request(&target, Some(key))
+        };
+        make_new_full(&mut candidates, "a");
+        assert_eq!(
+            pick(&lb, &continuing, &candidates).unwrap(),
+            Picked {
+                id: "a".to_owned(),
+                label: PlacementLabel::Home,
+                rank: 1
+            }
+        );
+        make_hard_full(&mut candidates, "a");
+        let picked = pick(&lb, &continuing, &candidates).unwrap();
+        assert_eq!(picked.id, pulsar_order(key, &candidates)[1]);
+        assert_eq!(picked.label, PlacementLabel::Walk);
+    }
+
+    // D-SG-12 (SRD SEL-05): a new conversation needs open admission and load
+    // within the bound; it walks the order otherwise.
+    #[test]
+    fn new_conversation_walks_past_new_full_and_overloaded_pools() {
+        let lb = balancer();
+        let target = target();
+        let candidates = pools(&["a", "b", "c", "d"]);
+        let key = key_homed_on("a", &candidates);
+        let order = pulsar_order(key, &candidates);
+        let new = request(&target, Some(key));
+        assert_eq!(
+            pick(&lb, &new, &candidates).unwrap().label,
+            PlacementLabel::Home
+        );
+
+        let mut new_full = candidates.clone();
+        make_new_full(&mut new_full, "a");
+        let picked = pick(&lb, &new, &new_full).unwrap();
+        assert_eq!(
+            (picked.id.as_str(), picked.label),
+            (order[1].as_str(), PlacementLabel::Walk)
+        );
+
+        // Home at 40 of 60 in flight: its share bound is
+        // ceil(1.25 * 61 / 4) = 20, so the request walks on.
+        let mut loaded = candidates.clone();
+        set_running(&mut loaded, "a", 40);
+        set_running(&mut loaded, &order[1], 20);
+        let picked = pick(&lb, &new, &loaded).unwrap();
+        assert_eq!((picked.id.as_str(), picked.rank), (order[2].as_str(), 3));
+        assert_eq!(picked.label, PlacementLabel::Walk);
+    }
+
+    // D-SG-12 (SDD Appendix D): no pool within the bound spills to the
+    // least-loaded of the first top_d eligible pools.
+    #[test]
+    fn spills_to_the_least_loaded_of_the_top_d() {
+        let lb = balancer_with(FirstTurnRendezvousAlgorithmConfig {
+            load_bound_factor: 1.0,
+            top_d: 2,
+            ..FirstTurnRendezvousAlgorithmConfig::default()
+        });
+        let target = target();
+        let mut candidates = pools(&["a", "b", "c", "d"]);
+        let key = key_homed_on("a", &candidates);
+        let order = pulsar_order(key, &candidates);
+        // Every pool new-full: nothing is open, so the request spills.
+        for (load, id) in [99, 98, 1, 0].into_iter().zip(&order) {
+            make_new_full(&mut candidates, id);
+            candidates
+                .iter_mut()
+                .find(|candidate| candidate.cluster_id == *id)
+                .unwrap()
+                .stats
+                .num_running_queries = CONCURRENCY + load;
+        }
+        let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+        // Only order[0] and order[1] are in the top 2; order[1] has less load.
+        assert_eq!(
+            picked,
+            Picked {
+                id: order[1].clone(),
+                label: PlacementLabel::Spill,
+                rank: 2
+            }
+        );
+        // Hard-full pools leave the spill set, so the top 2 move down.
+        make_hard_full(&mut candidates, &order[1]);
+        let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+        assert_eq!(picked.id, order[2]);
+        assert_eq!(picked.label, PlacementLabel::Spill);
+    }
+
+    // D-SG-12 (SRD SEL-05, SLO-06): a hot key fills its home to the bound,
+    // then walks the order by load. Each pool stays within its bound.
+    #[test]
+    fn hot_key_fills_home_to_the_bound_then_walks() {
+        let lb = balancer();
+        let target = target();
+        let ids = ["a", "b", "c", "d"];
+        let mut candidates = pools(&ids);
+        for candidate in &mut candidates {
+            candidate.stats.max_engine_concurrency = 0; // never new-full
+        }
+        let key = 7;
+        let order = pulsar_order(key, &candidates);
+        let mut first_use = Vec::new();
+        for placed in 0..400u64 {
+            let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+            assert_ne!(picked.label, PlacementLabel::Spill, "request {placed}");
+            if !first_use.contains(&picked.id) {
+                first_use.push(picked.id.clone());
+            }
+            let candidate = candidates
+                .iter_mut()
+                .find(|candidate| candidate.cluster_id == picked.id)
+                .unwrap();
+            candidate.stats.num_running_queries += 1;
+            // Bounded loads: no pool exceeds ceil(1.25 * total / 4).
+            let total = placed + 1;
+            let bound = (1.25 * total as f64 / 4.0).ceil() as u64;
+            for candidate in &candidates {
+                assert!(candidate.stats.num_running_queries <= bound.max(1));
+            }
+        }
+        // Pools come into use in rendezvous order, and home carries the most.
+        assert_eq!(first_use, order);
+        let home_load = candidates
+            .iter()
+            .find(|candidate| candidate.cluster_id == order[0])
+            .unwrap()
+            .stats
+            .num_running_queries;
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| candidate.stats.num_running_queries <= home_load)
+        );
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): draining pools take continuing turns until
+    // their deadline and no new conversations.
+    #[test]
+    fn draining_pool_keeps_continuing_turns_until_its_deadline() {
+        fn drain(candidate: &RoutedClusterSnapshot) -> DrainState {
+            match candidate.cluster_id.as_str() {
+                id if id.starts_with("drain") => DrainState::Draining,
+                id if id.starts_with("expired") => DrainState::PastDeadline,
+                _ => DrainState::Serving,
+            }
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            drain,
+            ..PoolSignals::default()
+        });
+        let target = target();
+        for draining in ["drain-a", "expired-a"] {
+            let candidates = pools(&[draining, "b", "c"]);
+            let key = key_homed_on(draining, &candidates);
+            let order = pulsar_order(key, &candidates);
+            let continuing = LoadBalancerRequest {
+                continuing_turn: true,
+                ..request(&target, Some(key))
+            };
+            let new = request(&target, Some(key));
+            let continuing_pick = pick(&lb, &continuing, &candidates).unwrap();
+            let new_pick = pick(&lb, &new, &candidates).unwrap();
+            assert_eq!(
+                new_pick.id, order[1],
+                "{draining}: new conversations skip it"
+            );
+            if draining == "drain-a" {
+                assert_eq!(continuing_pick.id, draining);
+                assert_eq!(continuing_pick.label, PlacementLabel::Home);
+            } else {
+                assert_eq!(continuing_pick.id, order[1]);
+                assert_eq!(continuing_pick.label, PlacementLabel::Walk);
+            }
+            // The hint follows the same rule: a continuing turn may use a
+            // draining pool until its deadline; a new conversation (with or
+            // without a key) never uses a draining pool.
+            let hint = LastClusterHint::new(Some(draining.to_owned()));
+            for key in [Some(key), None] {
+                let hinted_new = LoadBalancerRequest {
+                    last_cluster: Some(&hint),
+                    ..request(&target, key)
+                };
+                let picked = pick(&lb, &hinted_new, &candidates).unwrap();
+                assert_ne!(
+                    picked.label,
+                    PlacementLabel::Hint,
+                    "{draining}: new, key {key:?}"
+                );
+                let hinted_continuing = LoadBalancerRequest {
+                    continuing_turn: true,
+                    ..hinted_new.clone()
+                };
+                let picked = pick(&lb, &hinted_continuing, &candidates).unwrap();
+                assert_eq!(
+                    picked.label == PlacementLabel::Hint,
+                    draining == "drain-a",
+                    "{draining}: continuing, key {key:?}"
+                );
+            }
+        }
+    }
+
+    // D-SG-04 (SRD SEL-08): retries exclude pools already tried and walk on.
+    #[test]
+    fn retry_skips_tried_pools() {
+        let lb = balancer();
+        let target = target();
+        let candidates = pools(&["a", "b", "c"]);
+        let key = key_homed_on("a", &candidates);
+        let order = pulsar_order(key, &candidates);
+        let tried = HashSet::from(["a".to_owned()]);
+        for continuing_turn in [false, true] {
+            let retry = LoadBalancerRequest {
+                excluded_cluster_ids: Some(&tried),
+                continuing_turn,
+                ..request(&target, Some(key))
+            };
+            let picked = pick(&lb, &retry, &candidates).unwrap();
+            assert_eq!(
+                (picked.id.as_str(), picked.label),
+                (order[1].as_str(), PlacementLabel::Walk)
+            );
+        }
+    }
+
+    // D-SG-12 step 3 (SRD SEL-03): no key, or no ranked pool, delegates to
+    // the fallback algorithm.
+    #[test]
+    fn keyless_requests_use_the_fallback_algorithm() {
+        let target = target();
+        let candidates = pools(&["a", "b", "c"]);
+        let lb = balancer_with(FirstTurnRendezvousAlgorithmConfig {
+            fallback: LoadBalancerAlgorithm::RoundRobin,
+            ..FirstTurnRendezvousAlgorithmConfig::default()
+        });
+        assert_eq!(lb.fallback.to_string(), "round-robin");
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let picked = pick(&lb, &request(&target, None), &candidates).unwrap();
+            assert_eq!(picked.label, PlacementLabel::Fallback);
+            seen.insert(picked.id);
+        }
+        assert_eq!(seen.len(), 3, "round-robin visits every pool");
+
+        // Pools without capacity cannot be ranked: the fallback chooses.
+        let mut unranked = pools(&["a", "b"]);
+        for candidate in &mut unranked {
+            candidate.stats.last_mean_input_tps = 0.0;
+            candidate.stats.max_input_tps = None;
+        }
+        let picked = pick(&balancer(), &request(&target, Some(5)), &unranked).unwrap();
+        assert_eq!(picked.label, PlacementLabel::Fallback);
+        assert_eq!(balancer().fallback.to_string(), "power-of-n");
+    }
+
+    // D-SG-12 (SRD SEL-07): local pools first; other regions only when no
+    // local pool has headroom.
+    #[test]
+    fn widens_to_other_regions_only_without_local_headroom() {
+        fn local(candidate: &RoutedClusterSnapshot) -> bool {
+            !candidate.cluster_id.starts_with("remote")
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            in_local_region: local,
+            ..PoolSignals::default()
+        });
+        let target = target();
+        let mut candidates = pools(&["local-a", "local-b", "remote-c", "remote-d"]);
+        let key = key_homed_on("remote-c", &candidates);
+        let local_order: Vec<_> = pulsar_order(key, &candidates)
+            .into_iter()
+            .filter(|id| id.starts_with("local"))
+            .collect();
+        let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+        assert_eq!(
+            (picked.id.as_str(), picked.label),
+            (local_order[0].as_str(), PlacementLabel::Home)
+        );
+
+        // Both local pools hard-full: the remote home takes it.
+        make_hard_full(&mut candidates, "local-a");
+        make_hard_full(&mut candidates, "local-b");
+        let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+        assert_eq!(
+            (picked.id.as_str(), picked.label),
+            ("remote-c", PlacementLabel::Home)
+        );
+    }
+
+    // D-SG-25 (SRD MDL-03): the ramp weight multiplies the rendezvous weight;
+    // zero removes the pool from every key's order.
+    #[test]
+    fn zero_ramp_weight_takes_no_keys() {
+        fn ramp(candidate: &RoutedClusterSnapshot) -> f64 {
+            if candidate.cluster_id == "new" {
+                0.0
+            } else {
+                1.0
+            }
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            ramp_weight: ramp,
+            ..PoolSignals::default()
+        });
+        let candidates = pools(&["a", "b", "new"]);
+        for key in 0..500 {
+            assert_ne!(home(&lb, key, &candidates), "new");
+        }
+    }
+
+    // D-SG-12 (SRD SEL-06): weight is capacity, so homes split by capacity.
+    #[test]
+    fn homes_split_in_proportion_to_capacity() {
+        let lb = balancer();
+        let candidates = vec![pool("small", 1000.0), pool("large", 3000.0)];
+        let keys = 4000;
+        let small = (0..keys)
+            .filter(|key| home(&lb, *key, &candidates) == "small")
+            .count();
+        let share = small as f64 / keys as f64;
+        assert!((0.2..0.3).contains(&share), "small share {share}");
+    }
+
+    // D-SG-12 (SRD SEL-06): same key and pool set give the same placement in
+    // any candidate order (every replica agrees), and adding or removing a
+    // pool moves only that pool's keys.
+    #[test]
+    fn placement_is_deterministic_and_minimally_disruptive() {
+        let lb = balancer();
+        let mut rng = StdRng::seed_from_u64(0x5eed);
+        for fleet in 0..20 {
+            let size = rng.random_range(2..24);
+            let mut candidates: Vec<_> = (0..size)
+                .map(|index| {
+                    pool(
+                        &format!("pool-{fleet}-{index}"),
+                        rng.random_range(100.0..5000.0),
+                    )
+                })
+                .collect();
+            let keys: Vec<u64> = (0..300).map(|_| rng.random()).collect();
+            let homes: Vec<_> = keys
+                .iter()
+                .map(|key| home(&lb, *key, &candidates))
+                .collect();
+
+            let mut shuffled = candidates.clone();
+            shuffled.shuffle(&mut rng);
+            for (key, expected) in keys.iter().zip(&homes) {
+                assert_eq!(
+                    &home(&lb, *key, &shuffled),
+                    expected,
+                    "fleet {fleet}: order-independent"
+                );
+            }
+
+            let removed = candidates
+                .remove(rng.random_range(0..candidates.len()))
+                .cluster_id;
+            for (key, before) in keys.iter().zip(&homes) {
+                let after = home(&lb, *key, &candidates);
+                if *before != removed {
+                    assert_eq!(
+                        &after, before,
+                        "fleet {fleet}: removing {removed} moved key {key}"
+                    );
+                }
+            }
+
+            candidates.push(pool(&format!("pool-{fleet}-added"), 2000.0));
+            for (key, before) in keys.iter().zip(&homes) {
+                let after = home(&lb, *key, &candidates);
+                if *before != removed {
+                    assert!(
+                        &after == before || after.ends_with("-added"),
+                        "fleet {fleet}: adding a pool moved key {key} from {before} to {after}"
+                    );
+                }
+            }
+        }
+    }
+
+    // D-PERF-01 (SRD PER-03): a decision over 100 pools stays well under 1 ms.
+    #[test]
+    fn decision_over_100_pools_is_well_under_a_millisecond() {
+        let lb = balancer();
+        let target = target();
+        let mut rng = StdRng::seed_from_u64(7);
+        let candidates: Vec<_> = (0..100)
+            .map(|index| {
+                let mut candidate = pool(&format!("pool-{index}"), rng.random_range(500.0..4000.0));
+                candidate.stats.num_running_queries = rng.random_range(0..CONCURRENCY + 20);
+                candidate
+            })
+            .collect();
+        let hint = LastClusterHint::new(Some("not-a-candidate".to_owned()));
+        let decisions = 2000;
+        let started = Instant::now();
+        for decision in 0..decisions {
+            let request = LoadBalancerRequest {
+                last_cluster: Some(&hint),
+                continuing_turn: decision % 2 == 0,
+                ..request(&target, Some(rng.random()))
+            };
+            assert!(lb.choose_candidate(&request, &candidates).is_some());
+        }
+        let per_decision = started.elapsed() / decisions;
+        // Generous for unoptimized test builds (about 56 us measured); a
+        // release build measured about 3 us.
+        assert!(
+            per_decision < Duration::from_micros(500),
+            "{per_decision:?} per decision"
+        );
+    }
+
+    // D-SG-12 (SRD SEL-05): spill prefers open pools over new-full ones
+    // (review F-placement-r1, finding 1).
+    #[test]
+    fn spill_prefers_an_open_pool_over_saturated_ones() {
+        let lb = balancer();
+        let target = target();
+        let candidates = pools(&["a", "b", "c", "d"]);
+        let key = 11;
+        let order = pulsar_order(key, &candidates);
+        // order[0..3]: 100 of 100 slots busy, short queue (new-full).
+        // order[3]: 141 of 1000 busy (open) but over the bound:
+        // T = 441, bound = ceil(1.25 * 442 / 4) = 139.
+        let mut candidates = candidates;
+        for id in &order[..3] {
+            make_new_full(&mut candidates, id);
+        }
+        let open = candidates
+            .iter_mut()
+            .find(|candidate| candidate.cluster_id == order[3])
+            .unwrap();
+        open.stats.max_engine_concurrency = 1000;
+        open.stats.num_running_queries = 141;
+        assert_eq!(
+            pick(&lb, &request(&target, Some(key)), &candidates).unwrap(),
+            Picked {
+                id: order[3].clone(),
+                label: PlacementLabel::Spill,
+                rank: 4
+            }
+        );
+    }
+
+    // D-SG-12 (SRD SEL-07): widening also happens when local pools could
+    // only take a spill.
+    #[test]
+    fn widens_when_the_local_region_only_spills() {
+        fn local(candidate: &RoutedClusterSnapshot) -> bool {
+            !candidate.cluster_id.starts_with("remote")
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            in_local_region: local,
+            ..PoolSignals::default()
+        });
+        let target = target();
+        let mut candidates = pools(&["local-a", "local-b", "remote-c"]);
+        make_new_full(&mut candidates, "local-a");
+        make_new_full(&mut candidates, "local-b");
+        let picked = pick(&lb, &request(&target, Some(3)), &candidates).unwrap();
+        assert_eq!(picked.id, "remote-c");
+        assert_ne!(picked.label, PlacementLabel::Spill);
+    }
+
+    // D-SG-12 (SRD SEL-05): the bound arithmetic never yields NaN or
+    // infinity, and absurd capacities fall back instead of spilling silently.
+    #[test]
+    fn load_bound_arithmetic_stays_finite() {
+        assert!(within_load_bound(0.0, 1.0, 0.0, 3.0, 1.25));
+        assert!(within_load_bound(0.0, f64::MAX, 0.0, f64::MAX, 1.25));
+        assert!(!within_load_bound(0.0, 1.0, 0.0, f64::INFINITY, 1.25));
+        assert!(!within_load_bound(0.0, 1.0, f64::NAN, 1.0, 1.25));
+        // A huge finite factor gives an infinite bound, which never admits;
+        // validation caps the factor at MAX_FIRST_TURN_LOAD_BOUND_FACTOR, so
+        // this is only a guard.
+        assert!(!within_load_bound(0.0, 1.0, 1.0, 1.0, f64::MAX));
+
+        let target = target();
+        let huge = vec![pool("a", 1e308), pool("b", 1e308)];
+        let picked = pick(&balancer(), &request(&target, Some(9)), &huge).unwrap();
+        assert_eq!(picked.label, PlacementLabel::Fallback);
+    }
+
+    // D-SG-12 (SRD SEL-06): a declared capacity outranks measured throughput.
+    #[test]
+    fn declared_capacity_is_the_preferred_weight() {
+        fn declared(candidate: &RoutedClusterSnapshot) -> Option<f64> {
+            (candidate.cluster_id == "big").then_some(1e9)
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            declared_capacity: declared,
+            ..PoolSignals::default()
+        });
+        let candidates = pools(&["big", "b", "c"]);
+        let homed_big = (0..200)
+            .filter(|key| home(&lb, *key, &candidates) == "big")
+            .count();
+        assert!(homed_big > 190, "{homed_big} of 200 keys");
+    }
+
+    #[test]
+    fn provisional_admission_follows_the_documented_rule() {
+        let mut candidate = pool("a", 1000.0);
+        assert_eq!(provisional_admission(&candidate, 0), Admission::Open);
+        candidate.stats.num_running_queries = CONCURRENCY;
+        assert_eq!(provisional_admission(&candidate, 0), Admission::NewFull);
+        // 10 s of queued work is not above the threshold; 10.001 s is.
+        candidate.stats.queued_input_size = 10_000;
+        assert_eq!(provisional_admission(&candidate, 0), Admission::NewFull);
+        candidate.stats.queued_input_size = 10_001;
+        assert_eq!(provisional_admission(&candidate, 0), Admission::HardFull);
+        // A published per-priority estimate wins over the aggregate.
+        candidate
+            .stats
+            .queue_time_estimate_ms_by_priority
+            .insert(0, 500);
+        assert_eq!(provisional_admission(&candidate, 0), Admission::NewFull);
+        // An unreported maximum never counts as full.
+        candidate.stats.max_engine_concurrency = 0;
+        assert_eq!(provisional_admission(&candidate, 0), Admission::Open);
+    }
+
+    #[test]
+    fn config_parses_defaults_and_rejects_invalid_values() {
+        let parsed: LoadBalancerAlgorithmConfig =
+            serde_json::from_value(serde_json::json!({"algorithm": "first-turn-rendezvous"}))
+                .unwrap();
+        assert_eq!(
+            parsed.first_turn_rendezvous_settings(),
+            Some(&FirstTurnRendezvousAlgorithmConfig::default())
+        );
+        let parsed: LoadBalancerAlgorithmConfig = serde_json::from_value(serde_json::json!({
+            "algorithm": "first-turn-rendezvous",
+            "load_bound_factor": 1.5,
+            "top_d": 2,
+            "fallback": "pulsar",
+        }))
+        .unwrap();
+        assert_eq!(
+            parsed.first_turn_rendezvous_settings(),
+            Some(&FirstTurnRendezvousAlgorithmConfig {
+                load_bound_factor: 1.5,
+                top_d: 2,
+                fallback: LoadBalancerAlgorithm::Pulsar,
+            })
+        );
+        // The weight source is fixed to the stable maximum (SRD SEL-06).
+        assert_eq!(
+            parsed.rendezvous_weight,
+            PulsarRendezvousWeight::MaxInputTps
+        );
+        for invalid in [
+            serde_json::json!({"load_bound_factor": 0.9}),
+            serde_json::json!({"load_bound_factor": 1e308}),
+            serde_json::json!({"top_d": 0}),
+            serde_json::json!({"top_d": MAX_FIRST_TURN_TOP_D + 1}),
+            serde_json::json!({"fallback": "first-turn-rendezvous"}),
+            serde_json::json!({"seed": "x"}),
+            serde_json::json!({"sample_count": 2}),
+            serde_json::json!({"rendezvous_weight": "last-mean-input-tps"}),
+        ] {
+            let mut value = invalid.clone();
+            value["algorithm"] = "first-turn-rendezvous".into();
+            assert!(
+                serde_json::from_value::<LoadBalancerAlgorithmConfig>(value).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_expression_overrides_first_turn_parameters() {
+        let router =
+            LoadBalancerRouter::from_config(&LoadBalancerConfig::permissive_default()).unwrap();
+        let compiled = RoutingExpression::parse(
+            "first-turn-rendezvous;load_bound_factor=1.5;top_d=2;fallback=wait-and-widen",
+        )
+        .and_then(|expression| expression.compile(&router, "model"))
+        .unwrap();
+        assert_eq!(
+            compiled.config().first_turn_rendezvous_settings(),
+            Some(&FirstTurnRendezvousAlgorithmConfig {
+                load_bound_factor: 1.5,
+                top_d: 2,
+                fallback: LoadBalancerAlgorithm::WaitAndWiden,
+            })
+        );
+        for invalid in [
+            "first-turn-rendezvous;load_bound_factor=0.5",
+            "first-turn-rendezvous;load_bound_factor=101",
+            "first-turn-rendezvous;top_d=0",
+            "first-turn-rendezvous;top_d=17",
+            "first-turn-rendezvous;fallback=first-turn-rendezvous",
+            "first-turn-rendezvous;fallback=nope",
+        ] {
+            let error = RoutingExpression::parse(invalid)
+                .and_then(|expression| expression.compile(&router, "model"))
+                .expect_err(invalid);
+            assert!(
+                matches!(error.class, "invalid_value" | "inert_value"),
+                "{invalid}: {error}"
+            );
+        }
+        let error = RoutingExpression::parse("pulsar;top_d=2")
+            .and_then(|expression| expression.compile(&router, "model"))
+            .expect_err("top_d is first-turn-rendezvous only");
+        assert_eq!(error.class, "not_applicable");
+    }
+}

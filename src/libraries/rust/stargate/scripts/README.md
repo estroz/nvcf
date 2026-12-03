@@ -103,16 +103,21 @@ transports. Restoring an older backend is a producer replacement scenario.
 Frozen fixtures from the oldest supported release (v0.19.2) run as unit tests:
 
 ```bash
-cargo test --locked -p stargate-proto -p stargate-protocol --lib released
+cargo test --locked -p stargate-proto --lib released
+cargo test --locked -p stargate-protocol --test released_contract_fixtures --test public_api
 cargo test --locked -p pylon -p stargate --bins released_cli
 ```
 
 - `crates/proto/src/released_wire_fixtures.rs`: a Pylon registration, a
   registration ACK, and a `WatchStargates` response. Each must decode with
   every value intact and re-encode to the released bytes.
-- `crates/protocol/src/released_contract_fixtures.rs`: reverse tunnel
+- `crates/protocol/tests/released_contract_fixtures.rs`: reverse tunnel
   handshakes and raw QUIC header, body, and trailer frames must decode.
-  Released `quic.capnp` fields must keep their struct, name, ordinal, and type.
+  Released `quic.capnp` fields must keep their struct, name, ordinal, and type
+  (checked against the shared crate's `schema/pool_link.capnp`).
+  `crates/protocol` is a re-export of `dynamo_pool_link::wire` (L2 POC), so
+  these tests run against the shared wire code; `dynamo-pool-link` runs the same
+  fixtures in its own CI.
   Released tunnel header names, retry reasons, and paths must stay defined, and
   the required tunnel request headers must not change.
 - `released_cli_options_remain_accepted` in each binary: every released
@@ -137,7 +142,13 @@ tooling. It:
 2. Selects the release matrix with `scripts/select_matrix_releases.py`: the
    first supported release for each distinct `stargate.proto`, `quic.capnp`,
    and `tunnel_contract.rs` combination, plus the newest supported release.
-   Backports with their own contract are included.
+   Backports with their own contract are included. For tags with the
+   `dynamo-pool-link` re-export layout (L2 POC), the wire code is not in this
+   repository, so the combination is `stargate.proto`, the `crates/protocol`
+   shim and its released-contract test, and the `dynamo-pool-link` entry
+   (version, and source or checksum when it is not a path dependency) in
+   `Cargo.lock`. A wire change in `dynamo-pool-link` must bump its version.
+   Older tags hash exactly as before.
 3. Builds each selected release from its own tag with
    `scripts/build_release_binaries.sh`, cached by release commit, and runs
    `scripts/release_matrix_e2e.sh` against candidate binaries.

@@ -18,7 +18,8 @@ use tracing::{Span, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::load_balancer::{
-    ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PulsarRendezvousWeight,
+    ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PlacementLabel,
+    PulsarRendezvousWeight,
 };
 use crate::routing_state::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 use crate::telemetry::parent_context_from_headers;
@@ -68,6 +69,7 @@ pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
         routing.rank_depth = field::Empty,
         routing.selected_after_kv_free_tokens_skip = field::Empty,
         routing.session_state = field::Empty,
+        routing.placement = field::Empty,
         routing.retry_attempts = field::Empty,
         routing.admission_rejection_reason = field::Empty,
         proxy.upstream_status = field::Empty,
@@ -115,6 +117,8 @@ pub(super) struct RoutingTraceFields<'a> {
     pub(super) rank_depth: usize,
     pub(super) selected_after_kv_free_tokens_skip: bool,
     pub(super) comparator: Option<ClusterComparator>,
+    /// First-turn placement step; `None` for other algorithms.
+    pub(super) placement: Option<PlacementLabel>,
     pub(super) cluster: &'a RoutedClusterSnapshot,
     pub(super) chosen: &'a RoutedInferenceServerSnapshot,
 }
@@ -136,7 +140,7 @@ pub(super) fn record_routing_to_span(
         "selected_inst.output_tps" = stats.output_tps,
         "selected_inst.last_mean_input_tps" = stats.last_mean_input_tps,
         "selected_inst.max_input_tps" = stats.max_input_tps,
-        "selected_inst.pulsar_weight_source" = pulsar_weight_source(config, stats),
+        "selected_inst.pulsar_weight_source" = pulsar_weight_source(config, routing.placement, stats),
         "selected_inst.max_output_tps" = stats.max_output_tps,
         "selected_inst.queue_size" = stats.queue_size,
         "selected_inst.queued_input_size" = stats.queued_input_size,
@@ -153,15 +157,27 @@ pub(super) fn record_routing_to_span(
     if let Some(comparator) = routing.comparator {
         span.record("routing.comparator", comparator.as_str());
     }
+    // D-OBS-03 (SRD OBS-03): the first-turn placement step.
+    if let Some(placement) = routing.placement {
+        span.record("routing.placement", placement.as_str());
+    }
 }
 
 fn pulsar_weight_source(
     config: &LoadBalancerAlgorithmConfig,
+    placement: Option<PlacementLabel>,
     stats: &stargate_proto::pb::ModelStats,
 ) -> Option<&'static str> {
+    // A first-turn fallback choice came from the fallback algorithm, which
+    // used no rendezvous weight.
+    if placement == Some(PlacementLabel::Fallback) {
+        return None;
+    }
     if !matches!(
         config.algorithm(),
-        LoadBalancerAlgorithm::Pulsar | LoadBalancerAlgorithm::PulsarWaitAndWiden
+        LoadBalancerAlgorithm::Pulsar
+            | LoadBalancerAlgorithm::PulsarWaitAndWiden
+            | LoadBalancerAlgorithm::FirstTurnRendezvous
     ) {
         return None;
     }
@@ -178,7 +194,7 @@ fn pulsar_weight_source(
 mod tests {
     use super::{proxy_openai_request_span, pulsar_weight_source};
     use crate::load_balancer::{
-        LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PulsarRendezvousWeight,
+        LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PlacementLabel, PulsarRendezvousWeight,
     };
     use crate::telemetry::parent_context_from_headers;
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -220,6 +236,7 @@ mod tests {
         assert!(fields.field("routing.sample_count_effective").is_some());
         assert!(fields.field("routing.comparator").is_some());
         assert!(fields.field("routing.session_state").is_some());
+        assert!(fields.field("routing.placement").is_some());
         assert!(fields.field("selected_inst.pulsar_weight_source").is_some());
     }
 
@@ -230,27 +247,40 @@ mod tests {
         for algorithm in [
             LoadBalancerAlgorithm::Pulsar,
             LoadBalancerAlgorithm::PulsarWaitAndWiden,
+            LoadBalancerAlgorithm::FirstTurnRendezvous,
         ] {
             let mut config = LoadBalancerAlgorithmConfig::from(algorithm);
             let mut stats = ModelStats {
                 max_input_tps: Some(2000.0),
                 ..Default::default()
             };
-            assert_eq!(pulsar_weight_source(&config, &stats), Some("max-input-tps"));
+            assert_eq!(
+                pulsar_weight_source(&config, None, &stats),
+                Some("max-input-tps")
+            );
             stats.max_input_tps = None;
             assert_eq!(
-                pulsar_weight_source(&config, &stats),
+                pulsar_weight_source(&config, None, &stats),
                 Some("last-mean-input-tps-fallback")
             );
             config.rendezvous_weight = PulsarRendezvousWeight::LastMeanInputTps;
             assert_eq!(
-                pulsar_weight_source(&config, &stats),
+                pulsar_weight_source(&config, None, &stats),
                 Some("last-mean-input-tps")
             );
         }
         assert_eq!(
             pulsar_weight_source(
                 &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::PowerOfN),
+                None,
+                &ModelStats::default(),
+            ),
+            None
+        );
+        assert_eq!(
+            pulsar_weight_source(
+                &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous),
+                Some(PlacementLabel::Fallback),
                 &ModelStats::default(),
             ),
             None

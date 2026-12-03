@@ -45,6 +45,7 @@ compatibility:
 | `random` | none |
 | `pulsar` | none |
 | `pulsar-wait-and-widen` | `pulsar-multiregion` |
+| `first-turn-rendezvous` | none |
 
 Aliases work in `default`, `models`, `request_algorithms`, detailed algorithm
 objects, and routing-method overrides. Use the canonical names for new
@@ -118,6 +119,7 @@ Choose based on the routing goal and available backend statistics:
 | Minimize estimated time to first token across heterogeneous or remote clusters while controlling which TTFT bands are eligible. | `wait-and-widen` | Forwarded health RTT and model statistics. Valid `last_mean_input_tps` is needed when queued or request input work is nonzero. |
 | Keep the same prefix on a stable, capacity-weighted cluster. | `pulsar` | Positive finite `max_input_tps`, or `last_mean_input_tps` when the maximum is absent. |
 | Keep Pulsar affinity when possible, then widen through the Pulsar ranking when the primary is full or cannot meet queue policy. | `pulsar-wait-and-widen` | Pulsar capacity plus the RTT and queue statistics used by `wait-and-widen`. |
+| Keep each conversation on the pool that holds its KV cache, with bounded load for new conversations. Experimental (L2 POC). | `first-turn-rendezvous` | Pulsar capacity, `num_running_queries`, `max_engine_concurrency`, and queue statistics. |
 
 Use `round-robin` for deterministic cycling and `random` for uniform random
 selection when routing should not depend on backend load statistics.
@@ -129,6 +131,7 @@ selection when routing should not depend on backend load statistics.
 | `pulsar`, `pulsar-wait-and-widen` | Yes. |
 | `wait-and-widen` | Only when `cache_affinity_backend_selection_count` is above `0`. |
 | `power-of-n`, `round-robin`, `random` | No. |
+| `first-turn-rendezvous` | No. It ranks on the conversation key instead; its fallback algorithm uses the cache-affinity key as usual. |
 
 Legacy names, such as `groq-multiregion` for `wait-and-widen`, follow their
 algorithm. Without an affinity group, requests with the same key can go to
@@ -435,6 +438,77 @@ soon as its rank-1 cluster has no free engine slot. Before upgrading, review
 - For bounded stickiness, raise `max_queued` for the affinity group and set
   `cache_affinity_wait_ms`.
 - For unlimited stickiness, use `pulsar`.
+
+## `first-turn-rendezvous`
+
+Experimental: part of the L2 proof of concept (Single Provider Gateway SDD
+section 3.4, D-SG-12). Stargate does not compute the conversation key yet, so
+until it does, every request takes the fallback algorithm unless it carries
+`x-stargate-last-cluster-id`.
+
+Each candidate cluster is one pool. For each request, in order:
+
+1. Hint. If `x-stargate-last-cluster-id` names a candidate that is not
+   hard-full and not already tried, use it. A continuing turn may use a
+   draining cluster until its drain deadline; any other request only a
+   cluster that is not draining.
+2. Conversation key. Rank the clusters by capacity-weighted rendezvous on the
+   request's conversation key (the Pulsar ranking with an empty seed).
+   - A continuing turn (the request already holds an assistant message) takes
+     the first ranked cluster that is not hard-full and not past a drain
+     deadline. A draining cluster keeps continuing turns until its deadline.
+   - A new conversation takes the first ranked cluster that is not draining,
+     has a free engine slot (or reports no `max_engine_concurrency`), and has
+     `num_running_queries + 1` at most
+     `ceil(load_bound_factor * (total running + 1) * weight / total weight)`.
+     If no cluster qualifies, it spills to the cluster with the lowest running
+     queries per unit weight among the first `top_d` ranked clusters that
+     have a free engine slot; only if there are none, among the first `top_d`
+     ranked clusters without a free slot. Draining and hard-full clusters are
+     never spill targets.
+3. Otherwise, the `fallback` algorithm chooses, with its default settings.
+   This covers requests without a conversation key, a step 2 that found no
+   eligible cluster (for example every cluster hard-full), and clusters
+   without a positive capacity weight. Placement itself never refuses a
+   request; the fallback algorithm's own wait and refusal rules apply.
+
+The weight is the cluster's `max_input_tps`, or `last_mean_input_tps` when the
+maximum is absent. `rendezvous_weight` is not accepted: the stable maximum
+keeps every replica's ranking the same. A cluster that reports only the live
+mean can rank differently across replicas and over time, which moves some
+conversations and costs them a full prefill.
+
+Until pools publish an admission state, a cluster is hard-full when it has no
+free engine slot and its queue-time estimate for the request priority is above
+10 s (a provisional value). Drain state, region, and ramp weight are not
+published yet: every cluster counts as serving, local, and fully weighted.
+Retries skip clusters already tried.
+
+The step that chose the cluster (`hint`, `home` for rank 1, `walk` for a later
+rank, `spill`, or `fallback`) is recorded in the `routing.placement` span field
+and as the `selection` label of `stargate_routing_selections_total`.
+
+| Field | Type | Default | Constraint and effect |
+| --- | --- | --- | --- |
+| `load_bound_factor` | number | `1.25` | Multiple of a cluster's capacity-weighted share of running queries that a new conversation may fill. At least `1.0`. |
+| `top_d` | unsigned integer | `3` | Ranked clusters considered when no cluster is within the bound. From `1` through `16`. |
+| `fallback` | algorithm name | `power-of-n` | Algorithm for requests that step 2 does not place. Any algorithm except `first-turn-rendezvous`. |
+
+Minimal configuration:
+
+```json
+{
+  "default": "power-of-n",
+  "models": {
+    "model-a": {
+      "algorithm": "first-turn-rendezvous",
+      "load_bound_factor": 1.25,
+      "top_d": 3,
+      "fallback": "power-of-n"
+    }
+  }
+}
+```
 
 ## Session-aware routing
 
@@ -798,6 +872,7 @@ was promoted. For a promoted `pulsar-wait-and-widen` request, the rank in
 - `crates/stargate/src/load_balancer/router.rs`
 - `crates/stargate/src/load_balancer/wait_and_widen.rs`
 - `crates/stargate/src/load_balancer/pulsar.rs`
+- `crates/stargate/src/load_balancer/first_turn_rendezvous.rs`
 - `crates/stargate/src/load_balancer/pulsar_wait_and_widen.rs`
 - `crates/stargate/src/load_balancer/session.rs`
 - `crates/stargate/src/http_proxy/`

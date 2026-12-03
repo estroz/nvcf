@@ -168,6 +168,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids,
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         }
     }
 

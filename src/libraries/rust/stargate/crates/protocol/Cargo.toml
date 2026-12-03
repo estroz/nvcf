@@ -21,28 +21,16 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Stargate QUIC framing protocol"
+description = "Stargate QUIC framing protocol (re-export of dynamo-pool-link wire)"
 
 [lints]
 workspace = true
 
 [dependencies]
-bytes = { workspace = true }
-capnp = { workspace = true }
-capnp-futures = { workspace = true }
-http = { workspace = true }
-quinn = { workspace = true }
-serde = { workspace = true }
-thiserror = { workspace = true }
-tracing = { workspace = true }
-
-[build-dependencies]
-capnpc = { workspace = true }
+# D-DEP-07 (SRD PXY-01, SVC-04): all wire code lives in the shared crate.
+dynamo-pool-link = { workspace = true }
 
 [dev-dependencies]
-proptest = "=1.11.0"
-rustls = { workspace = true }
-rustls-pemfile = { workspace = true }
-serde_json = { workspace = true }
-stargate-tls = { workspace = true }
-tokio = { workspace = true }
+bytes = { workspace = true }
+capnp = { workspace = true }
+quinn = { workspace = true }

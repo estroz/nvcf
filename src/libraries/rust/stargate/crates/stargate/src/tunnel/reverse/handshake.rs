@@ -139,9 +139,12 @@ pub(super) async fn handle_reverse_handshake(
         .await?;
         bail!("duplicate reverse tunnel connection for: {inference_server_id}");
     }
+    // D-API-04 (SRD PXY-01, SVC-04): the shared HandshakeAck gained the v2 fields; defaults keep
+    // this a v1 ack (protocol_version 0) until Stargate adopts the v2 handshake.
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
+        ..Default::default()
     };
     stargate_protocol::write_handshake_ack(&mut quinn_send, &ack)
         .await
@@ -178,9 +181,11 @@ async fn send_handshake_nack(
     reason: &str,
     delivery_timeout: Duration,
 ) -> Result<()> {
+    // D-API-04 (SRD PXY-01, SVC-04): v1 NACK; v2 fields stay at their defaults (see above).
     let ack = stargate_protocol::HandshakeAck {
         accepted: false,
         reason: reason.to_string(),
+        ..Default::default()
     };
     stargate_protocol::write_handshake_ack(send, &ack)
         .await

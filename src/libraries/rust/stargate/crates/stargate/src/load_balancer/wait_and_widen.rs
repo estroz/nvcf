@@ -549,6 +549,7 @@ fn choice_for_candidate(
         candidate_index,
         rank_depth,
         selected_after_kv_free_tokens_skip: false,
+        placement: None,
     }
 }
 

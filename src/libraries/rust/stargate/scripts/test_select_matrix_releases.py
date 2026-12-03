@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import os
 import pathlib
 import subprocess
@@ -9,7 +10,8 @@ import tempfile
 import unittest
 
 import select_matrix_releases
-from select_matrix_releases import CONTRACT_PATHS, select_matrix
+from select_matrix_releases import (
+    CARGO_LOCK_PATH, CONTRACT_PATHS, SHIM_CONTRACT_PATHS, select_matrix)
 
 
 class SelectMatrixTest(unittest.TestCase):
@@ -41,7 +43,7 @@ class GitDigestTest(unittest.TestCase):
         self.git("init", "-q")
 
     def commit_and_tag(self, tag, contents):
-        for path in CONTRACT_PATHS:
+        for path in (*CONTRACT_PATHS, *SHIM_CONTRACT_PATHS, CARGO_LOCK_PATH):
             file = pathlib.Path(path)
             if path in contents:
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -63,6 +65,52 @@ class GitDigestTest(unittest.TestCase):
         self.assertNotEqual(digest("v2"), digest("v3"))
         self.assertNotEqual(digest("v3"), digest("v4"))
         self.assertEqual(select_matrix(["v1", "v2", "v3", "v4"], digest), ["v1", "v3", "v4"])
+
+    def test_tags_before_the_shim_hash_as_they_always_did(self):
+        # The digest of a tag without the pool-link lock entry must stay the one the three-path
+        # algorithm produced, whatever else Cargo.lock holds.
+        proto, capnp, tunnel = CONTRACT_PATHS
+        lock = 'version = 3\n\n[[package]]\nname = "capnp"\nversion = "0.23.2"\n'
+        self.commit_and_tag("v1", {proto: "a", capnp: "b", tunnel: "c", CARGO_LOCK_PATH: lock})
+        expected = hashlib.sha256()
+        for path, content in ((proto, "a"), (capnp, "b"), (tunnel, "c")):
+            blob = subprocess.run(["git", "hash-object", "--stdin"], input=content.encode(),
+                                  capture_output=True, check=True).stdout.decode().strip()
+            expected.update(f"{path}={blob}\n".encode())
+        self.assertEqual(select_matrix_releases.git_contract_digest("v1"), expected.hexdigest())
+
+    def test_shim_layout_digest_tracks_pool_link_version_and_shim_files(self):
+        proto, _, _ = CONTRACT_PATHS
+        lib, fixtures = SHIM_CONTRACT_PATHS
+
+        def lock(version, other="1"):
+            return (f'[[package]]\nname = "capnp"\nversion = "{other}"\n\n'
+                    f'[[package]]\nname = "dynamo-pool-link"\nversion = "{version}"\n'
+                    'dependencies = [\n "bytes",\n]\n')
+
+        base = {proto: "a", lib: "pub use x;", fixtures: "t", CARGO_LOCK_PATH: lock("1.8.0")}
+        self.commit_and_tag("v1", base)
+        self.commit_and_tag("v2", {**base, CARGO_LOCK_PATH: lock("1.8.0", other="2")})
+        self.commit_and_tag("v3", {**base, CARGO_LOCK_PATH: lock("1.9.0")})
+        self.commit_and_tag("v4", {**base, fixtures: "t2"})
+        self.commit_and_tag("v5", {proto: "a"})
+        digest = select_matrix_releases.git_contract_digest
+        # An unrelated lock change does not matter; a pool-link version bump, a changed shim test
+        # and the move to the shim layout each do.
+        self.assertEqual(digest("v1"), digest("v2"))
+        self.assertNotEqual(digest("v1"), digest("v3"))
+        self.assertNotEqual(digest("v1"), digest("v4"))
+        self.assertNotEqual(digest("v1"), digest("v5"))
+        self.assertEqual(select_matrix(["v1", "v2", "v3"], digest), ["v1", "v3"])
+
+    def test_pool_link_lock_entry(self):
+        entry = select_matrix_releases.pool_link_lock_entry
+        self.assertIsNone(entry('[[package]]\nname = "capnp"\nversion = "1"\n'))
+        self.assertEqual(
+            entry('[[package]]\nname = "a"\nversion = "0"\n\n[[package]]\n'
+                  'name = "dynamo-pool-link"\nversion = "1.8.0"\nsource = "git+x"\n'
+                  'checksum = "c"\ndependencies = [\n "b",\n]\n'),
+            'version = "1.8.0"\nsource = "git+x"\nchecksum = "c"')
 
     def test_missing_tag_fails(self):
         self.commit_and_tag("v1", {})

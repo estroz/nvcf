@@ -420,6 +420,8 @@ impl Simulation<'_> {
             request_slo: self.config.client.request_slo_ms.map(Duration::from_millis),
             excluded_cluster_ids: (!excluded.is_empty()).then_some(excluded),
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         };
         let decision = self.stargates[stargate]
             .load_balancer

@@ -161,7 +161,9 @@ fn pulsar_weight_source(
 ) -> Option<&'static str> {
     if !matches!(
         config.algorithm(),
-        LoadBalancerAlgorithm::Pulsar | LoadBalancerAlgorithm::PulsarWaitAndWiden
+        LoadBalancerAlgorithm::Pulsar
+            | LoadBalancerAlgorithm::PulsarWaitAndWiden
+            | LoadBalancerAlgorithm::FirstTurnRendezvous
     ) {
         return None;
     }
@@ -230,6 +232,7 @@ mod tests {
         for algorithm in [
             LoadBalancerAlgorithm::Pulsar,
             LoadBalancerAlgorithm::PulsarWaitAndWiden,
+            LoadBalancerAlgorithm::FirstTurnRendezvous,
         ] {
             let mut config = LoadBalancerAlgorithmConfig::from(algorithm);
             let mut stats = ModelStats {

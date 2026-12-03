@@ -120,6 +120,7 @@ Stargate accepts these algorithm names and aliases:
 | `random` | none |
 | `pulsar` | none |
 | `pulsar-wait-and-widen` | `pulsar-multiregion` |
+| `first-turn-rendezvous` | none |
 
 ## Tune a model with a routing expression
 
@@ -212,6 +213,9 @@ field behavior and built-in defaults, see the
 | `cache_affinity_wait_ms` | integer | `wait-and-widen`, `pulsar-wait-and-widen` | 0 or greater |
 | `band_widen_interval_ms` | integer | `pulsar-wait-and-widen` | 0 or greater |
 | `fallback_max_queued` | integer | `pulsar-wait-and-widen` | 0 or greater |
+| `load_bound_factor` | number | `first-turn-rendezvous` | 1.0 or greater |
+| `top_d` | integer | `first-turn-rendezvous` | 1 to 16 |
+| `fallback` | token | `first-turn-rendezvous` | Any other algorithm name |
 
 `round-robin` and `random` accept only the parameters for all algorithms.
 

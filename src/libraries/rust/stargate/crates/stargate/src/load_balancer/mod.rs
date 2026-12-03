@@ -29,6 +29,7 @@ mod config;
 pub(crate) mod dynamic_config;
 pub(crate) mod expression;
 mod factory;
+mod first_turn_rendezvous;
 mod power_of_n;
 mod pulsar;
 mod pulsar_wait_and_widen;
@@ -51,13 +52,18 @@ pub use cluster_comparator::ClusterComparator;
 pub(super) use cluster_comparator::{Ttft, ttft};
 pub(crate) use config::PulsarRendezvousWeight;
 pub use config::{
-    LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerAlgorithmOverride,
-    LoadBalancerAlgorithmSettings, LoadBalancerConfig, LoadBalancerModelConfig,
-    LoadBalancerRequestPolicy, LoadBalancerRoutingAlgorithmError, LoadBalancerSeedError,
-    MAX_POWER_OF_N_SAMPLE_COUNT, PowerOfNAlgorithmConfig, WaitAndWidenAlgorithmConfig,
+    DEFAULT_FIRST_TURN_LOAD_BOUND_FACTOR, DEFAULT_FIRST_TURN_TOP_D,
+    FirstTurnRendezvousAlgorithmConfig, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig,
+    LoadBalancerAlgorithmOverride, LoadBalancerAlgorithmSettings, LoadBalancerConfig,
+    LoadBalancerModelConfig, LoadBalancerRequestPolicy, LoadBalancerRoutingAlgorithmError,
+    LoadBalancerSeedError, MAX_FIRST_TURN_TOP_D, MAX_POWER_OF_N_SAMPLE_COUNT,
+    PowerOfNAlgorithmConfig, WaitAndWidenAlgorithmConfig,
 };
 pub use factory::create_load_balancer_with_config;
-pub use request::{LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest};
+pub use first_turn_rendezvous::{Admission, provisional_admission};
+pub use request::{
+    LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, PlacementLabel,
+};
 pub use router::{
     LoadBalancerAlgorithmResolution, LoadBalancerCandidateSelection, LoadBalancerRouter,
 };

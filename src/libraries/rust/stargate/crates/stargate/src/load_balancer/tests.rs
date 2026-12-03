@@ -92,6 +92,8 @@ fn request_with_priority<'a>(
         request_slo: None,
         excluded_cluster_ids: None,
         last_cluster: None,
+        conversation_key: None,
+        continuing_turn: false,
     }
 }
 

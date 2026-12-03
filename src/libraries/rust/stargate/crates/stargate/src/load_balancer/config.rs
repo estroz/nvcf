@@ -66,6 +66,10 @@ pub enum LoadBalancerAlgorithm {
     Pulsar,
     #[serde(alias = "pulsar-multiregion")]
     PulsarWaitAndWiden,
+    /// D-SG-12 (SRD SEL-05, SEL-06, SEL-07, SEL-15): last-pool hint, then
+    /// capacity-weighted rendezvous on the conversation key with bounded load,
+    /// then the configured fallback algorithm. See `first_turn_rendezvous`.
+    FirstTurnRendezvous,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -77,13 +81,14 @@ pub(crate) enum PulsarRendezvousWeight {
 }
 
 impl LoadBalancerAlgorithm {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::PowerOfN,
         Self::WaitAndWiden,
         Self::RoundRobin,
         Self::Random,
         Self::Pulsar,
         Self::PulsarWaitAndWiden,
+        Self::FirstTurnRendezvous,
     ];
 }
 
@@ -96,6 +101,7 @@ impl fmt::Display for LoadBalancerAlgorithm {
             Self::Random => "random",
             Self::Pulsar => "pulsar",
             Self::PulsarWaitAndWiden => "pulsar-wait-and-widen",
+            Self::FirstTurnRendezvous => "first-turn-rendezvous",
         };
         f.write_str(name)
     }
@@ -300,6 +306,70 @@ impl PowerOfNAlgorithmConfig {
     }
 }
 
+/// Default `load_bound_factor` of `first-turn-rendezvous` (SDD 3.4, D-SG-12:
+/// Proposed 1.25 times the weighted mean load).
+pub const DEFAULT_FIRST_TURN_LOAD_BOUND_FACTOR: f64 = 1.25;
+/// Default `top_d` of `first-turn-rendezvous` (SDD Appendix D: d = 3).
+pub const DEFAULT_FIRST_TURN_TOP_D: usize = 3;
+/// Largest accepted `top_d`. The spill set lives in a fixed stack array so a
+/// decision never allocates per candidate (SRD PER-03).
+pub const MAX_FIRST_TURN_TOP_D: usize = 16;
+
+/// D-SG-12 (SRD SEL-05, SEL-06, SEL-15): settings of `first-turn-rendezvous`.
+///
+/// The conversation key, continuing-turn flag and last-pool hint come from
+/// the request (`LoadBalancerRequest::conversation_key`,
+/// `LoadBalancerRequest::continuing_turn`, `LoadBalancerRequest::last_cluster`).
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FirstTurnRendezvousAlgorithmConfig {
+    /// A new conversation may land on a pool only while its in-flight load,
+    /// counting this request, stays within this multiple of its
+    /// capacity-weighted share of the total (consistent hashing with bounded
+    /// loads). Must be finite and at least `1.0`. Default `1.25`.
+    pub load_bound_factor: f64,
+    /// When no pool in the key's order is within the bound, a new
+    /// conversation goes to the least-loaded of the first `top_d` eligible
+    /// pools in that order. From `1` through `MAX_FIRST_TURN_TOP_D`. Default `3`.
+    pub top_d: usize,
+    /// Algorithm for requests without a conversation key (D-SG-12 step 3, the
+    /// per-model load policy of D-SG-13). Built with its default settings.
+    /// Must not be `first-turn-rendezvous`. Default `power-of-n`.
+    pub fallback: LoadBalancerAlgorithm,
+}
+
+impl Default for FirstTurnRendezvousAlgorithmConfig {
+    fn default() -> Self {
+        Self {
+            load_bound_factor: DEFAULT_FIRST_TURN_LOAD_BOUND_FACTOR,
+            top_d: DEFAULT_FIRST_TURN_TOP_D,
+            fallback: LoadBalancerAlgorithm::PowerOfN,
+        }
+    }
+}
+
+impl FirstTurnRendezvousAlgorithmConfig {
+    /// Checks the ranges documented on each field.
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        let factor = self.load_bound_factor;
+        if !factor.is_finite() || factor < 1.0 {
+            return Err(format!(
+                "first-turn-rendezvous load_bound_factor must be finite and at least 1.0, got {factor}"
+            ));
+        }
+        let top_d = self.top_d;
+        if !(1..=MAX_FIRST_TURN_TOP_D).contains(&top_d) {
+            return Err(format!(
+                "first-turn-rendezvous top_d must be between 1 and {MAX_FIRST_TURN_TOP_D}, got {top_d}"
+            ));
+        }
+        if self.fallback == LoadBalancerAlgorithm::FirstTurnRendezvous {
+            return Err("first-turn-rendezvous fallback must be another algorithm".to_owned());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LoadBalancerAlgorithmSettings {
     PowerOfN(PowerOfNAlgorithmConfig),
@@ -308,6 +378,7 @@ pub enum LoadBalancerAlgorithmSettings {
     Random,
     Pulsar(Option<String>),
     PulsarWaitAndWiden(WaitAndWidenAlgorithmConfig),
+    FirstTurnRendezvous(FirstTurnRendezvousAlgorithmConfig),
 }
 
 impl Default for LoadBalancerAlgorithmSettings {
@@ -325,6 +396,7 @@ impl LoadBalancerAlgorithmSettings {
             Self::Random => LoadBalancerAlgorithm::Random,
             Self::Pulsar(_) => LoadBalancerAlgorithm::Pulsar,
             Self::PulsarWaitAndWiden(_) => LoadBalancerAlgorithm::PulsarWaitAndWiden,
+            Self::FirstTurnRendezvous(_) => LoadBalancerAlgorithm::FirstTurnRendezvous,
         }
     }
 }
@@ -364,7 +436,8 @@ impl LoadBalancerAlgorithmConfig {
             LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random
             | LoadBalancerAlgorithmSettings::Pulsar(_)
-            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_) => None,
+            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_)
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
         }
     }
 
@@ -379,7 +452,8 @@ impl LoadBalancerAlgorithmConfig {
             | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(config) => config.seed.as_deref(),
             LoadBalancerAlgorithmSettings::PowerOfN(_)
             | LoadBalancerAlgorithmSettings::RoundRobin
-            | LoadBalancerAlgorithmSettings::Random => None,
+            | LoadBalancerAlgorithmSettings::Random
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
         }
     }
 
@@ -401,7 +475,8 @@ impl LoadBalancerAlgorithmConfig {
             }
             LoadBalancerAlgorithmSettings::PowerOfN(_)
             | LoadBalancerAlgorithmSettings::RoundRobin
-            | LoadBalancerAlgorithmSettings::Random => {
+            | LoadBalancerAlgorithmSettings::Random
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => {
                 Err(LoadBalancerSeedError::Unsupported { algorithm })
             }
         }
@@ -414,7 +489,8 @@ impl LoadBalancerAlgorithmConfig {
             LoadBalancerAlgorithmSettings::PowerOfN(_)
             | LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random
-            | LoadBalancerAlgorithmSettings::Pulsar(_) => None,
+            | LoadBalancerAlgorithmSettings::Pulsar(_)
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
         }
     }
 
@@ -425,7 +501,8 @@ impl LoadBalancerAlgorithmConfig {
             LoadBalancerAlgorithmSettings::PowerOfN(_)
             | LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random
-            | LoadBalancerAlgorithmSettings::Pulsar(_) => None,
+            | LoadBalancerAlgorithmSettings::Pulsar(_)
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
         }
     }
 
@@ -436,7 +513,16 @@ impl LoadBalancerAlgorithmConfig {
             | LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random
             | LoadBalancerAlgorithmSettings::Pulsar(_)
-            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_) => None,
+            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_)
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
+        }
+    }
+
+    /// Settings of `first-turn-rendezvous`; `None` for other algorithms.
+    pub fn first_turn_rendezvous_settings(&self) -> Option<&FirstTurnRendezvousAlgorithmConfig> {
+        match &self.settings {
+            LoadBalancerAlgorithmSettings::FirstTurnRendezvous(config) => Some(config),
+            _ => None,
         }
     }
 
@@ -447,7 +533,8 @@ impl LoadBalancerAlgorithmConfig {
             | LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random
             | LoadBalancerAlgorithmSettings::Pulsar(_)
-            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_) => None,
+            | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(_)
+            | LoadBalancerAlgorithmSettings::FirstTurnRendezvous(_) => None,
         }
     }
 }
@@ -471,6 +558,9 @@ impl From<LoadBalancerAlgorithm> for LoadBalancerAlgorithmSettings {
             LoadBalancerAlgorithm::Pulsar => Self::Pulsar(None),
             LoadBalancerAlgorithm::PulsarWaitAndWiden => {
                 Self::PulsarWaitAndWiden(Default::default())
+            }
+            LoadBalancerAlgorithm::FirstTurnRendezvous => {
+                Self::FirstTurnRendezvous(Default::default())
             }
         }
     }
@@ -566,6 +656,14 @@ enum RawLoadBalancerAlgorithmConfig {
         #[serde(flatten)]
         common: RawCommonAlgorithmConfig,
     },
+    FirstTurnRendezvous {
+        #[serde(flatten)]
+        settings: FirstTurnRendezvousAlgorithmConfig,
+        #[serde(default)]
+        rendezvous_weight: PulsarRendezvousWeight,
+        #[serde(flatten)]
+        common: RawCommonAlgorithmConfig,
+    },
 }
 
 impl RawLoadBalancerAlgorithmConfig {
@@ -624,6 +722,16 @@ impl RawLoadBalancerAlgorithmConfig {
                 consider_kv_free_tokens,
                 rendezvous_weight,
             ),
+            Self::FirstTurnRendezvous {
+                settings,
+                rendezvous_weight,
+                common,
+            } => (
+                common,
+                LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings),
+                None,
+                rendezvous_weight,
+            ),
         }
     }
 
@@ -636,6 +744,9 @@ impl RawLoadBalancerAlgorithmConfig {
             LoadBalancerAlgorithmSettings::WaitAndWiden(config)
             | LoadBalancerAlgorithmSettings::PulsarWaitAndWiden(config) => {
                 config.validated_cache_affinity_input_tokens_scale()?;
+            }
+            LoadBalancerAlgorithmSettings::FirstTurnRendezvous(config) => {
+                config.validate()?;
             }
             LoadBalancerAlgorithmSettings::RoundRobin
             | LoadBalancerAlgorithmSettings::Random

@@ -877,6 +877,8 @@ mod tests {
                 routing_algorithm_override: None,
                 routing_expression: None,
                 last_cluster: Default::default(),
+                conversation_key: None,
+                continuing_turn: false,
             },
             endpoint_name: "chat_completions",
             method: Method::POST,

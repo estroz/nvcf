@@ -128,6 +128,8 @@ impl<'a> ProxyRequestRun<'a> {
             request_slo: request_inputs.request_slo_ms.map(Duration::from_millis),
             excluded_cluster_ids: self.excluded_cluster_ids(),
             last_cluster: Some(&request_inputs.last_cluster),
+            conversation_key: request_inputs.conversation_key,
+            continuing_turn: request_inputs.continuing_turn,
         }
     }
 
@@ -429,6 +431,8 @@ mod tests {
             routing_algorithm_override: None,
             routing_expression: None,
             last_cluster: Default::default(),
+            conversation_key: None,
+            continuing_turn: false,
         }
     }
 
@@ -529,6 +533,7 @@ mod tests {
                 candidate_index: 0,
                 rank_depth: 1,
                 selected_after_kv_free_tokens_skip: false,
+                placement: None,
             },
             effective_algorithm: LoadBalancerAlgorithm::PowerOfN,
             requested_algorithm: None,

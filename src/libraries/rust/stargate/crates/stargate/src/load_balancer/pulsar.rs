@@ -23,10 +23,10 @@ use super::{
     LoadBalancer, LoadBalancerAlgorithmConfig, LoadBalancerCandidateChoice, LoadBalancerRequest,
 };
 use crate::routing_state::RoutedClusterSnapshot;
-use ranking::{
-    PulsarRankingLookup, PulsarRankingStore, PulsarScorer, ScoredCandidate,
-    compare_ranked_candidate,
-};
+use ranking::{PulsarRankingLookup, PulsarRankingStore, ScoredCandidate};
+// Shared with first-turn placement (D-SG-12), which ranks pools with the same
+// capacity-weighted rendezvous.
+pub(super) use ranking::{PulsarScorer, compare_ranked_candidate, pulsar_weight};
 
 #[cfg(test)]
 pub(super) use ranking::{pulsar_hash64, pulsar_ranked_indices};
@@ -101,6 +101,7 @@ impl PulsarLoadBalancer {
                         candidate_index: *candidate_index,
                         rank_depth: index + 1,
                         selected_after_kv_free_tokens_skip,
+                        placement: None,
                     });
                 }
                 reason if reason.skipped_for_kv_free_tokens() => {
@@ -180,6 +181,7 @@ impl PulsarLoadBalancer {
             candidate_index: best.candidate_index,
             rank_depth,
             selected_after_kv_free_tokens_skip,
+            placement: None,
         })
     }
 

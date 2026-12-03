@@ -9,7 +9,8 @@ use super::target_state::LoadBalancerDefinition;
 use super::{
     ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig,
     LoadBalancerAlgorithmOverride, LoadBalancerAlgorithmSettings, LoadBalancerRouter,
-    LoadBalancerRoutingAlgorithmError, MAX_FIRST_TURN_TOP_D, MAX_POWER_OF_N_SAMPLE_COUNT,
+    LoadBalancerRoutingAlgorithmError, MAX_FIRST_TURN_LOAD_BOUND_FACTOR, MAX_FIRST_TURN_TOP_D,
+    MAX_POWER_OF_N_SAMPLE_COUNT,
 };
 
 // The affinity ring allocates candidates times this value; static config stays operator-trusted.
@@ -272,8 +273,10 @@ impl RoutingExpression {
                     LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings) => match key {
                         "load_bound_factor" => {
                             let value = parameter.decimal()?;
-                            if value < 1.0 {
-                                return Err(parameter.invalid("must be at least 1.0"));
+                            if !(1.0..=MAX_FIRST_TURN_LOAD_BOUND_FACTOR).contains(&value) {
+                                return Err(parameter.invalid(format!(
+                                    "must be between 1.0 and {MAX_FIRST_TURN_LOAD_BOUND_FACTOR}"
+                                )));
                             }
                             settings.load_bound_factor = value;
                         }

@@ -454,7 +454,7 @@ impl FirstTurnRendezvousLoadBalancer {
         let mut scores = Vec::with_capacity(candidates.len());
         let mut continuing: Option<Ranked> = None;
         let mut bounded: Option<Ranked> = None;
-        // D-SG-12 (coordinator decision): spill to open pools first, then
+        // D-SG-12 (SRD SEL-05): spill to open pools first, then
         // new-full pools, never hard-full or draining ones.
         let mut spill_open = TopD::new(self.settings.top_d);
         let mut spill_new_full = TopD::new(self.settings.top_d);
@@ -1557,7 +1557,8 @@ mod tests {
         assert!(!within_load_bound(0.0, 1.0, 0.0, f64::INFINITY, 1.25));
         assert!(!within_load_bound(0.0, 1.0, f64::NAN, 1.0, 1.25));
         // A huge finite factor gives an infinite bound, which never admits;
-        // validation keeps real factors small, so this is only a guard.
+        // validation caps the factor at MAX_FIRST_TURN_LOAD_BOUND_FACTOR, so
+        // this is only a guard.
         assert!(!within_load_bound(0.0, 1.0, 1.0, 1.0, f64::MAX));
 
         let target = target();
@@ -1636,6 +1637,7 @@ mod tests {
         );
         for invalid in [
             serde_json::json!({"load_bound_factor": 0.9}),
+            serde_json::json!({"load_bound_factor": 1e308}),
             serde_json::json!({"top_d": 0}),
             serde_json::json!({"top_d": MAX_FIRST_TURN_TOP_D + 1}),
             serde_json::json!({"fallback": "first-turn-rendezvous"}),
@@ -1671,6 +1673,7 @@ mod tests {
         );
         for invalid in [
             "first-turn-rendezvous;load_bound_factor=0.5",
+            "first-turn-rendezvous;load_bound_factor=101",
             "first-turn-rendezvous;top_d=0",
             "first-turn-rendezvous;top_d=17",
             "first-turn-rendezvous;fallback=first-turn-rendezvous",

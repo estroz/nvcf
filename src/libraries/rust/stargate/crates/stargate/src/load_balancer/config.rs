@@ -311,6 +311,10 @@ impl PowerOfNAlgorithmConfig {
 pub const DEFAULT_FIRST_TURN_LOAD_BOUND_FACTOR: f64 = 1.25;
 /// Default `top_d` of `first-turn-rendezvous` (SDD Appendix D: d = 3).
 pub const DEFAULT_FIRST_TURN_TOP_D: usize = 3;
+/// Largest accepted `load_bound_factor`. Useful values are 1.25 to 2; the cap
+/// keeps the bound arithmetic finite, so a large factor means "nearly
+/// unbounded" rather than overflowing into "never within the bound".
+pub const MAX_FIRST_TURN_LOAD_BOUND_FACTOR: f64 = 100.0;
 /// Largest accepted `top_d`. The spill set lives in a fixed stack array so a
 /// decision never allocates per candidate (SRD PER-03).
 pub const MAX_FIRST_TURN_TOP_D: usize = 16;
@@ -326,7 +330,7 @@ pub struct FirstTurnRendezvousAlgorithmConfig {
     /// A new conversation may land on a pool only while its in-flight load,
     /// counting this request, stays within this multiple of its
     /// capacity-weighted share of the total (consistent hashing with bounded
-    /// loads). Must be finite and at least `1.0`. Default `1.25`.
+    /// loads). From `1.0` through `MAX_FIRST_TURN_LOAD_BOUND_FACTOR`. Default `1.25`.
     pub load_bound_factor: f64,
     /// When no pool in the key's order is within the bound, a new
     /// conversation goes to the least-loaded of the first `top_d` eligible
@@ -352,9 +356,9 @@ impl FirstTurnRendezvousAlgorithmConfig {
     /// Checks the ranges documented on each field.
     pub(crate) fn validate(&self) -> Result<(), String> {
         let factor = self.load_bound_factor;
-        if !factor.is_finite() || factor < 1.0 {
+        if !(1.0..=MAX_FIRST_TURN_LOAD_BOUND_FACTOR).contains(&factor) {
             return Err(format!(
-                "first-turn-rendezvous load_bound_factor must be finite and at least 1.0, got {factor}"
+                "first-turn-rendezvous load_bound_factor must be between 1.0 and {MAX_FIRST_TURN_LOAD_BOUND_FACTOR}, got {factor}"
             ));
         }
         let top_d = self.top_d;

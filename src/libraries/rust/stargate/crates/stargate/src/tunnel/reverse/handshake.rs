@@ -123,12 +123,6 @@ pub(super) async fn handle_reverse_handshake(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
-    // Count requests on a projected pool's tunnel from its first request,
-    // so an expired tunnel can close as soon as it is idle (D-SEC-03).
-    let in_flight = result
-        .pool
-        .as_ref()
-        .map(|_| proxy.track_in_flight(connection.stable_id()));
     if !proxy
         .store_reverse_connection(registration.clone(), connection.clone())
         .await
@@ -155,6 +149,13 @@ pub(super) async fn handle_reverse_handshake(
     quinn_send.finish().context("finish ACK stream")?;
 
     info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
+    // D-SEC-03 (SRD PSA-06): the installed connection's own in-flight
+    // counter lets an expired tunnel close as soon as it is idle.
+    let in_flight = result.pool.as_ref().and_then(|_| {
+        registration
+            .tunnel_connections()
+            .in_flight_counter(connection.stable_id())
+    });
     spawn_reverse_connection_revalidation(
         task_tracker,
         proxy.authenticator.clone(),

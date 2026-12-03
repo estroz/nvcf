@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use anyhow::{Context, Result, bail};
 use axum::http::{Method, StatusCode};
@@ -31,6 +32,7 @@ use super::request::OpenTunnelRequest;
 pub(super) struct WebTransportConnectionHandle {
     bidi_header: Bytes,
     lifetime: Arc<WebTransportConnectionLifetime>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 enum WebTransportH3Lifetime {
@@ -68,7 +70,12 @@ impl WebTransportConnectionHandle {
                 connection,
                 _h3: tokio::sync::Mutex::new(h3),
             }),
+            in_flight: Arc::default(),
         })
+    }
+
+    pub(super) fn in_flight(&self) -> &Arc<AtomicUsize> {
+        &self.in_flight
     }
 
     pub(super) fn is_healthy(&self) -> bool {

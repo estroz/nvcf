@@ -62,6 +62,16 @@ impl TunnelConnection {
         }
     }
 
+    /// Requests in flight on this connection, counted per connection with no
+    /// shared lock (D-SEC-03: an expired pool tunnel closes once idle).
+    pub(super) fn in_flight(&self) -> &Arc<AtomicUsize> {
+        match self {
+            Self::RawQuic(handle) => handle.in_flight(),
+            Self::Http3(handle) => handle.in_flight(),
+            Self::WebTransport(handle) => handle.in_flight(),
+        }
+    }
+
     pub(super) fn stable_id(&self) -> usize {
         match self {
             Self::RawQuic(handle) => handle.stable_id(),
@@ -157,6 +167,11 @@ impl RegistrationConnections {
             *state = ConnectionState::Connected(TunnelConnectionSet::single(connection));
             true
         })
+    }
+
+    /// The in-flight counter of the installed connection `stable_id`.
+    pub(super) fn in_flight_counter(&self, stable_id: usize) -> Option<Arc<AtomicUsize>> {
+        self.connection_set()?.in_flight_counter(stable_id)
     }
 
     pub(super) fn remove_connection(&self, stable_id: usize) -> bool {
@@ -340,6 +355,14 @@ impl TunnelConnectionSet {
             .map(|offset| &self.inner.connections[(start + offset) % len])
             .find(|connection| connection.is_healthy())
             .cloned()
+    }
+
+    fn in_flight_counter(&self, stable_id: usize) -> Option<Arc<AtomicUsize>> {
+        self.inner
+            .connections
+            .iter()
+            .find(|connection| connection.stable_id() == stable_id)
+            .map(|connection| connection.in_flight().clone())
     }
 
     pub(super) fn contains_stable_id(&self, stable_id: usize) -> bool {

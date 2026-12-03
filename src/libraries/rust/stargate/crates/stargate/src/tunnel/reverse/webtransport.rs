@@ -125,12 +125,6 @@ pub(super) async fn handle_reverse_webtransport_connect(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
-    // Count requests on a projected pool's tunnel from its first request,
-    // so an expired tunnel can close as soon as it is idle (D-SEC-03).
-    let in_flight = result
-        .pool
-        .as_ref()
-        .map(|_| proxy.track_in_flight(connection.stable_id()));
     let Some(install) = registration.begin_reverse_connection_install() else {
         send_webtransport_connect_response(&mut stream, StatusCode::CONFLICT).await?;
         bail!("pending duplicate reverse WebTransport connection for: {inference_server_id}");
@@ -139,6 +133,12 @@ pub(super) async fn handle_reverse_webtransport_connect(
     let tunnel_connection = TunnelConnection::WebTransport(
         build_webtransport_server_connection(connection.clone(), h3_connection, stream).await?,
     );
+    // D-SEC-03 (SRD PSA-06): keep the connection's own in-flight counter so
+    // an expired tunnel can close as soon as it is idle.
+    let in_flight = result
+        .pool
+        .as_ref()
+        .map(|_| tunnel_connection.in_flight().clone());
     if !install.finish(tunnel_connection) {
         bail!("duplicate reverse WebTransport connection for: {inference_server_id}");
     }

@@ -2303,13 +2303,19 @@ async fn reverse_tunnel_through_relay_carries_more_requests_than_default_stream_
 struct PrincipalTokenAuthenticator {
     revoked: std::sync::atomic::AtomicBool,
     now: parking_lot::Mutex<std::time::SystemTime>,
+    grace: Duration,
 }
 
 impl PrincipalTokenAuthenticator {
     fn new() -> Arc<Self> {
+        Self::with_grace(Duration::from_millis(200))
+    }
+
+    fn with_grace(grace: Duration) -> Arc<Self> {
         Arc::new(Self {
             revoked: false.into(),
             now: parking_lot::Mutex::new(std::time::SystemTime::now()),
+            grace,
         })
     }
 }
@@ -2351,7 +2357,7 @@ impl crate::auth::WorkerAuthenticator for PrincipalTokenAuthenticator {
     }
 
     fn expiry_close_grace(&self) -> Duration {
-        Duration::from_millis(200)
+        self.grace
     }
 }
 
@@ -2555,22 +2561,6 @@ async fn expired_pool_tunnel_closes_promptly() {
     runtime.begin_shutdown();
 }
 
-#[tokio::test]
-async fn in_flight_guards_count_tracked_connections() {
-    install_crypto_provider();
-    let proxy = test_quic_proxy(TunnelTransportProtocol::RawQuic);
-    assert!(proxy.in_flight_guard_for_test(7).is_none());
-    let counter = proxy.track_in_flight(7);
-    let first = proxy.in_flight_guard_for_test(7).unwrap();
-    let second = proxy.in_flight_guard_for_test(7).unwrap();
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
-    drop(first);
-    drop(second);
-    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
-    drop(counter);
-    assert!(proxy.in_flight_guard_for_test(7).is_none());
-}
-
 // D-SEC-03 (SRD PSA-06): an expired tunnel with a request in flight stays
 // open for that request, but no longer than the expiry close grace.
 #[tokio::test]
@@ -2605,9 +2595,12 @@ async fn expired_pool_tunnel_waits_for_in_flight_within_grace() {
         .expect("tunnel installed")
         .connection(0)
         .stable_id();
-    let in_flight = proxy
-        .in_flight_guard_for_test(stable_id)
-        .expect("projected tunnels are tracked");
+    let in_flight = crate::tunnel::body::InFlightGuard::new(
+        a.generation()
+            .tunnel_connections()
+            .in_flight_counter(stable_id)
+            .expect("installed tunnel has a counter"),
+    );
 
     let expired_at = tokio::time::Instant::now();
     *authenticator.now.lock() += Duration::from_secs(2 * 3600);
@@ -2624,6 +2617,187 @@ async fn expired_pool_tunnel_waits_for_in_flight_within_grace() {
         "the in-flight request kept the tunnel open until the grace"
     );
     drop(in_flight);
+
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): in-flight accounting follows real streams through a
+// reverse tunnel. A cancelled send and a pool stream reset release the count;
+// a slow streaming response keeps an expired tunnel open until its body is
+// dropped, then the tunnel closes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_accounting_follows_real_streams() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new()
+        .route(
+            "/upload",
+            post(|body: Body| async move {
+                // Reads the whole request body, which never ends.
+                let _ = axum::body::to_bytes(body, usize::MAX).await;
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/reset",
+            post(|| async {
+                let chunks = futures::stream::iter([
+                    Ok(bytes::Bytes::from_static(b"partial")),
+                    Err(std::io::Error::other("pool aborts the stream")),
+                ]);
+                Body::from_stream(chunks)
+            }),
+        )
+        .route(
+            "/slow",
+            post({
+                let release_slow = release_slow.clone();
+                move || {
+                    let release_slow = release_slow.clone();
+                    async move {
+                        let first = futures::stream::once(future::ready(Ok::<
+                            _,
+                            std::convert::Infallible,
+                        >(
+                            bytes::Bytes::from_static(b"first"),
+                        )));
+                        let rest = futures::stream::once(async move {
+                            release_slow.notified().await;
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"second"))
+                        });
+                        Body::from_stream(first.chain(rest))
+                    }
+                }
+            }),
+        );
+
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::with_grace(Duration::from_secs(30));
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(app).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    let generation = a.generation();
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+    let stable_id = generation
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .stable_id();
+    let in_flight = generation
+        .tunnel_connections()
+        .in_flight_counter(stable_id)
+        .expect("installed tunnel has a counter");
+    let json_headers = |request_id: &str| {
+        let mut headers = test_request_headers(request_id, "m", "1");
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers
+    };
+    let settles_to = |expected: usize| {
+        let in_flight = in_flight.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while in_flight.load(SeqCst) != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    };
+
+    // A send cancelled while the request body is still streaming.
+    let send = proxy.proxy_request_streaming(
+        &generation,
+        Method::POST,
+        "/upload",
+        json_headers("req-upload"),
+        Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::convert::Infallible>,
+        >()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), send)
+            .await
+            .is_err(),
+        "the upload never completes"
+    );
+    assert!(settles_to(0).await, "a cancelled send releases its count");
+
+    // The pool resets the stream (Pylon may reset before or after the
+    // response head, depending on when the backend body fails).
+    match proxy
+        .proxy_request_streaming(
+            &generation,
+            Method::POST,
+            "/reset",
+            json_headers("req-reset"),
+            Body::from(r#"{"ping":true}"#),
+        )
+        .await
+    {
+        Ok(mut reset) => {
+            assert_eq!(in_flight.load(SeqCst), 1);
+            while let Ok(Some(_)) = reset.body_stream.recv_body().await {}
+        }
+        Err(error) => assert!(format!("{error:#}").contains("reset"), "{error:#}"),
+    }
+    assert!(settles_to(0).await, "a reset stream releases its count");
+
+    // A slow stream keeps the expired tunnel open until its body is dropped.
+    let mut slow = proxy
+        .proxy_request_streaming(
+            &generation,
+            Method::POST,
+            "/slow",
+            json_headers("req-slow"),
+            Body::from(r#"{"ping":true}"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slow.status, StatusCode::OK);
+    let first = slow.body_stream.recv_body().await.unwrap().unwrap();
+    assert_eq!(&first[..], b"first");
+    assert_eq!(in_flight.load(SeqCst), 1);
+
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !proxy.has_healthy_connection(&generation),
+        "no new request is sent on the expired tunnel"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), handle.closed())
+            .await
+            .is_err(),
+        "the in-flight stream keeps the tunnel open"
+    );
+    release_slow.notify_one();
+    let second = slow.body_stream.recv_body().await.unwrap().unwrap();
+    assert_eq!(&second[..], b"second");
+    drop(slow);
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the idle expired tunnel closes at once");
 
     state.end_registration(a).await;
     runtime.begin_shutdown();

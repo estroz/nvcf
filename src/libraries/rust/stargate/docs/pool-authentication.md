@@ -39,7 +39,7 @@ PSA-13, SEC-L2-01, DSC-10, SVC-02, SVC-09.
 | `--issuer-registry-reload-interval-ms` | `STARGATE_ISSUER_REGISTRY_RELOAD_INTERVAL_MS` | `10000` | How often the registry file is re-read |
 | `--token-leeway-ms` | `STARGATE_TOKEN_LEEWAY_MS` | `30000` | Clock-skew leeway for `exp`, `nbf` and `iat`; at most `300000` |
 | `--pool-revalidation-interval-ms` | `STARGATE_POOL_REVALIDATION_INTERVAL_MS` | `10000` | Revalidation period for live projected-token streams and tunnels; `1` to `30000` |
-| `--pool-expiry-close-grace-ms` | `STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS` | `30000` | Longest time an expired pool tunnel keeps serving requests already on it |
+| `--pool-expiry-close-grace-ms` | `STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS` | `30000` | Longest time an expired pool tunnel keeps serving requests already on it; `1` to `300000` |
 | `--require-upstream-auth` | `STARGATE_REQUIRE_UPSTREAM_AUTH` | `false` | Requires the gateway token on every route except the probes; needs the registry |
 | `--allow-unauthenticated-pools` | `STARGATE_ALLOW_UNAUTHENTICATED_POOLS` | `false` | Development only: accept pools without a credential when no authenticator is configured |
 | `--production-config-check` | `STARGATE_PRODUCTION_CONFIG_CHECK` | `false` | Refuses to start with insecure settings |
@@ -264,6 +264,18 @@ latest:
   file, so the replica is unroutable only briefly;
 - for revoked trust (issuer, identity or rights removed, routing key
   changed), after 5 minutes (the proposed D-SG-21 drain period).
+
+Requests are counted per connection, without a shared lock. After removal,
+Stargate waits one 50 ms poll before the first idle check, so a request that
+chose the connection just before removal is counted.
+
+Known limitation: a request still streaming when the expiry grace ends is
+cut at token expiry (plus leeway and grace). LLM streams can run longer than
+30 s, so until pools redial before their token expires, such streams fail at
+expiry. The fix is on the pool side: the tunnel client opens a replacement
+tunnel make-before-break when its projected token file rotates (at 80 percent
+of the lifetime), so expiry never reaches an active tunnel. That belongs to
+the tunnel-client slice, not to Stargate.
 
 Until the control stream carries `tokenRefresh` (handshake v2 slice), a
 connection closes once its token expires plus the leeway and the pool

@@ -91,6 +91,9 @@ pub const MAX_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
 /// Default longest time an expired pool tunnel keeps serving the requests
 /// already on it; it closes earlier as soon as it is idle.
 pub const DEFAULT_EXPIRY_CLOSE_GRACE: Duration = Duration::from_secs(30);
+/// Longest allowed expiry close grace; a longer one would leave a replica
+/// unroutable for that long after its tunnel token expires.
+pub const MAX_EXPIRY_CLOSE_GRACE: Duration = Duration::from_secs(5 * 60);
 /// Most distinct ignored claims (cluster or model names) logged per stream.
 pub const MAX_WARNED_CLAIMS: usize = 256;
 
@@ -556,9 +559,10 @@ impl ProjectedTokenAuthenticator {
         }
     }
 
-    /// Sets how long an expired tunnel may keep serving in-flight requests.
+    /// Sets how long an expired tunnel may keep serving in-flight requests,
+    /// capped at [`MAX_EXPIRY_CLOSE_GRACE`].
     pub fn with_expiry_close_grace(mut self, grace: Duration) -> Self {
-        self.expiry_close_grace = grace;
+        self.expiry_close_grace = grace.min(MAX_EXPIRY_CLOSE_GRACE);
         self
     }
 

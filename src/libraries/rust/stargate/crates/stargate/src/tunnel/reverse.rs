@@ -156,6 +156,13 @@ pub(super) fn spawn_reverse_connection_revalidation(
             .remove_connection(stable_id);
         let deadline = tokio::time::Instant::now() + grace;
         loop {
+            // Wait before every idle check, the first included: a request
+            // that chose this connection just before its removal takes its
+            // in-flight guard synchronously right after, well within one poll.
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = tokio::time::sleep(CLOSE_IDLE_POLL) => {}
+            }
             if in_flight.load(Ordering::Acquire) == 0 || tokio::time::Instant::now() >= deadline {
                 let reason: &[u8] = if expired {
                     b"pool credential expired"
@@ -164,10 +171,6 @@ pub(super) fn spawn_reverse_connection_revalidation(
                 };
                 connection.close(0u32.into(), reason);
                 return;
-            }
-            tokio::select! {
-                _ = connection.closed() => return,
-                _ = tokio::time::sleep(CLOSE_IDLE_POLL) => {}
             }
         }
     });

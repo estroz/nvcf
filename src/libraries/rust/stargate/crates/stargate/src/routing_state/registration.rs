@@ -50,10 +50,12 @@ struct RegistrationMembership {
 /// authenticating principal (pool ID, or `None` for legacy).
 ///
 /// Invariant relied on by the routing-target cluster map, which is keyed by
-/// cluster ID alone: projected registrations always use their pool ID as
-/// cluster ID (it contains `/`), and legacy registrations are refused when
-/// their cluster ID contains `/`, so one cluster ID never maps to two
-/// principals.
+/// cluster ID alone (per routing key): one `(routing key, cluster ID)` belongs
+/// to one principal at a time. [`RegistrationMembership::begin`] enforces it:
+/// a legacy registration may not use a cluster ID containing `/` (reserved
+/// for pool IDs), and no registration may join a cluster ID that is active
+/// under another principal. The map's "different active generations"
+/// assertion is therefore unreachable by construction.
 // D-SEC-05 (SRD PSA-09): registrations of different principals never share a cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RegistrationClusterKey(Option<String>, String, Option<String>);
@@ -350,6 +352,27 @@ impl RegistrationMembership {
             active_clusters,
             ..
         } = self;
+        // D-SEC-05 (SRD PSA-09): one principal per cluster ID.
+        if identity.pool_id.is_none() && identity.cluster_id.contains('/') {
+            return Err(Status::invalid_argument(
+                "cluster_id must not contain '/': reserved for authenticated pool IDs",
+            ));
+        }
+        if active_clusters.keys().any(|key| {
+            key.0 == identity.routing_key
+                && key.1 == identity.cluster_id
+                && key.2 != identity.pool_id
+        }) {
+            warn!(
+                inference_server_id = %identity.inference_server_id,
+                cluster_id = %identity.cluster_id,
+                pool_id = identity.pool_id.as_deref().unwrap_or(""),
+                "cluster_id is active under another principal; denying registration"
+            );
+            return Err(Status::invalid_argument(
+                "cluster_id is in use by another authenticated principal",
+            ));
+        }
         let registration_entry = match registrations_by_id.entry(identity.registration_key()) {
             Entry::Occupied(existing) => {
                 let existing = &existing.get().state;

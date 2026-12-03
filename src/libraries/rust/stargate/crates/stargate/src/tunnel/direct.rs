@@ -13,13 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
-
-use parking_lot::Mutex;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use axum::body::Body;
@@ -52,10 +48,6 @@ pub struct QuicHttpProxy {
     pub(super) endpoint_v4: Arc<Endpoint>,
     pub(super) endpoint_v6: Arc<Endpoint>,
     pub(super) authenticator: Arc<dyn WorkerAuthenticator>,
-    /// In-flight request counters of tracked connections (projected-pool
-    /// tunnels), by QUIC stable ID. Weak so a counter disappears with its
-    /// revalidation task.
-    in_flight: Mutex<HashMap<usize, Weak<AtomicUsize>>>,
 }
 
 impl QuicHttpProxy {
@@ -88,34 +80,7 @@ impl QuicHttpProxy {
             endpoint_v4: Arc::new(endpoint_v4),
             endpoint_v6: Arc::new(endpoint_v6),
             authenticator,
-            in_flight: Mutex::new(HashMap::new()),
         })
-    }
-
-    /// Starts counting in-flight requests on the connection `stable_id`.
-    /// Counting lasts while the returned counter is alive.
-    pub(super) fn track_in_flight(&self, stable_id: usize) -> Arc<AtomicUsize> {
-        let counter = Arc::new(AtomicUsize::new(0));
-        let mut tracked = self.in_flight.lock();
-        tracked.retain(|_, counter| counter.strong_count() > 0);
-        tracked.insert(stable_id, Arc::downgrade(&counter));
-        counter
-    }
-
-    #[cfg(test)]
-    pub(super) fn in_flight_guard_for_test(&self, stable_id: usize) -> Option<InFlightGuard> {
-        self.in_flight_guard(stable_id)
-    }
-
-    fn in_flight_guard(&self, stable_id: usize) -> Option<InFlightGuard> {
-        let tracked = self.in_flight.lock();
-        if tracked.is_empty() {
-            return None;
-        }
-        tracked
-            .get(&stable_id)
-            .and_then(Weak::upgrade)
-            .map(InFlightGuard::new)
     }
 
     pub(crate) async fn connect_direct_registration(
@@ -280,7 +245,9 @@ impl QuicHttpProxy {
         let connection = connection_set
             .choose_healthy()
             .ok_or_else(|| anyhow!("connection to inference server '{server_id}' is closed"))?;
-        let in_flight = self.in_flight_guard(connection.stable_id());
+        // Counted per connection (lock-free); an expired pool tunnel closes
+        // once this reaches zero.
+        let in_flight = InFlightGuard::new(connection.in_flight().clone());
 
         let mut open = tokio::time::timeout(
             self.config.request_timeout,
@@ -288,7 +255,7 @@ impl QuicHttpProxy {
         )
         .await
         .map_err(|_| anyhow!("quic request timed out"))??;
-        open.in_flight = in_flight;
+        open.in_flight = Some(in_flight);
         Ok(open)
     }
 }

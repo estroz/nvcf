@@ -3930,11 +3930,11 @@ fn failed_backend_exclusion_is_scoped_by_pool() {
     assert!(pool_a.select_backend(&legacy_failed).is_some());
 }
 
-// D-SEC-05 (SRD PSA-09): the capacity-domain key includes the principal, so
-// even a registration that bypassed admission with a pool's cluster ID would
-// not share that pool's cluster generation.
+// D-SEC-05 (SRD PSA-09): membership enforces one principal per cluster ID:
+// replicas of one pool share its cluster, a legacy registration cannot use a
+// `/` cluster ID, and another pool cannot join an active pool's cluster.
 #[test]
-fn cluster_generations_are_scoped_by_principal() {
+fn cluster_ids_belong_to_one_principal() {
     let state = StargateState::new();
     let identity = |id: &str, pool_id: Option<&str>| RegistrationIdentity {
         inference_server_id: id.to_string(),
@@ -3950,13 +3950,18 @@ fn cluster_generations_are_scoped_by_principal() {
     let sibling = state
         .begin_registration(&identity("pylon-1", Some("c1/team-a/pool")))
         .unwrap();
-    let legacy = state.begin_registration(&identity("x", None)).unwrap();
     assert!(Arc::ptr_eq(
         pool.cluster_generation(),
         sibling.cluster_generation()
     ));
-    assert!(!Arc::ptr_eq(
-        pool.cluster_generation(),
-        legacy.cluster_generation()
-    ));
+    let legacy = state
+        .begin_registration(&identity("x", None))
+        .err()
+        .expect("legacy cannot use a pool cluster ID");
+    assert_eq!(legacy.code(), tonic::Code::InvalidArgument);
+    let other_pool = state
+        .begin_registration(&identity("y", Some("c2/team-b/pool")))
+        .err()
+        .expect("another pool cannot join an active pool's cluster");
+    assert!(other_pool.message().contains("another"), "{other_pool:?}");
 }

@@ -125,7 +125,6 @@ pub(super) fn effective_config(config: &LoadBalancerAlgorithmConfig) -> anyhow::
                 .unwrap_or_default();
             settings.validate().map_err(anyhow::Error::msg)?;
             effective.first_turn_rendezvous = Some(settings);
-            effective.rendezvous_weight = Some(config.rendezvous_weight);
         }
     }
     Ok(serde_json::to_string(&effective)?)

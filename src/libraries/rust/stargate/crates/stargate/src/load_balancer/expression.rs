@@ -268,7 +268,7 @@ impl RoutingExpression {
                         }
                         _ => return Err(parameter.invalid("unsupported wait-and-widen parameter")),
                     },
-                    // D-SG-12 (SRD SEL-03): per-model tuning of first-turn placement.
+                    // D-SG-13 (SRD SEL-03): per-model tuning of first-turn placement.
                     LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings) => match key {
                         "load_bound_factor" => {
                             let value = parameter.decimal()?;

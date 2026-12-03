@@ -60,7 +60,6 @@ pub use config::{
     PowerOfNAlgorithmConfig, WaitAndWidenAlgorithmConfig,
 };
 pub use factory::create_load_balancer_with_config;
-pub use first_turn_rendezvous::{Admission, provisional_admission};
 pub use request::{
     LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, PlacementLabel,
 };

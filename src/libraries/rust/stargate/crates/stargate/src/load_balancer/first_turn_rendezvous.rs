@@ -25,27 +25,35 @@
 //! # Decision, in order
 //!
 //! 1. Hint (D-SG-12 step 1, D-SG-32): when `LoadBalancerRequest::last_cluster`
-//!    names a candidate that is not already tried, not hard-full and not past
-//!    its drain deadline, use it. Label `hint`.
+//!    names a candidate that is eligible, use it. Label `hint`. Eligible means
+//!    not already tried and not hard-full, and for drains (D-SG-23, D-SG-09):
+//!    a continuing turn (`continuing_turn`) may use a draining pool until its
+//!    deadline; any other request (a new conversation, or unknown) only a pool
+//!    that is not draining.
 //! 2. Conversation key (D-SG-12 step 2): rank pools by capacity-weighted
 //!    rendezvous hashing on `LoadBalancerRequest::conversation_key`, with the
-//!    same scorer, hash layout and capacity weight as `pulsar`.
-//!    - A continuing turn (`continuing_turn`) takes the first pool in that
-//!      order that is not hard-full and not past its drain deadline. Draining
-//!      pools stay eligible until the deadline (D-SG-23).
+//!    same scorer and hash layout as `pulsar`.
+//!    - A continuing turn takes the first pool in that order that is not
+//!      hard-full and not past its drain deadline. Draining pools stay
+//!      eligible until the deadline (D-SG-23).
 //!    - A new conversation takes the first pool that is not draining, whose
 //!      admission is open and whose load is within the bound
 //!      (`load_bound_factor` times its capacity-weighted share, consistent
-//!      hashing with bounded loads). If none is, it takes the least-loaded of
-//!      the first `top_d` pools in the order that are not draining and not
-//!      hard-full. Label `spill`.
+//!      hashing with bounded loads). If none is, it spills: the least-loaded
+//!      of the first `top_d` open pools in the order, else the least-loaded
+//!      of the first `top_d` new-full pools; never a hard-full or draining
+//!      pool. Label `spill`.
 //!    - Labels `home` (rank 1 of the order) and `walk` (a later rank).
-//! 3. No key (D-SG-12 step 3, D-SG-13): delegate to the configured fallback
-//!    algorithm, default `power-of-n`. Label `fallback`.
+//! 3. No key, or step 2 found no pool (every ranked pool is tried,
+//!    hard-full or draining, or none has a capacity weight): delegate to the
+//!    configured fallback algorithm, default `power-of-n`. Label `fallback`.
 //!
-//! Retries exclude pools already tried (D-SG-04) at every step. When every
-//! pool is hard-full or tried, the decision is `Unavailable`, which the proxy
-//! turns into its existing capacity refusal (D-SG-16).
+//! Retries exclude pools already tried (D-SG-04) at every step.
+//!
+//! When every pool is hard-full, placement does not refuse by itself: the
+//! fallback algorithm decides, so the request queues, waits or is refused
+//! exactly as with that algorithm and its wait budget (D-SG-16: refuse only
+//! when the expected wait exceeds the wait budget).
 //!
 //! # Determinism (SRD SEL-06)
 //!
@@ -56,12 +64,24 @@
 //! moves only keys to it. Load, admission and drain only gate pools while
 //! walking that order.
 //!
+//! The weight is the most stable capacity a pool reports: a declared pool
+//! capacity when one exists (seam `pool_declared_capacity`, none today),
+//! else `max_input_tps`, which Pylon keeps fixed for a model generation.
+//! Unlike `pulsar`, the `last-mean-input-tps` weight mode is not offered.
+//! Caveat: a pool that reports no `max_input_tps` (older Pylons and relays,
+//! or before the first max-eligible sample) falls back to
+//! `last_mean_input_tps`, a live measurement that replicas sample at
+//! different times. While such a pool is in the set, keys near its boundary
+//! can rank differently across replicas and over time, and a conversation
+//! that moves pays a full re-prefill. Rolling updates that change a pool's
+//! `max_input_tps` (D-SG-26) re-home keys the same way.
+//!
 //! # Cost (SRD PER-03, D-PERF-01)
 //!
 //! One decision is O(N) in the candidate count: one pass for the load totals,
 //! one hashing pass, and one pass to compute the chosen rank. It allocates the
 //! scorer's hash buffer and one `Vec<Option<f64>>` of scores; the `top_d`
-//! spill set is a fixed stack array. Nothing is cached across requests.
+//! spill sets are fixed stack arrays. Nothing is cached across requests.
 //!
 //! # Deviations and seams
 //!
@@ -71,17 +91,26 @@
 //! function when the field exists.
 //!
 //! Design note: drain state and deadline (D-SG-23) are not in the snapshots
-//! yet. `pool_drain_state` reports every pool as serving; the decision code
-//! already treats `Draining` and `PastDeadline` as D-SG-23 requires, so only
-//! that function changes when the declaration carries the drain.
+//! yet. `pool_drain_state` reports every pool as serving. Wiring it changes
+//! the hint step and the keyed step as D-SG-23 requires (see above). It does
+//! not change keyless requests, or requests that step 2 hands to the
+//! fallback: the fallback algorithms know nothing about drains, so draining
+//! pools must also leave the D-SG-09 eligibility filter for new sessions
+//! before candidates reach any load balancer.
 //!
 //! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07) is
 //! not in the snapshots yet. `pool_in_local_region` treats every pool as
-//! local. The decision already runs on local pools first and widens to all
+//! local. The keyed step already runs on local pools first and widens to all
 //! pools in scope only when no local pool has headroom (a `home` or `walk`
 //! placement); with no region data the widening pass never runs. Restricting
 //! the rendezvous set to one region keeps the relative order of its pools, so
-//! widening does not break determinism.
+//! widening does not break determinism. Continuing turns follow the same
+//! local-first rule, as the SDD 3.4 text reads ("Candidates are the eligible
+//! pools in the receiving Stargate's region"). The cost: a conversation placed
+//! in another region (because its own had no headroom) moves back to its
+//! local home on the next turn, and so does one whose receiving region
+//! changes. SDD Appendix D (section 5) argues the candidate set should not
+//! depend on the receiving region; that conflict is open in the SDD.
 //!
 //! Design note: the ramp weight (D-SG-25) is not in the snapshots yet.
 //! `pool_ramp_weight` returns `1.0`; the decision already multiplies each
@@ -92,10 +121,19 @@
 //! a spilled conversation stays on its spill pool through the last-pool hint
 //! (step 1), and there is no k2.
 //!
+//! Design note: SDD 3.4 does not say where a new conversation goes when no
+//! pool is within the bound. This slice spills among open pools first, then
+//! new-full pools (coordinator decision), using the `top_d` least-loaded rule
+//! of SDD Appendix D.
+//!
 //! Design note: a pool without positive finite capacity has no rendezvous
 //! score, as in `pulsar`; it can still be the hint pool. When no pool in scope
-//! reports capacity the keyed step cannot rank, so the fallback algorithm
-//! chooses (label `fallback`).
+//! reports capacity, or total capacity is not finite, the keyed step cannot
+//! rank, so the fallback algorithm chooses (label `fallback`).
+//!
+//! Design note: the fallback is built with its algorithm's default settings;
+//! D-SG-13's per-model tuning of the load policy is not available inside
+//! `first-turn-rendezvous` yet.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -109,11 +147,15 @@ use super::{
 };
 use crate::routing_state::RoutedClusterSnapshot;
 
-/// Provisional hard-full threshold (Proposed): a pool with no free engine
-/// slot whose queue-time estimate for the request priority exceeds this many
-/// milliseconds is hard-full. Matches Pylon's default queue-mismatch minimum
-/// delta (`DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS`, 10 s), past which Pylon
-/// already rejects requests as mis-estimated.
+/// Provisional hard-full threshold (Proposed, not derived from any SDD
+/// value): a pool with no free engine slot whose queue-time estimate for the
+/// request priority exceeds this many milliseconds is hard-full. Hard-full
+/// only steers placement away from the pool; when every pool is hard-full the
+/// fallback algorithm still decides, so this threshold never refuses a
+/// request by itself. It is the same order of magnitude as Pylon's
+/// queue-mismatch minimum delta (`DEFAULT_QUEUE_MISMATCH_MIN_DELTA_MS`,
+/// 10 s), but Pylon's rule is different: Pylon rejects only when its own
+/// estimate exceeds Stargate's by at least that delta and by at least 4x.
 pub const PROVISIONAL_HARD_FULL_QUEUE_MS: u64 = 10_000;
 
 /// D-SG-12 (SRD SEL-05, SEL-06): a pool's coarse admission state, as the
@@ -184,6 +226,18 @@ fn pool_in_local_region(_candidate: &RoutedClusterSnapshot) -> bool {
     true
 }
 
+/// D-SG-12 (SRD SEL-06) seam: a declared, stable pool capacity that takes
+/// precedence over measured throughput for the rendezvous weight. Pools do
+/// not declare one yet, so `None`.
+fn pool_declared_capacity(_candidate: &RoutedClusterSnapshot) -> Option<f64> {
+    None
+}
+
+/// Weight mode for the measured capacity: `max_input_tps`, falling back to
+/// `last_mean_input_tps` only when the maximum is absent (see the module's
+/// Determinism section).
+const MEASURED_CAPACITY: PulsarRendezvousWeight = PulsarRendezvousWeight::MaxInputTps;
+
 /// D-SG-25 (SRD MDL-03) seam: the declared ramp weight from 0.0 to 1.0 that
 /// multiplies the pool's rendezvous weight. Not declared yet, so `1.0`.
 fn pool_ramp_weight(_candidate: &RoutedClusterSnapshot) -> f64 {
@@ -198,6 +252,7 @@ pub(super) struct PoolSignals {
     pub(super) drain: fn(&RoutedClusterSnapshot) -> DrainState,
     pub(super) in_local_region: fn(&RoutedClusterSnapshot) -> bool,
     pub(super) ramp_weight: fn(&RoutedClusterSnapshot) -> f64,
+    pub(super) declared_capacity: fn(&RoutedClusterSnapshot) -> Option<f64>,
 }
 
 impl Default for PoolSignals {
@@ -207,6 +262,7 @@ impl Default for PoolSignals {
             drain: pool_drain_state,
             in_local_region: pool_in_local_region,
             ramp_weight: pool_ramp_weight,
+            declared_capacity: pool_declared_capacity,
         }
     }
 }
@@ -214,7 +270,6 @@ impl Default for PoolSignals {
 /// D-SG-12 (SRD SEL-05, SEL-06, SEL-07, SEL-15): first-turn placement.
 pub(super) struct FirstTurnRendezvousLoadBalancer {
     settings: FirstTurnRendezvousAlgorithmConfig,
-    rendezvous_weight: PulsarRendezvousWeight,
     fallback: Arc<dyn LoadBalancer>,
     signals: PoolSignals,
 }
@@ -232,14 +287,16 @@ enum Keyed {
     Chosen(LoadBalancerCandidateChoice),
     /// Every ranked pool is tried, hard-full or (for new conversations)
     /// draining.
-    Refused,
-    /// No pool in scope has a rendezvous weight.
+    NoEligiblePool,
+    /// No pool in scope has a rendezvous weight, or total weight is not
+    /// finite.
     Unranked,
 }
 
 /// Result of one placement before the fallback algorithm runs.
 enum Placement {
     Chosen(LoadBalancerCandidateChoice),
+    /// No candidates at all.
     Refused,
     Delegate,
 }
@@ -256,12 +313,10 @@ impl FirstTurnRendezvousLoadBalancer {
         // The fallback uses its algorithm's defaults. Request requirements
         // and input-work admission come from this algorithm's own config,
         // which the proxy checks before choosing.
-        let mut fallback_config = LoadBalancerAlgorithmConfig::from(settings.fallback);
-        fallback_config.rendezvous_weight = config.rendezvous_weight;
+        let fallback_config = LoadBalancerAlgorithmConfig::from(settings.fallback);
         let fallback = create_load_balancer_with_config(&fallback_config)?;
         Ok(Self {
             settings,
-            rendezvous_weight: config.rendezvous_weight,
             fallback,
             signals: PoolSignals::default(),
         })
@@ -273,15 +328,19 @@ impl FirstTurnRendezvousLoadBalancer {
         self
     }
 
-    /// Rendezvous weight: reported capacity times the D-SG-25 ramp weight.
+    /// D-SG-12 (SRD SEL-06): rendezvous weight, the most stable capacity the
+    /// pool reports (declared, else `max_input_tps`, else
+    /// `last_mean_input_tps`) times the D-SG-25 ramp weight.
     fn weight(&self, candidate: &RoutedClusterSnapshot) -> Option<f64> {
-        let capacity = pulsar_weight(self.rendezvous_weight, candidate)?;
+        let capacity = (self.signals.declared_capacity)(candidate)
+            .filter(|capacity| *capacity > 0.0 && capacity.is_finite())
+            .or_else(|| pulsar_weight(MEASURED_CAPACITY, candidate))?;
         let weight = capacity * (self.signals.ramp_weight)(candidate).clamp(0.0, 1.0);
         (weight > 0.0 && weight.is_finite()).then_some(weight)
     }
 
-    /// Whether a continuing turn (or the hint) may use `candidate`: not tried,
-    /// not hard-full, not past its drain deadline (D-SG-12, D-SG-23).
+    /// Whether a continuing turn may use `candidate`: not tried, not
+    /// hard-full, not past its drain deadline (D-SG-12, D-SG-23).
     fn takes_continuing_turn(
         &self,
         request: &LoadBalancerRequest<'_>,
@@ -290,6 +349,19 @@ impl FirstTurnRendezvousLoadBalancer {
         !request.excludes_cluster(&candidate.cluster_id)
             && (self.signals.admission)(candidate, request.priority) != Admission::HardFull
             && (self.signals.drain)(candidate) != DrainState::PastDeadline
+    }
+
+    /// D-SG-12 step 1, D-SG-23 (SRD SEL-05, MDL-07): whether the last-pool
+    /// hint may use `candidate`. A continuing turn may use a draining pool
+    /// until its deadline; any other request (a new conversation, or
+    /// unknown) only a pool that is not draining.
+    fn takes_hint(
+        &self,
+        request: &LoadBalancerRequest<'_>,
+        candidate: &RoutedClusterSnapshot,
+    ) -> bool {
+        self.takes_continuing_turn(request, candidate)
+            && (request.continuing_turn || (self.signals.drain)(candidate) == DrainState::Serving)
     }
 
     fn in_scope(&self, scope: Scope, candidate: &RoutedClusterSnapshot) -> bool {
@@ -317,7 +389,7 @@ impl FirstTurnRendezvousLoadBalancer {
                     .position(|candidate| candidate.cluster_id == id)
             });
         if let Some(index) = hint_index
-            && self.takes_continuing_turn(request, &candidates[index])
+            && self.takes_hint(request, &candidates[index])
         {
             let rank_depth = request
                 .conversation_key
@@ -345,7 +417,7 @@ impl FirstTurnRendezvousLoadBalancer {
             Keyed::Chosen(choice) if has_headroom(&choice) => Placement::Chosen(choice),
             widened => match local {
                 Keyed::Chosen(choice) => Placement::Chosen(choice),
-                Keyed::Refused | Keyed::Unranked => widened.into_placement(),
+                Keyed::NoEligiblePool | Keyed::Unranked => widened.into_placement(),
             },
         }
     }
@@ -372,16 +444,20 @@ impl FirstTurnRendezvousLoadBalancer {
                 total_weight += weight;
             }
         }
-        if total_weight <= 0.0 {
+        // Guard the bound arithmetic: absurd capacities can overflow the sum.
+        if total_weight <= 0.0 || !total_weight.is_finite() || !total_load.is_finite() {
             return Keyed::Unranked;
         }
 
         let hex = conversation_key_hex(key);
-        let mut scorer = scorer_for_key(request, &hex, self.rendezvous_weight);
+        let mut scorer = scorer_for_key(request, &hex);
         let mut scores = Vec::with_capacity(candidates.len());
         let mut continuing: Option<Ranked> = None;
         let mut bounded: Option<Ranked> = None;
-        let mut spill = TopD::new(self.settings.top_d);
+        // D-SG-12 (coordinator decision): spill to open pools first, then
+        // new-full pools, never hard-full or draining ones.
+        let mut spill_open = TopD::new(self.settings.top_d);
+        let mut spill_new_full = TopD::new(self.settings.top_d);
         for (index, candidate) in candidates.iter().enumerate() {
             let weight = self
                 .in_scope(scope, candidate)
@@ -412,7 +488,11 @@ impl FirstTurnRendezvousLoadBalancer {
             {
                 continue;
             }
-            spill.offer(ranked, candidates);
+            if admission == Admission::Open {
+                spill_open.offer(ranked, candidates);
+            } else {
+                spill_new_full.offer(ranked, candidates);
+            }
             // D-SG-12 (SRD SEL-05): bounded load for new conversations.
             if admission == Admission::Open
                 && within_load_bound(
@@ -430,14 +510,16 @@ impl FirstTurnRendezvousLoadBalancer {
         let chosen = if request.continuing_turn {
             continuing.map(|ranked| (ranked, None))
         } else {
+            let weight = |candidate: &RoutedClusterSnapshot| self.weight(candidate);
             bounded.map(|ranked| (ranked, None)).or_else(|| {
-                spill
-                    .least_loaded(candidates, |candidate| self.weight(candidate))
+                spill_open
+                    .least_loaded(candidates, weight)
+                    .or_else(|| spill_new_full.least_loaded(candidates, weight))
                     .map(|ranked| (ranked, Some(PlacementLabel::Spill)))
             })
         };
         let Some((ranked, label)) = chosen else {
-            return Keyed::Refused;
+            return Keyed::NoEligiblePool;
         };
         let rank_depth = rank_of(&scores, candidates, ranked);
         let label = label.unwrap_or(if rank_depth == 1 {
@@ -458,7 +540,7 @@ impl FirstTurnRendezvousLoadBalancer {
         index: usize,
     ) -> Option<usize> {
         let hex = conversation_key_hex(key);
-        let mut scorer = scorer_for_key(request, &hex, self.rendezvous_weight);
+        let mut scorer = scorer_for_key(request, &hex);
         let target = &candidates[index];
         let target_score = scorer.score_with_weight(target, self.weight(target)?)?;
         let mut rank = 1;
@@ -516,7 +598,6 @@ impl fmt::Debug for FirstTurnRendezvousLoadBalancer {
         formatter
             .debug_struct("FirstTurnRendezvousLoadBalancer")
             .field("settings", &self.settings)
-            .field("rendezvous_weight", &self.rendezvous_weight)
             .field("fallback", &self.fallback.to_string())
             .finish()
     }
@@ -526,9 +607,10 @@ impl Keyed {
     fn into_placement(self) -> Placement {
         match self {
             Self::Chosen(choice) => Placement::Chosen(choice),
-            Self::Refused => Placement::Refused,
-            // D-SG-12 step 3: without ranked pools the load policy chooses.
-            Self::Unranked => Placement::Delegate,
+            // D-SG-12 step 3, D-SG-16 (SRD OVL-01): with no eligible or ranked
+            // pool the load policy decides, with its own wait and refusal
+            // semantics, instead of refusing here.
+            Self::NoEligiblePool | Self::Unranked => Placement::Delegate,
         }
     }
 }
@@ -578,8 +660,11 @@ fn within_load_bound(
     total_weight: f64,
     factor: f64,
 ) -> bool {
-    let allowed = (factor * (total_load + 1.0) * weight / total_weight).ceil();
-    load + 1.0 <= allowed
+    // Divide first: `weight / total_weight` is in (0, 1], so the product
+    // stays finite for any finite factor and load. A non-finite bound (only
+    // from non-finite inputs) never admits.
+    let allowed = (factor * (total_load + 1.0) * (weight / total_weight)).ceil();
+    allowed.is_finite() && load + 1.0 <= allowed
 }
 
 /// The conversation key as 16 lowercase hex digits, without allocating. The
@@ -596,13 +681,9 @@ fn conversation_key_hex(key: u64) -> [u8; 16] {
     hex
 }
 
-fn scorer_for_key(
-    request: &LoadBalancerRequest<'_>,
-    hex: &[u8; 16],
-    rendezvous_weight: PulsarRendezvousWeight,
-) -> PulsarScorer {
+fn scorer_for_key(request: &LoadBalancerRequest<'_>, hex: &[u8; 16]) -> PulsarScorer {
     let hex = std::str::from_utf8(hex).expect("hex digits are ASCII");
-    PulsarScorer::for_affinity_key(None, request.routing_target, Some(hex), rendezvous_weight)
+    PulsarScorer::for_affinity_key(None, request.routing_target, Some(hex), MEASURED_CAPACITY)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -907,12 +988,20 @@ mod tests {
                 assert_eq!(picked.label, label);
                 make_hard_full(&mut full, expected);
             }
-            // D-SG-16: every pool hard-full refuses.
-            let request = request(&target, Some(key));
-            assert_eq!(
-                lb.decide(&request, &full),
-                LoadBalancerDecision::Unavailable
-            );
+            // D-SG-16 (SRD OVL-01): every pool hard-full does not refuse
+            // here; the fallback algorithm decides with its wait semantics.
+            for continuing_turn in [false, true] {
+                let request = LoadBalancerRequest {
+                    continuing_turn,
+                    ..request(&target, Some(key))
+                };
+                let picked = pick(&lb, &request, &full).expect("power-of-n still queues");
+                assert_eq!(picked.label, PlacementLabel::Fallback);
+                assert!(matches!(
+                    lb.decide(&request, &full),
+                    LoadBalancerDecision::Selected(_)
+                ));
+            }
         }
     }
 
@@ -1165,18 +1254,36 @@ mod tests {
                 assert_eq!(continuing_pick.id, order[1]);
                 assert_eq!(continuing_pick.label, PlacementLabel::Walk);
             }
-            // The hint follows the same rule.
+            // The hint follows the same rule: a continuing turn may use a
+            // draining pool until its deadline; a new conversation (with or
+            // without a key) never uses a draining pool.
             let hint = LastClusterHint::new(Some(draining.to_owned()));
-            let hinted = LoadBalancerRequest {
-                last_cluster: Some(&hint),
-                ..request(&target, Some(key))
-            };
-            let label = pick(&lb, &hinted, &candidates).unwrap().label;
-            assert_eq!(label == PlacementLabel::Hint, draining == "drain-a");
+            for key in [Some(key), None] {
+                let hinted_new = LoadBalancerRequest {
+                    last_cluster: Some(&hint),
+                    ..request(&target, key)
+                };
+                let picked = pick(&lb, &hinted_new, &candidates).unwrap();
+                assert_ne!(
+                    picked.label,
+                    PlacementLabel::Hint,
+                    "{draining}: new, key {key:?}"
+                );
+                let hinted_continuing = LoadBalancerRequest {
+                    continuing_turn: true,
+                    ..hinted_new.clone()
+                };
+                let picked = pick(&lb, &hinted_continuing, &candidates).unwrap();
+                assert_eq!(
+                    picked.label == PlacementLabel::Hint,
+                    draining == "drain-a",
+                    "{draining}: continuing, key {key:?}"
+                );
+            }
         }
     }
 
-    // D-SG-04: retries exclude pools already tried and walk on.
+    // D-SG-04 (SRD SEL-08): retries exclude pools already tried and walk on.
     #[test]
     fn retry_skips_tried_pools() {
         let lb = balancer();
@@ -1389,6 +1496,93 @@ mod tests {
         );
     }
 
+    // D-SG-12 (SRD SEL-05): spill prefers open pools over new-full ones
+    // (review F-placement-r1, finding 1).
+    #[test]
+    fn spill_prefers_an_open_pool_over_saturated_ones() {
+        let lb = balancer();
+        let target = target();
+        let candidates = pools(&["a", "b", "c", "d"]);
+        let key = 11;
+        let order = pulsar_order(key, &candidates);
+        // order[0..3]: 100 of 100 slots busy, short queue (new-full).
+        // order[3]: 141 of 1000 busy (open) but over the bound:
+        // T = 441, bound = ceil(1.25 * 442 / 4) = 139.
+        let mut candidates = candidates;
+        for id in &order[..3] {
+            make_new_full(&mut candidates, id);
+        }
+        let open = candidates
+            .iter_mut()
+            .find(|candidate| candidate.cluster_id == order[3])
+            .unwrap();
+        open.stats.max_engine_concurrency = 1000;
+        open.stats.num_running_queries = 141;
+        assert_eq!(
+            pick(&lb, &request(&target, Some(key)), &candidates).unwrap(),
+            Picked {
+                id: order[3].clone(),
+                label: PlacementLabel::Spill,
+                rank: 4
+            }
+        );
+    }
+
+    // D-SG-12 (SRD SEL-07): widening also happens when local pools could
+    // only take a spill.
+    #[test]
+    fn widens_when_the_local_region_only_spills() {
+        fn local(candidate: &RoutedClusterSnapshot) -> bool {
+            !candidate.cluster_id.starts_with("remote")
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            in_local_region: local,
+            ..PoolSignals::default()
+        });
+        let target = target();
+        let mut candidates = pools(&["local-a", "local-b", "remote-c"]);
+        make_new_full(&mut candidates, "local-a");
+        make_new_full(&mut candidates, "local-b");
+        let picked = pick(&lb, &request(&target, Some(3)), &candidates).unwrap();
+        assert_eq!(picked.id, "remote-c");
+        assert_ne!(picked.label, PlacementLabel::Spill);
+    }
+
+    // D-SG-12 (SRD SEL-05): the bound arithmetic never yields NaN or
+    // infinity, and absurd capacities fall back instead of spilling silently.
+    #[test]
+    fn load_bound_arithmetic_stays_finite() {
+        assert!(within_load_bound(0.0, 1.0, 0.0, 3.0, 1.25));
+        assert!(within_load_bound(0.0, f64::MAX, 0.0, f64::MAX, 1.25));
+        assert!(!within_load_bound(0.0, 1.0, 0.0, f64::INFINITY, 1.25));
+        assert!(!within_load_bound(0.0, 1.0, f64::NAN, 1.0, 1.25));
+        // A huge finite factor gives an infinite bound, which never admits;
+        // validation keeps real factors small, so this is only a guard.
+        assert!(!within_load_bound(0.0, 1.0, 1.0, 1.0, f64::MAX));
+
+        let target = target();
+        let huge = vec![pool("a", 1e308), pool("b", 1e308)];
+        let picked = pick(&balancer(), &request(&target, Some(9)), &huge).unwrap();
+        assert_eq!(picked.label, PlacementLabel::Fallback);
+    }
+
+    // D-SG-12 (SRD SEL-06): a declared capacity outranks measured throughput.
+    #[test]
+    fn declared_capacity_is_the_preferred_weight() {
+        fn declared(candidate: &RoutedClusterSnapshot) -> Option<f64> {
+            (candidate.cluster_id == "big").then_some(1e9)
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            declared_capacity: declared,
+            ..PoolSignals::default()
+        });
+        let candidates = pools(&["big", "b", "c"]);
+        let homed_big = (0..200)
+            .filter(|key| home(&lb, *key, &candidates) == "big")
+            .count();
+        assert!(homed_big > 190, "{homed_big} of 200 keys");
+    }
+
     #[test]
     fn provisional_admission_follows_the_documented_rule() {
         let mut candidate = pool("a", 1000.0);
@@ -1425,7 +1619,6 @@ mod tests {
             "load_bound_factor": 1.5,
             "top_d": 2,
             "fallback": "pulsar",
-            "rendezvous_weight": "last-mean-input-tps",
         }))
         .unwrap();
         assert_eq!(
@@ -1436,9 +1629,10 @@ mod tests {
                 fallback: LoadBalancerAlgorithm::Pulsar,
             })
         );
+        // The weight source is fixed to the stable maximum (SRD SEL-06).
         assert_eq!(
             parsed.rendezvous_weight,
-            PulsarRendezvousWeight::LastMeanInputTps
+            PulsarRendezvousWeight::MaxInputTps
         );
         for invalid in [
             serde_json::json!({"load_bound_factor": 0.9}),
@@ -1447,6 +1641,7 @@ mod tests {
             serde_json::json!({"fallback": "first-turn-rendezvous"}),
             serde_json::json!({"seed": "x"}),
             serde_json::json!({"sample_count": 2}),
+            serde_json::json!({"rendezvous_weight": "last-mean-input-tps"}),
         ] {
             let mut value = invalid.clone();
             value["algorithm"] = "first-turn-rendezvous".into();

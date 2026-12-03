@@ -656,11 +656,11 @@ enum RawLoadBalancerAlgorithmConfig {
         #[serde(flatten)]
         common: RawCommonAlgorithmConfig,
     },
+    // No `rendezvous_weight`: first-turn placement always prefers the stable
+    // `max_input_tps` (SRD SEL-06), see `first_turn_rendezvous`.
     FirstTurnRendezvous {
         #[serde(flatten)]
         settings: FirstTurnRendezvousAlgorithmConfig,
-        #[serde(default)]
-        rendezvous_weight: PulsarRendezvousWeight,
         #[serde(flatten)]
         common: RawCommonAlgorithmConfig,
     },
@@ -722,15 +722,11 @@ impl RawLoadBalancerAlgorithmConfig {
                 consider_kv_free_tokens,
                 rendezvous_weight,
             ),
-            Self::FirstTurnRendezvous {
-                settings,
-                rendezvous_weight,
-                common,
-            } => (
+            Self::FirstTurnRendezvous { settings, common } => (
                 common,
                 LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings),
                 None,
-                rendezvous_weight,
+                PulsarRendezvousWeight::MaxInputTps,
             ),
         }
     }

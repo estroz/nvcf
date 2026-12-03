@@ -31,8 +31,9 @@ pub struct LoadBalancerRequest<'a> {
     /// Last-cluster hint for session-aware affinity. `None` outside the proxy.
     /// `first-turn-rendezvous` reads it as the last-pool hint (D-SG-12 step 1).
     pub last_cluster: Option<&'a LastClusterHint>,
-    /// D-SG-11, D-SG-31 (SRD SEL-15): the conversation key (`ck1`, an XXH3-64
-    /// of the first turn), when the request has one. `None` means no key:
+    /// D-SG-12 (SRD SEL-15): the conversation key that placement ranks on
+    /// (`ck1` of D-SG-11, an XXH3-64 of the first turn), when the request has
+    /// one. `None` means no key:
     /// `first-turn-rendezvous` then uses its fallback algorithm. Other
     /// algorithms ignore it. The key is computed outside the load balancer;
     /// this field only carries it.
@@ -41,7 +42,9 @@ pub struct LoadBalancerRequest<'a> {
     /// conversation (an assistant message is present). A continuing turn stays
     /// on the first pool of its key's order that is not hard-full; a new
     /// conversation also needs open admission and load within the bound.
-    /// `false` when unknown. Ignored without `conversation_key`.
+    /// It also decides whether the last-pool hint may name a draining pool:
+    /// only a continuing turn may (until the drain deadline), with or without
+    /// a key. `false` when unknown, which is treated as a new conversation.
     pub continuing_turn: bool,
 }
 
@@ -64,9 +67,10 @@ pub struct LoadBalancerCandidateChoice {
     pub candidate_index: usize,
     pub rank_depth: usize,
     pub selected_after_kv_free_tokens_skip: bool,
-    /// D-SG-12 (SRD OBS-03 via D-OBS-03): which placement step chose the
-    /// candidate. Set only by `first-turn-rendezvous`; `None` for every other
-    /// algorithm.
+    /// D-OBS-03 (SRD OBS-03): which placement step chose the candidate. Set
+    /// only by `first-turn-rendezvous`; `None` for every other algorithm. The
+    /// proxy records it as the `routing.placement` span field and as the
+    /// `selection` label of the routing-selection metric.
     pub placement: Option<PlacementLabel>,
 }
 

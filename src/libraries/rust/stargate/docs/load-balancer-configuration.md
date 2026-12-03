@@ -449,10 +449,11 @@ until it does, every request takes the fallback algorithm unless it carries
 Each candidate cluster is one pool. For each request, in order:
 
 1. Hint. If `x-stargate-last-cluster-id` names a candidate that is not
-   hard-full, not past a drain deadline, and not already tried, use it.
-2. Conversation key. Rank the clusters by the Pulsar capacity-weighted
-   rendezvous ranking on the request's conversation key, with an empty seed
-   and the configured `rendezvous_weight`.
+   hard-full and not already tried, use it. A continuing turn may use a
+   draining cluster until its drain deadline; any other request only a
+   cluster that is not draining.
+2. Conversation key. Rank the clusters by capacity-weighted rendezvous on the
+   request's conversation key (the Pulsar ranking with an empty seed).
    - A continuing turn (the request already holds an assistant message) takes
      the first ranked cluster that is not hard-full and not past a drain
      deadline. A draining cluster keeps continuing turns until its deadline.
@@ -460,28 +461,38 @@ Each candidate cluster is one pool. For each request, in order:
      has a free engine slot (or reports no `max_engine_concurrency`), and has
      `num_running_queries + 1` at most
      `ceil(load_bound_factor * (total running + 1) * weight / total weight)`.
-     If no cluster qualifies, it takes the cluster with the lowest running
-     queries per unit weight among the first `top_d` ranked clusters that are
-     neither draining nor hard-full.
-3. No key, or no cluster with a positive capacity weight: the `fallback`
-   algorithm chooses, with its default settings.
+     If no cluster qualifies, it spills to the cluster with the lowest running
+     queries per unit weight among the first `top_d` ranked clusters that
+     have a free engine slot; only if there are none, among the first `top_d`
+     ranked clusters without a free slot. Draining and hard-full clusters are
+     never spill targets.
+3. Otherwise, the `fallback` algorithm chooses, with its default settings.
+   This covers requests without a conversation key, a step 2 that found no
+   eligible cluster (for example every cluster hard-full), and clusters
+   without a positive capacity weight. Placement itself never refuses a
+   request; the fallback algorithm's own wait and refusal rules apply.
+
+The weight is the cluster's `max_input_tps`, or `last_mean_input_tps` when the
+maximum is absent. `rendezvous_weight` is not accepted: the stable maximum
+keeps every replica's ranking the same. A cluster that reports only the live
+mean can rank differently across replicas and over time, which moves some
+conversations and costs them a full prefill.
 
 Until pools publish an admission state, a cluster is hard-full when it has no
 free engine slot and its queue-time estimate for the request priority is above
-10 s. Drain state, region, and ramp weight are not published yet: every
-cluster counts as serving, local, and fully weighted. Retries skip clusters
-already tried. When every cluster is hard-full or tried, no cluster is
-selected.
+10 s (a provisional value). Drain state, region, and ramp weight are not
+published yet: every cluster counts as serving, local, and fully weighted.
+Retries skip clusters already tried.
 
-The selection records which step chose the cluster as `hint`, `home` (rank 1),
-`walk` (a later rank), `spill`, or `fallback`.
+The step that chose the cluster (`hint`, `home` for rank 1, `walk` for a later
+rank, `spill`, or `fallback`) is recorded in the `routing.placement` span field
+and as the `selection` label of `stargate_routing_selections_total`.
 
 | Field | Type | Default | Constraint and effect |
 | --- | --- | --- | --- |
 | `load_bound_factor` | number | `1.25` | Multiple of a cluster's capacity-weighted share of running queries that a new conversation may fill. At least `1.0`. |
 | `top_d` | unsigned integer | `3` | Ranked clusters considered when no cluster is within the bound. From `1` through `16`. |
-| `fallback` | algorithm name | `power-of-n` | Algorithm for requests without a conversation key. Any algorithm except `first-turn-rendezvous`. |
-| `rendezvous_weight` | string | `max-input-tps` | As for `pulsar`. Configuration only; not a routing-expression parameter. |
+| `fallback` | algorithm name | `power-of-n` | Algorithm for requests that step 2 does not place. Any algorithm except `first-turn-rendezvous`. |
 
 Minimal configuration:
 

@@ -17,6 +17,10 @@ on:
     paths:
       - src/libraries/rust/stargate/crates/proto/proto/**
       - src/libraries/rust/stargate/crates/protocol/**
+      # The wire contract is the pinned dynamo-pool-link version (L2 POC): see CONTRACT_PATHS in
+      # select_matrix_releases.py.
+      - src/libraries/rust/stargate/Cargo.toml
+      - src/libraries/rust/stargate/Cargo.lock
       - src/libraries/rust/stargate/crates/pylon/src/main.rs
       - src/libraries/rust/stargate/crates/stargate/src/main.rs
       - src/libraries/rust/stargate/compatibility_retained_releases.json

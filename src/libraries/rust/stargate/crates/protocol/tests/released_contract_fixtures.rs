@@ -1,7 +1,28 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-//! Tunnel contract published by the oldest supported release.
+//! Tunnel contract published by the oldest supported release, run against the re-exported types.
+//!
+//! D-DSC-06 (SRD DSC-13, SVC-04): nvcf checks the released contract it ships with. This is a
+//! consumer copy of `dynamo-pool-link`'s `src/wire/released_contract_fixtures.rs`; both
+//! repositories run it so each CI gates its own side. It was the in-crate test module of
+//! `stargate-protocol` before the crate became a re-export of `dynamo_pool_link::wire`.
+//!
+//! The schema and string-constant checks read the shared crate's source files by path
+//! (`POOL_LINK_DIR`). That path is the POC sibling checkout; when the dependency becomes a git or
+//! registry dependency, point it at the vendored source (`cargo metadata`) instead.
 //!
 //! The frames were encoded by building stargate v0.19.2
 //! (d12dd96dfbefb63c7c405baa0d1feba4e14f397b) with the values asserted below.
@@ -16,9 +37,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use capnp::message::TypedReader;
 use capnp::traits::Owned;
 
-use crate::protocol::{HandshakeAck, HandshakeRequest, QuicMessage};
-use crate::quic_capnp;
-use crate::tunnel_contract::REQUIRED_REQUEST_HEADERS;
+use stargate_protocol::pool_link_capnp as quic_capnp;
+use stargate_protocol::protocol::{HandshakeAck, HandshakeRequest, QuicMessage};
+use stargate_protocol::tunnel_contract::REQUIRED_REQUEST_HEADERS;
+
+/// Source directory of the shared crate: the POC path dependency declared in the workspace
+/// `Cargo.toml` (`dynamo-pool-link`), relative to this crate.
+const POOL_LINK_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link"
+);
+
+fn pool_link_file(relative: &str) -> String {
+    let path = format!("{POOL_LINK_DIR}/{relative}");
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {path}: {error}"))
+}
 
 const V0_19_2_HANDSHAKE_TOKEN: &str = concat!(
     "000000000600000000000000000002000500000042000000050000006a00000070796c6f6e2d6100",
@@ -142,6 +175,7 @@ fn pairs(values: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+// D-API-04 (SRD SVC-04): handshakes written by released v0.19.2 peers still decode.
 #[test]
 fn released_handshakes_decode() {
     let request = HandshakeRequest::from_reader(reader::<quic_capnp::handshake::Owned>(
@@ -173,6 +207,7 @@ fn released_handshakes_decode() {
     assert_eq!(ack.reason, "");
 }
 
+// D-API-04 (SRD PXY-01, SVC-04): request-stream frames written by v0.19.2 still decode.
 #[test]
 fn released_stream_frames_decode() {
     let message =
@@ -208,7 +243,10 @@ fn schema_fields(schema: &str) -> BTreeSet<(String, String)> {
     let mut fields = BTreeSet::new();
     for line in schema.lines() {
         let line = line.split('#').next().unwrap().trim();
-        if let Some(rest) = line.strip_prefix("struct ") {
+        if let Some(rest) = line
+            .strip_prefix("struct ")
+            .or_else(|| line.strip_prefix("enum "))
+        {
             let name = rest.split(['(', ' ', '{']).next().unwrap();
             scopes.push(name.to_owned());
         } else if line.starts_with("union") && line.ends_with('{') {
@@ -226,16 +264,17 @@ fn schema_fields(schema: &str) -> BTreeSet<(String, String)> {
 /// Every released field keeps its name, ordinal, type, and struct. Cap'n Proto
 /// readers of either version then accept frames from the other, as long as new
 /// fields only take new ordinals.
+// D-API-04 (SRD SVC-04): released schema fields stay declared with their ordinals.
 #[test]
 fn released_capnp_fields_remain_declared() {
-    let schema = include_str!("../quic.capnp");
+    let schema = pool_link_file("schema/pool_link.capnp");
     assert!(
         schema
             .lines()
             .any(|line| line.trim() == V0_19_2_SCHEMA_FILE_ID),
-        "quic.capnp file ID changed"
+        "pool_link.capnp must keep the released quic.capnp file ID"
     );
-    let current = schema_fields(schema);
+    let current = schema_fields(&schema);
     for (scope, field) in V0_19_2_SCHEMA_FIELDS {
         assert!(
             current.contains(&(scope.to_string(), field.to_string())),
@@ -259,9 +298,10 @@ fn string_constants(source: &str) -> BTreeMap<String, String> {
 
 /// Released header names, retry reasons, and paths keep their exact values.
 /// Constants may be renamed in Rust; the wire strings may not change.
+// D-API-04 (SRD SVC-04): released header names and retry reasons stay defined.
 #[test]
 fn released_tunnel_strings_remain_defined() {
-    let current = string_constants(include_str!("tunnel_contract.rs"));
+    let current = string_constants(&pool_link_file("src/wire/tunnel_contract.rs"));
     for (name, value) in V0_19_2_TUNNEL_STRINGS {
         assert!(
             current.contains_key(*value),

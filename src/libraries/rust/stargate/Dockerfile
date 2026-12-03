@@ -76,8 +76,11 @@ RUN --mount=type=bind,source=.,target=/build-context,readonly \
         arm64) rust_target=aarch64-unknown-linux-gnu ;; \
         *) echo "unsupported TARGETARCH '${TARGETARCH}'" >&2; exit 1 ;; \
     esac; \
+    # POC (L2 shim): this build cannot see the sibling `dynamo-pool-link` path dependency
+    # (the build context is this directory), so the image build fails until it is a git or
+    # registry dependency.
     echo ":: building stargate binaries for ${TARGETARCH} (${rust_target}) with profile ${CARGO_PROFILE}"; \
-    touch crates/proto/proto/*.proto crates/protocol/quic.capnp; \
+    touch crates/proto/proto/*.proto; \
     mkdir -p /out; \
     cargo build -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon \
       --profile "${CARGO_PROFILE}" --target "${rust_target}"; \

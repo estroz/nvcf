@@ -28,8 +28,8 @@
 //!   shared crate's `dynamo` feature stays off here (PRC-03, PXY-12).
 //! - D-API-04 (tunnel wire protocol v2, SDD 3.8): PXY-01 (one tunnel format for every pool
 //!   proxy) and SVC-04 (versioned interface, compatibility with released peers).
-//! - D-TST-02 and D-DSC-06: the released-contract tests also run here, against the re-exported
-//!   types (see below).
+//! - D-DSC-06 (contract tests, SDD 3.7): DSC-13 and SVC-04. The released-contract tests also
+//!   run here, against the re-exported types (see below).
 //!
 //! # What changed for nvcf code
 //!
@@ -44,8 +44,8 @@
 //!
 //! The framing code's unit and round-trip tests moved with it to `dynamo-pool-link`
 //! (`cargo test -p dynamo-pool-link`, run from the dynamo checkout). This crate keeps consumer
-//! tests, so that each repository's CI checks the released contract it ships (D-TST-02,
-//! D-DSC-06):
+//! tests, so that each repository's CI checks the released contract it ships
+//! (D-DSC-06):
 //!
 //! - `tests/released_contract_fixtures.rs`: the v0.19.2 handshakes and raw QUIC frames must
 //!   decode, released schema fields and tunnel strings must stay defined;

@@ -15,7 +15,7 @@
 
 //! Tunnel contract published by the oldest supported release, run against the re-exported types.
 //!
-//! D-TST-02, D-DSC-06 (SRD SVC-04): nvcf checks the released contract it ships with. This is a
+//! D-DSC-06 (SRD DSC-13, SVC-04): nvcf checks the released contract it ships with. This is a
 //! consumer copy of `dynamo-pool-link`'s `src/wire/released_contract_fixtures.rs`; both
 //! repositories run it so each CI gates its own side. It was the in-crate test module of
 //! `stargate-protocol` before the crate became a re-export of `dynamo_pool_link::wire`.

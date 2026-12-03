@@ -301,9 +301,13 @@ pub async fn start_reverse_quic_tunnel(
 
     let auth_token = resolve_reverse_auth_token(&config).await?;
 
+    // D-API-04 (SRD PXY-01, SVC-04): the shared HandshakeRequest gained the v2 fields; defaults
+    // (protocol_version 0, no replica ID, incarnation 0) keep Pylon a v1 client for now. A later
+    // slice adopts the v2 handshake.
     let handshake_request = stargate_protocol::HandshakeRequest {
         inference_server_id: config.inference_server_id.clone(),
         auth_token,
+        ..Default::default()
     };
     stargate_protocol::write_handshake(&mut send, &handshake_request)
         .await

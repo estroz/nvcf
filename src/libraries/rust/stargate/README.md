@@ -125,7 +125,7 @@ examples, defaults, routing deadlines, and retry behavior.
 - `crates/stargate-k8s-router`: optional backend-facing gRPC, Raw QUIC, and
   WebTransport router
 - `crates/proto`: protobuf API
-- `crates/protocol`: tunnel framing
+- `crates/protocol`: tunnel framing (re-export of `dynamo_pool_link::wire`; L2 POC, Cargo-only)
 - `crates/mock-dynamo`: local OpenAI-style backend
 - `crates/stargate-bench`: benchmark runner
 

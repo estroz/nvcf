@@ -103,14 +103,17 @@ transports. Restoring an older backend is a producer replacement scenario.
 Frozen fixtures from the oldest supported release (v0.19.2) run as unit tests:
 
 ```bash
-cargo test --locked -p stargate-proto -p stargate-protocol --lib released
+cargo test --locked -p stargate-proto --lib released
+# L2 POC: the tunnel fixtures moved to dynamo-pool-link (ai-dynamo/dynamo, lib/global/pool-link):
+#   (in the dynamo checkout) cargo test -p dynamo-pool-link --lib released_contract
 cargo test --locked -p pylon -p stargate --bins released_cli
 ```
 
 - `crates/proto/src/released_wire_fixtures.rs`: a Pylon registration, a
   registration ACK, and a `WatchStargates` response. Each must decode with
   every value intact and re-encode to the released bytes.
-- `crates/protocol/src/released_contract_fixtures.rs`: reverse tunnel
+- `lib/global/pool-link/src/wire/released_contract_fixtures.rs` in ai-dynamo/dynamo
+  (moved from `crates/protocol`, now a re-export): reverse tunnel
   handshakes and raw QUIC header, body, and trailer frames must decode.
   Released `quic.capnp` fields must keep their struct, name, ordinal, and type.
   Released tunnel header names, retry reasons, and paths must stay defined, and

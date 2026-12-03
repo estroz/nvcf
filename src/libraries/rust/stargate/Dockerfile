@@ -77,7 +77,7 @@ RUN --mount=type=bind,source=.,target=/build-context,readonly \
         *) echo "unsupported TARGETARCH '${TARGETARCH}'" >&2; exit 1 ;; \
     esac; \
     echo ":: building stargate binaries for ${TARGETARCH} (${rust_target}) with profile ${CARGO_PROFILE}"; \
-    touch crates/proto/proto/*.proto crates/protocol/quic.capnp; \
+    touch crates/proto/proto/*.proto; \
     mkdir -p /out; \
     cargo build -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon \
       --profile "${CARGO_PROFILE}" --target "${rust_target}"; \

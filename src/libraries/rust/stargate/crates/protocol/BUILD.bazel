@@ -1,6 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# POC (L2 shim, D-DEP-01/D-DEP-07): this crate now re-exports `dynamo_pool_link::wire`, a Cargo
+# path dependency on a sibling ai-dynamo/dynamo checkout. That path is outside this repository, so
+# the Bazel targets below are NOT updated and do not build; the POC is Cargo-only. They still
+# describe the old layout (build.rs and quic.capnp were deleted). Fix before merging by making
+# dynamo-pool-link a git or registry dependency and regenerating the crate universe.
+
 load("@stargate_crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")

@@ -90,7 +90,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
 
     let result = match proxy
         .authenticator
-        .authenticate(auth_token.as_deref())
+        .authenticate_for(auth_token.as_deref(), crate::auth::AuthPurpose::Serve)
         .await
     {
         Ok(result) => result,

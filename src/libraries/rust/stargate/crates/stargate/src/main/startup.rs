@@ -18,7 +18,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use stargate::auth::OpenAuthenticator;
+use stargate::auth::issuer_registry::IssuerRegistry;
+use stargate::auth::jwks::{HttpJwksFetcher, JwksCache, system_clock};
+use stargate::auth::refusal::AuthRefusalMetrics;
+use stargate::auth::upstream::UpstreamAuthenticator;
+use stargate::auth::{
+    OpenAuthenticator, PoolAuthenticator, ProjectedTokenAuthenticator, TokenVerifier,
+    WorkerAuthenticator,
+};
 use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
@@ -44,9 +51,18 @@ pub(super) type DiscoveryAndForwarding = (Box<dyn Discovery>, Option<Arc<dyn For
 
 pub(super) type WorkerAuthStartup = (String, Option<stargate_auth::AuthTokenProvider>);
 
+/// How long startup waits for the first JWKS fetch of every URL-sourced
+/// issuer before serving anyway (pools of an unreachable issuer are refused
+/// as `keys_unavailable` until a fetch succeeds).
+const INITIAL_JWKS_FETCH_WAIT: Duration = Duration::from_secs(5);
+
 pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> {
     validate_backend_connectivity_args(&args)?;
     validate_discovery_args(&args)?;
+    if args.production_config_check {
+        check_production_config(&args)?;
+    }
+    let issuer_auth = issuer_auth_from_args(&args).await?;
     let proxy_transport = proxy_transport_config_from_args(&args)?;
     let reverse_tunnel = bind_reverse_tunnel_from_args(&args)?;
     let worker_auth = worker_auth_startup_from_args(
@@ -65,12 +81,29 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         make_resolver,
     )?;
     runtime_config.forwarding = forwarding;
-    if let Some((endpoint, token_provider)) = worker_auth {
-        let authenticator =
-            stargate::auth::GrpcWorkerAuthenticator::connect(&endpoint, token_provider)
-                .await
-                .context("failed to connect to worker auth endpoint")?;
-        runtime_config.authenticator = Arc::new(authenticator);
+    let legacy_authenticator: Option<Arc<dyn WorkerAuthenticator>> =
+        if let Some((endpoint, token_provider)) = worker_auth {
+            let authenticator =
+                stargate::auth::GrpcWorkerAuthenticator::connect(&endpoint, token_provider)
+                    .await
+                    .context("failed to connect to worker auth endpoint")?;
+            Some(Arc::new(authenticator))
+        } else {
+            None
+        };
+    match (issuer_auth, legacy_authenticator) {
+        // D-SEC-06 (SRD PSA-04) and D-SEC-08 (SRD PSA-13): with the registry
+        // configured, pool auth fails closed and legacy tokens still work.
+        (Some(issuer_auth), legacy) => {
+            runtime_config.authenticator = Arc::new(PoolAuthenticator::new(
+                issuer_auth.projected,
+                legacy,
+                issuer_auth.metrics,
+            ));
+            runtime_config.upstream_authenticator = issuer_auth.upstream;
+        }
+        (None, Some(legacy)) => runtime_config.authenticator = legacy,
+        (None, None) => {}
     }
     Ok(RuntimeStartup {
         runtime: StargateRuntime::new(runtime_config, discovery, listeners, reverse_tunnel),
@@ -219,6 +252,7 @@ pub(super) fn runtime_config_from_args(
         metrics_prefix: args.metrics_prefix.clone(),
         forwarding: None,
         authenticator: Arc::new(OpenAuthenticator),
+        upstream_authenticator: None,
         warmup: WarmupConfig {
             warmup_duration: millis(args.readiness_warmup_ms),
             sample_interval: millis(args.readiness_stabilization_sample_interval_ms),
@@ -341,6 +375,97 @@ pub(super) fn make_resolver(ttl: Duration) -> Result<hickory_resolver::TokioAsyn
 
 /// Router OAuth2 scope, distinct from the gateway invocation scope.
 const WORKER_AUTH_SCOPE: &str = "llm:check_worker";
+
+/// Projected-token authentication built from `--issuer-registry-path`.
+pub(super) struct IssuerAuthStartup {
+    pub(super) projected: Arc<ProjectedTokenAuthenticator>,
+    pub(super) upstream: Option<Arc<UpstreamAuthenticator>>,
+    pub(super) metrics: Arc<AuthRefusalMetrics>,
+}
+
+/// Loads the issuer registry, starts its reload task and the JWKS refresh
+/// tasks, and builds the pool and (optional) upstream authenticators.
+// D-SEC-04 (SRD PSA-03, PSA-05, PSA-07): registry and cached keys wired at startup.
+pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAuthStartup>> {
+    let Some(path) = &args.issuer_registry_path else {
+        ensure!(
+            !args.require_upstream_auth,
+            "--require-upstream-auth requires --issuer-registry-path"
+        );
+        return Ok(None);
+    };
+    let registry = IssuerRegistry::load(path)?;
+    let millis = Duration::from_millis;
+    registry.spawn_reload_task(millis(args.issuer_registry_reload_interval_ms));
+    let clock = system_clock();
+    let keys = JwksCache::new(Arc::new(HttpJwksFetcher::default()), clock.clone());
+    keys.follow_registry(&registry);
+    keys.wait_for_initial_fetch(INITIAL_JWKS_FETCH_WAIT).await;
+    let verifier = Arc::new(TokenVerifier::new(
+        registry,
+        keys,
+        millis(args.token_leeway_ms),
+        clock,
+    ));
+    let metrics = AuthRefusalMetrics::new();
+    let upstream = args.require_upstream_auth.then(|| {
+        Arc::new(UpstreamAuthenticator::new(
+            verifier.clone(),
+            metrics.clone(),
+        ))
+    });
+    Ok(Some(IssuerAuthStartup {
+        projected: Arc::new(ProjectedTokenAuthenticator::new(verifier, metrics.clone())),
+        upstream,
+        metrics,
+    }))
+}
+
+/// Settings the production configuration check rejects, as messages.
+// D-SEC-06 (SRD PSA-04): insecure modes are off by default and rejected by production checks.
+// D-SEC-01 (SRD SEC-L2-01): production requires an authenticated ingress.
+pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
+    let mut violations = Vec::new();
+    if args.issuer_registry_path.is_none() && args.worker_auth_endpoint.is_none() {
+        violations.push(
+            "pool authentication is open: set --issuer-registry-path \
+             (or --worker-auth-endpoint during the worker-token migration window)",
+        );
+    }
+    if !args.require_upstream_auth {
+        violations.push("the inference ingress is unauthenticated: set --require-upstream-auth");
+    }
+    if args.quic_insecure {
+        violations.push("--quic-insecure skips TLS certificate verification");
+    }
+    if args.reverse_tunnel_listen_addr.is_some() && args.tls_cert_path.is_none() {
+        violations.push(
+            "the reverse tunnel listener uses a self-signed certificate: set --tls-cert-path \
+             and --tls-key-path",
+        );
+    }
+    if args.allow_insecure_remote_watch_http {
+        violations.push("--allow-insecure-remote-watch-http permits plaintext remote Watch URLs");
+    }
+    if args.enable_dev_peer_forwarding {
+        violations.push("--enable-dev-peer-forwarding is development-only");
+    }
+    violations
+}
+
+/// Fails startup when `--production-config-check` is set and any insecure
+/// setting is present. The check lives here, at startup, so a misconfigured
+/// replica never becomes ready.
+pub(super) fn check_production_config(args: &Args) -> Result<()> {
+    let violations = production_config_violations(args);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "production configuration check failed:\n- {}",
+        violations.join("\n- ")
+    )
+}
 
 pub(super) fn worker_auth_startup_from_args(
     endpoint: Option<String>,

@@ -42,6 +42,13 @@ Stargate owns:
 Stargate does not authenticate public callers, parse proxy request bodies, or
 replicate routing state between Stargate pods.
 
+When Stargate runs with `--require-upstream-auth`, it authenticates the
+gateway itself: every `/v1/` request must carry `Authorization: Bearer <token>`
+with a projected service-account token for audience `stargate-ingress` from an
+identity listed in the issuer registry. Stargate answers `401`
+(`unauthenticated`) or `403` (`forbidden`) otherwise and removes the header
+before forwarding. See [Pool and upstream authentication](pool-authentication.md).
+
 ## Kubernetes Services
 
 Use only frontend services:

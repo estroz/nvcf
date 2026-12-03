@@ -96,7 +96,7 @@ impl RegistrationError {
 }
 
 pub(super) async fn process_registration_stream(
-    mut stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
+    stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
     state: Arc<StargateState>,
     connection: RegistrationConnectionConfig,
     responses: flume::Sender<Result<InferenceServerAck, Status>>,
@@ -104,6 +104,19 @@ pub(super) async fn process_registration_stream(
     idle_timeout: Option<Duration>,
     stop: CancellationToken,
 ) {
+    // D-SEC-05 (SRD PSA-09, DSC-10) and D-SEC-07 (SRD PSA-11): a pool
+    // authenticated by a projected token may only announce state for its own
+    // pool ID and its declared models. Legacy streams pass through unchanged.
+    let pool = auth_result.pool.clone();
+    let mut warned = std::collections::HashSet::new();
+    let mut stream = stream.map(move |item| {
+        item.map(|mut update| {
+            if let Some(pool) = &pool {
+                crate::auth::projected::bind_registration_update(&mut update, pool, &mut warned);
+            }
+            update
+        })
+    });
     let first_update = match next_registration_update(&mut stream, idle_timeout, &stop).await {
         Ok(Some(received)) => received,
         Ok(None) => return,
@@ -509,7 +522,7 @@ mod tests {
             state,
             test_registration_connection_config(),
             responses,
-            AuthResult { routing_key: None },
+            AuthResult::default(),
             idle_timeout,
             stop,
         )

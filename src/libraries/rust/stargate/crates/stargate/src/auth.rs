@@ -13,6 +13,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Pool and upstream authentication.
+//!
+//! [`WorkerAuthenticator`] is the seam every pool-facing surface calls: the
+//! gRPC registration stream (bearer metadata), the reverse tunnel handshake
+//! and the reverse WebTransport CONNECT. Implementations:
+//!
+//! - [`GrpcWorkerAuthenticator`]: legacy NVCF worker tokens verified by one
+//!   `AuthLlmWorker` call per connection (SDD 4.7, D-SEC-08, SRD PSA-13).
+//! - [`ProjectedTokenAuthenticator`]: projected service-account JWTs verified
+//!   from cached issuer keys (SDD 4.7, D-SEC-03, D-SEC-04, D-SEC-05,
+//!   D-SEC-07; SRD PSA-02..PSA-11, DSC-10).
+//! - [`PoolAuthenticator`]: fail-closed combination of the two, selected per
+//!   token (SDD 4.7, D-SEC-06, D-SEC-08; SRD PSA-04, PSA-12, PSA-13).
+//! - [`OpenAuthenticator`]: accepts everyone; the development default kept
+//!   for compatibility with released launch specifications, rejected by the
+//!   production configuration check.
+//!
+//! [`upstream::UpstreamAuthenticator`] verifies the LLM Gateway's token on the
+//! HTTP ingress (SDD 4.7, D-SEC-01, SRD SEC-L2-01).
+//!
+//! Compatibility: [`AuthResult`] keeps its `routing_key` field and meaning;
+//! the new `pool` field is `None` for every legacy authenticator, and
+//! [`WorkerAuthenticator::authenticate_for`] defaults to `authenticate`, so
+//! existing implementations and call sites keep their behavior.
+
+pub mod issuer_registry;
+pub mod jwks;
+pub mod pool;
+pub mod projected;
+pub mod refusal;
+pub mod upstream;
+
+#[cfg(test)]
+mod projected_tests;
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -22,13 +57,93 @@ use stargate_proto::gateway_pb::{AuthLlmWorkerRequest, AuthLlmWorkerResponse};
 use tonic::transport::Channel;
 use tracing::debug;
 
+pub use issuer_registry::{IssuerRegistry, PoolRight};
+pub use pool::PoolAuthenticator;
+pub use projected::{PoolIdentity, PoolPrincipal, ProjectedTokenAuthenticator, TokenVerifier};
+pub use refusal::{AuthRefusal, AuthRefusalReason};
+
+/// Outcome of a successful pool authentication.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthResult {
+    /// Routing key the connection is bound to; `None` is unscoped.
     pub routing_key: Option<String>,
+    /// The authenticated pool, when a projected token was used (D-SEC-05).
+    /// `None` for legacy worker tokens and the open authenticator.
+    pub pool: Option<Arc<PoolPrincipal>>,
+}
+
+impl AuthResult {
+    /// A result carrying only a routing key, as legacy authenticators return.
+    pub fn routing_key_only(routing_key: Option<String>) -> Self {
+        Self {
+            routing_key,
+            pool: None,
+        }
+    }
+}
+
+/// What the authenticated connection will be used for (D-SEC-05, PSA-10).
+// D-SEC-05 (SRD PSA-10): serving and state publication are authorized separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthPurpose {
+    /// No right is checked (identity only).
+    Any,
+    /// Accept requests: tunnel handshake, reverse WebTransport CONNECT.
+    Serve,
+    /// Announce state: registration stream in reverse connectivity, where a
+    /// separate handshake authorizes serving.
+    Publish,
+    /// Registration in direct connectivity, where registering also makes
+    /// Stargate dial the pool and send it requests.
+    ServeAndPublish,
+}
+
+impl AuthPurpose {
+    /// Stable label for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Serve => "serve",
+            Self::Publish => "publish",
+            Self::ServeAndPublish => "serve_and_publish",
+        }
+    }
+
+    /// Rights an identity must hold for this purpose.
+    pub const fn required_rights(self) -> &'static [PoolRight] {
+        match self {
+            Self::Any => &[],
+            Self::Serve => &[PoolRight::Serve],
+            Self::Publish => &[PoolRight::Publish],
+            Self::ServeAndPublish => &[PoolRight::Serve, PoolRight::Publish],
+        }
+    }
 }
 
 #[async_trait::async_trait]
 pub trait WorkerAuthenticator: Send + Sync {
+    /// Authenticates a presented token (or its absence).
     async fn authenticate(&self, token: Option<&str>) -> Result<AuthResult>;
+
+    /// Authenticates and authorizes the token for `purpose`. Implementations
+    /// without separate rights (legacy worker tokens) keep the default,
+    /// which ignores `purpose`. Errors from refusals carry an
+    /// [`AuthRefusal`] (see [`AuthRefusal::from_error`]).
+    async fn authenticate_for(
+        &self,
+        token: Option<&str>,
+        purpose: AuthPurpose,
+    ) -> Result<AuthResult> {
+        let _ = purpose;
+        self.authenticate(token).await
+    }
+
+    /// Registers this authenticator's metrics (refusal counters) in the
+    /// runtime's Prometheus registry. Default: none.
+    fn register_metrics(&self, registry: &prometheus::Registry, prefix: &str) -> Result<()> {
+        let _ = (registry, prefix);
+        Ok(())
+    }
 }
 
 pub struct GrpcWorkerAuthenticator {
@@ -82,13 +197,11 @@ async fn build_gateway_auth_request(
 
 fn auth_result_from_gateway_response(response: AuthLlmWorkerResponse) -> AuthResult {
     let routing_key = response.routing_key.trim();
-    AuthResult {
-        routing_key: if routing_key.is_empty() {
-            None
-        } else {
-            Some(routing_key.to_string())
-        },
-    }
+    AuthResult::routing_key_only(if routing_key.is_empty() {
+        None
+    } else {
+        Some(routing_key.to_string())
+    })
 }
 
 pub struct OpenAuthenticator;
@@ -96,7 +209,7 @@ pub struct OpenAuthenticator;
 #[async_trait::async_trait]
 impl WorkerAuthenticator for OpenAuthenticator {
     async fn authenticate(&self, _token: Option<&str>) -> Result<AuthResult> {
-        Ok(AuthResult { routing_key: None })
+        Ok(AuthResult::default())
     }
 }
 

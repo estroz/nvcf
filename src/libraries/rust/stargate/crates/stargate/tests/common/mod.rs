@@ -77,9 +77,7 @@ impl WorkerAuthenticator for TokenMapAuthenticator {
             .get(token)
             .ok_or_else(|| anyhow::anyhow!("unknown token"))?
             .clone();
-        Ok(AuthResult {
-            routing_key: Some(routing_key),
-        })
+        Ok(AuthResult::routing_key_only(Some(routing_key)))
     }
 }
 
@@ -589,6 +587,7 @@ pub fn base_config(
         metrics_prefix: stargate::metrics::DEFAULT_PREFIX.to_string(),
         forwarding: None,
         authenticator: Arc::new(stargate::auth::OpenAuthenticator),
+        upstream_authenticator: None,
         warmup: WarmupConfig::default(),
     }
 }

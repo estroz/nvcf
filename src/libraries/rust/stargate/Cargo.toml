@@ -105,6 +105,11 @@ http = "=1.4.2"
 async-trait = "=0.1.89"
 xxhash-rust = { version = "=0.8.16", features = ["xxh3"] }
 x509-parser = "=0.18.1"
+# JWT verification for projected service-account tokens (D-SEC-04). The
+# aws_lc_rs backend matches rustls' default crypto provider in this workspace;
+# default features (PEM parsing via simple_asn1) are not needed for JWKS keys.
+jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = "=1.19.0"
 
 stargate-auth = { path = "crates/stargate-auth" }
 stargate-forwarding = { path = "crates/stargate-forwarding" }

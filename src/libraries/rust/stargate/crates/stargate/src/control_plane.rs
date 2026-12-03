@@ -27,7 +27,7 @@ use stargate_forwarding::{
     ForwardingResolver, PeerResolution, PeerTarget, forward_stream_messages,
 };
 
-use crate::auth::WorkerAuthenticator;
+use crate::auth::{AuthPurpose, WorkerAuthenticator};
 use crate::discovery::Discovery;
 use crate::routing_state::StargateState;
 use stargate_runtime::CriticalTaskGroup;
@@ -272,10 +272,21 @@ impl StargateControlPlane for StargateService {
         }
 
         let token = bearer_token(request.metadata());
-        let auth_result = self.authenticator.authenticate(token).await.map_err(|e| {
-            warn!(error = %e, "gRPC registration authentication failed");
-            Status::unauthenticated("authentication failed")
-        })?;
+        // D-SEC-05 (SRD PSA-10): a registration stream publishes state; in
+        // direct connectivity it also makes Stargate send the pool requests.
+        let purpose = if self.registration_connection_config.reverse_tunnel.is_some() {
+            AuthPurpose::Publish
+        } else {
+            AuthPurpose::ServeAndPublish
+        };
+        let auth_result = self
+            .authenticator
+            .authenticate_for(token, purpose)
+            .await
+            .map_err(|e| {
+                warn!(error = %e, "gRPC registration authentication failed");
+                Status::unauthenticated("authentication failed")
+            })?;
 
         info!(
             stargate_id = %self.stargate_id,

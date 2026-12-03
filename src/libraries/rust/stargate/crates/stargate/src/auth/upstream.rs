@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Upstream (LLM Gateway) authentication on the HTTP ingress.
+//!
+//! SDD 4.7, D-SEC-01 (SRD SEC-L2-01): Stargate accepts inference requests
+//! only from the LLM Gateway, authenticated by a projected service-account
+//! token with audience `stargate-ingress`, verified like pool tokens
+//! (D-SEC-04) by the shared [`TokenVerifier`]. The caller's
+//! `<namespace>/<service account>` must be listed in its cluster's
+//! `ingress_callers`.
+//!
+//! [`with_upstream_auth`] wraps the proxy router. When enabled it checks
+//! `Authorization: Bearer <token>` on every `/v1/` route (inference and the
+//! model listing) and leaves `/healthz`, `/readyz`, `/debug/state` open so
+//! probes keep working. Missing or invalid tokens get `401` with
+//! `x-stargate-error-code: unauthenticated`; a valid token from an identity
+//! that is not an ingress caller gets `403` with `forbidden`. Refusals are
+//! counted as `surface="upstream"` and logged with the presented identity.
+//! The verified `Authorization` header is removed before the request is
+//! forwarded, so the gateway's credential never reaches a pool.
+//!
+//! Deviation: TLS on this hop (also part of D-SEC-01) is not added here; the
+//! HTTP listener is still plain HTTP and TLS is expected from the mesh or a
+//! later slice (D-SEC-02).
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use stargate_protocol::tunnel_contract::HEADER_STARGATE_ERROR_CODE;
+use tracing::debug;
+
+use super::projected::TokenVerifier;
+use super::refusal::{AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSurface};
+
+/// Path prefix whose routes require upstream authentication.
+pub const PROTECTED_PATH_PREFIX: &str = "/v1/";
+
+/// A verified upstream caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpstreamCaller {
+    /// Cluster of the caller's issuer.
+    pub cluster_id: String,
+    /// Caller namespace.
+    pub namespace: String,
+    /// Caller service account.
+    pub service_account: String,
+}
+
+/// Verifies the gateway's bearer token.
+// D-SEC-01 (SRD SEC-L2-01): upstream token with audience stargate-ingress, verified like pool tokens.
+pub struct UpstreamAuthenticator {
+    verifier: Arc<TokenVerifier>,
+    metrics: Arc<AuthRefusalMetrics>,
+}
+
+impl UpstreamAuthenticator {
+    /// Creates the verifier; refusals are counted in `metrics`.
+    pub fn new(verifier: Arc<TokenVerifier>, metrics: Arc<AuthRefusalMetrics>) -> Self {
+        Self { verifier, metrics }
+    }
+
+    /// Verifies an `Authorization` header value. Does not count or log.
+    pub fn verify_authorization(
+        &self,
+        authorization: Option<&HeaderValue>,
+    ) -> Result<UpstreamCaller, AuthRefusal> {
+        let token = authorization
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let (scheme, token) = value.trim().split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+            })
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| AuthRefusal::new(AuthRefusalReason::MissingToken))?;
+        let verified = self.verifier.verify(token, AuthSurface::Upstream)?;
+        if !verified
+            .cluster
+            .is_ingress_caller(&verified.namespace, &verified.service_account)
+        {
+            return Err(AuthRefusal::with_presented(
+                AuthRefusalReason::MissingRight,
+                verified.presented,
+            ));
+        }
+        Ok(UpstreamCaller {
+            cluster_id: verified.cluster.config.cluster_id.clone(),
+            namespace: verified.namespace,
+            service_account: verified.service_account,
+        })
+    }
+}
+
+/// Wraps `router` with upstream authentication when `auth` is set; returns it
+/// unchanged otherwise.
+pub fn with_upstream_auth(router: Router, auth: Option<Arc<UpstreamAuthenticator>>) -> Router {
+    match auth {
+        Some(auth) => router.layer(axum::middleware::from_fn_with_state(
+            auth,
+            require_upstream_auth,
+        )),
+        None => router,
+    }
+}
+
+async fn require_upstream_auth(
+    State(auth): State<Arc<UpstreamAuthenticator>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    if !request.uri().path().starts_with(PROTECTED_PATH_PREFIX) {
+        return next.run(request).await;
+    }
+    match auth.verify_authorization(request.headers().get(header::AUTHORIZATION)) {
+        Ok(caller) => {
+            debug!(
+                caller_cluster = %caller.cluster_id,
+                caller_namespace = %caller.namespace,
+                caller_service_account = %caller.service_account,
+                "upstream caller authenticated"
+            );
+            request.headers_mut().remove(header::AUTHORIZATION);
+            next.run(request).await
+        }
+        Err(refusal) => {
+            auth.metrics
+                .record(AuthSurface::Upstream, &refusal, request.uri().path());
+            let (status, code) = if refusal.reason == AuthRefusalReason::MissingRight {
+                (StatusCode::FORBIDDEN, "forbidden")
+            } else {
+                (StatusCode::UNAUTHORIZED, "unauthenticated")
+            };
+            (
+                status,
+                [
+                    (HEADER_STARGATE_ERROR_CODE, code),
+                    (header::WWW_AUTHENTICATE.as_str(), "Bearer"),
+                ],
+            )
+                .into_response()
+        }
+    }
+}

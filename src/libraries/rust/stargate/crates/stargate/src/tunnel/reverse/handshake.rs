@@ -53,7 +53,10 @@ pub(super) async fn handle_reverse_handshake(
 
     let result = match proxy
         .authenticator
-        .authenticate(handshake.auth_token.as_deref())
+        .authenticate_for(
+            handshake.auth_token.as_deref(),
+            crate::auth::AuthPurpose::Serve,
+        )
         .await
     {
         Ok(result) => result,

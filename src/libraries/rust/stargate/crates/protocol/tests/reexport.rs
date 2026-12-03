@@ -31,7 +31,6 @@ fn nvcf_import_paths_resolve_to_the_shared_wire_crate() {
         content: bytes::Bytes::from_static(b"body"),
     });
     assert_eq!(message.to_string(), "Body");
-    let _: Option<ProtocolError> = None;
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): the v1 handshake literals nvcf writes compile with
@@ -52,4 +51,29 @@ fn handshake_literals_with_defaults_are_v1_shaped() {
         request.protocol_version
     ));
     assert!(ack.accepted);
+}
+
+// D-API-04 (SRD SVC-04): `ProtocolError` keeps the four variants nvcf matches on. This match is
+// exhaustive on purpose: a removed or added variant breaks this nvcf-side test.
+#[test]
+fn protocol_error_variants_are_stable() {
+    let kind = |error: &ProtocolError| match error {
+        ProtocolError::Io(_) => "io",
+        ProtocolError::Capnp(_) => "capnp",
+        ProtocolError::InvalidHeader(_) => "invalid header",
+        ProtocolError::ProtocolViolation(_) => "protocol violation",
+    };
+    assert_eq!(
+        kind(&ProtocolError::InvalidHeader("x".to_owned())),
+        "invalid header"
+    );
+    assert_eq!(
+        kind(&ProtocolError::ProtocolViolation("x".to_owned())),
+        "protocol violation"
+    );
+    assert_eq!(kind(&ProtocolError::from(std::io::Error::other("x"))), "io");
+    assert_eq!(
+        kind(&ProtocolError::from(capnp::Error::failed("x".to_owned()))),
+        "capnp"
+    );
 }

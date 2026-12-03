@@ -32,3 +32,5 @@ dynamo-pool-link = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+capnp = { workspace = true }
+quinn = { workspace = true }

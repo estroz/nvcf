@@ -114,10 +114,13 @@ stargate-tls = { path = "crates/stargate-tls" }
 stargate = { path = "crates/stargate" }
 stargate-proto = { path = "crates/proto" }
 stargate-protocol = { path = "crates/protocol" }
-# D-DEP-01 (SRD PXY-01, SVC-04): the shared L2 wire code. This sibling-checkout path is a POC
+# D-DEP-01 (SRD PRC-03, SVC-07): the shared L2 wire code. This sibling-checkout path is a POC
 # arrangement (ai-dynamo/dynamo, branch l2-sdd-poc); replace it with a git or registry
 # dependency before merging. It does not resolve in the Bazel build or the Docker build context.
-dynamo-pool-link = { path = "../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link" }
+# The exact `version` pins the wire contract: a wire change in pool-link must bump its version,
+# which then shows in this file and in Cargo.lock, and in the release-matrix contract digest
+# (scripts/select_matrix_releases.py).
+dynamo-pool-link = { path = "../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link", version = "=1.8.0" }
 mock-engine = { path = "crates/mock-engine" }
 pylon-lib = { path = "crates/pylon-lib" }
 

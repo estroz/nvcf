@@ -21,9 +21,15 @@
 //! the same wire code. This crate keeps its name and its public paths, so no downstream import
 //! changes.
 //!
-//! SDD items: D-DEP-01 and D-DEP-07 (SDD 2.1: one shared crate, `wire` module), D-API-04
-//! (tunnel wire protocol v2, SDD 3.8). SRD requirements: PXY-01 (one tunnel format for every pool
-//! proxy), SVC-04 (versioned interface, compatibility with released peers).
+//! SDD items and the SRD requirements they satisfy:
+//!
+//! - D-DEP-01 (SDD 2.1: one shared crate) and D-DEP-07 (the `wire` module of it): PRC-03 and
+//!   SVC-07 (adopt shared crates one part at a time; this is the first part, the wire). The
+//!   shared crate's `dynamo` feature stays off here (PRC-03, PXY-12).
+//! - D-API-04 (tunnel wire protocol v2, SDD 3.8): PXY-01 (one tunnel format for every pool
+//!   proxy) and SVC-04 (versioned interface, compatibility with released peers).
+//! - D-TST-02 and D-DSC-06: the released-contract tests also run here, against the re-exported
+//!   types (see below).
 //!
 //! # What changed for nvcf code
 //!
@@ -36,11 +42,22 @@
 //!
 //! # Where the tests are
 //!
-//! The released-contract fixtures (v0.19.2 handshakes and raw QUIC frames, released schema field
-//! checks), the framing round-trip tests and the public-API tests moved with the code, to
-//! `dynamo-pool-link` (`src/wire/released_contract_fixtures.rs`, `tests/wire_public_api.rs`).
-//! Run them there: `cargo test -p dynamo-pool-link`. This crate keeps one test
-//! (`tests/reexport.rs`) that pins the re-exported paths nvcf crates import.
+//! The framing code's unit and round-trip tests moved with it to `dynamo-pool-link`
+//! (`cargo test -p dynamo-pool-link`, run from the dynamo checkout). This crate keeps consumer
+//! tests, so that each repository's CI checks the released contract it ships (D-TST-02,
+//! D-DSC-06):
+//!
+//! - `tests/released_contract_fixtures.rs`: the v0.19.2 handshakes and raw QUIC frames must
+//!   decode, released schema fields and tunnel strings must stay defined;
+//! - `tests/public_api.rs`: the public paths and signatures the old crate exposed;
+//! - `tests/reexport.rs`: the names nvcf crates import, and the v1 handshake literals.
+//!
+//! Run them with `cargo test --locked -p stargate-protocol`. The two fixture and API files
+//! duplicate pool-link's on purpose.
+//!
+//! The dependency is pinned by an exact version in the workspace `Cargo.toml` (and so in
+//! `Cargo.lock`). `scripts/select_matrix_releases.py` folds that version into the release-matrix
+//! contract digest, so a wire change in pool-link must come with a version bump.
 //!
 //! # Build systems
 //!

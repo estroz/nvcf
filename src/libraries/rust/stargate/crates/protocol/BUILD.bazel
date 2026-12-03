@@ -5,7 +5,12 @@
 # path dependency on a sibling ai-dynamo/dynamo checkout. That path is outside this repository, so
 # the Bazel targets below are NOT updated and do not build; the POC is Cargo-only. They still
 # describe the old layout (build.rs and quic.capnp were deleted). Fix before merging by making
-# dynamo-pool-link a git or registry dependency and regenerating the crate universe.
+# dynamo-pool-link a git or registry dependency and repinning the crate universe.
+#
+# The breakage likely reaches every Bazel invocation that resolves @stargate_crates (for example
+# `bazel build //...`), not only this target: MODULE.bazel.lock records digests of the Cargo
+# manifests and Cargo.lock that this change edited, so expect crate-universe resolution to fail
+# until the lock is regenerated. Do not hand-edit MODULE.bazel.lock; it was left untouched.
 
 load("@stargate_crates//:defs.bzl", "aliases", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")

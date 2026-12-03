@@ -64,7 +64,8 @@ scripts/check_buf_breaking.sh origin/main
 python3 -m unittest discover -s scripts -p 'test_check_buf_breaking.py'
 python3 -m unittest discover -s scripts -p 'test_select_*.py'
 cargo test --locked -p stargate --test compatibility -- --test-threads=1
-cargo test --locked -p stargate-proto -p stargate-protocol --lib released
+cargo test --locked -p stargate-proto --lib released
+cargo test --locked -p stargate-protocol --test released_contract_fixtures --test public_api
 cargo test --locked -p pylon -p stargate --bins released_cli
 ```
 

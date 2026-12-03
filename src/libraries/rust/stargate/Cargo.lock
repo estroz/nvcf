@@ -3489,7 +3489,9 @@ name = "stargate-protocol"
 version = "0.15.2"
 dependencies = [
  "bytes",
+ "capnp",
  "dynamo-pool-link",
+ "quinn",
 ]
 
 [[package]]

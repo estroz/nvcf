@@ -116,6 +116,7 @@ impl WebTransportConnectionHandle {
                 connection_handle: self,
             },
             response_header_timeout,
+            in_flight: None,
         })
     }
 }

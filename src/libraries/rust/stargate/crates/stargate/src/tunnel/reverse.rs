@@ -15,6 +15,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -25,7 +26,7 @@ use tracing::{Instrument, info, info_span, warn};
 use stargate_forwarding::{self as forwarding, ForwardingResolver, PeerResolution};
 use stargate_protocol::TunnelTransportProtocol;
 
-use crate::auth::{PoolPrincipal, WorkerAuthenticator};
+use crate::auth::{AuthRefusalReason, PoolPrincipal, WorkerAuthenticator};
 use crate::routing_state::{RegistrationGeneration, StargateState};
 use stargate_runtime::CriticalTaskGroup;
 
@@ -88,27 +89,37 @@ pub(super) fn spawn_reverse_connection_cleanup(
     );
 }
 
-/// How long a tunnel whose pool credential was revoked keeps serving the
-/// requests already on it before Stargate closes it. Matches the proposed
-/// drain period of SDD 3.3 D-SG-21.
+/// How long a tunnel whose pool trust was revoked (issuer, identity or
+/// rights removed, or routing key changed) keeps serving requests already on
+/// it before Stargate closes it. Matches the proposed drain period of SDD 3.3
+/// D-SG-21. Routine token expiry uses the much shorter
+/// [`WorkerAuthenticator::expiry_close_grace`] instead.
 pub(crate) const REVOKED_TUNNEL_DRAIN: Duration = Duration::from_secs(5 * 60);
 
-/// Revalidates a projected pool's tunnel every revalidation interval. When
-/// the principal stops validating (token expired, issuer or identity removed,
-/// rights or routing key withdrawn), the connection is removed from the
-/// registration at once, so no new request is sent on it. The connection is
-/// closed when the pool closes it or after [`REVOKED_TUNNEL_DRAIN`], which
-/// bounds how long requests already on it have to finish.
+/// How often a closing tunnel checks whether it is idle.
+const CLOSE_IDLE_POLL: Duration = Duration::from_millis(50);
+
+/// Revalidates a projected pool's tunnel every revalidation interval.
+///
+/// When the principal stops validating, the connection is removed from the
+/// registration at once, so no new request is sent on it. It is then closed
+/// as soon as no request is in flight on it, or at the latest:
+/// - after [`WorkerAuthenticator::expiry_close_grace`] (default 30 s) when the
+///   token merely expired, so the pool redials promptly with its refreshed
+///   token;
+/// - after [`REVOKED_TUNNEL_DRAIN`] when trust was revoked.
+///
 /// Legacy and open connections are not revalidated.
-// D-SEC-03 (SRD PSA-06): live tunnels stop serving within the revalidation interval of losing trust.
+// D-SEC-03 (SRD PSA-06): expired tunnels close promptly; revoked ones drain within a bound.
 pub(super) fn spawn_reverse_connection_revalidation(
     task_tracker: &TaskTracker,
     authenticator: Arc<dyn WorkerAuthenticator>,
-    principal: Option<Arc<PoolPrincipal>>,
+    tracked: Option<(Arc<PoolPrincipal>, Arc<AtomicUsize>)>,
     registration: Arc<RegistrationGeneration>,
     connection: Connection,
 ) {
-    let (Some(mut principal), Some(interval)) = (principal, authenticator.revalidation_interval())
+    let (Some((mut principal, in_flight)), Some(interval)) =
+        (tracked, authenticator.revalidation_interval())
     else {
         return;
     };
@@ -116,31 +127,47 @@ pub(super) fn spawn_reverse_connection_revalidation(
     task_tracker.spawn(async move {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        let refusal = loop {
             tokio::select! {
                 _ = connection.closed() => return,
                 _ = ticker.tick() => {}
             }
             match authenticator.revalidate_pool(&principal) {
                 Ok(current) => principal = current,
-                Err(refusal) => {
-                    warn!(
-                        inference_server_id = %registration.inference_server_id(),
-                        pool_id = %principal.pool_id,
-                        reason = refusal.reason.as_str(),
-                        "pool credential no longer valid; draining reverse tunnel"
-                    );
-                    registration
-                        .tunnel_connections()
-                        .remove_connection(stable_id);
-                    tokio::select! {
-                        _ = connection.closed() => {}
-                        _ = tokio::time::sleep(REVOKED_TUNNEL_DRAIN) => {
-                            connection.close(0u32.into(), b"pool credential revoked");
-                        }
-                    }
-                    return;
-                }
+                Err(refusal) => break refusal,
+            }
+        };
+        let expired = refusal.reason == AuthRefusalReason::Expired;
+        let grace = if expired {
+            authenticator.expiry_close_grace()
+        } else {
+            REVOKED_TUNNEL_DRAIN
+        };
+        warn!(
+            inference_server_id = %registration.inference_server_id(),
+            pool_id = %principal.pool_id,
+            reason = refusal.reason.as_str(),
+            in_flight = in_flight.load(Ordering::Acquire),
+            grace_ms = grace.as_millis() as u64,
+            "pool credential no longer valid; closing reverse tunnel once idle"
+        );
+        registration
+            .tunnel_connections()
+            .remove_connection(stable_id);
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            if in_flight.load(Ordering::Acquire) == 0 || tokio::time::Instant::now() >= deadline {
+                let reason: &[u8] = if expired {
+                    b"pool credential expired"
+                } else {
+                    b"pool credential revoked"
+                };
+                connection.close(0u32.into(), reason);
+                return;
+            }
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = tokio::time::sleep(CLOSE_IDLE_POLL) => {}
             }
         }
     });

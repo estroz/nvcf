@@ -504,7 +504,7 @@ async fn forged_and_malformed_tokens_are_refused() {
     );
     assert_eq!(
         h.refused(&none, AuthPurpose::Any).await,
-        AuthRefusalReason::UnsupportedAlgorithm
+        AuthRefusalReason::Malformed
     );
     assert_eq!(
         h.refused("not-a-jwt", AuthPurpose::Any).await,
@@ -1246,5 +1246,45 @@ async fn revalidate_detects_narrowed_rights_and_routing_key() {
     assert_eq!(
         h.projected.revalidate(&principal).unwrap_err().reason,
         AuthRefusalReason::RoutingKeyRevoked
+    );
+}
+
+// D-SEC-08 (SRD PSA-13): routing ignores the header. A token naming a
+// trusted issuer with an unusable header is refused by the projected path,
+// never forwarded to the legacy service.
+#[tokio::test]
+async fn trusted_issuer_with_bad_header_is_never_forwarded() {
+    let h = Harness::new().await;
+    let pool = PoolAuthenticator::new(
+        h.projected.clone(),
+        Some(Arc::new(FakeLegacy)),
+        h.metrics.clone(),
+    );
+    let claims = h.claims(ISSUER_A, "stargate", "team-a", "pool");
+    let payload = b64url(claims.to_string().as_bytes());
+    let reason = |token: String| {
+        let pool = &pool;
+        async move {
+            AuthRefusal::from_error(
+                &pool
+                    .authenticate_for(Some(&token), AuthPurpose::Serve)
+                    .await
+                    .expect_err("refused"),
+            )
+            .expect("refusal")
+            .reason
+        }
+    };
+    assert_eq!(
+        reason(format!("{}.{payload}.", b64url(br#"{"alg":"none"}"#))).await,
+        AuthRefusalReason::Malformed
+    );
+    assert_eq!(
+        reason(format!("{}.{payload}.c2ln", b64url(b"[1,2]"))).await,
+        AuthRefusalReason::Malformed
+    );
+    assert_eq!(
+        reason(format!("not-base64!.{payload}.c2ln")).await,
+        AuthRefusalReason::Malformed
     );
 }

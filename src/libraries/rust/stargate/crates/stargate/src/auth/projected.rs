@@ -88,6 +88,9 @@ pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
 pub const DEFAULT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(10);
 /// Longest allowed revalidation period: PSA-06 bounds revocation at 30 s.
 pub const MAX_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
+/// Default longest time an expired pool tunnel keeps serving the requests
+/// already on it; it closes earlier as soon as it is idle.
+pub const DEFAULT_EXPIRY_CLOSE_GRACE: Duration = Duration::from_secs(30);
 /// Most distinct ignored claims (cluster or model names) logged per stream.
 pub const MAX_WARNED_CLAIMS: usize = 256;
 
@@ -307,9 +310,8 @@ impl TokenVerifier {
         if token.len() > MAX_TOKEN_BYTES {
             return TokenRoute::Oversized;
         }
-        if decode_header(token).is_err() {
-            return TokenRoute::Legacy;
-        }
+        // Only the claims segment is read: a token naming a trusted issuer is
+        // verified (and refused if its header is unusable), never forwarded.
         let Ok(claims) = insecure_decode_claims::<RoutingClaims>(token) else {
             return TokenRoute::Legacy;
         };
@@ -373,12 +375,10 @@ impl TokenVerifier {
             .cloned()
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIssuer))?;
 
-        let header = decode_header(token).map_err(|error| match error.kind() {
-            ErrorKind::InvalidAlgorithmName | ErrorKind::Json(_) => {
-                refuse(AuthRefusalReason::UnsupportedAlgorithm)
-            }
-            _ => refuse(AuthRefusalReason::Malformed),
-        })?;
+        // A header jsonwebtoken cannot parse (including `alg` values it does
+        // not know, such as `none`) is malformed; a known but unaccepted
+        // algorithm is `unsupported_algorithm` below.
+        let header = decode_header(token).map_err(|_| refuse(AuthRefusalReason::Malformed))?;
         if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
             return Err(refuse(AuthRefusalReason::UnsupportedAlgorithm));
         }
@@ -540,6 +540,7 @@ pub struct ProjectedTokenAuthenticator {
     verifier: Arc<TokenVerifier>,
     metrics: Arc<AuthRefusalMetrics>,
     revalidation_interval: Duration,
+    expiry_close_grace: Duration,
 }
 
 impl ProjectedTokenAuthenticator {
@@ -551,7 +552,14 @@ impl ProjectedTokenAuthenticator {
             verifier,
             metrics,
             revalidation_interval: DEFAULT_REVALIDATION_INTERVAL,
+            expiry_close_grace: DEFAULT_EXPIRY_CLOSE_GRACE,
         }
+    }
+
+    /// Sets how long an expired tunnel may keep serving in-flight requests.
+    pub fn with_expiry_close_grace(mut self, grace: Duration) -> Self {
+        self.expiry_close_grace = grace;
+        self
     }
 
     /// Sets the revalidation period, capped at [`MAX_REVALIDATION_INTERVAL`].
@@ -723,6 +731,10 @@ impl WorkerAuthenticator for ProjectedTokenAuthenticator {
 
     fn revalidation_interval(&self) -> Option<Duration> {
         Some(self.revalidation_interval)
+    }
+
+    fn expiry_close_grace(&self) -> Duration {
+        self.expiry_close_grace
     }
 
     fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {

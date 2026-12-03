@@ -125,7 +125,7 @@ impl SelectedRoutedCluster {
 
     pub(crate) fn select_backend(
         &self,
-        failed_backend_ids: &HashSet<String>,
+        failed_backend_ids: &HashSet<RegistrationKey>,
     ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
         self.owner.select_backend(failed_backend_ids)
     }

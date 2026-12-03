@@ -46,8 +46,27 @@ struct RegistrationMembership {
     deregistered_model_grace: Duration,
 }
 
+/// Aggregation key of a capacity domain: routing key, cluster ID and the
+/// authenticating principal (pool ID, or `None` for legacy).
+///
+/// Invariant relied on by the routing-target cluster map, which is keyed by
+/// cluster ID alone: projected registrations always use their pool ID as
+/// cluster ID (it contains `/`), and legacy registrations are refused when
+/// their cluster ID contains `/`, so one cluster ID never maps to two
+/// principals.
+// D-SEC-05 (SRD PSA-09): registrations of different principals never share a cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RegistrationClusterKey(Option<String>, String);
+struct RegistrationClusterKey(Option<String>, String, Option<String>);
+
+impl RegistrationClusterKey {
+    fn of(identity: &RegistrationIdentity) -> Self {
+        Self(
+            identity.routing_key.clone(),
+            identity.cluster_id.clone(),
+            identity.pool_id.clone(),
+        )
+    }
+}
 
 #[derive(Debug)]
 struct RegistrationRecord {
@@ -135,6 +154,11 @@ impl RegistrationGeneration {
 
     pub(crate) fn reverse_tunnel(&self) -> bool {
         self.identity.reverse_tunnel
+    }
+
+    /// Key of this registration, `(pool ID, inference_server_id)`.
+    pub(crate) fn registration_key(&self) -> RegistrationKey {
+        self.identity.registration_key()
     }
 
     /// Authenticated pool ID, `None` for legacy registrations.
@@ -344,8 +368,7 @@ impl RegistrationMembership {
             Entry::Vacant(vacant) => vacant,
         };
 
-        let cluster_key =
-            RegistrationClusterKey(identity.routing_key.clone(), identity.cluster_id.clone());
+        let cluster_key = RegistrationClusterKey::of(identity);
         let cluster_generation = match active_clusters.entry(cluster_key) {
             Entry::Occupied(mut existing) => {
                 let cluster = existing.get_mut();
@@ -400,10 +423,7 @@ impl RegistrationMembership {
         );
         let cleanup_model_ids = removed.models.cleanup_model_ids();
 
-        let cluster_key = RegistrationClusterKey(
-            registration.identity.routing_key.clone(),
-            registration.identity.cluster_id.clone(),
-        );
+        let cluster_key = RegistrationClusterKey::of(&registration.identity);
         let Entry::Occupied(mut cluster_entry) = self.active_clusters.entry(cluster_key) else {
             panic!("live registration must retain its active cluster generation");
         };

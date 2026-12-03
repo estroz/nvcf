@@ -26,7 +26,7 @@ use stargate_protocol::tunnel_contract::{
 };
 use tracing::{Instrument, Span, field, info, warn};
 
-use crate::routing_state::{RoutedInferenceServerSnapshot, RoutingReservation};
+use crate::routing_state::{RegistrationKey, RoutedInferenceServerSnapshot, RoutingReservation};
 
 use super::ProxyAppState;
 use super::retry::{
@@ -67,7 +67,9 @@ pub(super) enum ProxyAttemptOutcome {
     ReturnFinal(Response<Body>),
     ProxyError(StatusCode),
     RetrySameBackend(Arc<RoutedInferenceServerSnapshot>),
-    RetryAlternateBackend(String),
+    /// Retry on another backend; carries the failed backend's registration
+    /// key, since `inference_server_id` is unique only per pool (D-SEC-05).
+    RetryAlternateBackend(RegistrationKey),
     RetryAlternateCluster(String),
 }
 
@@ -119,7 +121,7 @@ impl ProxyRequestRun<'_> {
                         "failed to reconnect stale QUIC upstream"
                     );
                     return ProxyAttemptOutcome::RetryAlternateBackend(
-                        chosen.inference_server_id.clone(),
+                        chosen.registration.registration_key(),
                     );
                 }
             }
@@ -225,7 +227,7 @@ impl ProxyRequestRun<'_> {
                 }
                 self.record_retry("connect_failover");
                 return ProxyAttemptOutcome::RetryAlternateBackend(
-                    chosen.inference_server_id.clone(),
+                    chosen.registration.registration_key(),
                 );
             }
         };
@@ -259,7 +261,7 @@ impl ProxyRequestRun<'_> {
         }
         let (outcome, retry_reason, message) = match retry {
             UpstreamRetry::AlternateBackend(reason) => (
-                ProxyAttemptOutcome::RetryAlternateBackend(chosen.inference_server_id.clone()),
+                ProxyAttemptOutcome::RetryAlternateBackend(chosen.registration.registration_key()),
                 reason,
                 "retrying request on a sibling backend after local queue mismatch",
             ),

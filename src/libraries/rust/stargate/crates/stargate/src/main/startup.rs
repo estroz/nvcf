@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use stargate::auth::issuer_registry::IssuerRegistry;
+use stargate::auth::issuer_registry::{IssuerRegistry, RegistryPolicy};
 use stargate::auth::jwks::{HttpJwksFetcher, JwksCache, system_clock};
 use stargate::auth::refusal::AuthRefusalMetrics;
 use stargate::auth::upstream::UpstreamAuthenticator;
@@ -395,7 +395,12 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         );
         return Ok(None);
     };
-    let registry = IssuerRegistry::load(path)?;
+    let registry = IssuerRegistry::load_with(
+        path,
+        RegistryPolicy {
+            require_https_jwks: args.production_config_check,
+        },
+    )?;
     let millis = Duration::from_millis;
     registry.spawn_reload_task(millis(args.issuer_registry_reload_interval_ms));
     let clock = system_clock();
@@ -408,22 +413,6 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         millis(args.token_leeway_ms),
         clock,
     ));
-    if args.production_config_check {
-        let insecure: Vec<_> = verifier
-            .registry()
-            .snapshot()
-            .clusters()
-            .filter_map(|cluster| {
-                let url = cluster.config.jwks.url.as_deref()?;
-                url.starts_with("http://")
-                    .then(|| cluster.config.cluster_id.clone())
-            })
-            .collect();
-        ensure!(
-            insecure.is_empty(),
-            "production configuration check failed: plaintext http JWKS URLs for clusters {insecure:?}"
-        );
-    }
     let metrics = AuthRefusalMetrics::new();
     let upstream = args.require_upstream_auth.then(|| {
         Arc::new(UpstreamAuthenticator::new(
@@ -434,7 +423,8 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
     Ok(Some(IssuerAuthStartup {
         projected: Arc::new(
             ProjectedTokenAuthenticator::new(verifier, metrics.clone())
-                .with_revalidation_interval(millis(args.pool_revalidation_interval_ms)),
+                .with_revalidation_interval(millis(args.pool_revalidation_interval_ms))
+                .with_expiry_close_grace(millis(args.pool_expiry_close_grace_ms)),
         ),
         upstream,
         metrics,

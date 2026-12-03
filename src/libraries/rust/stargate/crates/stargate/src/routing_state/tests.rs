@@ -424,7 +424,8 @@ fn routed_backend(
         inference_server_url: format!("quic://{inference_server_id}"),
         routing_key: None,
         reverse_tunnel: false,
-        pool_id: None,
+        // Cluster IDs with `/` are pool IDs of projected-token registrations.
+        pool_id: cluster_id.contains('/').then(|| cluster_id.to_string()),
     };
     let registration = match cluster_generation {
         Some(generation) => test_registration_generation_in_cluster(identity, generation),
@@ -2512,7 +2513,7 @@ fn cluster_generation_round_robin_uses_stored_order_and_filtered_sequence() {
     }
     assert_eq!(selected, vec!["backend-a", "backend-b", "backend-c"]);
 
-    let failed = HashSet::from(["backend-a".to_string()]);
+    let failed = HashSet::from([(None, "backend-a".to_string())]);
     assert_eq!(
         cluster_state
             .select_backend(&failed)
@@ -3637,7 +3638,7 @@ async fn shared_cluster_selects_active_backends_round_robin() {
     assert_eq!(third.inference_server_id, "inst-a");
 
     let selected = selected_cluster
-        .select_backend(&HashSet::from(["inst-a".to_string()]))
+        .select_backend(&HashSet::from([(None, "inst-a".to_string())]))
         .expect("remaining backend should be selected");
     assert_eq!(selected.inference_server_id, "inst-b");
 }
@@ -3904,4 +3905,58 @@ async fn registration_ids_are_scoped_by_pool() {
     assert!(found(Some("c2/team-b/pool")).is_some());
     state.end_registration(b).await;
     state.end_registration(legacy).await;
+}
+
+// D-SEC-05 (SRD PSA-09): retry exclusion is keyed by (pool ID, replica ID).
+// A failed replica in one pool does not exclude another pool's replica that
+// uses the same `inference_server_id`.
+#[test]
+fn failed_backend_exclusion_is_scoped_by_pool() {
+    let in_cluster = |pool: &str| {
+        let backend = backend!(pool, "pylon", 1.0, 10.0, 10);
+        let cluster = RoutedClusterState::new(backend.registration.cluster_generation.clone());
+        cluster.upsert_backend(Arc::new(backend));
+        cluster
+    };
+    let pool_a = in_cluster("c1/team-a/pool");
+    let pool_b = in_cluster("c2/team-b/pool");
+    let failed = HashSet::from([(Some("c1/team-a/pool".to_string()), "pylon".to_string())]);
+    assert!(pool_a.select_backend(&failed).is_none());
+    let retried = pool_b
+        .select_backend(&failed)
+        .expect("the other pool's replica with the same id stays eligible");
+    assert_eq!(retried.registration.cluster_id(), "c2/team-b/pool");
+    let legacy_failed = HashSet::from([(None, "pylon".to_string())]);
+    assert!(pool_a.select_backend(&legacy_failed).is_some());
+}
+
+// D-SEC-05 (SRD PSA-09): the capacity-domain key includes the principal, so
+// even a registration that bypassed admission with a pool's cluster ID would
+// not share that pool's cluster generation.
+#[test]
+fn cluster_generations_are_scoped_by_principal() {
+    let state = StargateState::new();
+    let identity = |id: &str, pool_id: Option<&str>| RegistrationIdentity {
+        inference_server_id: id.to_string(),
+        cluster_id: "c1/team-a/pool".to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: pool_id.map(str::to_owned),
+    };
+    let pool = state
+        .begin_registration(&identity("pylon-0", Some("c1/team-a/pool")))
+        .unwrap();
+    let sibling = state
+        .begin_registration(&identity("pylon-1", Some("c1/team-a/pool")))
+        .unwrap();
+    let legacy = state.begin_registration(&identity("x", None)).unwrap();
+    assert!(Arc::ptr_eq(
+        pool.cluster_generation(),
+        sibling.cluster_generation()
+    ));
+    assert!(!Arc::ptr_eq(
+        pool.cluster_generation(),
+        legacy.cluster_generation()
+    ));
 }

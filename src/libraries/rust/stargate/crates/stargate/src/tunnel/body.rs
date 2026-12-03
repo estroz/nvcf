@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -44,6 +46,26 @@ pub struct ResponseHeaderTimeout;
 pub struct StreamingBody {
     inner: StreamingBodyInner,
     request_body_send_task: Option<RequestBodySendTask>,
+    /// Counts this request as in flight on its connection until the body is
+    /// dropped (tracked tunnels only).
+    in_flight: Option<InFlightGuard>,
+}
+
+/// Counts one request as in flight on a tracked connection; decrements on
+/// drop. Used to close an expired pool tunnel once it is idle (D-SEC-03).
+pub(super) struct InFlightGuard(Arc<AtomicUsize>);
+
+impl InFlightGuard {
+    pub(super) fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 enum StreamingBodyInner {
@@ -102,6 +124,7 @@ impl StreamingBody {
 pub struct OpenStreamingRequest {
     pub(super) inner: OpenStreamingRequestInner,
     pub(super) response_header_timeout: Duration,
+    pub(super) in_flight: Option<InFlightGuard>,
 }
 
 pub(super) enum OpenStreamingRequestInner {
@@ -122,7 +145,8 @@ pub(super) enum OpenStreamingRequestInner {
 
 impl OpenStreamingRequest {
     pub async fn send_body_and_recv_response(self, body: Body) -> Result<StreamingResponse> {
-        match self.inner {
+        let in_flight = self.in_flight;
+        let response = match self.inner {
             OpenStreamingRequestInner::RawQuic {
                 send_stream,
                 recv_stream,
@@ -161,7 +185,11 @@ impl OpenStreamingRequest {
                 )
                 .await
             }
-        }
+        };
+        response.map(|mut response| {
+            response.body_stream.in_flight = in_flight;
+            response
+        })
     }
 
     async fn send_raw_quic_body_and_recv_response(
@@ -204,6 +232,7 @@ impl OpenStreamingRequest {
             body_stream: StreamingBody {
                 inner: StreamingBodyInner::RawQuic { recv_stream },
                 request_body_send_task,
+                in_flight: None,
             },
         })
     }
@@ -239,6 +268,7 @@ impl OpenStreamingRequest {
                     _connection_handle: connection_handle,
                 },
                 request_body_send_task,
+                in_flight: None,
             },
         })
     }
@@ -273,6 +303,7 @@ impl OpenStreamingRequest {
                     _connection_handle: connection_handle,
                 },
                 request_body_send_task,
+                in_flight: None,
             },
         })
     }

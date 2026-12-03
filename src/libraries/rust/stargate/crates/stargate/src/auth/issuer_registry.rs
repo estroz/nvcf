@@ -285,13 +285,49 @@ fn default_upstream_audiences() -> Vec<String> {
     vec![DEFAULT_UPSTREAM_AUDIENCE.to_string()]
 }
 
+/// Extra checks a registry must pass beyond its schema.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RegistryPolicy {
+    /// Reject `http` JWKS URLs, even on loopback (the production
+    /// configuration check, D-SEC-06). Applied on load and on every reload.
+    pub require_https_jwks: bool,
+}
+
 impl IssuerRegistryConfig {
     /// Parses YAML or JSON text and validates it.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_with(text, RegistryPolicy::default())
+    }
+
+    /// Parses YAML or JSON text and validates it under `policy`.
+    pub fn parse_with(text: &str, policy: RegistryPolicy) -> Result<Self> {
         let config: Self =
             serde_yaml_ng::from_str(text).context("issuer registry is not valid YAML/JSON")?;
         config.validate()?;
+        config.check_policy(policy)?;
         Ok(config)
+    }
+
+    /// Checks `policy`. The URL scheme is compared after parsing, so case
+    /// does not matter.
+    // D-SEC-06 (SRD PSA-04): production rejects plaintext JWKS URLs on load and reload.
+    pub fn check_policy(&self, policy: RegistryPolicy) -> Result<()> {
+        if !policy.require_https_jwks {
+            return Ok(());
+        }
+        for cluster in &self.clusters {
+            if let Some(url) = &cluster.jwks.url {
+                let scheme = url::Url::parse(url)
+                    .map(|url| url.scheme().to_string())
+                    .unwrap_or_default();
+                ensure!(
+                    scheme == "https",
+                    "cluster {:?}: production configuration requires an https jwks.url",
+                    cluster.cluster_id
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Checks every invariant the verifier relies on. A config that passes
@@ -677,6 +713,7 @@ pub enum ReloadOutcome {
 #[derive(Debug)]
 pub struct IssuerRegistry {
     path: Option<PathBuf>,
+    policy: RegistryPolicy,
     tx: watch::Sender<Arc<RegistrySnapshot>>,
     next_revision: AtomicU64,
     rejected_reloads: AtomicU64,
@@ -686,13 +723,20 @@ impl IssuerRegistry {
     /// Loads and validates `path`. Fails if the initial file is invalid:
     /// there is no last valid configuration to fall back to at startup.
     pub fn load(path: impl Into<PathBuf>) -> Result<Arc<Self>> {
+        Self::load_with(path, RegistryPolicy::default())
+    }
+
+    /// Like [`IssuerRegistry::load`], enforcing `policy` on load and on
+    /// every reload.
+    pub fn load_with(path: impl Into<PathBuf>, policy: RegistryPolicy) -> Result<Arc<Self>> {
         let path = path.into();
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("failed to read issuer registry {}", path.display()))?;
-        let config = IssuerRegistryConfig::parse(&text)
+        let config = IssuerRegistryConfig::parse_with(&text, policy)
             .with_context(|| format!("invalid issuer registry {}", path.display()))?;
         let registry = Self::with_snapshot(
             Some(path),
+            policy,
             RegistrySnapshot::build(&config, 1, content_hash(&text)),
         );
         info!(
@@ -708,14 +752,20 @@ impl IssuerRegistry {
         config.validate()?;
         Ok(Self::with_snapshot(
             None,
+            RegistryPolicy::default(),
             RegistrySnapshot::build(config, 1, 0),
         ))
     }
 
-    fn with_snapshot(path: Option<PathBuf>, snapshot: RegistrySnapshot) -> Arc<Self> {
+    fn with_snapshot(
+        path: Option<PathBuf>,
+        policy: RegistryPolicy,
+        snapshot: RegistrySnapshot,
+    ) -> Arc<Self> {
         let (tx, _rx) = watch::channel(Arc::new(snapshot));
         Arc::new(Self {
             path,
+            policy,
             tx,
             next_revision: AtomicU64::new(2),
             rejected_reloads: AtomicU64::new(0),
@@ -757,7 +807,7 @@ impl IssuerRegistry {
         if hash == self.tx.borrow().content_hash {
             return ReloadOutcome::Unchanged;
         }
-        match IssuerRegistryConfig::parse(text) {
+        match IssuerRegistryConfig::parse_with(text, self.policy) {
             Ok(config) => {
                 let revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
                 self.tx
@@ -977,6 +1027,49 @@ clusters:
             .cloned()
             .unwrap();
         assert!(cluster.namespace("team-b").is_some());
+    }
+
+    // D-SEC-06 (SRD PSA-04): the production policy rejects plaintext JWKS URLs
+    // on load and on reload, whatever the scheme's case.
+    #[test]
+    fn production_policy_rejects_plaintext_jwks_on_load_and_reload() {
+        let policy = RegistryPolicy {
+            require_https_jwks: true,
+        };
+        let text = |url: &str| {
+            format!(
+                "version: 1\nclusters:\n  - cluster_id: a\n    region: r\n    issuer: i\n    jwks: {{url: '{url}'}}\n"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("registry.yaml");
+        std::fs::write(&path, text("HTTP://127.0.0.1:9/k")).unwrap();
+        let error = IssuerRegistry::load_with(&path, policy).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("requires an https"),
+            "{error:#}"
+        );
+        assert!(
+            IssuerRegistry::load(&path).is_ok(),
+            "loopback http is fine outside production"
+        );
+
+        std::fs::write(&path, text("https://issuer.example/k")).unwrap();
+        let registry = IssuerRegistry::load_with(&path, policy).unwrap();
+        std::fs::write(&path, text("http://127.0.0.1:9/k")).unwrap();
+        assert_eq!(registry.reload(), ReloadOutcome::Rejected);
+        assert_eq!(
+            registry
+                .snapshot()
+                .clusters()
+                .next()
+                .unwrap()
+                .config
+                .jwks
+                .url
+                .as_deref(),
+            Some("https://issuer.example/k")
+        );
     }
 
     #[test]

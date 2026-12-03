@@ -82,6 +82,7 @@ impl RawQuicConnectionHandle {
                 recv_stream,
             },
             response_header_timeout: request.response_header_timeout(),
+            in_flight: None,
         })
     }
 }

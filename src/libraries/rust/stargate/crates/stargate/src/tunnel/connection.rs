@@ -62,7 +62,7 @@ impl TunnelConnection {
         }
     }
 
-    fn stable_id(&self) -> usize {
+    pub(super) fn stable_id(&self) -> usize {
         match self {
             Self::RawQuic(handle) => handle.stable_id(),
             Self::Http3(handle) => handle.stable_id(),

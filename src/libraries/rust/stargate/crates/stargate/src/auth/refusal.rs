@@ -86,6 +86,9 @@ pub enum AuthRefusalReason {
     /// Revalidation found the routing key the connection is bound to no
     /// longer declared for the pool (D-SEC-07).
     RoutingKeyRevoked,
+    /// A legacy registration claimed a cluster ID containing `/`, which is
+    /// reserved for authenticated pool IDs.
+    ReservedClusterId,
     /// A projected-token pool registered for direct connectivity; projected
     /// pools must dial Stargate over the reverse tunnel (PSA-14 is P2).
     ReverseTunnelRequired,
@@ -100,7 +103,7 @@ pub enum AuthRefusalReason {
 
 impl AuthRefusalReason {
     /// Every reason, in label order. Used to pre-create metric series.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::NotConfigured,
         Self::MissingToken,
         Self::Malformed,
@@ -119,6 +122,7 @@ impl AuthRefusalReason {
         Self::AmbiguousRoutingKey,
         Self::NoRoutingKey,
         Self::RoutingKeyRevoked,
+        Self::ReservedClusterId,
         Self::ReverseTunnelRequired,
         Self::LegacyRejected,
         Self::LegacyUnavailable,
@@ -146,6 +150,7 @@ impl AuthRefusalReason {
             Self::AmbiguousRoutingKey => "ambiguous_routing_key",
             Self::NoRoutingKey => "no_routing_key",
             Self::RoutingKeyRevoked => "routing_key_revoked",
+            Self::ReservedClusterId => "reserved_cluster_id",
             Self::ReverseTunnelRequired => "reverse_tunnel_required",
             Self::LegacyRejected => "legacy_rejected",
             Self::LegacyUnavailable => "legacy_unavailable",

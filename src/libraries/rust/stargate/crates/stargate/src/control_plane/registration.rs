@@ -319,6 +319,21 @@ impl RegistrationSession {
     ) -> Result<Self, Status> {
         let mut identity =
             admit_initial_registration(update, connection.reverse_tunnel.is_some(), routing_key)?;
+        if pool_id.is_none() && identity.cluster_id.contains('/') {
+            // D-SEC-05 (SRD PSA-09): `/` marks authenticated pool IDs; a
+            // legacy registration must not claim one and join that pool's
+            // cluster.
+            connection.quic_proxy.authenticator().record_refusal(
+                &AuthRefusal::with_presented(
+                    AuthRefusalReason::ReservedClusterId,
+                    PresentedIdentity::new(None, Some(&identity.cluster_id), None),
+                ),
+                "registration",
+            );
+            return Err(Status::invalid_argument(
+                "cluster_id must not contain '/': reserved for authenticated pool IDs",
+            ));
+        }
         identity.pool_id = pool_id.map(ToOwned::to_owned);
         let registration = state.begin_registration(&identity)?;
         let generation = registration.generation();
@@ -712,6 +727,47 @@ mod tests {
         );
         let target = crate::routing_state::RoutingTargetKey::new(None, "model-direct");
         assert!(state.candidates_for_target(&target).await.is_empty());
+    }
+
+    // D-SEC-05 (SRD PSA-09): a legacy registration that claims a projected
+    // pool's ID as its cluster is refused, so it can never join that pool's
+    // cluster or receive its traffic.
+    #[tokio::test]
+    async fn legacy_registration_cannot_claim_a_pool_cluster() {
+        let state = Arc::new(StargateState::default());
+        let pool_id = "c1/team-a/pool";
+        let pool = state
+            .begin_registration(&RegistrationIdentity {
+                inference_server_id: "pylon-0".to_string(),
+                cluster_id: pool_id.to_string(),
+                inference_server_url: "http://127.0.0.1:1".to_string(),
+                routing_key: None,
+                reverse_tunnel: false,
+                pool_id: Some(pool_id.to_string()),
+            })
+            .expect("pool registers");
+
+        let mut identity = direct_identity("intruder", "quic://127.0.0.1:1");
+        identity.cluster_id = pool_id.to_string();
+        let update = registration_update(&identity, Some("model-a"));
+        let (tx, rx) = flume::bounded(1);
+        process_test_stream(
+            futures::stream::iter([Ok(update)]),
+            state.clone(),
+            tx,
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        let status = rx
+            .try_recv()
+            .expect("a refusal is sent")
+            .expect_err("legacy registration refused");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(status.message().contains("reserved"), "{status:?}");
+        let target = crate::routing_state::RoutingTargetKey::new(None, "model-a");
+        assert!(state.candidates_for_target(&target).await.is_empty());
+        state.end_registration(pool).await;
     }
 
     #[tokio::test]

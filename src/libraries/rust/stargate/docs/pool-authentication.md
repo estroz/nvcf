@@ -39,11 +39,14 @@ PSA-13, SEC-L2-01, DSC-10, SVC-02, SVC-09.
 | `--issuer-registry-reload-interval-ms` | `STARGATE_ISSUER_REGISTRY_RELOAD_INTERVAL_MS` | `10000` | How often the registry file is re-read |
 | `--token-leeway-ms` | `STARGATE_TOKEN_LEEWAY_MS` | `30000` | Clock-skew leeway for `exp`, `nbf` and `iat`; at most `300000` |
 | `--pool-revalidation-interval-ms` | `STARGATE_POOL_REVALIDATION_INTERVAL_MS` | `10000` | Revalidation period for live projected-token streams and tunnels; `1` to `30000` |
+| `--pool-expiry-close-grace-ms` | `STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS` | `30000` | Longest time an expired pool tunnel keeps serving requests already on it |
 | `--require-upstream-auth` | `STARGATE_REQUIRE_UPSTREAM_AUTH` | `false` | Requires the gateway token on every route except the probes; needs the registry |
 | `--allow-unauthenticated-pools` | `STARGATE_ALLOW_UNAUTHENTICATED_POOLS` | `false` | Development only: accept pools without a credential when no authenticator is configured |
 | `--production-config-check` | `STARGATE_PRODUCTION_CONFIG_CHECK` | `false` | Refuses to start with insecure settings |
 
-`--worker-auth-endpoint` and its secrets options keep their meaning.
+`--worker-auth-endpoint` and its secrets options keep their meaning. An
+`https://` worker-auth endpoint is called over TLS verified against the
+platform roots.
 
 ## Fail Closed by Default
 
@@ -122,8 +125,9 @@ until handshake v2 announces the key (tracked with Q-05).
 Validation rejects: an unknown `version`, duplicate cluster IDs or issuers, a
 cluster ID with `/`, namespace or service-account names that are not
 DNS-1123 names, a JWKS source with both or neither of `url` and `pinned`, a
-non-HTTPS JWKS URL (HTTP is allowed for loopback only, and rejected by the
-production check), a pinned key set with no usable key, overlapping pool and
+non-HTTPS JWKS URL (HTTP is allowed for loopback only; with
+`--production-config-check` any `http` URL is rejected on load and on every
+reload, and a rejected reload keeps the previous registry), a pinned key set with no usable key, overlapping pool and
 upstream audiences, `"*"` mixed with other entries, empty model entries,
 duplicate namespaces or service accounts, empty rights, and unknown fields.
 
@@ -139,11 +143,13 @@ Pool tokens are checked when a connection or stream is established: the
 reverse tunnel handshake, the reverse WebTransport CONNECT and the gRPC
 registration stream.
 
-Routing reads only the unverified `iss` and `sub` (D-SEC-08):
+Routing reads only the unverified `iss` and `sub` from the claims segment,
+never the header (D-SEC-08):
 
 - tokens larger than 16 KiB are refused as `malformed` before decoding;
 - a token whose `iss` is a registry issuer is verified as a projected token
-  only. If verification fails, for any reason including mistyped claims, it is
+  only. If verification fails, for any reason including mistyped claims or an
+  unusable header (for example `alg: none`, refused as `malformed`), it is
   refused and never sent to the legacy path (PSA-12);
 - a Kubernetes service-account token (`sub` starting with
   `system:serviceaccount:`) from any other issuer is refused as
@@ -155,7 +161,8 @@ Routing reads only the unverified `iss` and `sub` (D-SEC-08):
 Verification reads keys from memory only (PSA-05):
 
 1. `alg` must be `RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`,
-   `ES256` or `ES384`. HMAC and `none` are refused. Keys from the token header
+   `ES256` or `ES384`. HMAC is refused as `unsupported_algorithm`; a header
+   that does not parse, including `alg: none`, is refused as `malformed`. Keys from the token header
    (`jwk`, `jku`, `x5u`) are never used.
 2. The `kid` selects a cached key. An unknown `kid` is refused and wakes the
    issuer's refresh task early (at most once per 10 seconds). The pool retries
@@ -196,6 +203,15 @@ Binding (PSA-09):
 - Registrations are keyed by `(pool ID, inference_server_id)`, so IDs are
   scoped per pool. One pool can neither occupy nor block another pool's ID,
   and legacy registrations (no pool ID) never collide with projected ones.
+- Capacity domains (the cluster a registration's load is summed into) are
+  keyed by routing key, cluster ID and principal. Projected registrations
+  always use their pool ID, which contains `/`, as cluster ID; a legacy
+  registration whose cluster ID contains `/` is refused
+  (`invalid_argument`, counted as `reserved_cluster_id`), so a legacy worker
+  can never join a pool's cluster or receive its traffic.
+- Retry exclusion within a request is keyed the same way, so a failed
+  replica in one pool does not exclude another pool's replica that uses the
+  same `inference_server_id`.
 - A tunnel handshake (raw QUIC, HTTP/3 or WebTransport) attaches only to a
   registration made by the same principal: the same pool ID (and routing key)
   for projected tokens, a legacy registration for legacy tokens.
@@ -238,15 +254,20 @@ Narrowed `models` lists do not close anything: the refreshed allowlist
 filters the next registration update.
 
 On failure, the registration stream ends with `unauthenticated` and the pool
-is deregistered; the tunnel is removed from its registration at once, so no
-new request is sent on it, and closed when the pool closes it or after 5
-minutes (the proposed D-SG-21 drain period), which bounds how long requests
-already on it have to finish. No in-flight request is failed by Stargate.
+is deregistered. The tunnel is removed from its registration at once, so no
+new request is sent on it, and Stargate counts the requests still in flight
+on it. It closes the QUIC connection as soon as none is in flight, or at the
+latest:
+
+- for routine token expiry, after `--pool-expiry-close-grace-ms` (default
+  30 s). Pylon redials as soon as its tunnel closes, with its refreshed token
+  file, so the replica is unroutable only briefly;
+- for revoked trust (issuer, identity or rights removed, routing key
+  changed), after 5 minutes (the proposed D-SG-21 drain period).
 
 Until the control stream carries `tokenRefresh` (handshake v2 slice), a
-connection closes once its token expires plus the leeway, and the pool
-reconnects with its refreshed token file. In-band refresh removes that
-reconnect.
+connection closes once its token expires plus the leeway and the pool
+reconnects. In-band refresh removes that reconnect.
 
 ## Legacy Worker Tokens
 
@@ -288,7 +309,8 @@ where `surface` is `pool` or `upstream`. Reasons: `not_configured`,
 `not_yet_valid`, `lifetime_too_long`, `bad_audience`, `bad_subject`,
 `unknown_identity`, `missing_right`, `ambiguous_routing_key`,
 `no_routing_key`, `routing_key_revoked`, `reverse_tunnel_required`,
-`legacy_rejected`, `legacy_unavailable`, `legacy_not_configured`.
+`reserved_cluster_id`, `legacy_rejected`, `legacy_unavailable`,
+`legacy_not_configured`.
 Revalidation failures are counted with the same reasons.
 
 Each refusal is logged at `warn` with the presented `iss`, `sub` and pod
@@ -298,13 +320,13 @@ labels.
 ## Production Configuration Check
 
 `--production-config-check` makes startup fail, in `main/startup.rs`
-(`check_production_config`, and the JWKS URL check in
-`issuer_auth_from_args`), when any of these is true:
+(`check_production_config`, and `RegistryPolicy` passed to
+`IssuerRegistry::load_with` for JWKS URLs), when any of these is true:
 
 - `--allow-unauthenticated-pools` is set;
 - neither `--issuer-registry-path` nor `--worker-auth-endpoint` is set;
 - `--worker-auth-endpoint` is not `https://` (D-SEC-08 requires verified TLS);
-- any registry JWKS URL is plaintext `http://`;
+- any registry JWKS URL is not `https` (also enforced on every reload);
 - `--require-upstream-auth` is not set;
 - `--quic-insecure` is set;
 - the reverse tunnel listener has no `--tls-cert-path` (self-signed

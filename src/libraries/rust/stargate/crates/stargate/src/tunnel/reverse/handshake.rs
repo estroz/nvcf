@@ -123,6 +123,12 @@ pub(super) async fn handle_reverse_handshake(
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
 
+    // Count requests on a projected pool's tunnel from its first request,
+    // so an expired tunnel can close as soon as it is idle (D-SEC-03).
+    let in_flight = result
+        .pool
+        .as_ref()
+        .map(|_| proxy.track_in_flight(connection.stable_id()));
     if !proxy
         .store_reverse_connection(registration.clone(), connection.clone())
         .await
@@ -152,7 +158,7 @@ pub(super) async fn handle_reverse_handshake(
     spawn_reverse_connection_revalidation(
         task_tracker,
         proxy.authenticator.clone(),
-        result.pool,
+        result.pool.zip(in_flight),
         registration.clone(),
         connection.clone(),
     );

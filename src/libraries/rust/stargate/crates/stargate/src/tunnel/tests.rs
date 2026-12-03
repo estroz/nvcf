@@ -2297,10 +2297,21 @@ async fn reverse_tunnel_through_relay_carries_more_requests_than_default_stream_
 }
 
 /// Maps test tokens to principals: `pool:<pool id>` is a projected pool with
-/// both rights, `legacy` is a legacy worker token. Revalidation fails once
-/// `revoked` is set.
+/// both rights, `legacy` is a legacy worker token. Revalidation fails with
+/// `unknown_identity` once `revoked` is set, and with `expired` once the
+/// controllable clock passes the principal's expiry.
 struct PrincipalTokenAuthenticator {
     revoked: std::sync::atomic::AtomicBool,
+    now: parking_lot::Mutex<std::time::SystemTime>,
+}
+
+impl PrincipalTokenAuthenticator {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            revoked: false.into(),
+            now: parking_lot::Mutex::new(std::time::SystemTime::now()),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -2326,6 +2337,10 @@ impl crate::auth::WorkerAuthenticator for PrincipalTokenAuthenticator {
             Err(crate::auth::AuthRefusal::new(
                 crate::auth::AuthRefusalReason::UnknownIdentity,
             ))
+        } else if *self.now.lock() > principal.expires_at {
+            Err(crate::auth::AuthRefusal::new(
+                crate::auth::AuthRefusalReason::Expired,
+            ))
         } else {
             Ok(principal.clone())
         }
@@ -2333,6 +2348,10 @@ impl crate::auth::WorkerAuthenticator for PrincipalTokenAuthenticator {
 
     fn revalidation_interval(&self) -> Option<Duration> {
         Some(Duration::from_millis(20))
+    }
+
+    fn expiry_close_grace(&self) -> Duration {
+        Duration::from_millis(200)
     }
 }
 
@@ -2408,13 +2427,12 @@ async fn connect_with_token(
 async fn tunnel_attaches_only_to_its_own_pools_registration() {
     for protocol in [
         TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::Http3,
         TunnelTransportProtocol::WebTransport,
     ] {
         let state = Arc::new(StargateState::new());
         let a = register_pool(&state, "pylon", Some(POOL_A));
-        let authenticator = Arc::new(PrincipalTokenAuthenticator {
-            revoked: false.into(),
-        });
+        let authenticator = PrincipalTokenAuthenticator::new();
         let (proxy, addr, runtime) =
             start_principal_tunnel_server(state.clone(), protocol, authenticator).await;
         let backend_url = spawn_mock_backend(health_backend("ok")).await;
@@ -2455,9 +2473,7 @@ async fn tunnel_attaches_only_to_its_own_pools_registration() {
 async fn revoked_pool_tunnel_stops_receiving_requests() {
     let state = Arc::new(StargateState::new());
     let a = register_pool(&state, "pylon", Some(POOL_A));
-    let authenticator = Arc::new(PrincipalTokenAuthenticator {
-        revoked: false.into(),
-    });
+    let authenticator = PrincipalTokenAuthenticator::new();
     let (proxy, addr, runtime) = start_principal_tunnel_server(
         state.clone(),
         TunnelTransportProtocol::RawQuic,
@@ -2496,6 +2512,119 @@ async fn revoked_pool_tunnel_stops_receiving_requests() {
     .expect("revoked tunnel is removed from the registration");
 
     handle.shutdown().await;
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): when a pool's token expires (controllable clock),
+// its idle tunnel is removed and closed within the revalidation interval plus
+// the expiry close grace, so the pool redials with its refreshed token.
+#[tokio::test]
+async fn expired_pool_tunnel_closes_promptly() {
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::new();
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(health_backend("ok")).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    assert!(
+        proxy
+            .await_reverse_connection(a.generation(), Duration::from_secs(2))
+            .await
+    );
+
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the expired tunnel is closed so the pool redials");
+    assert!(!proxy.has_healthy_connection(&a.generation()));
+
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+#[tokio::test]
+async fn in_flight_guards_count_tracked_connections() {
+    install_crypto_provider();
+    let proxy = test_quic_proxy(TunnelTransportProtocol::RawQuic);
+    assert!(proxy.in_flight_guard_for_test(7).is_none());
+    let counter = proxy.track_in_flight(7);
+    let first = proxy.in_flight_guard_for_test(7).unwrap();
+    let second = proxy.in_flight_guard_for_test(7).unwrap();
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
+    drop(first);
+    drop(second);
+    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(counter);
+    assert!(proxy.in_flight_guard_for_test(7).is_none());
+}
+
+// D-SEC-03 (SRD PSA-06): an expired tunnel with a request in flight stays
+// open for that request, but no longer than the expiry close grace.
+#[tokio::test]
+async fn expired_pool_tunnel_waits_for_in_flight_within_grace() {
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::new();
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(health_backend("ok")).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    assert!(
+        proxy
+            .await_reverse_connection(a.generation(), Duration::from_secs(2))
+            .await
+    );
+    let stable_id = a
+        .generation()
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .stable_id();
+    let in_flight = proxy
+        .in_flight_guard_for_test(stable_id)
+        .expect("projected tunnels are tracked");
+
+    let expired_at = tokio::time::Instant::now();
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !proxy.has_healthy_connection(&a.generation()),
+        "no new request is sent on an expired tunnel"
+    );
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the grace bounds how long an in-flight request keeps it open");
+    assert!(
+        expired_at.elapsed() >= Duration::from_millis(200),
+        "the in-flight request kept the tunnel open until the grace"
+    );
+    drop(in_flight);
+
     state.end_registration(a).await;
     runtime.begin_shutdown();
 }

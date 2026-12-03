@@ -48,7 +48,9 @@ h3-quinn = { workspace = true }
 quinn = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-tonic = { workspace = true }
+# TLS for an https:// legacy worker-auth endpoint (D-SEC-08); the same
+# features pylon-lib already enables, so no new crates.
+tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
 opentelemetry = { workspace = true }
 prometheus = { workspace = true }
 tracing = { workspace = true }

@@ -57,7 +57,7 @@ use anyhow::{Context, Result};
 use stargate_auth::AuthTokenProvider;
 use stargate_proto::gateway_pb::llm_gateway_client::LlmGatewayClient;
 use stargate_proto::gateway_pb::{AuthLlmWorkerRequest, AuthLlmWorkerResponse};
-use tonic::transport::Channel;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::debug;
 
 pub use issuer_registry::{IssuerRegistry, PoolRight};
@@ -167,6 +167,12 @@ pub trait WorkerAuthenticator: Send + Sync {
         None
     }
 
+    /// Longest time an expired pool tunnel keeps serving requests already on
+    /// it before Stargate closes it so the pool redials with a fresh token.
+    fn expiry_close_grace(&self) -> std::time::Duration {
+        projected::DEFAULT_EXPIRY_CLOSE_GRACE
+    }
+
     /// Counts and audits a refusal decided outside the authenticator (for
     /// example a projected pool registering for direct connectivity).
     /// Default: logs only.
@@ -190,9 +196,7 @@ impl GrpcWorkerAuthenticator {
         endpoint: &str,
         token_provider: Option<AuthTokenProvider>,
     ) -> Result<Self> {
-        let channel = Channel::from_shared(endpoint.to_string())?
-            .connect()
-            .await?;
+        let channel = worker_auth_endpoint(endpoint)?.connect().await?;
         Ok(Self {
             client: LlmGatewayClient::new(channel),
             token_provider: token_provider.map(Arc::new),
@@ -209,6 +213,20 @@ impl WorkerAuthenticator for GrpcWorkerAuthenticator {
         debug!(routing_key = ?result.routing_key, "worker authenticated");
         Ok(result)
     }
+}
+
+/// Builds the channel endpoint for the `AuthLlmWorker` service. `https://`
+/// endpoints get TLS with the platform roots, so worker tokens cross
+/// verified TLS as the production check requires.
+// D-SEC-08 (SRD PSA-13): legacy worker tokens are verified over verified TLS.
+fn worker_auth_endpoint(endpoint: &str) -> Result<Endpoint> {
+    let channel = Channel::from_shared(endpoint.to_string())?;
+    if channel.uri().scheme_str() == Some("https") {
+        return channel
+            .tls_config(ClientTlsConfig::new().with_enabled_roots())
+            .context("failed to configure TLS for the worker auth endpoint");
+    }
+    Ok(channel)
 }
 
 async fn build_gateway_auth_request(
@@ -324,6 +342,43 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    // D-SEC-08 (SRD PSA-13): an https endpoint gets a TLS connector. Against a
+    // listener that drops connections the call fails in the TLS handshake,
+    // never with "HTTPS URI without TLS support".
+    #[tokio::test]
+    async fn https_worker_auth_endpoint_uses_tls() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let call = |channel: Channel| async move {
+            let error = LlmGatewayClient::new(channel)
+                .auth_llm_worker(AuthLlmWorkerRequest {
+                    worker_token: "t".to_string(),
+                })
+                .await
+                .expect_err("nothing serves the endpoint");
+            format!("{error:?}")
+        };
+        let url = format!("https://localhost:{}", addr.port());
+        let with_tls = call(worker_auth_endpoint(&url).unwrap().connect_lazy()).await;
+        assert!(
+            !with_tls.contains("HttpsUriWithoutTlsSupport"),
+            "https endpoint must have a TLS connector: {with_tls}"
+        );
+        let without_tls = call(Channel::from_shared(url.clone()).unwrap().connect_lazy()).await;
+        assert!(
+            without_tls.contains("HttpsUriWithoutTlsSupport"),
+            "control: a plain channel lacks TLS: {without_tls}"
+        );
+        assert!(worker_auth_endpoint("http://127.0.0.1:1").is_ok());
+        accept.abort();
     }
 
     #[tokio::test]

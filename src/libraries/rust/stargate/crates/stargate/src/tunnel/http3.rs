@@ -101,6 +101,7 @@ impl Http3ConnectionHandle {
                 connection_handle: self,
             },
             response_header_timeout: request.response_header_timeout(),
+            in_flight: None,
         })
     }
 }

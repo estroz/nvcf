@@ -28,7 +28,8 @@ use crate::load_balancer::{
 };
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
-    RoutedInferenceServerSnapshot, RoutingTargetKey, RoutingTargetSnapshot, SelectedRoutedCluster,
+    RegistrationKey, RoutedInferenceServerSnapshot, RoutingTargetKey, RoutingTargetSnapshot,
+    SelectedRoutedCluster,
 };
 
 use super::ProxyAppState;
@@ -63,7 +64,10 @@ pub(super) struct ProxyRequestRun<'a> {
     routing_retry_deadline: Option<Instant>,
     routing_wait_deadline: Instant,
     routing_retry_attempts: u64,
-    pub(super) failed_backend_ids: HashSet<String>,
+    /// Backends that failed this run, by registration key: replica IDs are
+    /// scoped per pool, so a bare ID could exclude other pools' replicas.
+    // D-SEC-05 (SRD PSA-09): retry exclusion is scoped by pool like registrations.
+    pub(super) failed_backend_ids: HashSet<RegistrationKey>,
     failed_cluster_ids: HashSet<String>,
     pub(super) attempt_counters: ProxyAttemptCounters,
     pub(super) last_attempt_capacity_rejected: bool,
@@ -248,8 +252,8 @@ impl<'a> ProxyRequestRun<'a> {
                 ProxyAttemptOutcome::ReturnFinal(response) => return Some(Ok(response)),
                 ProxyAttemptOutcome::ProxyError(status) => return Some(Err(status)),
                 ProxyAttemptOutcome::RetrySameBackend(retry_backend) => chosen = retry_backend,
-                ProxyAttemptOutcome::RetryAlternateBackend(inference_server_id) => {
-                    self.failed_backend_ids.insert(inference_server_id);
+                ProxyAttemptOutcome::RetryAlternateBackend(registration_key) => {
+                    self.failed_backend_ids.insert(registration_key);
                     chosen = self.select_unfailed_backend(selected_cluster)?;
                 }
                 ProxyAttemptOutcome::RetryAlternateCluster(cluster_id) => {

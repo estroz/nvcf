@@ -19,8 +19,8 @@ use std::net::SocketAddr;
 use anyhow::{Context, Result};
 use stargate::auth::issuer_registry::DEFAULT_REGISTRY_RELOAD_INTERVAL;
 use stargate::auth::projected::{
-    DEFAULT_REVALIDATION_INTERVAL, DEFAULT_TOKEN_LEEWAY, MAX_REVALIDATION_INTERVAL,
-    MAX_TOKEN_LEEWAY,
+    DEFAULT_EXPIRY_CLOSE_GRACE, DEFAULT_REVALIDATION_INTERVAL, DEFAULT_TOKEN_LEEWAY,
+    MAX_REVALIDATION_INTERVAL, MAX_TOKEN_LEEWAY,
 };
 use stargate::registration::{
     DEFAULT_DEREGISTERED_MODEL_GRACE, DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
@@ -347,6 +347,16 @@ struct Args {
         value_name = "MS"
     )]
     pool_revalidation_interval_ms: u64,
+    /// Longest time a pool tunnel whose token expired keeps serving requests
+    /// already on it; it closes as soon as it is idle, and the pool redials
+    /// with its refreshed token. Revoked trust drains for up to 5 minutes.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_EXPIRY_CLOSE_GRACE.as_millis() as u64,
+        env = "STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS",
+        value_name = "MS"
+    )]
+    pool_expiry_close_grace_ms: u64,
     /// Development only: accept pool connections without a credential when no
     /// pool authenticator is configured. Without it such pools are refused.
     /// Rejected by `--production-config-check`.

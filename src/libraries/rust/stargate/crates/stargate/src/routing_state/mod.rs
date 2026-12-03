@@ -35,7 +35,7 @@ pub use keys::RoutingTargetKey;
 pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
-pub(crate) use keys::RegistrationIdentity;
+pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;

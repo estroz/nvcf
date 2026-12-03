@@ -147,6 +147,10 @@ impl WorkerAuthenticator for PoolAuthenticator {
         self.projected.revalidation_interval()
     }
 
+    fn expiry_close_grace(&self) -> Duration {
+        self.projected.expiry_close_grace()
+    }
+
     fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {
         self.metrics.record(AuthSurface::Pool, refusal, context);
     }

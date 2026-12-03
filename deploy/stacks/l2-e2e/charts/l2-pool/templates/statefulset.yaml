@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+{{- if not (has .Values.auth.mode (list "legacy" "projected")) }}
+{{- fail "auth.mode must be legacy or projected" }}
+{{- end }}
 {{- if ne .Values.proxy.kind "pylon" }}
 {{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
 {{- end }}
@@ -8,7 +11,7 @@
 {{- $backendId := printf "%s-%d" $.Values.clusterId $index }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $.Release.Name }}-{{ $index }}
   labels:
@@ -16,10 +19,13 @@ metadata:
     l2-e2e/backend-index: {{ $index | quote }}
 spec:
   replicas: 1
-  # One Pylon per inference_server_id: stop the old Pod before starting its
-  # replacement so Stargate never sees two live registrations for one id.
-  strategy:
-    type: Recreate
+  serviceName: {{ $.Release.Name }}-{{ $index }}
+  # StatefulSet, not Deployment: when a Pod is deleted (the drain scenario) the
+  # replacement starts only after the old Pod is fully gone. A Deployment starts
+  # the replacement at once, so two Pylons would register the same
+  # inference_server_id while the old one drains, and the drain could not be
+  # observed as a count change on Stargate.
+  podManagementPolicy: OrderedReady
   selector:
     matchLabels:
       {{- include "l2-pool.selectorLabels" $ | nindent 6 }}
@@ -31,6 +37,7 @@ spec:
         l2-e2e/backend-index: {{ $index | quote }}
         l2-e2e/backend-id: {{ $backendId | quote }}
     spec:
+      serviceAccountName: {{ $.Values.auth.serviceAccount }}
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -102,8 +109,20 @@ spec:
             - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
       volumes:
         - name: worker-auth
+          {{- if eq $.Values.auth.mode "projected" }}
+          # D-SEC-03 (SRD PSA-02): a short-lived projected service-account token
+          # with the pool audience. Pylon's --auth-token-file re-reads it on
+          # every use, so kubelet's rotation needs no restart.
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ $.Values.auth.tokenAudience | quote }}
+                  expirationSeconds: {{ $.Values.auth.tokenExpirySeconds }}
+          {{- else }}
           secret:
             secretName: {{ $.Release.Name }}-worker-credentials
+          {{- end }}
         - name: router-ca
           secret:
             secretName: stargate-router-ca

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# D-TST-01: one pool cluster. Each backend is one Pod with a mock-dynamo
+# D-TST-01 (SRD PRC-01): one pool cluster. Each backend is one Pod with a mock-dynamo
 # container and a Pylon sidecar. All backends of a pool share clusterId, as
 # docs/multi-backend-clusters.md describes for several Pylons in front of one
 # hardware/cache cluster.
@@ -24,9 +24,21 @@ images:
   mockDynamo: ""
   pylon: ""
 
+# mock-dynamo emits at most numTokens per response and honours a smaller
+# request max_tokens, so the smoke and load requests (max_tokens 16) stay short
+# while the drain scenario can pin a long stream (max_tokens 600, about 12 s).
 mock:
-  numTokens: 16
+  numTokens: 600
   tokenDelayMs: 20
+
+# Pool authentication (D-SEC-03). legacy: a static worker token from a Secret
+# (checked by stargate-dev-auth). projected: a projected service-account token
+# with audience tokenAudience, checked against the issuer registry (D-SEC-04).
+auth:
+  mode: legacy
+  serviceAccount: pool-proxy
+  tokenAudience: stargate
+  tokenExpirySeconds: 600
 
 pylon:
   initialInputTps: 1000

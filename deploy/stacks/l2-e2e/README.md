@@ -79,25 +79,52 @@ routers. That needs the new discovery work; until then the two-seed arrangement
 above is the stand-in. The seed address lives in the pool Helm value
 `stargate.seedAddress`.
 
-### Service-account issuers (input for the auth workstream)
+### Service-account issuers and pool authentication (D-SEC-04)
 
 Each cluster is created with a distinct service-account issuer
 (`https://<cluster>.l2-e2e.test`, with a matching `jwks-uri`), because k3s would
 otherwise give every cluster the same `https://kubernetes.default.svc...`
 issuer and a registry could not tell pools apart. `l2.py issuers` (also run by
 `up`/`deploy`) reads `/.well-known/openid-configuration` and `/openid/v1/jwks`
-from each pool cluster and writes `.state/issuer-registry.json`:
+from each pool cluster and writes `.state/issuer-registry.json` in the format
+the l2/auth Stargate reads (`docs/pool-authentication.md`, version 1, every
+struct `deny_unknown_fields`):
 
 ```json
-{"version": 0, "clusters": [
+{"version": 1, "clusters": [
   {"cluster_id": "pool-dyn", "region": "a", "issuer": "https://pool-dyn.l2-e2e.test",
-   "jwks_uri": "https://pool-dyn.l2-e2e.test/openid/v1/jwks", "jwks": {"keys": ["..."]}}]}
+   "jwks": {"pinned": {"keys": ["..."]}},
+   "namespaces": [{"name": "l2-e2e", "models": ["l2-model"], "routing_keys": ["l2-e2e"],
+                   "identities": [{"service_account": "pool-proxy", "rights": ["serve", "publish"]}]}]}]}
 ```
 
-TODO: align this format with the auth workstream's issuer-registry format. The
-pool "region" is a nominal placement label (a, b); pools have no region of their
-own in the current code. The issuer host names do not resolve; the registry
-carries the JWKS inline so nothing needs to fetch them.
+The issuer host names do not resolve, so keys are pinned inline. A namespace
+has exactly one routing key (several are refused as `ambiguous_routing_key`).
+The pool "region" is a nominal placement label (a, b); pools have no region of
+their own in the current code. A unit test checks the generated document
+against a Python mirror of l2/auth's `IssuerRegistryConfig::validate`.
+
+`up --auth legacy|projected` selects how pools authenticate (the choice is
+remembered in `.state/auth-mode`; switch modes with `down` then `up`):
+
+- `legacy` (default, until l2/auth merges): Pylon presents a static worker
+  token from a Secret and Stargate checks it with `stargate-dev-auth`. This is
+  what the current code on this branch supports.
+- `projected`: the registry is mounted into every Stargate replica from a
+  ConfigMap (`STARGATE_ISSUER_REGISTRY_PATH`, set by patching the Deployment
+  after `helm upgrade`, because the shared chart has no registry option); the
+  pool Pods get a projected service-account token with audience `stargate`
+  (600 s) as the file Pylon already reads with `--auth-token-file` (Pylon
+  re-reads it on every use; l2/auth adds no Pylon flag, so nothing new is
+  needed). Stargate keeps the worker-auth endpoint, so legacy tokens still
+  work next to projected ones. In this mode the pool shows up as
+  `<cluster>/l2-e2e/pool-proxy` in `x-stargate-cluster-id`, and both
+  pool-pylon backends are one pool because they share a service account.
+  It needs a Stargate image that has D-SEC-04. Until l2/auth merges, build from
+  its worktree: `L2_STARGATE_SRC=<wt-l2-auth>/src/libraries/rust/stargate
+  python3 .../l2.py up --auth projected` (the build only reads that tree). On
+  the current branch a Stargate without D-SEC-04 ignores the registry and
+  refuses projected tokens.
 
 ## Prerequisites
 
@@ -122,7 +149,7 @@ carries the JWKS inline so nothing needs to fetch them.
 Run from the repository root or this directory.
 
 ```sh
-python3 deploy/stacks/l2-e2e/scripts/l2.py up        # network, registry, clusters, images, deploy, issuers, wait for registration
+python3 deploy/stacks/l2-e2e/scripts/l2.py up        # network, registry, clusters, images, deploy, issuers, wait for registration (--auth projected, --skip-images)
 python3 deploy/stacks/l2-e2e/scripts/l2.py smoke     # chat completion through each Stargate replica + registration checks
 python3 deploy/stacks/l2-e2e/scripts/l2.py status    # clusters, pods, node addresses, registration counts, image digests
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario list
@@ -132,12 +159,24 @@ python3 deploy/stacks/l2-e2e/scripts/l2.py down      # delete clusters, registry
 ```
 
 Other subcommands: `images` (build and push only), `deploy` (helm only, uses
-the recorded digests), `issuers`. `up` accepts `--skip-images` and
-`--no-deploy`. Every command is idempotent: `up` reuses what exists and
+the recorded digests), `issuers`. `up` accepts `--skip-images`, `--no-deploy`
+and `--auth`. Every command is idempotent: `up` reuses what exists and
 `helm upgrade --install` converges the releases.
 
-All state is in `.state/` (Git ignores it): a dedicated `kubeconfig` (your
-default kubeconfig is not touched), the CA and router certificates, the token
+Ownership (nothing foreign is ever touched): the harness labels what it creates
+with `l2-e2e.harness=1` (Docker network, k3d node containers; the registry is
+owned by being on that network). A cluster with a harness name (`l2-a`, `l2-b`,
+`pool-dyn`, `pool-pylon`), a network named `l2-e2e` (`L2_NETWORK`) or a registry
+container that lacks the label stops `up` with an error and is left alone by
+`down`. The "API not healthy" retry deletes and recreates only a labelled cluster
+created earlier in the same `up`; a reused cluster that is unhealthy is reported
+and you run `down` then `up`. `down --purge` deletes only the harness's own state
+dir (`.state/`, or a custom `L2_STATE_DIR` that holds the marker file
+`.l2-e2e-state`).
+
+All state is in `.state/` (Git ignores it; mode 0700, tokens in 0600 files): a
+dedicated `kubeconfig` (your default kubeconfig is not touched by creation or
+use; `k3d cluster delete` is run against this one too), the CA and router certificates, the token
 bundle, image digests, rendered Helm values, and the issuer registry. Use the
 clusters directly with:
 
@@ -166,14 +205,35 @@ published for Stargate). Stargate and router logs also show registration:
 
 ### Scenarios (D-TST-03)
 
-`scenario list` shows the runner. Implemented: `pool-join` (adds a third
-pool-pylon backend, reports Pod-Ready and routable-everywhere times, then
-removes it) and `drain` (graceful SIGTERM of one pool-pylon Pod under request
-load through a Stargate in each region; fails on any request error).
-Skeletons that print the intended assertion: `drain-deadline`, `proxy-kill`,
-`stargate-restart`, `region-down`. Not yet listed: seed unreachable, issuer
-JWKS unreachable, capacity refusal, EC scope with no EC pool, hot key,
+`scenario list` shows the runner. A background watcher keeps one port-forward per
+Stargate replica and samples its `active_inference_servers` about every 0.5 s,
+so times are measured from the event, not upper bounds.
+
+- `pool-join`: adds a third pool-pylon backend with `helm upgrade`. Reports when
+  helm returned (Pod Ready) and when every replica counted the new backend, both
+  from the start of the upgrade, then removes it (in a `finally`, so a failure
+  does not leave it behind) and reports when every replica dropped it.
+- `drain` (graceful, no deadline): victim `pool-pylon-0`, chosen because it served
+  traffic in this run (Stargate's `x-inference-server-id` and Pylon's own request
+  counter and registration-stream gauge are both checked). Load runs through a
+  Stargate replica in each region (at least 50 requests, round-robin), long
+  streams (`max_tokens` 600, about 12 s) are pinned until one is on the victim, then
+  the victim Pod is deleted. It asserts: 0 failed load requests, every long
+  stream (including the one on the victim) completes with `[DONE]`, every
+  replica's count dropped by one (old registration gone) and recovered when the
+  replacement registered, the counts settle at exactly 3, and the old Pod UID is
+  gone. Pool Pods are StatefulSets so the replacement starts only after the old
+  Pod is fully gone and the dip is observable.
+
+Skeletons that print the intended assertion and exit 1: `drain-deadline`,
+`proxy-kill`, `stargate-restart`, `region-down`. Not listed: seed unreachable,
+issuer JWKS unreachable, capacity refusal, EC scope with no EC pool, hot key,
 last-pool hint lost (they need the new code or auth slices).
+
+Not built yet from D-TST-01: the small upstream client that stands in for the
+LLM Gateway and presents a token. The smoke and scenario clients send the
+trusted headers (`x-request-id`, `x-model`, `x-input-tokens`, `x-routing-key`)
+but no gateway token.
 
 ## Swapping in the new pool proxies later
 
@@ -188,19 +248,27 @@ last-pool hint lost (they need the new code or auth slices).
 
 ## Measured on this branch (2026-12-03, MacBook, Colima 8 CPU / 12 GiB, arm64)
 
-Run against the unmodified Stargate/Pylon code in this worktree.
+Run against the unmodified Stargate/Pylon code in this worktree (legacy auth).
+Scenario times come from the watcher samples (resolution about 0.5 s).
 
 | Step | Time |
 |---|---|
-| `up`, clusters + secrets (4 x k3d create, health checks) | about 110 s |
+| `up`, clusters + secrets (4 x k3d create, health checks) | about 105 s |
 | `up`, image build and push, cache warm | about 5 s |
 | `up`, image build, cache cold | several minutes (one workspace cargo build, plus about 1 min for dev-auth) |
-| `up`, deploy (auth, Stargate, routers, pools) until every replica sees all backends | about 35 s |
-| `up` total, warm Docker cache | 2 min 31 s |
-| `up` again with everything present | about 1 min (mostly cluster health checks) |
+| `up`, deploy (auth, Stargate, routers, pools) until every replica sees all backends | about 40 s |
+| `up` total, warm Docker cache | 2 min 29 s |
 | `smoke` | 6 s, PASSED |
-| `scenario pool-join` | Pod Ready 4.4 s, routable on all 3 replicas 4.7 s, PASSED |
-| `scenario drain` | 146 requests during the drain, 0 failed, PASSED |
+| `scenario pool-join` | helm returned (Pod Ready) at 2.3 s; all 3 replicas counted the new backend at 1.4 s (it registered before helm returned); baseline restored 2.4 s after removal started; PASSED |
+| `scenario drain` | victim served load first (Stargate: 4 requests, Pylon: 10 completed, 3 registration streams); 205 load requests, 0 failed; 3 long streams (about 12 s), 3 completed including the one on the victim; every replica counted 2 backends 0.3 s after the delete and 3 again 31.2 s after it; old Pod gone at 30.2 s; counts settled at 3; PASSED |
+
+`up --auth projected` (Stargate and Pylon images built from the l2/auth worktree
+via `L2_STARGATE_SRC`; the build only reads that tree): `up` completed, the
+registry loaded (`issuer registry loaded ... clusters=2`), pools registered
+as `<cluster>/l2-e2e/pool-proxy`, `smoke` PASSED (6 s) with
+`x-stargate-cluster-id: pool-pylon/l2-e2e/pool-proxy` and
+`pool-dyn/l2-e2e/pool-proxy`, and `scenario drain` PASSED with the same
+numbers. That used the l2/auth code as of its commit `0e6323c3f`.
 
 Smoke output (abridged):
 
@@ -218,12 +286,14 @@ smoke PASSED in 6s
   and restarts once (`failed to connect to worker auth endpoint`). A first
   deploy therefore shows `RESTARTS 1` on every Stargate Pod. It recovers
   without help.
-- Graceful drain: deleting a pool Pylon Pod took about 31 s to terminate, the
-  full default grace period, so one container in the Pod ignores SIGTERM until
-  SIGKILL. No request failed meanwhile, because Stargate stopped routing to the
-  backend. The replacement Pod registers while the old one is still
-  terminating (a Deployment starts the replacement on delete; `Recreate` only
-  applies to rollouts).
+- Graceful drain (measured, `scenario drain`): on SIGTERM the pool deregisters
+  from every Stargate within about 0.3 s, a stream already in flight on the
+  victim keeps running and completes (about 12 s), and no request fails. The Pod
+  nevertheless stays until the full 30 s grace period ends (SIGKILL), so a
+  container in the Pod does not exit after draining; cause not investigated.
+  With a Deployment, the replacement starts while the old Pod is still
+  terminating and registers the same `inference_server_id`, hiding the dip,
+  so the pool Pods are StatefulSets.
 - Pylon accepts one `--stargate-address`, so "one seed" is true today; the
   two-seed arrangement above is a stand-in for D-DSC-02.
 - The Stargate Dockerfile builds `stargate-dev-auth` but does not package it,
@@ -241,11 +311,12 @@ smoke PASSED in 6s
   `/opt/homebrew/opt/openssl@3/bin/openssl`.
 - A cluster API never answers (`docker logs k3d-<name>-server-0` shows
   `cloud-controller-manager exited ... forbidden`): a k3s first-start race.
-  `up` health-checks each cluster twice and recreates it up to twice. If that
-  fails, run `down` and `up`.
+  `up` health-checks each cluster twice. A cluster it created moments earlier is
+  recreated once; a reused cluster is never deleted automatically, so run `down`
+  and `up`.
 - Port `6441-6444` or `5055` busy: set `L2_API_PORT_BASE` / `L2_REGISTRY_PORT`.
 - Build fails pulling `nvcr.io/nvidia/distroless/cc`: log in or mirror the image
   and edit the `FROM` in your local copy; this topology does not change it.
 - `smoke` check 1 times out: `l2.py status`, then `kubectl --context k3d-pool-dyn
-  -n l2-e2e logs deploy/pool-dyn-0 -c pylon` and the Stargate logs.
+  -n l2-e2e logs pod/pool-dyn-0-0 -c pylon` and the Stargate logs.
 - Cleanup of everything this stack created: `l2.py down --purge`.

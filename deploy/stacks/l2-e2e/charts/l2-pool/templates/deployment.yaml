@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if ne .Values.proxy.kind "pylon" }}
+{{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
+{{- end }}
+{{- range $index := until (int .Values.backendCount) }}
+{{- $backendId := printf "%s-%d" $.Values.clusterId $index }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-{{ $index }}
+  labels:
+    {{- include "l2-pool.labels" $ | nindent 4 }}
+    l2-e2e/backend-index: {{ $index | quote }}
+spec:
+  replicas: 1
+  # One Pylon per inference_server_id: stop the old Pod before starting its
+  # replacement so Stargate never sees two live registrations for one id.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "l2-pool.selectorLabels" $ | nindent 6 }}
+      l2-e2e/backend-index: {{ $index | quote }}
+  template:
+    metadata:
+      labels:
+        {{- include "l2-pool.selectorLabels" $ | nindent 8 }}
+        l2-e2e/backend-index: {{ $index | quote }}
+        l2-e2e/backend-id: {{ $backendId | quote }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mock-dynamo
+          image: {{ $.Values.images.mockDynamo | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --http-listen-addr=0.0.0.0:8090
+            - --model-name={{ $.Values.modelName }}
+            - --num-tokens={{ $.Values.mock.numTokens }}
+            - --token-delay-ms={{ $.Values.mock.tokenDelayMs }}
+          ports:
+            - {name: mock-http, containerPort: 8090, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /health, port: mock-http}
+            periodSeconds: 3
+          resources:
+            {{- toYaml $.Values.resources.mockDynamo | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
+        - name: pylon
+          image: {{ $.Values.images.pylon | quote }}
+          imagePullPolicy: IfNotPresent
+          args:
+            - --upstream-http-base-url=http://127.0.0.1:8090
+            - --upstream-health-path=/health
+            - --model-name={{ $.Values.modelName }}
+            - --stargate-address={{ $.Values.stargate.seedAddress }}
+            - --inference-server-id={{ $backendId }}
+            # Backends of one pool share the cluster id (multi-backend-clusters.md).
+            - --cluster-id={{ $.Values.clusterId }}
+            - --backend-connectivity=reverse
+            - --tunnel-protocol=raw-quic
+            - --tls-cert-path=/var/run/l2/tls/ca.crt
+            - --auth-token-file=/var/run/l2/auth/token
+            - --kv-cache-stats-path=/kv-cache/stats
+            - --active-canary-interval-ms=0
+            - --engine-stats-stream=off
+            - --initial-input-tps={{ $.Values.pylon.initialInputTps }}
+            - --max-engine-concurrency={{ $.Values.pylon.maxEngineConcurrency }}
+            - --min-update-interval-ms={{ $.Values.pylon.minUpdateIntervalMs }}
+          env:
+            - {name: RUST_LOG, value: info}
+            - {name: NO_COLOR, value: "1"}
+          ports:
+            - {name: metrics, containerPort: 9089, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /metrics, port: metrics}
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket: {port: metrics}
+            periodSeconds: 10
+          resources:
+            {{- toYaml $.Values.resources.pylon | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
+            - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
+      volumes:
+        - name: worker-auth
+          secret:
+            secretName: {{ $.Release.Name }}-worker-credentials
+        - name: router-ca
+          secret:
+            secretName: stargate-router-ca
+            items:
+              - {key: ca.crt, path: ca.crt}
+{{- end }}

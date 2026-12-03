@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# D-TST-01: one pool cluster. Each backend is one Pod with a mock-dynamo
+# container and a Pylon sidecar. All backends of a pool share clusterId, as
+# docs/multi-backend-clusters.md describes for several Pylons in front of one
+# hardware/cache cluster.
+clusterId: ""
+modelName: ""
+routingKey: ""
+backendCount: 1
+
+# Pool proxy in front of the engine. Today only "pylon" exists. A later slice
+# adds the Dynamo frontend (pool-link) here without changing the topology.
+proxy:
+  kind: pylon
+
+# Stargate seed for WatchStargates. Pylon follows the seed's remote watch
+# URLs, so one seed per pool reaches every Stargate replica in every region.
+stargate:
+  seedAddress: ""
+
+images:
+  mockDynamo: ""
+  pylon: ""
+
+mock:
+  numTokens: 16
+  tokenDelayMs: 20
+
+pylon:
+  initialInputTps: 1000
+  maxEngineConcurrency: 25
+  minUpdateIntervalMs: 500
+
+workerToken: ""
+
+resources:
+  mockDynamo:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 512Mi}
+  pylon:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 512Mi}

@@ -154,6 +154,11 @@ start() {
     last_pid=$!
 }
 
+# The local fixture has no worker-auth endpoint; Stargate refuses pools
+# without one unless this development opt-in is set. Released binaries
+# ignore the variable.
+export STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true
+
 stargate_args() {
     local protocol="$1"
     printf '%s\n' \

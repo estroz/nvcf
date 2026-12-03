@@ -13,6 +13,7 @@ tests. This page is navigation, not a second architecture specification.
 | Change registration, routing, retries, or clusters | [Multi-backend cluster routing](multi-backend-clusters.md) | `crates/stargate/src/routing_state/`, `crates/stargate/src/load_balancer/`, lifecycle and proxy tests | [Feature and behavior tests](feature-behavior-test-matrix.md) |
 | Configure load-balancing algorithms or request overrides | [Load balancer configuration](load-balancer-configuration.md) | `crates/stargate/src/load_balancer/`, `crates/stargate/src/http_proxy/` | [NVCF request-router metrics](../../../../../docs/observability/metrics/llm-request-router/metrics.md), [API gateway contract](api-gateway-contract.md) |
 | Add or onboard a pylon model | [Pylon onboarding](operations/pylon-onboarding.md) | `crates/pylon-lib/src/`, `crates/pylon/src/` | [Runtime stats interface](runtime-stats-interface.md), [CLI reference](reference/cli.md) |
+| Configure pool or gateway authentication, issuer registry, production checks | [Pool and upstream authentication](pool-authentication.md) | `crates/stargate/src/auth/`, `crates/stargate/src/main/startup.rs` | [API gateway contract](api-gateway-contract.md) |
 | Change QUIC, HTTP/3, WebTransport, or backend connectivity | [Tunnel transport selection](tunnel-transports.md) | `crates/protocol/` (re-export; the wire code is `src/wire/` in dynamo-pool-link), `crates/pylon-lib/src/quic_http_tunnel/`, `crates/stargate-k8s-router/` | [Deployment shape](operations/deployment-shape.md) |
 | Deploy or operate Stargate and pylon in Kubernetes | [Deployment shape](operations/deployment-shape.md) | `kustomize/`, `scripts/run_k8s_integ.py`, `scripts/run_tilt.py` | [Pylon onboarding](operations/pylon-onboarding.md), [troubleshooting](operations/troubleshooting.md) |
 | Debug metrics, traces, or request routing | [Observability](operations/observability.md) | `crates/stargate/src/metrics.rs`, `crates/pylon-lib/src/metrics.rs` | [Metrics reference](reference/metrics.md), [API gateway contract](api-gateway-contract.md) |
@@ -29,6 +30,7 @@ or automated checks consume their exact behavior:
 - [API gateway contract](api-gateway-contract.md)
 - [Runtime stats interface](runtime-stats-interface.md)
 - [Tunnel transport selection](tunnel-transports.md)
+- [Pool and upstream authentication](pool-authentication.md)
 - [Multi-backend cluster routing](multi-backend-clusters.md)
 - [Load balancer configuration](load-balancer-configuration.md)
 - [CLI reference](reference/cli.md)

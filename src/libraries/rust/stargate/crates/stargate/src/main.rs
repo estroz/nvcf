@@ -17,6 +17,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
+use stargate::auth::issuer_registry::DEFAULT_REGISTRY_RELOAD_INTERVAL;
+use stargate::auth::projected::{
+    DEFAULT_EXPIRY_CLOSE_GRACE, DEFAULT_REVALIDATION_INTERVAL, DEFAULT_TOKEN_LEEWAY,
+    MAX_EXPIRY_CLOSE_GRACE, MAX_REVALIDATION_INTERVAL, MAX_TOKEN_LEEWAY,
+};
 use stargate::registration::{
     DEFAULT_DEREGISTERED_MODEL_GRACE, DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
     DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
@@ -306,6 +311,78 @@ struct Args {
     /// OAuth2 host for minting worker-auth tokens at `<host>/token` with the secrets-file id/secret instead of a static bearer token.
     #[arg(long, env = "OAUTH2_PROVIDER_HOST", value_name = "URL")]
     oauth2_provider_host: Option<String>,
+    /// Issuer registry file (YAML or JSON) listing the clusters whose projected
+    /// service-account tokens Stargate trusts. Setting it makes pool
+    /// authentication fail closed; `--worker-auth-endpoint` stays available for
+    /// legacy worker tokens.
+    #[arg(long, env = "STARGATE_ISSUER_REGISTRY_PATH", value_name = "PATH")]
+    issuer_registry_path: Option<String>,
+    /// How often the issuer registry file is checked for changes. Invalid
+    /// changes are rejected and the last valid registry stays in force.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_REGISTRY_RELOAD_INTERVAL.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_ISSUER_REGISTRY_RELOAD_INTERVAL_MS",
+        value_name = "MS"
+    )]
+    issuer_registry_reload_interval_ms: u64,
+    /// Clock-skew leeway applied to projected token `exp`, `nbf` and `iat`.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_TOKEN_LEEWAY.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(..=MAX_TOKEN_LEEWAY.as_millis() as u64),
+        env = "STARGATE_TOKEN_LEEWAY_MS",
+        value_name = "MS"
+    )]
+    token_leeway_ms: u64,
+    /// How often live projected-token registration streams and tunnels are
+    /// re-checked against token expiry and the issuer registry; at most
+    /// 30000 (SRD PSA-06 bounds revocation at 30 s).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_REVALIDATION_INTERVAL.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_REVALIDATION_INTERVAL.as_millis() as u64),
+        env = "STARGATE_POOL_REVALIDATION_INTERVAL_MS",
+        value_name = "MS"
+    )]
+    pool_revalidation_interval_ms: u64,
+    /// Longest time a pool tunnel whose token expired keeps serving requests
+    /// already on it; it closes as soon as it is idle, and the pool redials
+    /// with its refreshed token. `1` to `300000`. Revoked trust drains for up
+    /// to 5 minutes.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_EXPIRY_CLOSE_GRACE.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..=MAX_EXPIRY_CLOSE_GRACE.as_millis() as u64),
+        env = "STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS",
+        value_name = "MS"
+    )]
+    pool_expiry_close_grace_ms: u64,
+    /// Development only: accept pool connections without a credential when no
+    /// pool authenticator is configured. Without it such pools are refused.
+    /// Rejected by `--production-config-check`.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_ALLOW_UNAUTHENTICATED_POOLS"
+    )]
+    allow_unauthenticated_pools: bool,
+    /// Require the LLM Gateway's bearer token (audience `stargate-ingress`) on
+    /// `/v1/` routes. Requires `--issuer-registry-path`.
+    #[arg(long, default_value_t = false, env = "STARGATE_REQUIRE_UPSTREAM_AUTH")]
+    require_upstream_auth: bool,
+    /// Refuse to start with insecure or development-only settings: open or
+    /// missing pool authentication, a plaintext worker-auth endpoint or JWKS
+    /// URL, an unauthenticated ingress, `--quic-insecure`, a self-signed
+    /// reverse listener certificate, plaintext remote Watch URLs or
+    /// development peer forwarding.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_PRODUCTION_CONFIG_CHECK"
+    )]
+    production_config_check: bool,
     /// Startup warmup window: `/readyz` returns `503` for this many milliseconds after startup.
     /// Zero disables the warmup and the replica is ready immediately.
     /// During the warmup the stabilization sampler may promote the replica to ready earlier
@@ -699,15 +776,150 @@ mod tests {
             .expect("runtime config should parse");
         assert_eq!(config.warmup.warmup_duration, Duration::ZERO);
         assert!(config.forwarding.is_none());
+        // D-SEC-06 (SRD PSA-04): with no authenticator configured, pools are refused.
+        let error = config
+            .authenticator
+            .authenticate(None)
+            .await
+            .expect_err("default authenticator refuses pools");
+        assert_eq!(
+            stargate::auth::AuthRefusal::from_error(&error).map(|refusal| refusal.reason),
+            Some(stargate::auth::AuthRefusalReason::NotConfigured)
+        );
+        let args = parse_args("--allow-unauthenticated-pools");
+        let config = runtime_config_from_args(&args, proxy_transport(&args))
+            .expect("runtime config should parse");
         assert_eq!(
             config
                 .authenticator
                 .authenticate(None)
                 .await
-                .expect("default authenticator should accept anonymous workers")
+                .expect("the development flag accepts anonymous workers")
                 .routing_key,
             None
         );
+    }
+
+    #[test]
+    fn token_leeway_and_revalidation_interval_are_bounded() {
+        assert_parse_error("--token-leeway-ms 300001", "300001");
+        assert_eq!(
+            parse_args("--token-leeway-ms 300000").token_leeway_ms,
+            300000
+        );
+        assert_parse_error("--pool-revalidation-interval-ms 30001", "30001");
+        assert_parse_error("--pool-revalidation-interval-ms 0", "0");
+        assert_parse_error("--pool-expiry-close-grace-ms 300001", "300001");
+        assert_parse_error("--pool-expiry-close-grace-ms 0", "0");
+        assert_eq!(
+            parse_args("--pool-expiry-close-grace-ms 300000").pool_expiry_close_grace_ms,
+            300000
+        );
+        assert_eq!(
+            parse_args("").pool_revalidation_interval_ms,
+            DEFAULT_REVALIDATION_INTERVAL.as_millis() as u64
+        );
+    }
+
+    // D-SEC-06 (SRD PSA-04): the production check rejects open auth and
+    // insecure modes; D-SEC-01 (SRD SEC-L2-01): and an unauthenticated ingress.
+    #[test]
+    fn production_config_check_rejects_insecure_settings() {
+        let open = parse_args("--production-config-check");
+        let violations = super::startup::production_config_violations(&open);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations[0].contains("no pool authenticator is configured"));
+        assert!(violations[1].contains("--require-upstream-auth"));
+        assert_error_contains(
+            &super::startup::check_production_config(&open).unwrap_err(),
+            "production configuration check failed",
+        );
+
+        let insecure = parse_args(
+            "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+             --quic-insecure --allow-insecure-remote-watch-http --enable-dev-peer-forwarding \
+             --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
+             --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051",
+        );
+        let violations = super::startup::production_config_violations(&insecure);
+        assert_eq!(violations.len(), 6, "{violations:?}");
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("--allow-unauthenticated-pools"))
+        );
+        assert!(violations.iter().any(|v| v.contains("https://")));
+
+        let secure = parse_args(
+            "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+             --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
+             --tls-cert-path /tls/tls.crt --tls-key-path /tls/tls.key",
+        );
+        super::startup::check_production_config(&secure).expect("secure config passes");
+        let legacy_only = parse_args(
+            "--worker-auth-endpoint https://gateway:50051 --issuer-registry-path /x \
+             --require-upstream-auth",
+        );
+        assert!(super::startup::production_config_violations(&legacy_only).is_empty());
+    }
+
+    // D-SEC-04 (SRD PSA-03): the registry flag builds the fail-closed pool
+    // authenticator and, on request, the upstream verifier.
+    #[tokio::test]
+    async fn issuer_registry_flags_build_authenticators() {
+        let error = super::startup::issuer_auth_from_args(&parse_args("--require-upstream-auth"))
+            .await
+            .err()
+            .expect("upstream auth needs the registry");
+        assert_error_contains(&error, "requires --issuer-registry-path");
+        assert!(
+            super::startup::issuer_auth_from_args(&parse_args(""))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("issuers.yaml");
+        std::fs::write(
+            &path,
+            r#"version: 1
+clusters:
+  - cluster_id: c1
+    region: r1
+    issuer: https://issuer.c1
+    jwks:
+      pinned: {"keys":[{"kty":"EC","crv":"P-256","kid":"k1",
+        "x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}]}
+"#,
+        )
+        .unwrap();
+        let args = parse_args(&format!(
+            "--issuer-registry-path {} --require-upstream-auth --token-leeway-ms 5000",
+            path.display()
+        ));
+        assert_eq!(args.token_leeway_ms, 5000);
+        let auth = super::startup::issuer_auth_from_args(&args)
+            .await
+            .unwrap()
+            .expect("registry configured");
+        assert!(auth.upstream.is_some());
+        let pool = stargate::auth::PoolAuthenticator::new(auth.projected, None, auth.metrics);
+        let error = stargate::auth::WorkerAuthenticator::authenticate(&pool, None)
+            .await
+            .expect_err("fails closed without a token");
+        assert_eq!(
+            stargate::auth::AuthRefusal::from_error(&error).map(|refusal| refusal.reason),
+            Some(stargate::auth::AuthRefusalReason::MissingToken)
+        );
+
+        std::fs::write(&path, "version: 9\n").unwrap();
+        let error = super::startup::issuer_auth_from_args(&args)
+            .await
+            .err()
+            .expect("invalid registry fails startup");
+        assert_error_contains(&format!("{error:#}"), "unsupported issuer registry version");
     }
 
     #[test]

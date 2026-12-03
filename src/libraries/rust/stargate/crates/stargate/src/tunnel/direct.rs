@@ -30,7 +30,7 @@ use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_MODEL, HEAD
 use crate::auth::WorkerAuthenticator;
 use crate::routing_state::RegistrationGeneration;
 
-use super::body::OpenStreamingRequest;
+use super::body::{InFlightGuard, OpenStreamingRequest};
 use super::connection::{TunnelConnection, TunnelConnectionSet};
 use super::endpoint::build_client_config;
 use super::http3::build_h3_client_connection;
@@ -51,6 +51,12 @@ pub struct QuicHttpProxy {
 }
 
 impl QuicHttpProxy {
+    /// The pool authenticator shared by the tunnel handshakes and the
+    /// registration stream.
+    pub(crate) fn authenticator(&self) -> &Arc<dyn WorkerAuthenticator> {
+        &self.authenticator
+    }
+
     pub fn new(
         config: QuicTunnelConfig,
         authenticator: Arc<dyn WorkerAuthenticator>,
@@ -239,13 +245,18 @@ impl QuicHttpProxy {
         let connection = connection_set
             .choose_healthy()
             .ok_or_else(|| anyhow!("connection to inference server '{server_id}' is closed"))?;
+        // Counted per connection (lock-free); an expired pool tunnel closes
+        // once this reaches zero.
+        let in_flight = InFlightGuard::new(connection.in_flight().clone());
 
-        tokio::time::timeout(
+        let mut open = tokio::time::timeout(
             self.config.request_timeout,
             connection.open_streaming_request(request),
         )
         .await
-        .map_err(|_| anyhow!("quic request timed out"))?
+        .map_err(|_| anyhow!("quic request timed out"))??;
+        open.in_flight = Some(in_flight);
+        Ok(open)
     }
 }
 

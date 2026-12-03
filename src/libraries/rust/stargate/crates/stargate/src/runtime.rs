@@ -29,6 +29,7 @@ pub use stargate_runtime::CriticalTaskFailure;
 use stargate_runtime::CriticalTaskGroup;
 
 use crate::auth::WorkerAuthenticator;
+use crate::auth::upstream::{UpstreamAuthenticator, with_upstream_auth};
 use crate::control_plane::{
     RegistrationConnectionConfig, ReverseTunnelRegistrationConfig, StargateService,
     StargateServiceConfig,
@@ -90,6 +91,9 @@ pub struct StargateRuntimeConfig {
     pub forwarding: Option<Arc<dyn ForwardingResolver>>,
     /// Authenticates worker registrations and tunneled requests.
     pub authenticator: Arc<dyn WorkerAuthenticator>,
+    /// When set, inference routes require the LLM Gateway's bearer token
+    /// (SDD 4.7, D-SEC-01). `None` keeps the ingress unauthenticated.
+    pub upstream_authenticator: Option<Arc<UpstreamAuthenticator>>,
     /// Startup readiness warmup configuration.
     pub warmup: WarmupConfig,
 }
@@ -290,6 +294,10 @@ impl StargateRuntime {
 
         let metrics = StargateMetrics::new_with_prefix(&self.config.metrics_prefix)
             .context("failed to create prometheus metrics registry")?;
+        self.config
+            .authenticator
+            .register_metrics(&metrics.registry(), &self.config.metrics_prefix)
+            .context("failed to register authentication metrics")?;
         let metrics_listener = metrics_listener
             .map(|listener| into_tokio_tcp_listener(listener, "metrics"))
             .transpose()?;
@@ -420,6 +428,9 @@ impl StargateRuntime {
                 direct_quic_connections: self.config.proxy_transport.quic.direct_quic_connections,
             },
         });
+        // D-SEC-01 (SRD SEC-L2-01): optional gateway authentication on inference routes.
+        let proxy_router =
+            with_upstream_auth(proxy_router, self.config.upstream_authenticator.clone());
 
         // Spawn the warmup stabilization sampler when a nonzero warmup window is configured.
         if let Some(ready_token) = ready_token {
@@ -670,6 +681,7 @@ mod tests {
             metrics_prefix: crate::metrics::DEFAULT_PREFIX.to_string(),
             forwarding: None,
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
+            upstream_authenticator: None,
             warmup: WarmupConfig::default(),
         }
     }

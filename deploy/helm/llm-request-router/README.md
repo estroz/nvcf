@@ -132,6 +132,8 @@ Important settings to review before deployment:
 - `llmRequestRouter.vault.audience` for the projected ServiceAccount token audience used to authenticate to OpenBao
 - `llmRequestRouter.vault.noVaultAnnotations` to disable Vault Agent injection (useful for local testing without OpenBao)
 - `llmRequestRouter.auth.existingSecret.name` to read the worker-auth service token from a pre-created Secret instead of Vault. The Secret must have a `service-token.json` key holding JSON with an `nvcfApiToken` field; only that key is mounted. Requires `vault.noVaultAnnotations=true`.
+- `llmRequestRouter.auth.workerAuthEndpoint` for the NVCF worker-auth gRPC endpoint that verifies Pylon worker tokens. Stargate refuses every pool connection when no worker-auth endpoint (or issuer registry) is configured.
+- `llmRequestRouter.auth.allowUnauthenticatedPools` (default: `false`), development only: accept pool connections without a credential when `workerAuthEndpoint` is empty. Rendered as `STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true`, which older Stargate images ignore. Stargate's `--production-config-check` rejects it.
 
 The default values include development-oriented placeholders. Override them before using the chart in any shared or production environment.
 

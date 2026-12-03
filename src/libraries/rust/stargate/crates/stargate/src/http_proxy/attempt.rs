@@ -26,7 +26,7 @@ use stargate_protocol::tunnel_contract::{
 };
 use tracing::{Instrument, Span, field, info, warn};
 
-use crate::routing_state::{RoutedInferenceServerSnapshot, RoutingReservation};
+use crate::routing_state::{RegistrationKey, RoutedInferenceServerSnapshot, RoutingReservation};
 
 use super::ProxyAppState;
 use super::retry::{
@@ -67,7 +67,9 @@ pub(super) enum ProxyAttemptOutcome {
     ReturnFinal(Response<Body>),
     ProxyError(StatusCode),
     RetrySameBackend(Arc<RoutedInferenceServerSnapshot>),
-    RetryAlternateBackend(String),
+    /// Retry on another backend; carries the failed backend's registration
+    /// key, since `inference_server_id` is unique only per pool (D-SEC-05).
+    RetryAlternateBackend(RegistrationKey),
     RetryAlternateCluster(String),
 }
 
@@ -119,7 +121,7 @@ impl ProxyRequestRun<'_> {
                         "failed to reconnect stale QUIC upstream"
                     );
                     return ProxyAttemptOutcome::RetryAlternateBackend(
-                        chosen.inference_server_id.clone(),
+                        chosen.registration.registration_key(),
                     );
                 }
             }
@@ -225,7 +227,7 @@ impl ProxyRequestRun<'_> {
                 }
                 self.record_retry("connect_failover");
                 return ProxyAttemptOutcome::RetryAlternateBackend(
-                    chosen.inference_server_id.clone(),
+                    chosen.registration.registration_key(),
                 );
             }
         };
@@ -259,7 +261,7 @@ impl ProxyRequestRun<'_> {
         }
         let (outcome, retry_reason, message) = match retry {
             UpstreamRetry::AlternateBackend(reason) => (
-                ProxyAttemptOutcome::RetryAlternateBackend(chosen.inference_server_id.clone()),
+                ProxyAttemptOutcome::RetryAlternateBackend(chosen.registration.registration_key()),
                 reason,
                 "retrying request on a sibling backend after local queue mismatch",
             ),
@@ -674,6 +676,7 @@ mod tests {
                 inference_server_url: format!("quic://127.0.0.1:{port}"),
                 routing_key: target.routing_key.clone(),
                 reverse_tunnel: true,
+                pool_id: None,
             };
             let registration = app.state.begin_registration(&identity).unwrap();
             let update = stargate_proto::pb::InferenceServerRegistration {
@@ -768,6 +771,7 @@ mod tests {
             inference_server_url: "quic://127.0.0.1:5001".to_string(),
             routing_key: target.routing_key.clone(),
             reverse_tunnel: true,
+            pool_id: None,
         };
         let registration = app.state.begin_registration(&identity).unwrap();
         let update = stargate_proto::pb::InferenceServerRegistration {
@@ -898,6 +902,7 @@ mod tests {
                 inference_server_url: "quic://127.0.0.1:5000".to_string(),
                 routing_key: None,
                 reverse_tunnel: false,
+                pool_id: None,
             }),
             cluster_id: "cluster-a".to_string(),
             inference_server_id: "backend-a".to_string(),

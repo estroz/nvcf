@@ -71,6 +71,7 @@ pub(super) fn admit_initial_registration(
         inference_server_url: update.inference_server_url.clone(),
         routing_key: routing_key.map(ToOwned::to_owned),
         reverse_tunnel: update.reverse_tunnel,
+        pool_id: None,
     })
 }
 
@@ -157,6 +158,7 @@ mod tests {
             inference_server_url: "quic://10.0.0.1:8080".to_string(),
             routing_key: None,
             reverse_tunnel: false,
+            pool_id: None,
         }
     }
 

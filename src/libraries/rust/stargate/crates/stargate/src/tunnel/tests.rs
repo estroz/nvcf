@@ -212,6 +212,7 @@ fn register_backend(state: &StargateState, id: &str, reverse_tunnel: bool) -> Ru
         inference_server_url: "http://127.0.0.1:1".to_string(),
         routing_key: None,
         reverse_tunnel,
+        pool_id: None,
     };
     state.begin_registration(&identity).unwrap()
 }
@@ -227,6 +228,7 @@ fn test_generation(
         inference_server_url: target_url.to_string(),
         routing_key: None,
         reverse_tunnel,
+        pool_id: None,
     })
 }
 
@@ -2292,4 +2294,511 @@ async fn reverse_tunnel_through_relay_carries_more_requests_than_default_stream_
         health.is_ok(),
         "health probe should get a stream while requests are held: {health:?}"
     );
+}
+
+/// Maps test tokens to principals: `pool:<pool id>` is a projected pool with
+/// both rights, `legacy` is a legacy worker token. Revalidation fails with
+/// `unknown_identity` once `revoked` is set, and with `expired` once the
+/// controllable clock passes the principal's expiry.
+struct PrincipalTokenAuthenticator {
+    revoked: std::sync::atomic::AtomicBool,
+    now: parking_lot::Mutex<std::time::SystemTime>,
+    grace: Duration,
+}
+
+impl PrincipalTokenAuthenticator {
+    fn new() -> Arc<Self> {
+        Self::with_grace(Duration::from_millis(200))
+    }
+
+    fn with_grace(grace: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            revoked: false.into(),
+            now: parking_lot::Mutex::new(std::time::SystemTime::now()),
+            grace,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::auth::WorkerAuthenticator for PrincipalTokenAuthenticator {
+    async fn authenticate(&self, token: Option<&str>) -> Result<crate::auth::AuthResult> {
+        match token {
+            Some("legacy") => Ok(crate::auth::AuthResult::default()),
+            Some(token) if token.starts_with("pool:") => Ok(crate::auth::AuthResult {
+                routing_key: None,
+                pool: Some(Arc::new(crate::auth::projected::test_principal(
+                    &token["pool:".len()..],
+                ))),
+            }),
+            _ => anyhow::bail!("unknown test token"),
+        }
+    }
+
+    fn revalidate_pool(
+        &self,
+        principal: &Arc<crate::auth::PoolPrincipal>,
+    ) -> std::result::Result<Arc<crate::auth::PoolPrincipal>, crate::auth::AuthRefusal> {
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(crate::auth::AuthRefusal::new(
+                crate::auth::AuthRefusalReason::UnknownIdentity,
+            ))
+        } else if *self.now.lock() > principal.expires_at {
+            Err(crate::auth::AuthRefusal::new(
+                crate::auth::AuthRefusalReason::Expired,
+            ))
+        } else {
+            Ok(principal.clone())
+        }
+    }
+
+    fn revalidation_interval(&self) -> Option<Duration> {
+        Some(Duration::from_millis(20))
+    }
+
+    fn expiry_close_grace(&self) -> Duration {
+        self.grace
+    }
+}
+
+const POOL_A: &str = "c1/team-a/pool";
+const POOL_B: &str = "c2/team-b/pool";
+
+fn register_pool(state: &StargateState, id: &str, pool_id: Option<&str>) -> RunningRegistration {
+    state
+        .begin_registration(&RegistrationIdentity {
+            inference_server_id: id.to_string(),
+            cluster_id: pool_id.unwrap_or(id).to_string(),
+            inference_server_url: "http://127.0.0.1:1".to_string(),
+            routing_key: None,
+            reverse_tunnel: true,
+            pool_id: pool_id.map(str::to_owned),
+        })
+        .unwrap()
+}
+
+async fn start_principal_tunnel_server(
+    state: Arc<StargateState>,
+    tunnel_protocol: TunnelTransportProtocol,
+    authenticator: Arc<PrincipalTokenAuthenticator>,
+) -> (Arc<QuicHttpProxy>, SocketAddr, CriticalTaskGroup) {
+    install_crypto_provider();
+    let mut config = QuicTunnelConfig {
+        connect_timeout: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(5),
+        direct_quic_connections: 1,
+        tls_cert_pem: None,
+        server_tls_identity: stargate_tls::ServerTlsIdentity::SelfSigned,
+        server_identity_reloader: None,
+        tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
+        quic_insecure: true,
+        tunnel_protocol,
+        reverse_tunnel_liveness: Default::default(),
+    };
+    config.quic_insecure = true;
+    let proxy = Arc::new(QuicHttpProxy::new(config, authenticator).expect("proxy should start"));
+    let (tasks, _failures) = CriticalTaskGroup::new("stargate test");
+    let addr = proxy
+        .start_reverse_listener(
+            state,
+            tasks.clone(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").expect("reverse listener socket should bind"),
+            crate::metrics::StargateMetrics::new().expect("metrics should initialize"),
+        )
+        .await
+        .expect("reverse listener should start");
+    (proxy, addr, tasks)
+}
+
+async fn connect_with_token(
+    addr: SocketAddr,
+    backend_url: &str,
+    token: &str,
+    tunnel_protocol: TunnelTransportProtocol,
+) -> anyhow::Result<pylon_lib::ReverseQuicTunnelHandle> {
+    let mut config = reverse_tunnel_config(addr, "pylon", backend_url.to_string());
+    config.quic_insecure = true;
+    config.tunnel_protocol = tunnel_protocol;
+    config.auth_token_provider = Some(Arc::new(pylon_lib::AuthTokenProvider::Static(
+        token.to_string(),
+    )));
+    Ok(start_reverse_quic_tunnel(config).await?)
+}
+
+// D-SEC-05 (SRD PSA-09): a pool with a valid token, the same routing key and
+// the same inference_server_id can neither attach to nor block another
+// pool's registration; legacy tokens cannot attach to projected ones.
+#[tokio::test]
+async fn tunnel_attaches_only_to_its_own_pools_registration() {
+    for protocol in [
+        TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::Http3,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        let state = Arc::new(StargateState::new());
+        let a = register_pool(&state, "pylon", Some(POOL_A));
+        let authenticator = PrincipalTokenAuthenticator::new();
+        let (proxy, addr, runtime) =
+            start_principal_tunnel_server(state.clone(), protocol, authenticator).await;
+        let backend_url = spawn_mock_backend(health_backend("ok")).await;
+
+        for intruder in [format!("pool:{POOL_B}"), "legacy".to_string()] {
+            assert!(
+                connect_with_token(addr, &backend_url, &intruder, protocol)
+                    .await
+                    .is_err(),
+                "{protocol:?}: {intruder} must not attach to pool A's registration"
+            );
+        }
+        assert!(!proxy.has_healthy_connection(&a.generation()));
+
+        // B registering the same id does not block A, and vice versa.
+        let b = register_pool(&state, "pylon", Some(POOL_B));
+        let a_handle = connect_with_token(addr, &backend_url, &format!("pool:{POOL_A}"), protocol)
+            .await
+            .expect("pool A attaches to its own registration");
+        assert!(
+            proxy
+                .await_reverse_connection(a.generation(), Duration::from_secs(2))
+                .await
+        );
+        assert!(!proxy.has_healthy_connection(&b.generation()));
+
+        a_handle.shutdown().await;
+        state.end_registration(a).await;
+        state.end_registration(b).await;
+        runtime.begin_shutdown();
+    }
+}
+
+// D-SEC-03 (SRD PSA-06): a tunnel whose pool credential stops validating is
+// removed from its registration within the revalidation interval, so no new
+// request is sent on it.
+#[tokio::test]
+async fn revoked_pool_tunnel_stops_receiving_requests() {
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::new();
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(health_backend("ok")).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    assert!(
+        proxy
+            .await_reverse_connection(a.generation(), Duration::from_secs(2))
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        proxy.has_healthy_connection(&a.generation()),
+        "a valid principal keeps its tunnel across revalidations"
+    );
+
+    authenticator
+        .revoked
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while proxy.has_healthy_connection(&a.generation()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("revoked tunnel is removed from the registration");
+
+    handle.shutdown().await;
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): when a pool's token expires (controllable clock),
+// its idle tunnel is removed and closed within the revalidation interval plus
+// the expiry close grace, so the pool redials with its refreshed token.
+#[tokio::test]
+async fn expired_pool_tunnel_closes_promptly() {
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::new();
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(health_backend("ok")).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    assert!(
+        proxy
+            .await_reverse_connection(a.generation(), Duration::from_secs(2))
+            .await
+    );
+
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the expired tunnel is closed so the pool redials");
+    assert!(!proxy.has_healthy_connection(&a.generation()));
+
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): an expired tunnel with a request in flight stays
+// open for that request, but no longer than the expiry close grace.
+#[tokio::test]
+async fn expired_pool_tunnel_waits_for_in_flight_within_grace() {
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::new();
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(health_backend("ok")).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    assert!(
+        proxy
+            .await_reverse_connection(a.generation(), Duration::from_secs(2))
+            .await
+    );
+    let stable_id = a
+        .generation()
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .stable_id();
+    let in_flight = crate::tunnel::body::InFlightGuard::new(
+        a.generation()
+            .tunnel_connections()
+            .in_flight_counter(stable_id)
+            .expect("installed tunnel has a counter"),
+    );
+
+    let expired_at = tokio::time::Instant::now();
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !proxy.has_healthy_connection(&a.generation()),
+        "no new request is sent on an expired tunnel"
+    );
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the grace bounds how long an in-flight request keeps it open");
+    assert!(
+        expired_at.elapsed() >= Duration::from_millis(200),
+        "the in-flight request kept the tunnel open until the grace"
+    );
+    drop(in_flight);
+
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): in-flight accounting follows real streams through a
+// reverse tunnel. A cancelled send and a pool stream reset release the count;
+// a slow streaming response keeps an expired tunnel open until its body is
+// dropped, then the tunnel closes at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_flight_accounting_follows_real_streams() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let release_slow = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new()
+        .route(
+            "/upload",
+            post(|body: Body| async move {
+                // Reads the whole request body, which never ends.
+                let _ = axum::body::to_bytes(body, usize::MAX).await;
+                StatusCode::OK
+            }),
+        )
+        .route(
+            "/reset",
+            post(|| async {
+                let chunks = futures::stream::iter([
+                    Ok(bytes::Bytes::from_static(b"partial")),
+                    Err(std::io::Error::other("pool aborts the stream")),
+                ]);
+                Body::from_stream(chunks)
+            }),
+        )
+        .route(
+            "/slow",
+            post({
+                let release_slow = release_slow.clone();
+                move || {
+                    let release_slow = release_slow.clone();
+                    async move {
+                        let first = futures::stream::once(future::ready(Ok::<
+                            _,
+                            std::convert::Infallible,
+                        >(
+                            bytes::Bytes::from_static(b"first"),
+                        )));
+                        let rest = futures::stream::once(async move {
+                            release_slow.notified().await;
+                            Ok::<_, std::convert::Infallible>(bytes::Bytes::from_static(b"second"))
+                        });
+                        Body::from_stream(first.chain(rest))
+                    }
+                }
+            }),
+        );
+
+    let state = Arc::new(StargateState::new());
+    let a = register_pool(&state, "pylon", Some(POOL_A));
+    let authenticator = PrincipalTokenAuthenticator::with_grace(Duration::from_secs(30));
+    let (proxy, addr, runtime) = start_principal_tunnel_server(
+        state.clone(),
+        TunnelTransportProtocol::RawQuic,
+        authenticator.clone(),
+    )
+    .await;
+    let backend_url = spawn_mock_backend(app).await;
+    let handle = connect_with_token(
+        addr,
+        &backend_url,
+        &format!("pool:{POOL_A}"),
+        TunnelTransportProtocol::RawQuic,
+    )
+    .await
+    .unwrap();
+    let generation = a.generation();
+    assert!(
+        proxy
+            .await_reverse_connection(generation.clone(), Duration::from_secs(2))
+            .await
+    );
+    let stable_id = generation
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .stable_id();
+    let in_flight = generation
+        .tunnel_connections()
+        .in_flight_counter(stable_id)
+        .expect("installed tunnel has a counter");
+    let json_headers = |request_id: &str| {
+        let mut headers = test_request_headers(request_id, "m", "1");
+        headers.insert("content-type", HeaderValue::from_static("application/json"));
+        headers
+    };
+    let settles_to = |expected: usize| {
+        let in_flight = in_flight.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while in_flight.load(SeqCst) != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    };
+
+    // A send cancelled while the request body is still streaming.
+    let send = proxy.proxy_request_streaming(
+        &generation,
+        Method::POST,
+        "/upload",
+        json_headers("req-upload"),
+        Body::from_stream(futures::stream::pending::<
+            Result<bytes::Bytes, std::convert::Infallible>,
+        >()),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), send)
+            .await
+            .is_err(),
+        "the upload never completes"
+    );
+    assert!(settles_to(0).await, "a cancelled send releases its count");
+
+    // The pool resets the stream (Pylon may reset before or after the
+    // response head, depending on when the backend body fails).
+    match proxy
+        .proxy_request_streaming(
+            &generation,
+            Method::POST,
+            "/reset",
+            json_headers("req-reset"),
+            Body::from(r#"{"ping":true}"#),
+        )
+        .await
+    {
+        Ok(mut reset) => {
+            assert_eq!(in_flight.load(SeqCst), 1);
+            while let Ok(Some(_)) = reset.body_stream.recv_body().await {}
+        }
+        Err(error) => assert!(format!("{error:#}").contains("reset"), "{error:#}"),
+    }
+    assert!(settles_to(0).await, "a reset stream releases its count");
+
+    // A slow stream keeps the expired tunnel open until its body is dropped.
+    let mut slow = proxy
+        .proxy_request_streaming(
+            &generation,
+            Method::POST,
+            "/slow",
+            json_headers("req-slow"),
+            Body::from(r#"{"ping":true}"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slow.status, StatusCode::OK);
+    let first = slow.body_stream.recv_body().await.unwrap().unwrap();
+    assert_eq!(&first[..], b"first");
+    assert_eq!(in_flight.load(SeqCst), 1);
+
+    *authenticator.now.lock() += Duration::from_secs(2 * 3600);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !proxy.has_healthy_connection(&generation),
+        "no new request is sent on the expired tunnel"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), handle.closed())
+            .await
+            .is_err(),
+        "the in-flight stream keeps the tunnel open"
+    );
+    release_slow.notify_one();
+    let second = slow.body_stream.recv_body().await.unwrap().unwrap();
+    assert_eq!(&second[..], b"second");
+    drop(slow);
+    tokio::time::timeout(Duration::from_secs(2), handle.closed())
+        .await
+        .expect("the idle expired tunnel closes at once");
+
+    state.end_registration(a).await;
+    runtime.begin_shutdown();
 }

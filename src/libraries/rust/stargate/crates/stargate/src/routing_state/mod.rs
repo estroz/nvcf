@@ -35,7 +35,7 @@ pub use keys::RoutingTargetKey;
 pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
-pub(crate) use keys::RegistrationIdentity;
+pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;
@@ -260,12 +260,17 @@ impl StargateState {
     }
 
     /// Looks up a registered reverse-tunnel server during QUIC handshake validation, returning its auth-derived routing key for comparison with handshake auth; returns `None` for missing or direct registrations.
+    /// `pool_id` is the handshake's authenticated pool (`None` for legacy
+    /// tokens): a handshake finds only registrations made by the same
+    /// principal.
+    // D-SEC-05 (SRD PSA-09): a tunnel attaches only to its own pool's registration.
     pub(crate) fn reverse_tunnel_registration(
         &self,
+        pool_id: Option<&str>,
         inference_server_id: &str,
     ) -> Option<Arc<RegistrationGeneration>> {
         self.registrations
-            .reverse_tunnel_registration(inference_server_id)
+            .reverse_tunnel_registration(pool_id, inference_server_id)
     }
 }
 

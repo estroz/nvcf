@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use futures::future;
@@ -46,6 +46,7 @@ pub(super) struct Http3ConnectionHandle {
     send_request: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     driver_closed: Arc<AtomicBool>,
     _driver_task: Arc<Http3DriverTask>,
+    in_flight: Arc<AtomicUsize>,
 }
 
 struct Http3DriverTask {
@@ -63,6 +64,10 @@ impl Drop for Http3DriverTask {
 }
 
 impl Http3ConnectionHandle {
+    pub(super) fn in_flight(&self) -> &Arc<AtomicUsize> {
+        &self.in_flight
+    }
+
     pub(super) fn is_healthy(&self) -> bool {
         self.connection.close_reason().is_none() && !self.driver_closed.load(Ordering::Acquire)
     }
@@ -101,6 +106,7 @@ impl Http3ConnectionHandle {
                 connection_handle: self,
             },
             response_header_timeout: request.response_header_timeout(),
+            in_flight: None,
         })
     }
 }
@@ -130,6 +136,7 @@ pub(super) async fn build_h3_client_connection(
             connection,
             task: driver_task,
         }),
+        in_flight: Arc::default(),
     })
 }
 

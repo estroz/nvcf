@@ -136,6 +136,11 @@ start() {
     pids+=("$!")
 }
 
+# The matrix runs without a worker-auth endpoint; Stargate refuses pools
+# without one unless this development opt-in is set. Released binaries
+# ignore the variable, so it is safe in both directions.
+export STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true
+
 start_stargate() {
     local binary_dir="$1" log="$2"
     "${binary_dir}/stargate" \

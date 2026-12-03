@@ -245,6 +245,7 @@ mod tests {
                 inference_server_url: "quic://127.0.0.1:5000".to_owned(),
                 routing_key: target.routing_key.clone(),
                 reverse_tunnel: false,
+                pool_id: None,
             })
             .unwrap();
         state

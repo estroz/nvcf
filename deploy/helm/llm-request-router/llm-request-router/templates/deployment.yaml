@@ -205,6 +205,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
+            {{- if .Values.llmRequestRouter.auth.allowUnauthenticatedPools }}
+            - name: STARGATE_ALLOW_UNAUTHENTICATED_POOLS
+              value: "true"
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.llmRequestRouter.service.httpPort }}

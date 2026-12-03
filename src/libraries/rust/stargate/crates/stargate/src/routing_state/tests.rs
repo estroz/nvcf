@@ -113,6 +113,7 @@ impl RegistrationScenario {
                 inference_server_url: url.to_string(),
                 routing_key,
                 reverse_tunnel: false,
+                pool_id: None,
             })
             .unwrap()
     }
@@ -423,6 +424,8 @@ fn routed_backend(
         inference_server_url: format!("quic://{inference_server_id}"),
         routing_key: None,
         reverse_tunnel: false,
+        // Cluster IDs with `/` are pool IDs of projected-token registrations.
+        pool_id: cluster_id.contains('/').then(|| cluster_id.to_string()),
     };
     let registration = match cluster_generation {
         Some(generation) => test_registration_generation_in_cluster(identity, generation),
@@ -1687,6 +1690,7 @@ async fn dropping_retired_cluster_generation_decrements_active_reservation_gauge
         inference_server_url: format!("quic://127.0.0.1:{port}"),
         routing_key: target.routing_key.clone(),
         reverse_tunnel: false,
+        pool_id: None,
     };
     let update = |identity: &RegistrationIdentity| InferenceServerRegistration {
         inference_server_id: identity.inference_server_id.clone(),
@@ -2509,7 +2513,7 @@ fn cluster_generation_round_robin_uses_stored_order_and_filtered_sequence() {
     }
     assert_eq!(selected, vec!["backend-a", "backend-b", "backend-c"]);
 
-    let failed = HashSet::from(["backend-a".to_string()]);
+    let failed = HashSet::from([(None, "backend-a".to_string())]);
     assert_eq!(
         cluster_state
             .select_backend(&failed)
@@ -3642,7 +3646,7 @@ async fn shared_cluster_selects_active_backends_round_robin() {
     assert_eq!(third.inference_server_id, "inst-a");
 
     let selected = selected_cluster
-        .select_backend(&HashSet::from(["inst-a".to_string()]))
+        .select_backend(&HashSet::from([(None, "inst-a".to_string())]))
         .expect("remaining backend should be selected");
     assert_eq!(selected.inference_server_id, "inst-b");
 }
@@ -3858,4 +3862,114 @@ fn capacity_domain_read_never_misses_a_running_request() {
     stop.store(true, Ordering::Release);
 
     assert_eq!(reader.join().expect("reader thread panicked"), 0);
+}
+
+fn pool_identity(id: &str, pool_id: Option<&str>) -> RegistrationIdentity {
+    RegistrationIdentity {
+        inference_server_id: id.to_string(),
+        cluster_id: pool_id.unwrap_or(id).to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: pool_id.map(str::to_owned),
+    }
+}
+
+// D-SEC-05 (SRD PSA-09): registration IDs are scoped by the authenticated
+// pool; one pool can neither occupy nor find another pool's registration,
+// and legacy registrations are kept apart from projected ones.
+#[tokio::test]
+async fn registration_ids_are_scoped_by_pool() {
+    let state = StargateState::new();
+    let a = state
+        .begin_registration(&pool_identity("pylon", Some("c1/team-a/pool")))
+        .expect("pool A registers");
+    let b = state
+        .begin_registration(&pool_identity("pylon", Some("c2/team-b/pool")))
+        .expect("pool B registers the same id without colliding with A");
+    let legacy = state
+        .begin_registration(&pool_identity("pylon", None))
+        .expect("a legacy registration does not collide with projected ones");
+    let duplicate = state
+        .begin_registration(&pool_identity("pylon", Some("c1/team-a/pool")))
+        .err()
+        .expect("the same pool cannot register the id twice");
+    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+
+    let found = |pool: Option<&str>| state.reverse_tunnel_registration(pool, "pylon");
+    assert!(Arc::ptr_eq(
+        &found(Some("c1/team-a/pool")).unwrap(),
+        &a.generation()
+    ));
+    assert!(Arc::ptr_eq(
+        &found(Some("c2/team-b/pool")).unwrap(),
+        &b.generation()
+    ));
+    assert!(Arc::ptr_eq(&found(None).unwrap(), &legacy.generation()));
+    assert!(found(Some("c3/team-c/pool")).is_none());
+
+    state.end_registration(a).await;
+    assert!(found(Some("c1/team-a/pool")).is_none());
+    assert!(found(Some("c2/team-b/pool")).is_some());
+    state.end_registration(b).await;
+    state.end_registration(legacy).await;
+}
+
+// D-SEC-05 (SRD PSA-09): retry exclusion is keyed by (pool ID, replica ID).
+// A failed replica in one pool does not exclude another pool's replica that
+// uses the same `inference_server_id`.
+#[test]
+fn failed_backend_exclusion_is_scoped_by_pool() {
+    let in_cluster = |pool: &str| {
+        let backend = backend!(pool, "pylon", 1.0, 10.0, 10);
+        let cluster = RoutedClusterState::new(backend.registration.cluster_generation.clone());
+        cluster.upsert_backend(Arc::new(backend));
+        cluster
+    };
+    let pool_a = in_cluster("c1/team-a/pool");
+    let pool_b = in_cluster("c2/team-b/pool");
+    let failed = HashSet::from([(Some("c1/team-a/pool".to_string()), "pylon".to_string())]);
+    assert!(pool_a.select_backend(&failed).is_none());
+    let retried = pool_b
+        .select_backend(&failed)
+        .expect("the other pool's replica with the same id stays eligible");
+    assert_eq!(retried.registration.cluster_id(), "c2/team-b/pool");
+    let legacy_failed = HashSet::from([(None, "pylon".to_string())]);
+    assert!(pool_a.select_backend(&legacy_failed).is_some());
+}
+
+// D-SEC-05 (SRD PSA-09): membership enforces one principal per cluster ID:
+// replicas of one pool share its cluster, a legacy registration cannot use a
+// `/` cluster ID, and another pool cannot join an active pool's cluster.
+#[test]
+fn cluster_ids_belong_to_one_principal() {
+    let state = StargateState::new();
+    let identity = |id: &str, pool_id: Option<&str>| RegistrationIdentity {
+        inference_server_id: id.to_string(),
+        cluster_id: "c1/team-a/pool".to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: pool_id.map(str::to_owned),
+    };
+    let pool = state
+        .begin_registration(&identity("pylon-0", Some("c1/team-a/pool")))
+        .unwrap();
+    let sibling = state
+        .begin_registration(&identity("pylon-1", Some("c1/team-a/pool")))
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        pool.cluster_generation(),
+        sibling.cluster_generation()
+    ));
+    let legacy = state
+        .begin_registration(&identity("x", None))
+        .err()
+        .expect("legacy cannot use a pool cluster ID");
+    assert_eq!(legacy.code(), tonic::Code::InvalidArgument);
+    let other_pool = state
+        .begin_registration(&identity("y", Some("c2/team-b/pool")))
+        .err()
+        .expect("another pool cannot join an active pool's cluster");
+    assert!(other_pool.message().contains("another"), "{other_pool:?}");
 }

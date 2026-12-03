@@ -26,7 +26,7 @@ use stargate_protocol::common::valid_last_mean_input_tps;
 
 use crate::metrics::StargateMetrics;
 
-use super::keys::RoutingTargetKey;
+use super::keys::{RegistrationKey, RoutingTargetKey};
 use super::registration::{CapacityDomain, RegistrationClusterGeneration, RegistrationGeneration};
 use super::reservations::{
     PendingClusterReservation, RoutingReservation, apply_pending_cluster_reservations,
@@ -509,7 +509,7 @@ impl RoutedClusterState {
 
     pub(super) fn select_backend(
         &self,
-        failed_backend_ids: &HashSet<String>,
+        failed_backend_ids: &HashSet<RegistrationKey>,
     ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
         let generation = self.generation.lock();
         if generation.backends.is_empty() {
@@ -521,10 +521,9 @@ impl RoutedClusterState {
             return Some(Arc::clone(&generation.backends[index]));
         }
 
-        let mut eligible = generation
-            .backends
-            .iter()
-            .filter(|backend| !failed_backend_ids.contains(&backend.inference_server_id));
+        let mut eligible = generation.backends.iter().filter(|backend| {
+            !failed_backend_ids.contains(&backend.registration.identity.registration_key())
+        });
         let eligible_count = eligible.clone().count();
         if eligible_count == 0 {
             return None;

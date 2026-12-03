@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+
 use anyhow::{Context, Result};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use quinn::Connection;
@@ -25,11 +28,19 @@ use super::request::OpenTunnelRequest;
 #[derive(Clone)]
 pub(super) struct RawQuicConnectionHandle {
     connection: Connection,
+    in_flight: Arc<AtomicUsize>,
 }
 
 impl RawQuicConnectionHandle {
     pub(super) fn new(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            connection,
+            in_flight: Arc::default(),
+        }
+    }
+
+    pub(super) fn in_flight(&self) -> &Arc<AtomicUsize> {
+        &self.in_flight
     }
 
     pub(super) fn is_healthy(&self) -> bool {
@@ -82,6 +93,7 @@ impl RawQuicConnectionHandle {
                 recv_stream,
             },
             response_header_timeout: request.response_header_timeout(),
+            in_flight: None,
         })
     }
 }

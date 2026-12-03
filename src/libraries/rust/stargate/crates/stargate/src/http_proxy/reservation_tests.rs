@@ -252,6 +252,7 @@ async fn register_backend(
             inference_server_url: tunnel.url(),
             routing_key: None,
             reverse_tunnel: false,
+            pool_id: None,
         })
         .expect("registration should begin");
     report_idle(app, &running, rtt).await;

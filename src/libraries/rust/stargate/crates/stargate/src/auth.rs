@@ -13,22 +13,177 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Pool and upstream authentication.
+//!
+//! [`WorkerAuthenticator`] is the seam every pool-facing surface calls: the
+//! gRPC registration stream (bearer metadata), the reverse tunnel handshake
+//! and the reverse WebTransport CONNECT. Implementations:
+//!
+//! - [`GrpcWorkerAuthenticator`]: legacy NVCF worker tokens verified by one
+//!   `AuthLlmWorker` call per connection (SDD 4.7, D-SEC-08, SRD PSA-13).
+//! - [`ProjectedTokenAuthenticator`]: projected service-account JWTs verified
+//!   from cached issuer keys (SDD 4.7, D-SEC-03, D-SEC-04, D-SEC-05,
+//!   D-SEC-07; SRD PSA-02..PSA-11, DSC-10).
+//! - [`PoolAuthenticator`]: fail-closed combination of the two, selected per
+//!   token (SDD 4.7, D-SEC-06, D-SEC-08; SRD PSA-04, PSA-12, PSA-13).
+//! - [`OpenAuthenticator`]: accepts everyone. Used only with the explicit
+//!   development flag `--allow-unauthenticated-pools`, which the production
+//!   configuration check rejects.
+//! - [`RefuseAllAuthenticator`]: the default when no authenticator is
+//!   configured; refuses every pool connection (SDD 4.7, D-SEC-06, SRD
+//!   PSA-04).
+//!
+//! [`upstream::UpstreamAuthenticator`] verifies the LLM Gateway's token on the
+//! HTTP ingress (SDD 4.7, D-SEC-01, SRD SEC-L2-01).
+//!
+//! Compatibility: [`AuthResult`] keeps its `routing_key` field and meaning;
+//! the new `pool` field is `None` for every legacy authenticator, and
+//! [`WorkerAuthenticator::authenticate_for`] defaults to `authenticate`, so
+//! existing implementations and call sites keep their behavior.
+
+pub mod issuer_registry;
+pub mod jwks;
+pub mod pool;
+pub mod projected;
+pub mod refusal;
+pub mod upstream;
+
+#[cfg(test)]
+mod projected_tests;
+
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use stargate_auth::AuthTokenProvider;
 use stargate_proto::gateway_pb::llm_gateway_client::LlmGatewayClient;
 use stargate_proto::gateway_pb::{AuthLlmWorkerRequest, AuthLlmWorkerResponse};
-use tonic::transport::Channel;
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::debug;
 
+pub use issuer_registry::{IssuerRegistry, PoolRight};
+pub use pool::PoolAuthenticator;
+pub use projected::{
+    PoolIdentity, PoolPrincipal, ProjectedTokenAuthenticator, TokenRoute, TokenVerifier,
+};
+pub use refusal::{AuthRefusal, AuthRefusalReason};
+
+/// Outcome of a successful pool authentication.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AuthResult {
+    /// Routing key the connection is bound to; `None` is unscoped.
     pub routing_key: Option<String>,
+    /// The authenticated pool, when a projected token was used (D-SEC-05).
+    /// `None` for legacy worker tokens and the open authenticator.
+    pub pool: Option<Arc<PoolPrincipal>>,
+}
+
+impl AuthResult {
+    /// A result carrying only a routing key, as legacy authenticators return.
+    pub fn routing_key_only(routing_key: Option<String>) -> Self {
+        Self {
+            routing_key,
+            pool: None,
+        }
+    }
+}
+
+/// What the authenticated connection will be used for (D-SEC-05, PSA-10).
+// D-SEC-05 (SRD PSA-10): serving and state publication are authorized separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthPurpose {
+    /// No right is checked (identity only). Never used on a pool surface;
+    /// `authenticate` without a purpose applies `ServeAndPublish`.
+    Any,
+    /// Accept requests: tunnel handshake, reverse WebTransport CONNECT.
+    Serve,
+    /// Announce state: the registration stream. Projected-token pools must
+    /// register for the reverse tunnel, whose handshake authorizes serving.
+    Publish,
+    /// Both rights; the strictest purpose, used when none is given.
+    ServeAndPublish,
+}
+
+impl AuthPurpose {
+    /// Stable label for logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Serve => "serve",
+            Self::Publish => "publish",
+            Self::ServeAndPublish => "serve_and_publish",
+        }
+    }
+
+    /// Rights an identity must hold for this purpose.
+    pub const fn required_rights(self) -> &'static [PoolRight] {
+        match self {
+            Self::Any => &[],
+            Self::Serve => &[PoolRight::Serve],
+            Self::Publish => &[PoolRight::Publish],
+            Self::ServeAndPublish => &[PoolRight::Serve, PoolRight::Publish],
+        }
+    }
 }
 
 #[async_trait::async_trait]
 pub trait WorkerAuthenticator: Send + Sync {
+    /// Authenticates a presented token (or its absence).
     async fn authenticate(&self, token: Option<&str>) -> Result<AuthResult>;
+
+    /// Authenticates and authorizes the token for `purpose`. Implementations
+    /// without separate rights (legacy worker tokens) keep the default,
+    /// which ignores `purpose`. Errors from refusals carry an
+    /// [`AuthRefusal`] (see [`AuthRefusal::from_error`]).
+    async fn authenticate_for(
+        &self,
+        token: Option<&str>,
+        purpose: AuthPurpose,
+    ) -> Result<AuthResult> {
+        let _ = purpose;
+        self.authenticate(token).await
+    }
+
+    /// Registers this authenticator's metrics (refusal counters) in the
+    /// runtime's Prometheus registry. Default: none.
+    fn register_metrics(&self, registry: &prometheus::Registry, prefix: &str) -> Result<()> {
+        let _ = (registry, prefix);
+        Ok(())
+    }
+
+    /// Re-checks a live projected-token principal against current trust and
+    /// returns it refreshed (current declared models and routing keys), or
+    /// the refusal that should close its stream or connection. Counts
+    /// refusals. Default: unchanged, for authenticators without principals.
+    fn revalidate_pool(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> std::result::Result<Arc<PoolPrincipal>, AuthRefusal> {
+        Ok(principal.clone())
+    }
+
+    /// How often live projected-token streams and connections are
+    /// revalidated; `None` disables revalidation (no projected tokens).
+    fn revalidation_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Longest time an expired pool tunnel keeps serving requests already on
+    /// it before Stargate closes it so the pool redials with a fresh token.
+    fn expiry_close_grace(&self) -> std::time::Duration {
+        projected::DEFAULT_EXPIRY_CLOSE_GRACE
+    }
+
+    /// Counts and audits a refusal decided outside the authenticator (for
+    /// example a projected pool registering for direct connectivity).
+    /// Default: logs only.
+    fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {
+        tracing::warn!(
+            reason = refusal.reason.as_str(),
+            presented = %refusal.presented,
+            context,
+            "authentication refused"
+        );
+    }
 }
 
 pub struct GrpcWorkerAuthenticator {
@@ -41,9 +196,7 @@ impl GrpcWorkerAuthenticator {
         endpoint: &str,
         token_provider: Option<AuthTokenProvider>,
     ) -> Result<Self> {
-        let channel = Channel::from_shared(endpoint.to_string())?
-            .connect()
-            .await?;
+        let channel = worker_auth_endpoint(endpoint)?.connect().await?;
         Ok(Self {
             client: LlmGatewayClient::new(channel),
             token_provider: token_provider.map(Arc::new),
@@ -60,6 +213,20 @@ impl WorkerAuthenticator for GrpcWorkerAuthenticator {
         debug!(routing_key = ?result.routing_key, "worker authenticated");
         Ok(result)
     }
+}
+
+/// Builds the channel endpoint for the `AuthLlmWorker` service. `https://`
+/// endpoints get TLS with the platform roots, so worker tokens cross
+/// verified TLS as the production check requires.
+// D-SEC-08 (SRD PSA-13): legacy worker tokens are verified over verified TLS.
+fn worker_auth_endpoint(endpoint: &str) -> Result<Endpoint> {
+    let channel = Channel::from_shared(endpoint.to_string())?;
+    if channel.uri().scheme_str() == Some("https") {
+        return channel
+            .tls_config(ClientTlsConfig::new().with_enabled_roots())
+            .context("failed to configure TLS for the worker auth endpoint");
+    }
+    Ok(channel)
 }
 
 async fn build_gateway_auth_request(
@@ -82,21 +249,57 @@ async fn build_gateway_auth_request(
 
 fn auth_result_from_gateway_response(response: AuthLlmWorkerResponse) -> AuthResult {
     let routing_key = response.routing_key.trim();
-    AuthResult {
-        routing_key: if routing_key.is_empty() {
-            None
-        } else {
-            Some(routing_key.to_string())
-        },
-    }
+    AuthResult::routing_key_only(if routing_key.is_empty() {
+        None
+    } else {
+        Some(routing_key.to_string())
+    })
 }
 
+/// Accepts every pool without a credential. Development only: selected by
+/// `--allow-unauthenticated-pools`, rejected by the production check.
 pub struct OpenAuthenticator;
 
 #[async_trait::async_trait]
 impl WorkerAuthenticator for OpenAuthenticator {
     async fn authenticate(&self, _token: Option<&str>) -> Result<AuthResult> {
-        Ok(AuthResult { routing_key: None })
+        Ok(AuthResult::default())
+    }
+}
+
+/// Refuses every pool connection. The default when neither an issuer
+/// registry nor a legacy worker-auth endpoint is configured.
+// D-SEC-06 (SRD PSA-04): with authentication not configured, pool connections are refused.
+pub struct RefuseAllAuthenticator {
+    metrics: Arc<refusal::AuthRefusalMetrics>,
+}
+
+impl RefuseAllAuthenticator {
+    /// Creates the authenticator with its own refusal counters.
+    pub fn new() -> Self {
+        Self {
+            metrics: refusal::AuthRefusalMetrics::new(),
+        }
+    }
+}
+
+impl Default for RefuseAllAuthenticator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerAuthenticator for RefuseAllAuthenticator {
+    async fn authenticate(&self, _token: Option<&str>) -> Result<AuthResult> {
+        let refusal = AuthRefusal::new(AuthRefusalReason::NotConfigured);
+        self.metrics
+            .record(refusal::AuthSurface::Pool, &refusal, "no_authenticator");
+        Err(anyhow::Error::new(refusal))
+    }
+
+    fn register_metrics(&self, registry: &prometheus::Registry, prefix: &str) -> Result<()> {
+        self.metrics.register(registry, prefix)
     }
 }
 
@@ -139,6 +342,43 @@ mod tests {
         );
 
         handle.abort();
+    }
+
+    // D-SEC-08 (SRD PSA-13): an https endpoint gets a TLS connector. Against a
+    // listener that drops connections the call fails in the TLS handshake,
+    // never with "HTTPS URI without TLS support".
+    #[tokio::test]
+    async fn https_worker_auth_endpoint_uses_tls() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                drop(socket);
+            }
+        });
+        let call = |channel: Channel| async move {
+            let error = LlmGatewayClient::new(channel)
+                .auth_llm_worker(AuthLlmWorkerRequest {
+                    worker_token: "t".to_string(),
+                })
+                .await
+                .expect_err("nothing serves the endpoint");
+            format!("{error:?}")
+        };
+        let url = format!("https://localhost:{}", addr.port());
+        let with_tls = call(worker_auth_endpoint(&url).unwrap().connect_lazy()).await;
+        assert!(
+            !with_tls.contains("HttpsUriWithoutTlsSupport"),
+            "https endpoint must have a TLS connector: {with_tls}"
+        );
+        let without_tls = call(Channel::from_shared(url.clone()).unwrap().connect_lazy()).await;
+        assert!(
+            without_tls.contains("HttpsUriWithoutTlsSupport"),
+            "control: a plain channel lacks TLS: {without_tls}"
+        );
+        assert!(worker_auth_endpoint("http://127.0.0.1:1").is_ok());
+        accept.abort();
     }
 
     #[tokio::test]

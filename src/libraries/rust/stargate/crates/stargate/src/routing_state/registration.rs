@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::keys::{RegistrationIdentity, RoutingTargetKey};
+use super::keys::{RegistrationIdentity, RegistrationKey, RoutingTargetKey};
 use super::*;
 use parking_lot::RwLock;
 use std::collections::{HashMap, hash_map::Entry};
@@ -36,7 +36,9 @@ impl Default for RegistrationRegistry {
 
 #[derive(Debug, Default)]
 struct RegistrationMembership {
-    registrations_by_id: HashMap<String, RegistrationRecord>,
+    /// Keyed by `(pool ID, inference_server_id)`: projected pools cannot
+    /// occupy or attach to each other's IDs, nor to legacy registrations.
+    registrations_by_id: HashMap<RegistrationKey, RegistrationRecord>,
     active_clusters: HashMap<RegistrationClusterKey, ActiveRegistrationCluster>,
     advertised_targets: HashMap<RoutingTargetKey, usize>,
     /// Expiry per target whose last advertiser left; keeps it known while a replacement registers.
@@ -44,8 +46,29 @@ struct RegistrationMembership {
     deregistered_model_grace: Duration,
 }
 
+/// Aggregation key of a capacity domain: routing key, cluster ID and the
+/// authenticating principal (pool ID, or `None` for legacy).
+///
+/// Invariant relied on by the routing-target cluster map, which is keyed by
+/// cluster ID alone (per routing key): one `(routing key, cluster ID)` belongs
+/// to one principal at a time. [`RegistrationMembership::begin`] enforces it:
+/// a legacy registration may not use a cluster ID containing `/` (reserved
+/// for pool IDs), and no registration may join a cluster ID that is active
+/// under another principal. The map's "different active generations"
+/// assertion is therefore unreachable by construction.
+// D-SEC-05 (SRD PSA-09): registrations of different principals never share a cluster.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RegistrationClusterKey(Option<String>, String);
+struct RegistrationClusterKey(Option<String>, String, Option<String>);
+
+impl RegistrationClusterKey {
+    fn of(identity: &RegistrationIdentity) -> Self {
+        Self(
+            identity.routing_key.clone(),
+            identity.cluster_id.clone(),
+            identity.pool_id.clone(),
+        )
+    }
+}
 
 #[derive(Debug)]
 struct RegistrationRecord {
@@ -133,6 +156,16 @@ impl RegistrationGeneration {
 
     pub(crate) fn reverse_tunnel(&self) -> bool {
         self.identity.reverse_tunnel
+    }
+
+    /// Key of this registration, `(pool ID, inference_server_id)`.
+    pub(crate) fn registration_key(&self) -> RegistrationKey {
+        self.identity.registration_key()
+    }
+
+    /// Authenticated pool ID, `None` for legacy registrations.
+    pub(crate) fn pool_id(&self) -> Option<&str> {
+        self.identity.pool_id.as_deref()
     }
 
     pub(crate) fn tunnel_connections(&self) -> &RegistrationConnections {
@@ -271,7 +304,7 @@ impl RegistrationRegistry {
         let membership = self.membership.read();
         let record = membership
             .registrations_by_id
-            .get(&running.0.identity.inference_server_id)
+            .get(&running.0.identity.registration_key())
             .expect("running registration must remain indexed for cleanup inspection");
         assert!(
             Arc::ptr_eq(&record.state, &running.0),
@@ -300,12 +333,13 @@ impl RegistrationRegistry {
 
     pub(super) fn reverse_tunnel_registration(
         &self,
+        pool_id: Option<&str>,
         inference_server_id: &str,
     ) -> Option<Arc<RegistrationGeneration>> {
         let membership = self.membership.read();
         membership
             .registrations_by_id
-            .get(inference_server_id)
+            .get(&(pool_id.map(str::to_owned), inference_server_id.to_owned()))
             .filter(|record| record.state.identity.reverse_tunnel)
             .map(|record| record.state.clone())
     }
@@ -318,26 +352,46 @@ impl RegistrationMembership {
             active_clusters,
             ..
         } = self;
-        let registration_entry =
-            match registrations_by_id.entry(identity.inference_server_id.clone()) {
-                Entry::Occupied(existing) => {
-                    let existing = &existing.get().state;
-                    warn!(
-                        inference_server_id = %identity.inference_server_id,
-                        existing_url = %existing.identity.inference_server_url,
-                        existing_reverse_tunnel = existing.identity.reverse_tunnel,
-                        "duplicate inference_server_id: another stream already registered this id"
-                    );
-                    return Err(Status::already_exists(format!(
-                        "inference_server_id '{}' is already registered",
-                        identity.inference_server_id
-                    )));
-                }
-                Entry::Vacant(vacant) => vacant,
-            };
+        // D-SEC-05 (SRD PSA-09): one principal per cluster ID.
+        if identity.pool_id.is_none() && identity.cluster_id.contains('/') {
+            return Err(Status::invalid_argument(
+                "cluster_id must not contain '/': reserved for authenticated pool IDs",
+            ));
+        }
+        if active_clusters.keys().any(|key| {
+            key.0 == identity.routing_key
+                && key.1 == identity.cluster_id
+                && key.2 != identity.pool_id
+        }) {
+            warn!(
+                inference_server_id = %identity.inference_server_id,
+                cluster_id = %identity.cluster_id,
+                pool_id = identity.pool_id.as_deref().unwrap_or(""),
+                "cluster_id is active under another principal; denying registration"
+            );
+            return Err(Status::invalid_argument(
+                "cluster_id is in use by another authenticated principal",
+            ));
+        }
+        let registration_entry = match registrations_by_id.entry(identity.registration_key()) {
+            Entry::Occupied(existing) => {
+                let existing = &existing.get().state;
+                warn!(
+                    inference_server_id = %identity.inference_server_id,
+                    pool_id = identity.pool_id.as_deref().unwrap_or(""),
+                    existing_url = %existing.identity.inference_server_url,
+                    existing_reverse_tunnel = existing.identity.reverse_tunnel,
+                    "duplicate inference_server_id: another stream already registered this id"
+                );
+                return Err(Status::already_exists(format!(
+                    "inference_server_id '{}' is already registered",
+                    identity.inference_server_id
+                )));
+            }
+            Entry::Vacant(vacant) => vacant,
+        };
 
-        let cluster_key =
-            RegistrationClusterKey(identity.routing_key.clone(), identity.cluster_id.clone());
+        let cluster_key = RegistrationClusterKey::of(identity);
         let cluster_generation = match active_clusters.entry(cluster_key) {
             Entry::Occupied(mut existing) => {
                 let cluster = existing.get_mut();
@@ -370,14 +424,14 @@ impl RegistrationMembership {
 
     fn end(&mut self, running: RunningRegistration, now: Instant) -> Option<EndedRegistration> {
         let registration = running.0;
-        let inference_server_id = &registration.identity.inference_server_id;
+        let key = registration.identity.registration_key();
         self.registrations_by_id
-            .get(inference_server_id)
+            .get(&key)
             .filter(|current| Arc::ptr_eq(&current.state, &registration))?;
 
         let removed = self
             .registrations_by_id
-            .remove(inference_server_id)
+            .remove(&key)
             .expect("exact registration should remain present until removal");
 
         self.remove_advertised_targets(
@@ -392,10 +446,7 @@ impl RegistrationMembership {
         );
         let cleanup_model_ids = removed.models.cleanup_model_ids();
 
-        let cluster_key = RegistrationClusterKey(
-            registration.identity.routing_key.clone(),
-            registration.identity.cluster_id.clone(),
-        );
+        let cluster_key = RegistrationClusterKey::of(&registration.identity);
         let Entry::Occupied(mut cluster_entry) = self.active_clusters.entry(cluster_key) else {
             panic!("live registration must retain its active cluster generation");
         };
@@ -426,7 +477,7 @@ impl RegistrationMembership {
     ) -> &mut RegistrationRecord {
         let record = self
             .registrations_by_id
-            .get_mut(&registration.identity.inference_server_id)
+            .get_mut(&registration.identity.registration_key())
             .expect("running registration must remain indexed during model update");
         assert!(
             Arc::ptr_eq(&record.state, registration),

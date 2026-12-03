@@ -128,6 +128,8 @@ impl<'a> ProxyRequestRun<'a> {
             request_slo: request_inputs.request_slo_ms.map(Duration::from_millis),
             excluded_cluster_ids: self.excluded_cluster_ids(),
             last_cluster: Some(&request_inputs.last_cluster),
+            conversation_key: request_inputs.conversation_key,
+            continuing_turn: request_inputs.continuing_turn,
         }
     }
 
@@ -239,6 +241,7 @@ impl<'a> ProxyRequestRun<'a> {
                     .choice
                     .selected_after_kv_free_tokens_skip,
                 comparator,
+                placement: selected_cluster.selection.choice.placement,
                 cluster: selected_cluster.cluster.snapshot(),
                 chosen: &chosen,
             });
@@ -362,10 +365,13 @@ impl SelectedClusterRun {
     }
 
     fn record_selection_metrics(&self, metrics: &StargateMetrics, target: &RoutingTargetKey) {
-        let selection_class = if self.selection.choice.rank_depth > 1 {
-            "fallback"
-        } else {
-            "primary"
+        // D-OBS-03 (SRD OBS-03): first-turn placement labels its own step
+        // (hint, home, walk, spill, fallback); rank depth would count a hint
+        // at rank 3 as a fallback.
+        let selection_class = match self.selection.choice.placement {
+            Some(placement) => placement.as_str(),
+            None if self.selection.choice.rank_depth > 1 => "fallback",
+            None => "primary",
         };
         metrics
             .routing_selections_total(
@@ -429,6 +435,8 @@ mod tests {
             routing_algorithm_override: None,
             routing_expression: None,
             last_cluster: Default::default(),
+            conversation_key: None,
+            continuing_turn: false,
         }
     }
 
@@ -507,6 +515,7 @@ mod tests {
             rank_depth: 0,
             selected_after_kv_free_tokens_skip: false,
             comparator: None,
+            placement: None,
             cluster: &cluster,
             chosen: &chosen,
         });
@@ -529,6 +538,7 @@ mod tests {
                 candidate_index: 0,
                 rank_depth: 1,
                 selected_after_kv_free_tokens_skip: false,
+                placement: None,
             },
             effective_algorithm: LoadBalancerAlgorithm::PowerOfN,
             requested_algorithm: None,
@@ -547,6 +557,38 @@ mod tests {
                 r#"stargate_routing_selections_total{algorithm="power-of-n",model="model-a",routing_key="tenant-a",selection="primary"} 1"#
             ),
             "selected cluster should preserve routing selection metric labels, got:\n{body}"
+        );
+    }
+
+    // D-OBS-03 (SRD OBS-03): a first-turn hint at rank 3 counts as `hint`,
+    // not as a rank-depth fallback.
+    #[tokio::test]
+    async fn first_turn_placement_label_is_the_selection_class() {
+        let app = super::super::test_support::test_proxy_app_state();
+        let target = target();
+        let selection = LoadBalancerCandidateSelection {
+            choice: LoadBalancerCandidateChoice {
+                candidate_index: 0,
+                rank_depth: 3,
+                selected_after_kv_free_tokens_skip: false,
+                placement: Some(crate::load_balancer::PlacementLabel::Hint),
+            },
+            effective_algorithm: LoadBalancerAlgorithm::FirstTurnRendezvous,
+            requested_algorithm: None,
+        };
+        SelectedClusterRun::new(
+            RoutingTargetSnapshot::for_test(vec![cluster_candidate("cluster-a")]),
+            selection,
+            0,
+        )
+        .record_selection_metrics(app.metrics.as_ref(), &target);
+
+        let body = metrics_text(&app.metrics);
+        assert!(
+            body.contains(
+                r#"stargate_routing_selections_total{algorithm="first-turn-rendezvous",model="model-a",routing_key="tenant-a",selection="hint"} 1"#
+            ),
+            "placement label should be the selection class, got:\n{body}"
         );
     }
 

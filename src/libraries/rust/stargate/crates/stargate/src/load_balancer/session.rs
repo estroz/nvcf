@@ -367,6 +367,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids: None,
             last_cluster: hint,
+            conversation_key: None,
+            continuing_turn: false,
         }
     }
 
@@ -446,6 +448,7 @@ mod tests {
             candidate_index: index,
             rank_depth,
             selected_after_kv_free_tokens_skip: false,
+            placement: None,
         })
     }
 

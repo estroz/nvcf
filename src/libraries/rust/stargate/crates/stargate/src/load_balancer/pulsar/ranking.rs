@@ -231,7 +231,10 @@ pub(super) struct ScoredCandidate {
     pub(super) candidate_index: usize,
 }
 
-pub(super) fn compare_ranked_candidate(
+/// Rendezvous order: higher score first, then `cluster_id` ascending, so the
+/// order is total and identical on every replica. Shared with
+/// `first_turn_rendezvous` (D-SG-12).
+pub(in crate::load_balancer) fn compare_ranked_candidate(
     score_a: f64,
     candidate_a: &RoutedClusterSnapshot,
     score_b: f64,
@@ -242,7 +245,12 @@ pub(super) fn compare_ranked_candidate(
         .then_with(|| candidate_a.cluster_id.cmp(&candidate_b.cluster_id))
 }
 
-pub(super) struct PulsarScorer {
+/// Capacity-weighted rendezvous (HRW) scorer: `score = weight / -ln(u)`, where
+/// `u` is the candidate's hash mapped into `(0, 1)`. Highest score wins.
+///
+/// Shared by `pulsar` and `first_turn_rendezvous` (SDD 3.4, D-SG-12), so both
+/// rank pools with the same hash layout and weight.
+pub(in crate::load_balancer) struct PulsarScorer {
     hash_bytes: Vec<u8>,
     prefix_len: usize,
     rendezvous_weight: PulsarRendezvousWeight,
@@ -254,11 +262,28 @@ impl PulsarScorer {
         request: &LoadBalancerRequest<'_>,
         rendezvous_weight: PulsarRendezvousWeight,
     ) -> Self {
+        Self::for_affinity_key(
+            seed,
+            request.routing_target,
+            request.cache_affinity_key,
+            rendezvous_weight,
+        )
+    }
+
+    /// Scorer for an explicit affinity key. `new` uses the request's
+    /// `cache_affinity_key`; `first_turn_rendezvous` passes the conversation
+    /// key in hex, so the hash layout matches Pulsar's byte for byte.
+    pub(in crate::load_balancer) fn for_affinity_key(
+        seed: Option<&str>,
+        routing_target: &RoutingTargetKey,
+        affinity_key: Option<&str>,
+        rendezvous_weight: PulsarRendezvousWeight,
+    ) -> Self {
         let hash_bytes = pulsar_hash_prefix(
             seed,
-            &request.routing_target.routing_key,
-            &request.routing_target.model_id,
-            request.cache_affinity_key,
+            &routing_target.routing_key,
+            &routing_target.model_id,
+            affinity_key,
         );
         Self {
             prefix_len: hash_bytes.len(),
@@ -269,6 +294,17 @@ impl PulsarScorer {
 
     pub(super) fn score(&mut self, candidate: &RoutedClusterSnapshot) -> Option<f64> {
         let weight = pulsar_weight(self.rendezvous_weight, candidate)?;
+        self.score_with_weight(candidate, weight)
+    }
+
+    /// Scores `candidate` with a caller-supplied weight instead of its
+    /// capacity. `first_turn_rendezvous` uses this to apply the D-SG-25 ramp
+    /// multiplier. Returns `None` for a non-finite score.
+    pub(in crate::load_balancer) fn score_with_weight(
+        &mut self,
+        candidate: &RoutedClusterSnapshot,
+        weight: f64,
+    ) -> Option<f64> {
         let u = self.hash_to_unit_interval(candidate);
         let e = -u.ln();
         (e.is_finite() && e > 0.0).then(|| weight / e)
@@ -317,7 +353,9 @@ pub(in crate::load_balancer) fn pulsar_ranked_indices(
         .collect()
 }
 
-pub(super) fn pulsar_weight(
+/// Capacity weight of a cluster for rendezvous ranking, or `None` when it
+/// reports no positive finite capacity.
+pub(in crate::load_balancer) fn pulsar_weight(
     rendezvous_weight: PulsarRendezvousWeight,
     candidate: &RoutedClusterSnapshot,
 ) -> Option<f64> {

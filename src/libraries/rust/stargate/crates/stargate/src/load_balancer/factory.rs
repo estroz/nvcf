@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use super::first_turn_rendezvous::FirstTurnRendezvousLoadBalancer;
 use super::power_of_n::PowerOfNLoadBalancer;
 use super::pulsar::PulsarLoadBalancer;
 use super::pulsar_wait_and_widen::{PulsarWaitAndWidenConfig, PulsarWaitAndWidenLoadBalancer};
@@ -24,8 +25,9 @@ use super::random::RandomLoadBalancer;
 use super::round_robin::RoundRobinLoadBalancer;
 use super::wait_and_widen::{WaitAndWidenConfig, WaitAndWidenLoadBalancer};
 use super::{
-    LoadBalancer, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PowerOfNAlgorithmConfig,
-    PulsarRendezvousWeight, WaitAndWidenAlgorithmConfig,
+    FirstTurnRendezvousAlgorithmConfig, LoadBalancer, LoadBalancerAlgorithm,
+    LoadBalancerAlgorithmConfig, PowerOfNAlgorithmConfig, PulsarRendezvousWeight,
+    WaitAndWidenAlgorithmConfig,
 };
 
 pub fn create_load_balancer_with_config(
@@ -73,6 +75,9 @@ pub fn create_load_balancer_with_config(
         LoadBalancerAlgorithm::PulsarWaitAndWiden => Ok(Arc::new(
             PulsarWaitAndWidenLoadBalancer::new(config.clone())?,
         )),
+        LoadBalancerAlgorithm::FirstTurnRendezvous => Ok(Arc::new(
+            FirstTurnRendezvousLoadBalancer::from_algorithm_config(config)?,
+        )),
     }
 }
 
@@ -84,6 +89,7 @@ pub(super) fn effective_config(config: &LoadBalancerAlgorithmConfig) -> anyhow::
         algorithm,
         power_of_n: None,
         wait_and_widen: None,
+        first_turn_rendezvous: None,
         seed: None,
         consider_kv_free_tokens: None,
         rendezvous_weight: None,
@@ -112,6 +118,14 @@ pub(super) fn effective_config(config: &LoadBalancerAlgorithmConfig) -> anyhow::
             effective.consider_kv_free_tokens = Some(config.considers_kv_free_tokens());
             effective.rendezvous_weight = Some(config.rendezvous_weight);
         }
+        LoadBalancerAlgorithm::FirstTurnRendezvous => {
+            let settings = config
+                .first_turn_rendezvous_settings()
+                .cloned()
+                .unwrap_or_default();
+            settings.validate().map_err(anyhow::Error::msg)?;
+            effective.first_turn_rendezvous = Some(settings);
+        }
     }
     Ok(serde_json::to_string(&effective)?)
 }
@@ -123,6 +137,8 @@ struct EffectiveConfig {
     power_of_n: Option<PowerOfNAlgorithmConfig>,
     #[serde(flatten)]
     wait_and_widen: Option<WaitAndWidenAlgorithmConfig>,
+    #[serde(flatten)]
+    first_turn_rendezvous: Option<FirstTurnRendezvousAlgorithmConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

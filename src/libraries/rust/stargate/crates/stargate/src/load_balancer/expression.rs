@@ -9,7 +9,8 @@ use super::target_state::LoadBalancerDefinition;
 use super::{
     ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig,
     LoadBalancerAlgorithmOverride, LoadBalancerAlgorithmSettings, LoadBalancerRouter,
-    LoadBalancerRoutingAlgorithmError, MAX_POWER_OF_N_SAMPLE_COUNT,
+    LoadBalancerRoutingAlgorithmError, MAX_FIRST_TURN_LOAD_BOUND_FACTOR, MAX_FIRST_TURN_TOP_D,
+    MAX_POWER_OF_N_SAMPLE_COUNT,
 };
 
 // The affinity ring allocates candidates times this value; static config stays operator-trusted.
@@ -268,6 +269,42 @@ impl RoutingExpression {
                         }
                         _ => return Err(parameter.invalid("unsupported wait-and-widen parameter")),
                     },
+                    // D-SG-13 (SRD SEL-03): per-model tuning of first-turn placement.
+                    LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings) => match key {
+                        "load_bound_factor" => {
+                            let value = parameter.decimal()?;
+                            if !(1.0..=MAX_FIRST_TURN_LOAD_BOUND_FACTOR).contains(&value) {
+                                return Err(parameter.invalid(format!(
+                                    "must be between 1.0 and {MAX_FIRST_TURN_LOAD_BOUND_FACTOR}"
+                                )));
+                            }
+                            settings.load_bound_factor = value;
+                        }
+                        "top_d" => {
+                            let value = parameter.positive_unsigned()?;
+                            if value > MAX_FIRST_TURN_TOP_D {
+                                return Err(parameter
+                                    .invalid(format!("must be at most {MAX_FIRST_TURN_TOP_D}")));
+                            }
+                            settings.top_d = value;
+                        }
+                        "fallback" => {
+                            let fallback = parameter
+                                .text()?
+                                .parse::<LoadBalancerAlgorithmOverride>()
+                                .map_err(|_| parameter.invalid("unknown routing method"))?
+                                .algorithm();
+                            if fallback == LoadBalancerAlgorithm::FirstTurnRendezvous {
+                                return Err(parameter.invalid("must be another algorithm"));
+                            }
+                            settings.fallback = fallback;
+                        }
+                        _ => {
+                            return Err(
+                                parameter.invalid("unsupported first-turn-rendezvous parameter")
+                            );
+                        }
+                    },
                     _ => return Err(parameter.invalid("unsupported parameter")),
                 },
             }
@@ -291,7 +328,9 @@ impl RoutingExpression {
         key: &str,
         algorithm: LoadBalancerAlgorithm,
     ) -> Result<(), RejectionError> {
-        use LoadBalancerAlgorithm::{PowerOfN, Pulsar, PulsarWaitAndWiden, WaitAndWiden};
+        use LoadBalancerAlgorithm::{
+            FirstTurnRendezvous, PowerOfN, Pulsar, PulsarWaitAndWiden, WaitAndWiden,
+        };
         let applicable = match key {
             "require_cache_affinity_key" | "require_input_tokens" | "max_input_work_seconds" => {
                 true
@@ -315,6 +354,7 @@ impl RoutingExpression {
             }
             "cache_affinity_virtual_nodes" => algorithm == WaitAndWiden,
             "band_widen_interval_ms" | "fallback_max_queued" => algorithm == PulsarWaitAndWiden,
+            "load_bound_factor" | "top_d" | "fallback" => algorithm == FirstTurnRendezvous,
             _ => {
                 return Err(self.reject(
                     "unknown_parameter",

@@ -503,6 +503,8 @@ fn request_for_iteration<'a>(
         request_slo: Some(Duration::from_millis(250)),
         excluded_cluster_ids,
         last_cluster,
+        conversation_key: None,
+        continuing_turn: false,
     }
 }
 
@@ -851,6 +853,7 @@ mod tests {
             candidate_index,
             rank_depth: 1,
             selected_after_kv_free_tokens_skip: false,
+            placement: None,
         };
 
         let mut allocation_probe = LbMicrobenchMeasurements::new(candidates.len(), 32);

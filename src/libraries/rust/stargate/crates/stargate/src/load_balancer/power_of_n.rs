@@ -249,6 +249,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids: Some(excluded_cluster_ids),
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         };
         PowerOfNLoadBalancer {
             sample_count,
@@ -274,6 +276,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids,
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         };
         sample_candidates(&request, candidates, sample_count, rng)
             .as_slice()
@@ -445,6 +449,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids: None,
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         };
         let load_balancer = PowerOfNLoadBalancer {
             sample_count: 3,

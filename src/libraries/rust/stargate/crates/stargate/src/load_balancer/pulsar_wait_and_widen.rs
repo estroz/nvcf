@@ -186,6 +186,7 @@ impl PulsarWaitAndWidenLoadBalancer {
                         .skipped_for_kv_free_tokens()
                 },
             ),
+            placement: None,
         }
     }
 
@@ -347,6 +348,8 @@ mod tests {
             request_slo: None,
             excluded_cluster_ids: None,
             last_cluster: None,
+            conversation_key: None,
+            continuing_turn: false,
         }
     }
 
@@ -452,6 +455,7 @@ mod tests {
                 candidate_index: ranked[rank - 1],
                 rank_depth: rank,
                 selected_after_kv_free_tokens_skip: false,
+                placement: None,
             })
         };
 

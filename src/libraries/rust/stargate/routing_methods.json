@@ -65,6 +65,11 @@
         "band_widen_interval_ms",
         "fallback_max_queued"
       ]
+    },
+    {
+      "name": "first-turn-rendezvous",
+      "aliases": [],
+      "parameters": ["load_bound_factor", "top_d", "fallback"]
     }
   ]
 }

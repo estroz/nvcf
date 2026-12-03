@@ -20,8 +20,8 @@
 //! or pinned inline), cluster ID, region and scope attributes. SDD 4.7,
 //! D-SEC-05 (SRD PSA-08, PSA-10, DSC-10): each entry also declares which
 //! service accounts are pools and which rights (`serve`, `publish`) each
-//! holds. SDD 4.7, D-SEC-07 (SRD PSA-11, P1): each namespace may restrict
-//! the models and routing keys its pools may announce. SDD 4.7, D-SEC-01
+//! holds. SDD 4.7, D-SEC-07 (SRD PSA-11), a P1 item: each namespace
+//! declares the models and routing keys its pools may announce. SDD 4.7, D-SEC-01
 //! (SRD SEC-L2-01): `ingress_callers` lists the identities allowed to send
 //! inference requests (audience `stargate-ingress`).
 //!
@@ -43,6 +43,22 @@
 //! so an undeclared service account in a declared namespace is refused
 //! (`unknown_identity`) rather than inheriting namespace rights.
 //!
+//! Allowlists (D-SEC-07): `models` and `routing_keys` are allowlists that
+//! fail closed. An absent key allows nothing, `["*"]` allows everything, and
+//! any other list allows exactly its entries. In `routing_keys` the empty
+//! string `""` stands for unscoped traffic (no routing key), so a namespace
+//! of unscoped pools declares `routing_keys: [""]`.
+//!
+//! Design note: today's registration and handshake carry no announced routing
+//! key, so a connection binds to the namespace's single declared routing key.
+//! A namespace declaring several keys, or `"*"`, is refused for serving and
+//! publishing (`ambiguous_routing_key`) until handshake v2 announces the key;
+//! this is tracked with Q-05.
+//!
+//! Names: namespaces and service accounts must be DNS-1123 names (lowercase
+//! alphanumerics, `-` and `.`), so the derived pool ID
+//! `<cluster>/<namespace>/<service account>` is unambiguous.
+//!
 //! Example:
 //!
 //! ```yaml
@@ -59,7 +75,7 @@
 //!     audiences:
 //!       pool: [stargate]
 //!       upstream: [stargate-ingress]
-//!     max_token_lifetime_secs: 86400
+//!     max_token_lifetime_secs: 3600
 //!     namespaces:
 //!       - name: team-a
 //!         models: [meta/llama-3.1-70b-instruct]
@@ -94,8 +110,9 @@ pub const DEFAULT_UPSTREAM_AUDIENCE: &str = "stargate-ingress";
 pub const DEFAULT_JWKS_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// Default time fetched keys stay usable after the last successful fetch.
 pub const DEFAULT_JWKS_MAX_KEY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Default longest accepted token lifetime (`exp - iat`).
-pub const DEFAULT_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
+/// Default longest accepted token lifetime (`exp - iat`): the 1 h projected
+/// token lifetime SDD 4.7 D-SEC-03 proposes. Configurable per cluster.
+pub const DEFAULT_MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// Default period between registry file checks.
 pub const DEFAULT_REGISTRY_RELOAD_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -167,8 +184,10 @@ pub struct JwksSourceConfig {
     pub max_key_age_secs: u64,
 }
 
-/// Accepted `aud` values per surface. The two lists must be disjoint so a
-/// pool token cannot be replayed as a gateway token or the reverse (PSA-02).
+/// Accepted `aud` values per surface. The two lists must be disjoint, so a
+/// token minted for only one surface is not accepted on the other (PSA-02).
+/// A token whose `aud` names both surfaces is accepted on both; issuers mint
+/// one audience per token.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AudienceConfig {
@@ -195,12 +214,13 @@ impl Default for AudienceConfig {
 pub struct NamespaceConfig {
     /// Kubernetes namespace.
     pub name: String,
-    /// Models pools here may announce (D-SEC-07). Absent means unrestricted.
+    /// Models pools here may announce (D-SEC-07). Absent allows none;
+    /// `["*"]` allows all.
     #[serde(default)]
     pub models: Option<Vec<String>>,
-    /// Routing keys pools here may serve (D-SEC-07). Absent or empty means
-    /// the pools are unscoped (no routing key), matching an `AuthLlmWorker`
-    /// response with an empty routing key.
+    /// Routing keys pools here may serve (D-SEC-07). Absent allows none;
+    /// `["*"]` allows all; `""` is unscoped traffic, matching an
+    /// `AuthLlmWorker` response with an empty routing key.
     #[serde(default)]
     pub routing_keys: Option<Vec<String>>,
     /// Service accounts that are pools, with their rights.
@@ -329,8 +349,9 @@ impl IssuerRegistryConfig {
             }
             for caller in &cluster.ingress_callers {
                 ensure!(
-                    !caller.namespace.is_empty() && !caller.service_account.is_empty(),
-                    "cluster {id:?}: ingress caller needs namespace and service_account"
+                    is_dns1123_name(&caller.namespace, 63)
+                        && is_dns1123_name(&caller.service_account, 253),
+                    "cluster {id:?}: ingress caller needs valid namespace and service_account names"
                 );
             }
         }
@@ -402,22 +423,66 @@ fn validate_audiences(cluster_id: &str, audiences: &AudienceConfig) -> Result<()
     Ok(())
 }
 
-fn validate_namespace(cluster_id: &str, namespace: &NamespaceConfig) -> Result<()> {
-    let name = &namespace.name;
-    for list in [&namespace.models, &namespace.routing_keys]
-        .into_iter()
-        .flatten()
-    {
+/// Whether `name` is a DNS-1123 subdomain of at most `max_len` bytes, the
+/// form Kubernetes enforces for namespaces (63) and service accounts (253).
+fn is_dns1123_name(name: &str, max_len: usize) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= max_len
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'.')
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+}
+
+fn validate_allowlist(
+    cluster_id: &str,
+    namespace: &str,
+    field: &str,
+    list: Option<&Vec<String>>,
+    allow_empty_entry: bool,
+) -> Result<()> {
+    let Some(list) = list else {
+        return Ok(());
+    };
+    for entry in list {
         ensure!(
-            list.iter().all(|entry| !entry.trim().is_empty()),
-            "cluster {cluster_id:?} namespace {name:?}: model and routing key entries must be non-empty"
+            entry.trim() == entry,
+            "cluster {cluster_id:?} namespace {namespace:?}: {field} entry {entry:?} has surrounding whitespace"
+        );
+        ensure!(
+            allow_empty_entry || !entry.is_empty(),
+            "cluster {cluster_id:?} namespace {namespace:?}: {field} entries must be non-empty"
         );
     }
+    ensure!(
+        !list.iter().any(|entry| entry == AllowList::WILDCARD) || list.len() == 1,
+        "cluster {cluster_id:?} namespace {namespace:?}: {field} \"*\" must be the only entry"
+    );
+    Ok(())
+}
+
+fn validate_namespace(cluster_id: &str, namespace: &NamespaceConfig) -> Result<()> {
+    let name = &namespace.name;
+    ensure!(
+        is_dns1123_name(name, 63),
+        "cluster {cluster_id:?}: namespace {name:?} is not a valid Kubernetes namespace name"
+    );
+    validate_allowlist(cluster_id, name, "models", namespace.models.as_ref(), false)?;
+    validate_allowlist(
+        cluster_id,
+        name,
+        "routing_keys",
+        namespace.routing_keys.as_ref(),
+        true,
+    )?;
     let mut accounts = BTreeSet::new();
     for identity in &namespace.identities {
         ensure!(
-            !identity.service_account.is_empty(),
-            "cluster {cluster_id:?} namespace {name:?}: service_account must not be empty"
+            is_dns1123_name(&identity.service_account, 253),
+            "cluster {cluster_id:?} namespace {name:?}: service_account {:?} is not a valid Kubernetes name",
+            identity.service_account
         );
         ensure!(
             accounts.insert(identity.service_account.as_str()),
@@ -484,13 +549,58 @@ pub struct TrustedCluster {
     ingress_callers: BTreeSet<(String, String)>,
 }
 
+/// A compiled allowlist (D-SEC-07). Fails closed: an absent list compiles to
+/// `Only` of nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AllowList {
+    /// `["*"]`: everything is allowed.
+    All,
+    /// Exactly these entries are allowed.
+    Only(BTreeSet<String>),
+}
+
+impl AllowList {
+    /// The entry that allows everything.
+    pub const WILDCARD: &'static str = "*";
+
+    /// Compiles a configured list (`None` allows nothing).
+    pub fn from_config(list: Option<&Vec<String>>) -> Self {
+        match list {
+            Some(list) if list.iter().any(|entry| entry == Self::WILDCARD) => Self::All,
+            Some(list) => Self::Only(list.iter().cloned().collect()),
+            None => Self::Only(BTreeSet::new()),
+        }
+    }
+
+    /// Whether `value` is allowed.
+    pub fn allows(&self, value: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(entries) => entries.contains(value),
+        }
+    }
+
+    /// The only allowed entry, when the list names exactly one.
+    pub fn single(&self) -> Option<&str> {
+        match self {
+            Self::Only(entries) if entries.len() == 1 => entries.iter().next().map(String::as_str),
+            _ => None,
+        }
+    }
+
+    /// Whether nothing is allowed.
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Only(entries) if entries.is_empty())
+    }
+}
+
 /// Compiled namespace policy.
 #[derive(Clone, Debug)]
 pub struct NamespacePolicy {
-    /// Allowed models; `None` is unrestricted.
-    pub models: Option<Arc<BTreeSet<String>>>,
-    /// Allowed routing keys; empty means unscoped.
-    pub routing_keys: Arc<BTreeSet<String>>,
+    /// Allowed models.
+    pub models: Arc<AllowList>,
+    /// Allowed routing keys; `""` is unscoped traffic.
+    pub routing_keys: Arc<AllowList>,
     /// Rights per service account.
     pub identities: HashMap<String, BTreeSet<PoolRight>>,
 }
@@ -504,13 +614,10 @@ impl TrustedCluster {
                 (
                     namespace.name.clone(),
                     NamespacePolicy {
-                        models: namespace
-                            .models
-                            .as_ref()
-                            .map(|models| Arc::new(models.iter().cloned().collect())),
-                        routing_keys: Arc::new(
-                            namespace.routing_keys.iter().flatten().cloned().collect(),
-                        ),
+                        models: Arc::new(AllowList::from_config(namespace.models.as_ref())),
+                        routing_keys: Arc::new(AllowList::from_config(
+                            namespace.routing_keys.as_ref(),
+                        )),
                         identities: namespace
                             .identities
                             .iter()
@@ -565,7 +672,8 @@ pub enum ReloadOutcome {
 /// Readers take the current snapshot with [`IssuerRegistry::snapshot`], an
 /// `Arc` clone with no I/O; subscribers (the JWKS cache) watch for changes
 /// with [`IssuerRegistry::subscribe`].
-// D-SEC-04 (SRD PSA-03, SVC-02): declared trusted issuers, reloaded without restart.
+// D-SEC-04 (SRD PSA-03): declared trusted issuers.
+// D-SG-19 (SRD SVC-02): reloaded without restart.
 #[derive(Debug)]
 pub struct IssuerRegistry {
     path: Option<PathBuf>,
@@ -780,6 +888,52 @@ clusters:
                 "{text}: unexpected error {error:#}"
             );
         }
+    }
+
+    // D-SEC-07 (SRD PSA-11): allowlists fail closed; "*" is explicit.
+    #[test]
+    fn allowlists_fail_closed_and_wildcard_is_explicit() {
+        let absent = AllowList::from_config(None);
+        assert!(absent.is_empty() && !absent.allows("m"));
+        let all = AllowList::from_config(Some(&vec!["*".to_string()]));
+        assert!(all.allows("anything") && all.single().is_none());
+        let one = AllowList::from_config(Some(&vec!["".to_string()]));
+        assert_eq!(one.single(), Some(""));
+        assert!(one.allows("") && !one.allows("k"));
+    }
+
+    #[test]
+    fn rejects_bad_names_and_mixed_wildcards() {
+        let base = "version: 1\nclusters:\n  - cluster_id: a\n    region: r\n    issuer: i\n    jwks: {url: 'https://x'}\n    namespaces:\n";
+        for (namespace, expected) in [
+            (
+                "      - name: Team_A\n",
+                "not a valid Kubernetes namespace name",
+            ),
+            (
+                "      - name: team-a\n        identities:\n          - service_account: a/b\n            rights: [serve]\n",
+                "not a valid Kubernetes name",
+            ),
+            (
+                "      - name: team-a\n        models: ['*', m]\n",
+                "must be the only entry",
+            ),
+            (
+                "      - name: team-a\n        models: ['']\n",
+                "entries must be non-empty",
+            ),
+        ] {
+            let text = format!("{base}{namespace}");
+            let error = IssuerRegistryConfig::parse(&text).expect_err(&text);
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{text}: unexpected error {error:#}"
+            );
+        }
+        IssuerRegistryConfig::parse(&format!(
+            "{base}      - name: team-a\n        routing_keys: ['']\n"
+        ))
+        .expect("empty routing key means unscoped");
     }
 
     #[test]

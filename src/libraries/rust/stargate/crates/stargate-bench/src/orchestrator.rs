@@ -173,6 +173,8 @@ struct ComposeService {
     volumes: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     depends_on: BTreeMap<String, ComposeDependency>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    environment: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -240,6 +242,12 @@ fn build_compose_spec(
                 stargate_lb_config_container_path
             )],
             depends_on: BTreeMap::new(),
+            // The benchmark registers pylons without a worker-auth endpoint;
+            // older images ignore the variable.
+            environment: BTreeMap::from([(
+                "STARGATE_ALLOW_UNAUTHENTICATED_POOLS".to_string(),
+                "true".to_string(),
+            )]),
         },
     );
 
@@ -266,6 +274,7 @@ fn build_compose_spec(
                     ports: Vec::new(),
                     volumes: Vec::new(),
                     depends_on: BTreeMap::new(),
+                    environment: BTreeMap::new(),
                 },
             );
         }
@@ -309,6 +318,7 @@ fn build_compose_spec(
                 ports: Vec::new(),
                 volumes: Vec::new(),
                 depends_on,
+                environment: BTreeMap::new(),
             },
         );
     }

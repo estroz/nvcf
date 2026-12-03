@@ -272,16 +272,13 @@ impl StargateControlPlane for StargateService {
         }
 
         let token = bearer_token(request.metadata());
-        // D-SEC-05 (SRD PSA-10): a registration stream publishes state; in
-        // direct connectivity it also makes Stargate send the pool requests.
-        let purpose = if self.registration_connection_config.reverse_tunnel.is_some() {
-            AuthPurpose::Publish
-        } else {
-            AuthPurpose::ServeAndPublish
-        };
+        // D-SEC-05 (SRD PSA-10): a registration stream publishes state.
+        // Projected-token pools must register for the reverse tunnel, whose
+        // handshake separately requires the serve right; a direct
+        // registration from them is refused at admission.
         let auth_result = self
             .authenticator
-            .authenticate_for(token, purpose)
+            .authenticate_for(token, AuthPurpose::Publish)
             .await
             .map_err(|e| {
                 warn!(error = %e, "gRPC registration authentication failed");

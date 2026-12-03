@@ -23,8 +23,8 @@ use stargate::auth::jwks::{HttpJwksFetcher, JwksCache, system_clock};
 use stargate::auth::refusal::AuthRefusalMetrics;
 use stargate::auth::upstream::UpstreamAuthenticator;
 use stargate::auth::{
-    OpenAuthenticator, PoolAuthenticator, ProjectedTokenAuthenticator, TokenVerifier,
-    WorkerAuthenticator,
+    OpenAuthenticator, PoolAuthenticator, ProjectedTokenAuthenticator, RefuseAllAuthenticator,
+    TokenVerifier, WorkerAuthenticator,
 };
 use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
@@ -39,6 +39,7 @@ use stargate::runtime::{
 use stargate_forwarding::{ForwardingResolver, HeadlessDnsResolver, render_hostname};
 use stargate_protocol::BackendConnectivity;
 use stargate_tls::{ServerIdentityReloader, ServerTlsIdentity};
+use tracing::warn;
 
 use super::Args;
 
@@ -251,7 +252,7 @@ pub(super) fn runtime_config_from_args(
         lb_config_path: args.lb_config_path.clone(),
         metrics_prefix: args.metrics_prefix.clone(),
         forwarding: None,
-        authenticator: Arc::new(OpenAuthenticator),
+        authenticator: default_pool_authenticator(args),
         upstream_authenticator: None,
         warmup: WarmupConfig {
             warmup_duration: millis(args.readiness_warmup_ms),
@@ -407,6 +408,22 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         millis(args.token_leeway_ms),
         clock,
     ));
+    if args.production_config_check {
+        let insecure: Vec<_> = verifier
+            .registry()
+            .snapshot()
+            .clusters()
+            .filter_map(|cluster| {
+                let url = cluster.config.jwks.url.as_deref()?;
+                url.starts_with("http://")
+                    .then(|| cluster.config.cluster_id.clone())
+            })
+            .collect();
+        ensure!(
+            insecure.is_empty(),
+            "production configuration check failed: plaintext http JWKS URLs for clusters {insecure:?}"
+        );
+    }
     let metrics = AuthRefusalMetrics::new();
     let upstream = args.require_upstream_auth.then(|| {
         Arc::new(UpstreamAuthenticator::new(
@@ -415,7 +432,10 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         ))
     });
     Ok(Some(IssuerAuthStartup {
-        projected: Arc::new(ProjectedTokenAuthenticator::new(verifier, metrics.clone())),
+        projected: Arc::new(
+            ProjectedTokenAuthenticator::new(verifier, metrics.clone())
+                .with_revalidation_interval(millis(args.pool_revalidation_interval_ms)),
+        ),
         upstream,
         metrics,
     }))
@@ -426,11 +446,23 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
 // D-SEC-01 (SRD SEC-L2-01): production requires an authenticated ingress.
 pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     let mut violations = Vec::new();
+    if args.allow_unauthenticated_pools {
+        violations.push("--allow-unauthenticated-pools accepts pools without a credential");
+    }
     if args.issuer_registry_path.is_none() && args.worker_auth_endpoint.is_none() {
         violations.push(
-            "pool authentication is open: set --issuer-registry-path \
-             (or --worker-auth-endpoint during the worker-token migration window)",
+            "no pool authenticator is configured, so every pool is refused: set \
+             --issuer-registry-path (or --worker-auth-endpoint during the worker-token \
+             migration window)",
         );
+    }
+    // D-SEC-08 (SRD PSA-13): legacy worker tokens are verified only over verified TLS.
+    if args
+        .worker_auth_endpoint
+        .as_deref()
+        .is_some_and(|endpoint| !endpoint.starts_with("https://"))
+    {
+        violations.push("--worker-auth-endpoint must use https:// so worker tokens cross TLS");
     }
     if !args.require_upstream_auth {
         violations.push("the inference ingress is unauthenticated: set --require-upstream-auth");
@@ -465,6 +497,19 @@ pub(super) fn check_production_config(args: &Args) -> Result<()> {
         "production configuration check failed:\n- {}",
         violations.join("\n- ")
     )
+}
+
+/// The pool authenticator used when neither an issuer registry nor a legacy
+/// worker-auth endpoint is configured: refuse every pool, unless the
+/// development flag `--allow-unauthenticated-pools` is set.
+// D-SEC-06 (SRD PSA-04): fail closed by default; the open mode is an explicit development opt-in.
+pub(super) fn default_pool_authenticator(args: &Args) -> Arc<dyn WorkerAuthenticator> {
+    if args.allow_unauthenticated_pools {
+        warn!("--allow-unauthenticated-pools is set: pools connect without a credential");
+        Arc::new(OpenAuthenticator)
+    } else {
+        Arc::new(RefuseAllAuthenticator::new())
+    }
 }
 
 pub(super) fn worker_auth_startup_from_args(

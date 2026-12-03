@@ -25,6 +25,7 @@ use tracing::{Instrument, info, info_span, warn};
 use stargate_forwarding::{self as forwarding, ForwardingResolver, PeerResolution};
 use stargate_protocol::TunnelTransportProtocol;
 
+use crate::auth::{PoolPrincipal, WorkerAuthenticator};
 use crate::routing_state::{RegistrationGeneration, StargateState};
 use stargate_runtime::CriticalTaskGroup;
 
@@ -85,6 +86,64 @@ pub(super) fn spawn_reverse_connection_cleanup(
         }
         .instrument(cleanup_span),
     );
+}
+
+/// How long a tunnel whose pool credential was revoked keeps serving the
+/// requests already on it before Stargate closes it. Matches the proposed
+/// drain period of SDD 3.3 D-SG-21.
+pub(crate) const REVOKED_TUNNEL_DRAIN: Duration = Duration::from_secs(5 * 60);
+
+/// Revalidates a projected pool's tunnel every revalidation interval. When
+/// the principal stops validating (token expired, issuer or identity removed,
+/// rights or routing key withdrawn), the connection is removed from the
+/// registration at once, so no new request is sent on it. The connection is
+/// closed when the pool closes it or after [`REVOKED_TUNNEL_DRAIN`], which
+/// bounds how long requests already on it have to finish.
+/// Legacy and open connections are not revalidated.
+// D-SEC-03 (SRD PSA-06): live tunnels stop serving within the revalidation interval of losing trust.
+pub(super) fn spawn_reverse_connection_revalidation(
+    task_tracker: &TaskTracker,
+    authenticator: Arc<dyn WorkerAuthenticator>,
+    principal: Option<Arc<PoolPrincipal>>,
+    registration: Arc<RegistrationGeneration>,
+    connection: Connection,
+) {
+    let (Some(mut principal), Some(interval)) = (principal, authenticator.revalidation_interval())
+    else {
+        return;
+    };
+    let stable_id = connection.stable_id();
+    task_tracker.spawn(async move {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = connection.closed() => return,
+                _ = ticker.tick() => {}
+            }
+            match authenticator.revalidate_pool(&principal) {
+                Ok(current) => principal = current,
+                Err(refusal) => {
+                    warn!(
+                        inference_server_id = %registration.inference_server_id(),
+                        pool_id = %principal.pool_id,
+                        reason = refusal.reason.as_str(),
+                        "pool credential no longer valid; draining reverse tunnel"
+                    );
+                    registration
+                        .tunnel_connections()
+                        .remove_connection(stable_id);
+                    tokio::select! {
+                        _ = connection.closed() => {}
+                        _ = tokio::time::sleep(REVOKED_TUNNEL_DRAIN) => {
+                            connection.close(0u32.into(), b"pool credential revoked");
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    });
 }
 
 impl QuicHttpProxy {

@@ -282,6 +282,7 @@ mod tests {
             inference_server_url: "quic://127.0.0.1:1".to_string(),
             routing_key: None,
             reverse_tunnel: false,
+            pool_id: None,
         });
         let body = Body::from("still-available");
         let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();

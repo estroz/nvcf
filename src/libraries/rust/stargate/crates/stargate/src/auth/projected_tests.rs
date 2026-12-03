@@ -18,7 +18,6 @@
 //! Keys are generated locally with aws-lc-rs and served by an in-memory
 //! JWKS fetcher; no test touches the network. Time is a controllable clock.
 
-use std::collections::HashSet;
 use std::io::{self, Write};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,11 +35,12 @@ use serde_json::{Value, json};
 use stargate_proto::pb::{InferenceServerModelRegistration, InferenceServerRegistration};
 use tower::ServiceExt;
 
-use super::issuer_registry::{IssuerRegistry, IssuerRegistryConfig};
+use super::issuer_registry::{AllowList, IssuerRegistry, IssuerRegistryConfig};
 use super::jwks::{Clock, JwksCache, JwksFetcher, JwksUrlSource};
 use super::pool::PoolAuthenticator;
 use super::projected::{
-    DEFAULT_TOKEN_LEEWAY, ProjectedTokenAuthenticator, TokenVerifier, bind_registration_update,
+    DEFAULT_TOKEN_LEEWAY, MAX_TOKEN_BYTES, MAX_WARNED_CLAIMS, ProjectedTokenAuthenticator,
+    TokenVerifier, WarnedClaims, bind_registration_stream, bind_registration_update,
 };
 use super::refusal::{AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSurface};
 use super::upstream::{UpstreamAuthenticator, with_upstream_auth};
@@ -229,6 +229,8 @@ clusters:
       pinned: {}
     namespaces:
       - name: team-b
+        models: ["*"]
+        routing_keys: [""]
         identities:
           - service_account: pool
             rights: [serve, publish]
@@ -379,7 +381,7 @@ async fn valid_es256_token_verifies_against_pinned_keys() {
         result.routing_key, None,
         "no routing keys declared: unscoped"
     );
-    assert!(pool.allowed_models.is_none());
+    assert_eq!(*pool.allowed_models, AllowList::All);
 }
 
 // D-SEC-03 (SRD PSA-02): the audience separates pool tokens from gateway tokens.
@@ -524,7 +526,7 @@ async fn forged_and_malformed_tokens_are_refused() {
     );
 }
 
-// D-SEC-04 (SRD PSA-05, PSA-06): issuer key rotation; an unknown kid is
+// D-SEC-04 (SRD PSA-05): issuer key rotation; an unknown kid is
 // refused without a network call and picked up by the next refresh.
 #[tokio::test]
 async fn rotated_keys_are_picked_up_by_refresh() {
@@ -659,7 +661,7 @@ async fn allowlist_and_pool_binding_apply_to_registration() {
             InferenceServerModelRegistration::default(),
         );
     }
-    let mut warned = HashSet::new();
+    let mut warned = WarnedClaims::default();
     bind_registration_update(&mut update, &pool, &mut warned);
     assert_eq!(update.cluster_id, "cluster-a/team-a/pool");
     assert_eq!(update.models.keys().collect::<Vec<_>>(), vec!["model-x"]);
@@ -896,6 +898,7 @@ async fn upstream_auth_guards_inference_routes() {
     let router = with_upstream_auth(
         axum::Router::new()
             .route("/healthz", get(|| async { StatusCode::OK }))
+            .route("/debug/state", get(|| async { StatusCode::OK }))
             .route(
                 "/v1/chat/completions",
                 post(|request: Request<Body>| async move {
@@ -910,7 +913,11 @@ async fn upstream_auth_guards_inference_routes() {
     );
     let call = |path: &str, token: Option<&str>| {
         let mut builder =
-            Request::builder().method(if path == "/healthz" { "GET" } else { "POST" });
+            Request::builder().method(if matches!(path, "/healthz" | "/debug/state") {
+                "GET"
+            } else {
+                "POST"
+            });
         builder = builder.uri(path);
         if let Some(token) = token {
             builder = builder.header("authorization", format!("Bearer {token}"));
@@ -921,6 +928,11 @@ async fn upstream_auth_guards_inference_routes() {
     assert_eq!(
         call("/healthz", None).await.unwrap().status(),
         StatusCode::OK
+    );
+    assert_eq!(
+        call("/debug/state", None).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED,
+        "only the explicit probe paths are open"
     );
     let missing = call("/v1/chat/completions", None).await.unwrap();
     assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
@@ -951,12 +963,24 @@ async fn upstream_auth_guards_inference_routes() {
     assert_eq!(
         h.metrics
             .count(AuthSurface::Upstream, AuthRefusalReason::MissingToken),
-        1
+        2
     );
     assert_eq!(
         h.metrics
             .count(AuthSurface::Upstream, AuthRefusalReason::MissingRight),
         1
+    );
+
+    // An issuer outage past key expiry is a 503, not a credential error.
+    h.fetcher.fail();
+    h.advance(Duration::from_secs(3601));
+    let fresh =
+        rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate-ingress", "llm-gateway", "gateway"));
+    let outage = call("/v1/chat/completions", Some(&fresh)).await.unwrap();
+    assert_eq!(outage.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        outage.headers()["x-stargate-error-code"],
+        "auth_keys_unavailable"
     );
 }
 
@@ -978,4 +1002,249 @@ fn registry_example_in_module_docs_parses() {
         })
         .collect();
     IssuerRegistryConfig::parse(&yaml).expect("documented example is valid");
+}
+
+// D-SEC-08 (SRD PSA-13) and D-SEC-06 (SRD PSA-12): routing reads only `iss`
+// (and `sub`); a trusted-issuer token with mistyped claims is refused by the
+// projected path and never forwarded to the legacy service, and Kubernetes
+// tokens from unknown issuers are not forwarded either.
+#[tokio::test]
+async fn dispatch_is_by_issuer_only_and_never_falls_back() {
+    let h = Harness::new().await;
+    let pool = PoolAuthenticator::new(
+        h.projected.clone(),
+        Some(Arc::new(FakeLegacy)),
+        h.metrics.clone(),
+    );
+    let reason = |result: Result<AuthResult>| {
+        AuthRefusal::from_error(&result.expect_err("refused"))
+            .expect("refusal")
+            .reason
+    };
+    let mut mistyped = h.claims(ISSUER_A, "stargate", "team-a", "pool");
+    mistyped["exp"] = json!("tomorrow");
+    mistyped["kubernetes.io"] = json!(7);
+    assert_eq!(
+        reason(
+            pool.authenticate_for(Some(&rsa_keys()[0].sign(&mistyped)), AuthPurpose::Serve)
+                .await
+        ),
+        AuthRefusalReason::Malformed
+    );
+    let foreign =
+        rsa_keys()[0].sign(&h.claims("https://other.example", "stargate", "team-a", "pool"));
+    assert_eq!(
+        reason(
+            pool.authenticate_for(Some(&foreign), AuthPurpose::Serve)
+                .await
+        ),
+        AuthRefusalReason::UnknownIssuer
+    );
+    let oversized = "a".repeat(MAX_TOKEN_BYTES + 1);
+    assert_eq!(
+        reason(
+            pool.authenticate_for(Some(&oversized), AuthPurpose::Serve)
+                .await
+        ),
+        AuthRefusalReason::Malformed
+    );
+    assert_eq!(
+        h.verifier
+            .verify(&oversized, AuthSurface::Upstream)
+            .unwrap_err()
+            .reason,
+        AuthRefusalReason::Malformed
+    );
+}
+
+// D-SEC-05 (SRD PSA-10): authenticate() without a purpose grants nothing
+// less than both rights.
+#[tokio::test]
+async fn authenticate_without_purpose_is_strictest() {
+    let h = Harness::new().await;
+    let error = h
+        .projected
+        .authenticate(Some(&h.pool_token("announcer")))
+        .await
+        .expect_err("publish-only identity lacks serve");
+    assert_eq!(
+        AuthRefusal::from_error(&error).map(|refusal| refusal.reason),
+        Some(AuthRefusalReason::MissingRight)
+    );
+    let multi = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "team-multi", "pool"));
+    let error = h.projected.authenticate(Some(&multi)).await.unwrap_err();
+    assert_eq!(
+        AuthRefusal::from_error(&error).map(|refusal| refusal.reason),
+        Some(AuthRefusalReason::AmbiguousRoutingKey)
+    );
+}
+
+// D-SEC-07 (SRD PSA-11): an absent models list denies every model.
+#[tokio::test]
+async fn absent_model_list_denies_all() {
+    let extra = "      - name: team-none\n        routing_keys: [\"\"]\n        identities:\n          - service_account: pool\n            rights: [serve, publish]\n";
+    let h = Harness::with_registry(&registry_yaml(ec_key_b(), extra)).await;
+    let token = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "team-none", "pool"));
+    let pool = h
+        .pool(&token, AuthPurpose::Serve)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert!(!pool.is_model_allowed("model-x"));
+    assert!(pool.is_routing_key_allowed(None));
+    assert_eq!(pool.routing_key, None);
+}
+
+#[test]
+fn warned_claims_are_bounded() {
+    let mut warned = WarnedClaims::default();
+    for i in 0..(MAX_WARNED_CLAIMS * 2) {
+        warned.first(format!("model:{i}"));
+    }
+    assert_eq!(warned.len(), MAX_WARNED_CLAIMS);
+    assert!(!warned.first("model:0".to_string()));
+}
+
+fn registration(models: &[&str]) -> InferenceServerRegistration {
+    let mut update = InferenceServerRegistration {
+        inference_server_id: "replica-1".to_string(),
+        reverse_tunnel: true,
+        ..Default::default()
+    };
+    for model in models {
+        update.models.insert(
+            (*model).to_string(),
+            InferenceServerModelRegistration::default(),
+        );
+    }
+    update
+}
+
+type UpdateSender = tokio::sync::mpsc::Sender<Result<InferenceServerRegistration, tonic::Status>>;
+
+fn bound_stream(
+    h: &Harness,
+    principal: Arc<super::PoolPrincipal>,
+    interval: Duration,
+) -> (UpdateSender, super::projected::BoundRegistrationStream) {
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let authenticator: Arc<dyn WorkerAuthenticator> = Arc::new(
+        ProjectedTokenAuthenticator::new(h.verifier.clone(), h.metrics.clone())
+            .with_revalidation_interval(interval),
+    );
+    let stream = bind_registration_stream(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+        Some(principal),
+        authenticator,
+    );
+    (tx, stream)
+}
+
+async fn next_update(
+    stream: &mut super::projected::BoundRegistrationStream,
+) -> Option<Result<InferenceServerRegistration, tonic::Status>> {
+    use futures::StreamExt;
+    tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("stream should yield")
+}
+
+// D-SEC-03 (SRD PSA-06) and D-SEC-07 (SRD PSA-11): live registration streams
+// are revalidated: narrowed models are filtered, a removed identity or an
+// expired token ends the stream.
+#[tokio::test]
+async fn registration_stream_revalidation_filters_and_closes() {
+    let h = Harness::new().await;
+    let principal = h
+        .pool(&h.pool_token("pool"), AuthPurpose::Publish)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    let interval = Duration::from_millis(20);
+    let (tx, mut stream) = bound_stream(&h, principal.clone(), interval);
+    tx.send(Ok(registration(&["model-x", "model-y"])))
+        .await
+        .unwrap();
+    let update = next_update(&mut stream).await.unwrap().unwrap();
+    assert_eq!(update.models.len(), 2);
+    assert_eq!(update.cluster_id, "cluster-a/team-a/pool");
+
+    // Narrow the namespace to model-x; the next tick refreshes the principal.
+    let narrowed =
+        registry_yaml(ec_key_b(), "").replace("models: [model-x, model-y]", "models: [model-x]");
+    std::fs::write(&h.path, narrowed).unwrap();
+    h.registry.reload();
+    tokio::time::sleep(interval * 4).await;
+    tx.send(Ok(registration(&["model-x", "model-y"])))
+        .await
+        .unwrap();
+    let update = next_update(&mut stream).await.unwrap().unwrap();
+    assert_eq!(update.models.keys().collect::<Vec<_>>(), vec!["model-x"]);
+
+    // Token expiry (plus leeway) ends the stream with unauthenticated.
+    h.advance(Duration::from_secs(3600) + DEFAULT_TOKEN_LEEWAY + Duration::from_secs(1));
+    let status = next_update(&mut stream).await.unwrap().unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+    assert!(status.message().contains("expired"), "{status:?}");
+    assert!(next_update(&mut stream).await.is_none());
+
+    // Identity removed from the registry.
+    h.cache.refresh_now(ISSUER_A).await.unwrap();
+    let principal = h
+        .pool(&h.pool_token("server"), AuthPurpose::Serve)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    let (_tx, mut stream) = bound_stream(&h, principal, interval);
+    let without_server = registry_yaml(ec_key_b(), "")
+        .replace("models: [model-x, model-y]", "models: [model-x]")
+        .replace(
+            "          - service_account: server\n            rights: [serve]\n",
+            "",
+        );
+    std::fs::write(&h.path, without_server).unwrap();
+    h.registry.reload();
+    let status = next_update(&mut stream).await.unwrap().unwrap_err();
+    assert!(status.message().contains("unknown_identity"), "{status:?}");
+}
+
+// D-SEC-03 (SRD PSA-06): narrowed rights or a changed routing key also fail
+// revalidation.
+#[tokio::test]
+async fn revalidate_detects_narrowed_rights_and_routing_key() {
+    let h = Harness::new().await;
+    let principal = h
+        .pool(&h.pool_token("pool"), AuthPurpose::Serve)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    std::fs::write(
+        &h.path,
+        registry_yaml(ec_key_b(), "").replacen(
+            "          - service_account: pool\n            rights: [serve, publish]\n",
+            "          - service_account: pool\n            rights: [serve]\n",
+            1,
+        ),
+    )
+    .unwrap();
+    h.registry.reload();
+    assert_eq!(
+        h.projected.revalidate(&principal).unwrap_err().reason,
+        AuthRefusalReason::MissingRight
+    );
+    std::fs::write(
+        &h.path,
+        registry_yaml(ec_key_b(), "")
+            .replace("routing_keys: [tenant-a]", "routing_keys: [tenant-b]"),
+    )
+    .unwrap();
+    h.registry.reload();
+    assert_eq!(
+        h.projected.revalidate(&principal).unwrap_err().reason,
+        AuthRefusalReason::RoutingKeyRevoked
+    );
 }

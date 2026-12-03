@@ -42,6 +42,9 @@ use tracing::warn;
 // D-SEC-06 (SRD PSA-12): bounded refusal reasons, counted and audited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AuthRefusalReason {
+    /// No pool authenticator is configured, so every pool is refused
+    /// (D-SEC-06 default).
+    NotConfigured,
     /// No credential was presented although authentication is configured.
     MissingToken,
     /// The credential is not a well-formed JWT, or a required claim is absent
@@ -75,11 +78,21 @@ pub enum AuthRefusalReason {
     /// The identity lacks the right this surface needs (serve, publish or
     /// ingress; PSA-10).
     MissingRight,
-    /// The pool's namespace declares several routing keys and the connection
-    /// path cannot carry which one the pool serves.
+    /// The pool's namespace declares several routing keys (or `"*"`) and the
+    /// connection path cannot carry which one the pool serves.
     AmbiguousRoutingKey,
+    /// The pool's namespace declares no routing key, so it may serve nothing.
+    NoRoutingKey,
+    /// Revalidation found the routing key the connection is bound to no
+    /// longer declared for the pool (D-SEC-07).
+    RoutingKeyRevoked,
+    /// A projected-token pool registered for direct connectivity; projected
+    /// pools must dial Stargate over the reverse tunnel (PSA-14 is P2).
+    ReverseTunnelRequired,
     /// The legacy NVCF worker-token check refused the token (PSA-13).
     LegacyRejected,
+    /// The legacy NVCF worker-token check could not be reached.
+    LegacyUnavailable,
     /// The token is not a projected token from a trusted issuer and no legacy
     /// worker-token authenticator is configured.
     LegacyNotConfigured,
@@ -87,7 +100,8 @@ pub enum AuthRefusalReason {
 
 impl AuthRefusalReason {
     /// Every reason, in label order. Used to pre-create metric series.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 22] = [
+        Self::NotConfigured,
         Self::MissingToken,
         Self::Malformed,
         Self::UnknownIssuer,
@@ -103,13 +117,18 @@ impl AuthRefusalReason {
         Self::UnknownIdentity,
         Self::MissingRight,
         Self::AmbiguousRoutingKey,
+        Self::NoRoutingKey,
+        Self::RoutingKeyRevoked,
+        Self::ReverseTunnelRequired,
         Self::LegacyRejected,
+        Self::LegacyUnavailable,
         Self::LegacyNotConfigured,
     ];
 
     /// Stable `snake_case` label for metrics and logs.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::NotConfigured => "not_configured",
             Self::MissingToken => "missing_token",
             Self::Malformed => "malformed",
             Self::UnknownIssuer => "unknown_issuer",
@@ -125,7 +144,11 @@ impl AuthRefusalReason {
             Self::UnknownIdentity => "unknown_identity",
             Self::MissingRight => "missing_right",
             Self::AmbiguousRoutingKey => "ambiguous_routing_key",
+            Self::NoRoutingKey => "no_routing_key",
+            Self::RoutingKeyRevoked => "routing_key_revoked",
+            Self::ReverseTunnelRequired => "reverse_tunnel_required",
             Self::LegacyRejected => "legacy_rejected",
+            Self::LegacyUnavailable => "legacy_unavailable",
             Self::LegacyNotConfigured => "legacy_not_configured",
         }
     }
@@ -186,6 +209,32 @@ pub struct PresentedIdentity {
     pub subject: Option<String>,
     /// Pod name from the `kubernetes.io` claim, for audit only (PSA-08).
     pub pod_name: Option<String>,
+}
+
+/// Longest presented claim value kept for logs, in bytes.
+pub const MAX_PRESENTED_FIELD_BYTES: usize = 256;
+
+impl PresentedIdentity {
+    /// Builds a presented identity, truncating each attacker-controlled value
+    /// to [`MAX_PRESENTED_FIELD_BYTES`] so refusal logs stay bounded.
+    pub fn new(issuer: Option<&str>, subject: Option<&str>, pod_name: Option<&str>) -> Self {
+        Self {
+            issuer: issuer.map(truncate_field),
+            subject: subject.map(truncate_field),
+            pod_name: pod_name.map(truncate_field),
+        }
+    }
+}
+
+fn truncate_field(value: &str) -> String {
+    if value.len() <= MAX_PRESENTED_FIELD_BYTES {
+        return value.to_string();
+    }
+    let mut end = MAX_PRESENTED_FIELD_BYTES;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &value[..end])
 }
 
 impl fmt::Display for PresentedIdentity {
@@ -332,6 +381,17 @@ impl AuthRefusalMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presented_fields_are_truncated() {
+        let long = "x".repeat(10_000);
+        let presented = PresentedIdentity::new(Some(&long), Some("sub"), None);
+        assert_eq!(
+            presented.issuer.as_deref().map(str::len),
+            Some(MAX_PRESENTED_FIELD_BYTES + 3)
+        );
+        assert_eq!(presented.subject.as_deref(), Some("sub"));
+    }
 
     #[test]
     fn reason_labels_are_unique_and_snake_case() {

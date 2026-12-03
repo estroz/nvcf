@@ -26,9 +26,12 @@
 //!   D-SEC-07; SRD PSA-02..PSA-11, DSC-10).
 //! - [`PoolAuthenticator`]: fail-closed combination of the two, selected per
 //!   token (SDD 4.7, D-SEC-06, D-SEC-08; SRD PSA-04, PSA-12, PSA-13).
-//! - [`OpenAuthenticator`]: accepts everyone; the development default kept
-//!   for compatibility with released launch specifications, rejected by the
-//!   production configuration check.
+//! - [`OpenAuthenticator`]: accepts everyone. Used only with the explicit
+//!   development flag `--allow-unauthenticated-pools`, which the production
+//!   configuration check rejects.
+//! - [`RefuseAllAuthenticator`]: the default when no authenticator is
+//!   configured; refuses every pool connection (SDD 4.7, D-SEC-06, SRD
+//!   PSA-04).
 //!
 //! [`upstream::UpstreamAuthenticator`] verifies the LLM Gateway's token on the
 //! HTTP ingress (SDD 4.7, D-SEC-01, SRD SEC-L2-01).
@@ -59,7 +62,9 @@ use tracing::debug;
 
 pub use issuer_registry::{IssuerRegistry, PoolRight};
 pub use pool::PoolAuthenticator;
-pub use projected::{PoolIdentity, PoolPrincipal, ProjectedTokenAuthenticator, TokenVerifier};
+pub use projected::{
+    PoolIdentity, PoolPrincipal, ProjectedTokenAuthenticator, TokenRoute, TokenVerifier,
+};
 pub use refusal::{AuthRefusal, AuthRefusalReason};
 
 /// Outcome of a successful pool authentication.
@@ -86,15 +91,15 @@ impl AuthResult {
 // D-SEC-05 (SRD PSA-10): serving and state publication are authorized separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthPurpose {
-    /// No right is checked (identity only).
+    /// No right is checked (identity only). Never used on a pool surface;
+    /// `authenticate` without a purpose applies `ServeAndPublish`.
     Any,
     /// Accept requests: tunnel handshake, reverse WebTransport CONNECT.
     Serve,
-    /// Announce state: registration stream in reverse connectivity, where a
-    /// separate handshake authorizes serving.
+    /// Announce state: the registration stream. Projected-token pools must
+    /// register for the reverse tunnel, whose handshake authorizes serving.
     Publish,
-    /// Registration in direct connectivity, where registering also makes
-    /// Stargate dial the pool and send it requests.
+    /// Both rights; the strictest purpose, used when none is given.
     ServeAndPublish,
 }
 
@@ -143,6 +148,35 @@ pub trait WorkerAuthenticator: Send + Sync {
     fn register_metrics(&self, registry: &prometheus::Registry, prefix: &str) -> Result<()> {
         let _ = (registry, prefix);
         Ok(())
+    }
+
+    /// Re-checks a live projected-token principal against current trust and
+    /// returns it refreshed (current declared models and routing keys), or
+    /// the refusal that should close its stream or connection. Counts
+    /// refusals. Default: unchanged, for authenticators without principals.
+    fn revalidate_pool(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> std::result::Result<Arc<PoolPrincipal>, AuthRefusal> {
+        Ok(principal.clone())
+    }
+
+    /// How often live projected-token streams and connections are
+    /// revalidated; `None` disables revalidation (no projected tokens).
+    fn revalidation_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Counts and audits a refusal decided outside the authenticator (for
+    /// example a projected pool registering for direct connectivity).
+    /// Default: logs only.
+    fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {
+        tracing::warn!(
+            reason = refusal.reason.as_str(),
+            presented = %refusal.presented,
+            context,
+            "authentication refused"
+        );
     }
 }
 
@@ -204,12 +238,50 @@ fn auth_result_from_gateway_response(response: AuthLlmWorkerResponse) -> AuthRes
     })
 }
 
+/// Accepts every pool without a credential. Development only: selected by
+/// `--allow-unauthenticated-pools`, rejected by the production check.
 pub struct OpenAuthenticator;
 
 #[async_trait::async_trait]
 impl WorkerAuthenticator for OpenAuthenticator {
     async fn authenticate(&self, _token: Option<&str>) -> Result<AuthResult> {
         Ok(AuthResult::default())
+    }
+}
+
+/// Refuses every pool connection. The default when neither an issuer
+/// registry nor a legacy worker-auth endpoint is configured.
+// D-SEC-06 (SRD PSA-04): with authentication not configured, pool connections are refused.
+pub struct RefuseAllAuthenticator {
+    metrics: Arc<refusal::AuthRefusalMetrics>,
+}
+
+impl RefuseAllAuthenticator {
+    /// Creates the authenticator with its own refusal counters.
+    pub fn new() -> Self {
+        Self {
+            metrics: refusal::AuthRefusalMetrics::new(),
+        }
+    }
+}
+
+impl Default for RefuseAllAuthenticator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait::async_trait]
+impl WorkerAuthenticator for RefuseAllAuthenticator {
+    async fn authenticate(&self, _token: Option<&str>) -> Result<AuthResult> {
+        let refusal = AuthRefusal::new(AuthRefusalReason::NotConfigured);
+        self.metrics
+            .record(refusal::AuthSurface::Pool, &refusal, "no_authenticator");
+        Err(anyhow::Error::new(refusal))
+    }
+
+    fn register_metrics(&self, registry: &prometheus::Registry, prefix: &str) -> Result<()> {
+        self.metrics.register(registry, prefix)
     }
 }
 

@@ -23,7 +23,10 @@ use tracing::{info, warn};
 use crate::routing_state::StargateState;
 use crate::tunnel::QuicHttpProxy;
 
-use super::{ReverseConnectionCleanupKind, spawn_reverse_connection_cleanup};
+use super::{
+    ReverseConnectionCleanupKind, spawn_reverse_connection_cleanup,
+    spawn_reverse_connection_revalidation,
+};
 
 pub(super) async fn handle_reverse_handshake(
     connection: Connection,
@@ -53,6 +56,7 @@ pub(super) async fn handle_reverse_handshake(
 
     let result = match proxy
         .authenticator
+        // D-SEC-05 (SRD PSA-10): accepting requests over a tunnel needs the serve right.
         .authenticate_for(
             handshake.auth_token.as_deref(),
             crate::auth::AuthPurpose::Serve,
@@ -82,9 +86,14 @@ pub(super) async fn handle_reverse_handshake(
         "reverse handshake authenticated"
     );
 
-    let Some(registration) = state.reverse_tunnel_registration(&inference_server_id) else {
+    // D-SEC-05 (SRD PSA-09): the tunnel attaches only to a registration made
+    // by the same principal (same pool ID, or legacy to legacy).
+    let pool_id = result.pool.as_ref().map(|pool| pool.pool_id.as_str());
+    let Some(registration) = state.reverse_tunnel_registration(pool_id, &inference_server_id)
+    else {
         warn!(
             inference_server_id = %inference_server_id,
+            pool_id = pool_id.unwrap_or(""),
             "reverse handshake NACK: unauthorized inference_server_id"
         );
         send_handshake_nack(
@@ -96,7 +105,9 @@ pub(super) async fn handle_reverse_handshake(
         bail!("unauthorized inference_server_id in reverse handshake: {inference_server_id}");
     };
 
-    if result.routing_key.as_deref() != registration.routing_key().as_deref() {
+    if result.routing_key.as_deref() != registration.routing_key().as_deref()
+        || registration.pool_id() != pool_id
+    {
         warn!(
             inference_server_id = %inference_server_id,
             quic_routing_key = ?result.routing_key,
@@ -138,6 +149,13 @@ pub(super) async fn handle_reverse_handshake(
     quinn_send.finish().context("finish ACK stream")?;
 
     info!(inference_server_id = %inference_server_id, "reverse tunnel connection established");
+    spawn_reverse_connection_revalidation(
+        task_tracker,
+        proxy.authenticator.clone(),
+        result.pool,
+        registration.clone(),
+        connection.clone(),
+    );
     spawn_reverse_connection_cleanup(
         task_tracker,
         registration,

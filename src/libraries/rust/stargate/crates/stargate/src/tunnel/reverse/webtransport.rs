@@ -29,7 +29,10 @@ use crate::tunnel::QuicHttpProxy;
 use super::super::connection::TunnelConnection;
 use super::super::http3::{H3ServerRequestStream, h3_error};
 use super::super::webtransport::build_webtransport_server_connection;
-use super::{ReverseConnectionCleanupKind, spawn_reverse_connection_cleanup};
+use super::{
+    ReverseConnectionCleanupKind, spawn_reverse_connection_cleanup,
+    spawn_reverse_connection_revalidation,
+};
 
 pub(super) async fn handle_reverse_webtransport_connect(
     connection: Connection,
@@ -90,6 +93,7 @@ pub(super) async fn handle_reverse_webtransport_connect(
 
     let result = match proxy
         .authenticator
+        // D-SEC-05 (SRD PSA-10): accepting requests over a tunnel needs the serve right.
         .authenticate_for(auth_token.as_deref(), crate::auth::AuthPurpose::Serve)
         .await
     {
@@ -105,12 +109,18 @@ pub(super) async fn handle_reverse_webtransport_connect(
         }
     };
 
-    let Some(registration) = state.reverse_tunnel_registration(&inference_server_id) else {
+    // D-SEC-05 (SRD PSA-09): the tunnel attaches only to a registration made
+    // by the same principal (same pool ID, or legacy to legacy).
+    let pool_id = result.pool.as_ref().map(|pool| pool.pool_id.as_str());
+    let Some(registration) = state.reverse_tunnel_registration(pool_id, &inference_server_id)
+    else {
         send_webtransport_connect_response(&mut stream, StatusCode::NOT_FOUND).await?;
         bail!("unauthorized inference_server_id in reverse WebTransport: {inference_server_id}");
     };
 
-    if result.routing_key.as_deref() != registration.routing_key().as_deref() {
+    if result.routing_key.as_deref() != registration.routing_key().as_deref()
+        || registration.pool_id() != pool_id
+    {
         send_webtransport_connect_response(&mut stream, StatusCode::FORBIDDEN).await?;
         bail!("QUIC routing_key does not match gRPC registration: {inference_server_id}");
     }
@@ -128,6 +138,13 @@ pub(super) async fn handle_reverse_webtransport_connect(
     }
 
     info!(inference_server_id = %inference_server_id, "reverse WebTransport tunnel established");
+    spawn_reverse_connection_revalidation(
+        task_tracker,
+        proxy.authenticator.clone(),
+        result.pool,
+        registration.clone(),
+        connection.clone(),
+    );
     spawn_reverse_connection_cleanup(
         task_tracker,
         registration,

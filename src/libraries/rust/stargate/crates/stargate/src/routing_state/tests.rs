@@ -113,6 +113,7 @@ impl RegistrationScenario {
                 inference_server_url: url.to_string(),
                 routing_key,
                 reverse_tunnel: false,
+                pool_id: None,
             })
             .unwrap()
     }
@@ -423,6 +424,7 @@ fn routed_backend(
         inference_server_url: format!("quic://{inference_server_id}"),
         routing_key: None,
         reverse_tunnel: false,
+        pool_id: None,
     };
     let registration = match cluster_generation {
         Some(generation) => test_registration_generation_in_cluster(identity, generation),
@@ -1687,6 +1689,7 @@ async fn dropping_retired_cluster_generation_decrements_active_reservation_gauge
         inference_server_url: format!("quic://127.0.0.1:{port}"),
         routing_key: target.routing_key.clone(),
         reverse_tunnel: false,
+        pool_id: None,
     };
     let update = |identity: &RegistrationIdentity| InferenceServerRegistration {
         inference_server_id: identity.inference_server_id.clone(),
@@ -3850,4 +3853,55 @@ fn capacity_domain_read_never_misses_a_running_request() {
     stop.store(true, Ordering::Release);
 
     assert_eq!(reader.join().expect("reader thread panicked"), 0);
+}
+
+fn pool_identity(id: &str, pool_id: Option<&str>) -> RegistrationIdentity {
+    RegistrationIdentity {
+        inference_server_id: id.to_string(),
+        cluster_id: pool_id.unwrap_or(id).to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: pool_id.map(str::to_owned),
+    }
+}
+
+// D-SEC-05 (SRD PSA-09): registration IDs are scoped by the authenticated
+// pool; one pool can neither occupy nor find another pool's registration,
+// and legacy registrations are kept apart from projected ones.
+#[tokio::test]
+async fn registration_ids_are_scoped_by_pool() {
+    let state = StargateState::new();
+    let a = state
+        .begin_registration(&pool_identity("pylon", Some("c1/team-a/pool")))
+        .expect("pool A registers");
+    let b = state
+        .begin_registration(&pool_identity("pylon", Some("c2/team-b/pool")))
+        .expect("pool B registers the same id without colliding with A");
+    let legacy = state
+        .begin_registration(&pool_identity("pylon", None))
+        .expect("a legacy registration does not collide with projected ones");
+    let duplicate = state
+        .begin_registration(&pool_identity("pylon", Some("c1/team-a/pool")))
+        .err()
+        .expect("the same pool cannot register the id twice");
+    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+
+    let found = |pool: Option<&str>| state.reverse_tunnel_registration(pool, "pylon");
+    assert!(Arc::ptr_eq(
+        &found(Some("c1/team-a/pool")).unwrap(),
+        &a.generation()
+    ));
+    assert!(Arc::ptr_eq(
+        &found(Some("c2/team-b/pool")).unwrap(),
+        &b.generation()
+    ));
+    assert!(Arc::ptr_eq(&found(None).unwrap(), &legacy.generation()));
+    assert!(found(Some("c3/team-c/pool")).is_none());
+
+    state.end_registration(a).await;
+    assert!(found(Some("c1/team-a/pool")).is_none());
+    assert!(found(Some("c2/team-b/pool")).is_some());
+    state.end_registration(b).await;
+    state.end_registration(legacy).await;
 }

@@ -35,4 +35,19 @@ pub(crate) struct RegistrationIdentity {
     pub(crate) inference_server_url: String,
     pub(crate) routing_key: Option<String>,
     pub(crate) reverse_tunnel: bool,
+    /// Authenticated pool ID for projected-token registrations; `None` for
+    /// legacy worker-token (and development open) registrations. Part of the
+    /// registration key, so `inference_server_id` is scoped per pool.
+    // D-SEC-05 (SRD PSA-09): pool-chosen IDs are scoped by the authenticated pool.
+    pub(crate) pool_id: Option<String>,
+}
+
+/// Key of a live registration: the authenticating pool (or `None` for
+/// legacy) and the pool-chosen `inference_server_id`.
+pub(crate) type RegistrationKey = (Option<String>, String);
+
+impl RegistrationIdentity {
+    pub(crate) fn registration_key(&self) -> RegistrationKey {
+        (self.pool_id.clone(), self.inference_server_id.clone())
+    }
 }

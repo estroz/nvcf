@@ -23,12 +23,16 @@
 //! `ingress_callers`.
 //!
 //! [`with_upstream_auth`] wraps the proxy router. When enabled it checks
-//! `Authorization: Bearer <token>` on every `/v1/` route (inference and the
-//! model listing) and leaves `/healthz`, `/readyz`, `/debug/state` open so
-//! probes keep working. Missing or invalid tokens get `401` with
+//! `Authorization: Bearer <token>` on every route except the explicit list
+//! [`OPEN_PATHS`] (`/healthz`, `/readyz`), so routes added later are
+//! protected by default and `/debug/state` is protected too (D-SEC-09).
+//! Missing or invalid tokens get `401` with
 //! `x-stargate-error-code: unauthenticated`; a valid token from an identity
-//! that is not an ingress caller gets `403` with `forbidden`. Refusals are
-//! counted as `surface="upstream"` and logged with the presented identity.
+//! that is not an ingress caller gets `403` with `forbidden`; when the
+//! issuer's keys are unavailable the answer is `503` with
+//! `auth_keys_unavailable`, so the gateway sees an outage rather than bad
+//! credentials. Refusals are counted as `surface="upstream"` and logged with
+//! the presented identity (truncated), never the token or the request path.
 //! The verified `Authorization` header is removed before the request is
 //! forwarded, so the gateway's credential never reaches a pool.
 //!
@@ -49,8 +53,8 @@ use tracing::debug;
 use super::projected::TokenVerifier;
 use super::refusal::{AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSurface};
 
-/// Path prefix whose routes require upstream authentication.
-pub const PROTECTED_PATH_PREFIX: &str = "/v1/";
+/// Routes reachable without the gateway token: the health probes.
+pub const OPEN_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
 /// A verified upstream caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,7 +128,7 @@ async fn require_upstream_auth(
     mut request: Request,
     next: Next,
 ) -> Response {
-    if !request.uri().path().starts_with(PROTECTED_PATH_PREFIX) {
+    if OPEN_PATHS.contains(&request.uri().path()) {
         return next.run(request).await;
     }
     match auth.verify_authorization(request.headers().get(header::AUTHORIZATION)) {
@@ -140,11 +144,13 @@ async fn require_upstream_auth(
         }
         Err(refusal) => {
             auth.metrics
-                .record(AuthSurface::Upstream, &refusal, request.uri().path());
-            let (status, code) = if refusal.reason == AuthRefusalReason::MissingRight {
-                (StatusCode::FORBIDDEN, "forbidden")
-            } else {
-                (StatusCode::UNAUTHORIZED, "unauthenticated")
+                .record(AuthSurface::Upstream, &refusal, "ingress");
+            let (status, code) = match refusal.reason {
+                AuthRefusalReason::MissingRight => (StatusCode::FORBIDDEN, "forbidden"),
+                AuthRefusalReason::KeysUnavailable => {
+                    (StatusCode::SERVICE_UNAVAILABLE, "auth_keys_unavailable")
+                }
+                _ => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             };
             (
                 status,

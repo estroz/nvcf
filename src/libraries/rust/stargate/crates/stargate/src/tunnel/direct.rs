@@ -51,6 +51,12 @@ pub struct QuicHttpProxy {
 }
 
 impl QuicHttpProxy {
+    /// The pool authenticator shared by the tunnel handshakes and the
+    /// registration stream.
+    pub(crate) fn authenticator(&self) -> &Arc<dyn WorkerAuthenticator> {
+        &self.authenticator
+    }
+
     pub fn new(
         config: QuicTunnelConfig,
         authenticator: Arc<dyn WorkerAuthenticator>,

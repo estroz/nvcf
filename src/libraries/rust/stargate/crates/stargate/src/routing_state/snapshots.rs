@@ -100,6 +100,7 @@ impl RoutingTargetSnapshot {
                         inference_server_url: "quic://127.0.0.1:5000".to_string(),
                         routing_key: None,
                         reverse_tunnel: false,
+                        pool_id: None,
                     });
                 let owner = Arc::new(RoutedClusterState::new(
                     registration.cluster_generation.clone(),

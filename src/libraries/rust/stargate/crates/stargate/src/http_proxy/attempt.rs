@@ -674,6 +674,7 @@ mod tests {
                 inference_server_url: format!("quic://127.0.0.1:{port}"),
                 routing_key: target.routing_key.clone(),
                 reverse_tunnel: true,
+                pool_id: None,
             };
             let registration = app.state.begin_registration(&identity).unwrap();
             let update = stargate_proto::pb::InferenceServerRegistration {
@@ -768,6 +769,7 @@ mod tests {
             inference_server_url: "quic://127.0.0.1:5001".to_string(),
             routing_key: target.routing_key.clone(),
             reverse_tunnel: true,
+            pool_id: None,
         };
         let registration = app.state.begin_registration(&identity).unwrap();
         let update = stargate_proto::pb::InferenceServerRegistration {
@@ -896,6 +898,7 @@ mod tests {
                 inference_server_url: "quic://127.0.0.1:5000".to_string(),
                 routing_key: None,
                 reverse_tunnel: false,
+                pool_id: None,
             }),
             cluster_id: "cluster-a".to_string(),
             inference_server_id: "backend-a".to_string(),

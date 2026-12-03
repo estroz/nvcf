@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::{debug, info, warn};
 
-use crate::auth::AuthResult;
+use crate::auth::projected::bind_registration_stream;
+use crate::auth::refusal::PresentedIdentity;
+use crate::auth::{AuthRefusal, AuthRefusalReason, AuthResult};
 use crate::routing_state::{RegistrationIdentity, RunningRegistration, StargateState};
 use crate::tunnel::{EnsureConnectedResult, QuicHttpProxy, RegistrationTunnel};
 
@@ -96,7 +98,7 @@ impl RegistrationError {
 }
 
 pub(super) async fn process_registration_stream(
-    stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
+    stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Send + Unpin + 'static,
     state: Arc<StargateState>,
     connection: RegistrationConnectionConfig,
     responses: flume::Sender<Result<InferenceServerAck, Status>>,
@@ -104,19 +106,14 @@ pub(super) async fn process_registration_stream(
     idle_timeout: Option<Duration>,
     stop: CancellationToken,
 ) {
-    // D-SEC-05 (SRD PSA-09, DSC-10) and D-SEC-07 (SRD PSA-11): a pool
-    // authenticated by a projected token may only announce state for its own
-    // pool ID and its declared models. Legacy streams pass through unchanged.
-    let pool = auth_result.pool.clone();
-    let mut warned = std::collections::HashSet::new();
-    let mut stream = stream.map(move |item| {
-        item.map(|mut update| {
-            if let Some(pool) = &pool {
-                crate::auth::projected::bind_registration_update(&mut update, pool, &mut warned);
-            }
-            update
-        })
-    });
+    // D-SEC-05 (SRD PSA-09, DSC-10), D-SEC-07 (SRD PSA-11) and D-SEC-03
+    // (SRD PSA-06): a pool authenticated by a projected token may only
+    // announce state for its own pool ID and its declared models, and the
+    // stream ends when its credential stops validating. Legacy streams pass
+    // through unchanged.
+    let authenticator = connection.quic_proxy.authenticator().clone();
+    let mut stream =
+        bind_registration_stream(stream, auth_result.pool.clone(), authenticator.clone());
     let first_update = match next_registration_update(&mut stream, idle_timeout, &stop).await {
         Ok(Some(received)) => received,
         Ok(None) => return,
@@ -129,11 +126,35 @@ pub(super) async fn process_registration_stream(
             return;
         }
     };
-    let session = match RegistrationSession::start(
+    let pool_id = auth_result.pool.as_ref().map(|pool| pool.pool_id.as_str());
+    if pool_id.is_some() && !first_update.update.reverse_tunnel {
+        // D-SEC-05 (SRD PSA-10): a direct registration would make Stargate
+        // dial the pool and send it requests without the serve right being
+        // checked; Stargate-initiated pool connections are P2 (PSA-14).
+        let pool = auth_result.pool.as_ref().expect("pool_id implies pool");
+        authenticator.record_refusal(
+            &AuthRefusal::with_presented(
+                AuthRefusalReason::ReverseTunnelRequired,
+                PresentedIdentity::new(Some(&pool.issuer), Some(&pool.pool_id), None),
+            ),
+            "registration",
+        );
+        let _ = send_registration_response(
+            &responses,
+            &stop,
+            Err(Status::permission_denied(
+                "projected-token pools must register for the reverse tunnel",
+            )),
+        )
+        .await;
+        return;
+    }
+    let session = match RegistrationSession::start_for_pool(
         &first_update.update,
         state,
         connection,
         auth_result.routing_key.as_deref(),
+        pool_id,
     ) {
         Ok(session) => session,
         Err(status) => {
@@ -277,14 +298,28 @@ pub(super) fn negotiated_registration_update_idle_timeout(
 }
 
 impl RegistrationSession {
+    #[cfg(test)]
     fn start(
         update: &InferenceServerRegistration,
         state: Arc<StargateState>,
         connection: RegistrationConnectionConfig,
         routing_key: Option<&str>,
     ) -> Result<Self, Status> {
-        let identity =
+        Self::start_for_pool(update, state, connection, routing_key, None)
+    }
+
+    /// Admits the first update and begins the registration keyed by
+    /// `(pool_id, inference_server_id)`.
+    fn start_for_pool(
+        update: &InferenceServerRegistration,
+        state: Arc<StargateState>,
+        connection: RegistrationConnectionConfig,
+        routing_key: Option<&str>,
+        pool_id: Option<&str>,
+    ) -> Result<Self, Status> {
+        let mut identity =
             admit_initial_registration(update, connection.reverse_tunnel.is_some(), routing_key)?;
+        identity.pool_id = pool_id.map(ToOwned::to_owned);
         let registration = state.begin_registration(&identity)?;
         let generation = registration.generation();
         let tunnel = if identity.reverse_tunnel {
@@ -458,6 +493,7 @@ mod tests {
             inference_server_url: url.to_owned(),
             routing_key: None,
             reverse_tunnel: false,
+            pool_id: None,
         }
     }
 
@@ -511,7 +547,7 @@ mod tests {
     }
 
     async fn process_test_stream(
-        stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Unpin,
+        stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Send + Unpin + 'static,
         state: Arc<StargateState>,
         responses: flume::Sender<Result<InferenceServerAck, Status>>,
         idle_timeout: Option<Duration>,
@@ -637,6 +673,45 @@ mod tests {
             .begin_registration(&identity)
             .expect("idle timeout should release the registration identity");
         state.end_registration(replacement).await;
+    }
+
+    // D-SEC-05 (SRD PSA-10): a projected-token pool cannot register for
+    // direct connectivity, which would make Stargate dial it and send it
+    // requests without the serve right being checked.
+    #[tokio::test]
+    async fn projected_pool_direct_registration_is_refused() {
+        let state = Arc::new(StargateState::default());
+        let identity = direct_identity("pool-direct", "quic://127.0.0.1:1");
+        let update = registration_update(&identity, Some("model-direct"));
+        let (tx, rx) = flume::bounded(1);
+        let mut principal = crate::auth::projected::test_principal("c1/team-a/pool");
+        principal.rights = [crate::auth::PoolRight::Publish].into_iter().collect();
+        process_registration_stream(
+            futures::stream::iter([Ok(update)]),
+            state.clone(),
+            test_registration_connection_config(),
+            tx,
+            AuthResult {
+                routing_key: None,
+                pool: Some(Arc::new(principal)),
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+
+        let status = rx
+            .try_recv()
+            .expect("a refusal is sent")
+            .expect_err("direct registration refused");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(
+            state
+                .reverse_tunnel_registration(Some("c1/team-a/pool"), "pool-direct")
+                .is_none()
+        );
+        let target = crate::routing_state::RoutingTargetKey::new(None, "model-direct");
+        assert!(state.candidates_for_target(&target).await.is_empty());
     }
 
     #[tokio::test]

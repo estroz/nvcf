@@ -20,9 +20,10 @@
 //!   projected Kubernetes service-account token with audience `stargate`.
 //!   [`TokenVerifier`] checks signature, `iss`, `aud`, `exp`/`nbf`/`iat` with
 //!   a small leeway, and a maximum lifetime so long-lived tokens are refused.
-//!   [`ProjectedTokenAuthenticator::revalidate`] is the seam the connection
-//!   owner (handshake v2 / `tokenRefresh`) uses to close connections whose
-//!   credential expired or whose identity left trust.
+//!   [`ProjectedTokenAuthenticator::revalidate`] re-checks an established
+//!   principal; the registration stream ([`bind_registration_stream`]) and
+//!   the reverse tunnel owner call it every revalidation interval (at most
+//!   30 s) and close the stream or connection when it fails.
 //! - D-SEC-04 (SRD PSA-03, PSA-05, PSA-07): issuers come only from the
 //!   [`IssuerRegistry`]; keys come only from the in-memory [`JwksCache`].
 //! - D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10): the verified `sub`
@@ -31,33 +32,44 @@
 //!   Serving and publishing are separate rights checked per
 //!   [`AuthPurpose`].
 //! - D-SEC-07 (SRD PSA-11): the namespace's declared models and routing keys
-//!   travel in the [`PoolPrincipal`]; [`bind_registration_update`] drops
-//!   undeclared models and overrides any cluster claim with the pool ID.
+//!   travel in the [`PoolPrincipal`] and are refreshed on every
+//!   revalidation; [`bind_registration_update`] drops undeclared models and
+//!   overrides any cluster claim with the pool ID.
 //!
 //! Pod name and UID never form part of the identity; the pod name is kept for
 //! audit only (PSA-08).
 //!
 //! Design note: the legacy [`AuthResult::routing_key`] carries one routing
-//! key per connection. A namespace declaring exactly one routing key binds
-//! its pools to it; none means unscoped. A namespace declaring several cannot
-//! be expressed on today's registration and handshake, which carry no
-//! announced key, so pools there are refused (`ambiguous_routing_key`) for
-//! serve and publish until handshake v2 announces the key and checks it with
-//! [`PoolPrincipal::is_routing_key_allowed`].
+//! key per connection. A namespace declaring exactly one routing key binds its
+//! pools to it (`""` binds them to unscoped traffic). A namespace declaring
+//! several keys, or `"*"`, cannot be expressed on today's registration and
+//! handshake, which carry no announced key, so pools there are refused
+//! (`ambiguous_routing_key`) until handshake v2 announces the key and checks
+//! it with [`PoolPrincipal::is_routing_key_allowed`].
+//!
+//! Design note: until the control stream carries `tokenRefresh` (handshake v2
+//! slice), a revalidated connection closes once its token expires (plus the
+//! leeway) and the pool reconnects with its refreshed token file. In-band
+//! refresh removes that reconnect.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use futures::{Stream, StreamExt};
 use jsonwebtoken::dangerous::insecure_decode_claims;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Validation, decode, decode_header};
 use serde::Deserialize;
 use stargate_proto::pb::InferenceServerRegistration;
+use tonic::Status;
 use tracing::{debug, warn};
 
-use super::issuer_registry::{IssuerRegistry, PoolRight, TrustedCluster};
+use super::issuer_registry::{
+    AllowList, IssuerRegistry, NamespacePolicy, PoolRight, TrustedCluster,
+};
 use super::jwks::{ACCEPTED_ALGORITHMS, Clock, JwksCache};
 use super::refusal::{
     AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSurface, PresentedIdentity,
@@ -66,6 +78,18 @@ use super::{AuthPurpose, AuthResult, WorkerAuthenticator};
 
 /// Default clock-skew leeway for `exp`, `nbf` and `iat`.
 pub const DEFAULT_TOKEN_LEEWAY: Duration = Duration::from_secs(30);
+/// Largest accepted leeway; a larger value would weaken expiry.
+pub const MAX_TOKEN_LEEWAY: Duration = Duration::from_secs(5 * 60);
+/// Largest token accepted for parsing, in bytes. Longer tokens are refused
+/// as `malformed` before any decoding.
+pub const MAX_TOKEN_BYTES: usize = 16 * 1024;
+/// Default period between revalidations of live projected-token streams and
+/// connections.
+pub const DEFAULT_REVALIDATION_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest allowed revalidation period: PSA-06 bounds revocation at 30 s.
+pub const MAX_REVALIDATION_INTERVAL: Duration = Duration::from_secs(30);
+/// Most distinct ignored claims (cluster or model names) logged per stream.
+pub const MAX_WARNED_CLAIMS: usize = 256;
 
 const SERVICE_ACCOUNT_SUBJECT_PREFIX: &str = "system:serviceaccount:";
 
@@ -81,15 +105,12 @@ pub struct PoolIdentity {
 }
 
 impl PoolIdentity {
-    /// Derived pool ID, `<cluster>/<namespace>/<service account>`. Cluster IDs
-    /// cannot contain `/` and Kubernetes names cannot either, so the ID is
-    /// unambiguous.
+    /// Derived pool ID, `<cluster>/<namespace>/<service account>`. The
+    /// registry rejects `/` in cluster IDs and requires DNS-1123 namespace
+    /// and service-account names, so the ID is unambiguous.
     // D-SEC-05 (SRD PSA-08): pool ID derived from cluster, namespace and service account.
     pub fn pool_id(&self) -> String {
-        format!(
-            "{}/{}/{}",
-            self.cluster_id, self.namespace, self.service_account
-        )
+        self.to_string()
     }
 }
 
@@ -118,16 +139,19 @@ pub struct PoolPrincipal {
     pub scopes: BTreeMap<String, String>,
     /// Rights granted to this identity.
     pub rights: BTreeSet<PoolRight>,
-    /// Models the pool may announce; `None` is unrestricted (D-SEC-07).
-    pub allowed_models: Option<Arc<BTreeSet<String>>>,
-    /// Routing keys the pool may serve; empty means unscoped (D-SEC-07).
-    pub allowed_routing_keys: Arc<BTreeSet<String>>,
-    /// Token expiry; the connection must be re-verified before this
-    /// (D-SEC-03, PSA-06).
+    /// Models the pool may announce (D-SEC-07).
+    pub allowed_models: Arc<AllowList>,
+    /// Routing keys the pool may serve; `""` is unscoped (D-SEC-07).
+    pub allowed_routing_keys: Arc<AllowList>,
+    /// Routing key the connection is bound to (`None` is unscoped). Equals
+    /// [`AuthResult::routing_key`].
+    pub routing_key: Option<String>,
+    /// Token expiry; revalidation closes the connection after this plus the
+    /// leeway (D-SEC-03, PSA-06).
     pub expires_at: SystemTime,
     /// Pod name from the token, for audit only.
     pub pod_name: Option<String>,
-    /// Registry revision the principal was authorized against.
+    /// Registry revision the principal was last authorized against.
     pub registry_revision: u64,
 }
 
@@ -139,25 +163,33 @@ impl PoolPrincipal {
 
     /// Whether the pool may announce `model_id` (D-SEC-07).
     pub fn is_model_allowed(&self, model_id: &str) -> bool {
-        self.allowed_models
-            .as_ref()
-            .is_none_or(|models| models.contains(model_id))
+        self.allowed_models.allows(model_id)
     }
 
     /// Whether the pool may serve `routing_key` (`None` is unscoped traffic).
     pub fn is_routing_key_allowed(&self, routing_key: Option<&str>) -> bool {
-        match routing_key {
-            None => self.allowed_routing_keys.is_empty(),
-            Some(key) => self.allowed_routing_keys.contains(key),
-        }
+        self.allowed_routing_keys.allows(routing_key.unwrap_or(""))
     }
 
-    /// The single routing key a legacy connection binds to, if the namespace
-    /// declares exactly one.
-    pub fn bound_routing_key(&self) -> Option<String> {
-        (self.allowed_routing_keys.len() == 1)
-            .then(|| self.allowed_routing_keys.iter().next().cloned())
-            .flatten()
+    fn presented(&self) -> PresentedIdentity {
+        PresentedIdentity::new(
+            Some(&self.issuer),
+            Some(&format!(
+                "{SERVICE_ACCOUNT_SUBJECT_PREFIX}{}:{}",
+                self.identity.namespace, self.identity.service_account
+            )),
+            self.pod_name.as_deref(),
+        )
+    }
+}
+
+/// The routing key a connection binds to under `policy`.
+fn bind_routing_key(policy: &NamespacePolicy) -> Result<Option<String>, AuthRefusalReason> {
+    match policy.routing_keys.single() {
+        Some("") => Ok(None),
+        Some(key) => Ok(Some(key.to_string())),
+        None if policy.routing_keys.is_empty() => Err(AuthRefusalReason::NoRoutingKey),
+        None => Err(AuthRefusalReason::AmbiguousRoutingKey),
     }
 }
 
@@ -180,10 +212,9 @@ pub struct VerifiedToken {
     pub presented: PresentedIdentity,
 }
 
+/// Strictly typed claims, read only after the signature verified.
 #[derive(Debug, Default, Deserialize)]
 struct Claims {
-    #[serde(default)]
-    iss: Option<String>,
     #[serde(default)]
     sub: Option<String>,
     #[serde(default)]
@@ -212,6 +243,31 @@ struct NamedObject {
     name: Option<String>,
 }
 
+/// The only claims read before verification. Every other claim is ignored
+/// here, so a mistyped claim cannot change where a token is routed.
+#[derive(Debug, Default, Deserialize)]
+struct RoutingClaims {
+    #[serde(default)]
+    iss: Option<serde_json::Value>,
+    #[serde(default)]
+    sub: Option<serde_json::Value>,
+}
+
+/// Where a pool token goes before verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenRoute {
+    /// The token names a registry issuer: verify as a projected token only.
+    Projected,
+    /// A Kubernetes service-account token from an issuer outside the
+    /// registry: refuse as `unknown_issuer`, never forward it to the legacy
+    /// worker-token service.
+    ForeignServiceAccount,
+    /// Not a projected token: the legacy worker-token path may check it.
+    Legacy,
+    /// Larger than [`MAX_TOKEN_BYTES`]: refuse as `malformed`.
+    Oversized,
+}
+
 /// Verifies projected service-account JWTs against the issuer registry and
 /// cached keys. Shared by pool and upstream authentication; no I/O.
 // D-SEC-04 (SRD PSA-05): verification from cached issuer keys only.
@@ -223,7 +279,8 @@ pub struct TokenVerifier {
 }
 
 impl TokenVerifier {
-    /// Creates a verifier. `leeway` applies to `exp`, `nbf` and `iat`.
+    /// Creates a verifier. `leeway` applies to `exp`, `nbf` and `iat` and is
+    /// capped at [`MAX_TOKEN_LEEWAY`].
     pub fn new(
         registry: Arc<IssuerRegistry>,
         keys: Arc<JwksCache>,
@@ -233,7 +290,7 @@ impl TokenVerifier {
         Self {
             registry,
             keys,
-            leeway,
+            leeway: leeway.min(MAX_TOKEN_LEEWAY),
             clock,
         }
     }
@@ -243,34 +300,72 @@ impl TokenVerifier {
         &self.registry
     }
 
-    /// Whether `token` claims (unverified) an issuer in the registry. Used
-    /// only to choose between the projected and legacy paths.
-    pub fn claims_trusted_issuer(&self, token: &str) -> bool {
-        insecure_decode_claims::<Claims>(token)
-            .ok()
-            .and_then(|claims| claims.iss)
-            .is_some_and(|issuer| {
-                self.registry
-                    .snapshot()
-                    .cluster_for_issuer(&issuer)
-                    .is_some()
-            })
+    /// Chooses the path for a pool token from its unverified `iss` (and, for
+    /// untrusted issuers, `sub`) only.
+    // D-SEC-08 (SRD PSA-13): projected and legacy tokens are told apart by issuer, never retried across paths.
+    pub fn route(&self, token: &str) -> TokenRoute {
+        if token.len() > MAX_TOKEN_BYTES {
+            return TokenRoute::Oversized;
+        }
+        if decode_header(token).is_err() {
+            return TokenRoute::Legacy;
+        }
+        let Ok(claims) = insecure_decode_claims::<RoutingClaims>(token) else {
+            return TokenRoute::Legacy;
+        };
+        let issuer = claims.iss.as_ref().and_then(serde_json::Value::as_str);
+        if issuer.is_some_and(|issuer| {
+            self.registry
+                .snapshot()
+                .cluster_for_issuer(issuer)
+                .is_some()
+        }) {
+            return TokenRoute::Projected;
+        }
+        let subject = claims.sub.as_ref().and_then(serde_json::Value::as_str);
+        if subject.is_some_and(|sub| sub.starts_with(SERVICE_ACCOUNT_SUBJECT_PREFIX)) {
+            return TokenRoute::ForeignServiceAccount;
+        }
+        TokenRoute::Legacy
+    }
+
+    /// The presented identity, read leniently from unverified claims.
+    pub fn presented_identity(token: &str) -> PresentedIdentity {
+        if token.len() > MAX_TOKEN_BYTES {
+            return PresentedIdentity::default();
+        }
+        let Ok(claims) = insecure_decode_claims::<serde_json::Value>(token) else {
+            return PresentedIdentity::default();
+        };
+        fn text(value: Option<&serde_json::Value>) -> Option<&str> {
+            value.and_then(serde_json::Value::as_str)
+        }
+        PresentedIdentity::new(
+            text(claims.get("iss")),
+            text(claims.get("sub")),
+            text(
+                claims
+                    .get("kubernetes.io")
+                    .and_then(|k8s| k8s.get("pod"))
+                    .and_then(|pod| pod.get("name")),
+            ),
+        )
     }
 
     /// Verifies `token` for `surface` (which selects the accepted audiences).
     pub fn verify(&self, token: &str, surface: AuthSurface) -> Result<VerifiedToken, AuthRefusal> {
-        let unverified = insecure_decode_claims::<Claims>(token)
+        if token.len() > MAX_TOKEN_BYTES {
+            return Err(AuthRefusal::new(AuthRefusalReason::Malformed));
+        }
+        let unverified = insecure_decode_claims::<RoutingClaims>(token)
             .map_err(|_| AuthRefusal::new(AuthRefusalReason::Malformed))?;
-        let presented = PresentedIdentity {
-            issuer: unverified.iss.clone(),
-            subject: unverified.sub.clone(),
-            pod_name: pod_name(&unverified),
-        };
+        let presented = Self::presented_identity(token);
         let refuse = |reason| AuthRefusal::with_presented(reason, presented.clone());
 
         let issuer = unverified
             .iss
-            .as_deref()
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
             .ok_or_else(|| refuse(AuthRefusalReason::Malformed))?;
         let snapshot = self.registry.snapshot();
         let cluster = snapshot
@@ -362,20 +457,16 @@ impl TokenVerifier {
             cluster,
             namespace,
             service_account,
-            pod_name: pod_name(&claims),
+            pod_name: claims
+                .kubernetes
+                .as_ref()
+                .and_then(|k8s| k8s.pod.as_ref())
+                .and_then(|pod| pod.name.clone()),
             expires_at,
             registry_revision: snapshot.revision,
             presented,
         })
     }
-}
-
-fn pod_name(claims: &Claims) -> Option<String> {
-    claims
-        .kubernetes
-        .as_ref()
-        .and_then(|k8s| k8s.pod.as_ref())
-        .and_then(|pod| pod.name.clone())
 }
 
 fn unix_secs(time: SystemTime) -> i64 {
@@ -448,12 +539,25 @@ fn service_account_subject(claims: &Claims) -> Option<(String, String)> {
 pub struct ProjectedTokenAuthenticator {
     verifier: Arc<TokenVerifier>,
     metrics: Arc<AuthRefusalMetrics>,
+    revalidation_interval: Duration,
 }
 
 impl ProjectedTokenAuthenticator {
-    /// Creates the authenticator. Refusals are counted in `metrics`.
+    /// Creates the authenticator. Refusals are counted in `metrics`; live
+    /// streams and connections are revalidated every
+    /// [`DEFAULT_REVALIDATION_INTERVAL`].
     pub fn new(verifier: Arc<TokenVerifier>, metrics: Arc<AuthRefusalMetrics>) -> Self {
-        Self { verifier, metrics }
+        Self {
+            verifier,
+            metrics,
+            revalidation_interval: DEFAULT_REVALIDATION_INTERVAL,
+        }
+    }
+
+    /// Sets the revalidation period, capped at [`MAX_REVALIDATION_INTERVAL`].
+    pub fn with_revalidation_interval(mut self, interval: Duration) -> Self {
+        self.revalidation_interval = interval.min(MAX_REVALIDATION_INTERVAL);
+        self
     }
 
     /// The shared verifier.
@@ -487,9 +591,11 @@ impl ProjectedTokenAuthenticator {
         {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
-        if purpose != AuthPurpose::Any && policy.routing_keys.len() > 1 {
-            return Err(refuse(AuthRefusalReason::AmbiguousRoutingKey));
-        }
+        let routing_key = match (bind_routing_key(policy), purpose) {
+            (Ok(key), _) => key,
+            (Err(_), AuthPurpose::Any) => None,
+            (Err(reason), _) => return Err(refuse(reason)),
+        };
         let identity = PoolIdentity {
             cluster_id: verified.cluster.config.cluster_id.clone(),
             namespace: verified.namespace.clone(),
@@ -504,32 +610,27 @@ impl ProjectedTokenAuthenticator {
             rights: rights.clone(),
             allowed_models: policy.models.clone(),
             allowed_routing_keys: policy.routing_keys.clone(),
+            routing_key: routing_key.clone(),
             expires_at: verified.expires_at,
             pod_name: verified.pod_name.clone(),
             registry_revision: verified.registry_revision,
         };
         Ok(AuthResult {
-            routing_key: principal.bound_routing_key(),
+            routing_key,
             pool: Some(Arc::new(principal)),
         })
     }
 
     /// Re-checks an established principal against the current clock and
-    /// registry: expiry, issuer still trusted, identity still declared with
-    /// the same rights. The connection owner calls this periodically (within
-    /// the 30 s bound of PSA-06) and on `tokenRefresh`, and closes the
-    /// connection on error. No I/O.
-    // D-SEC-03 (SRD PSA-06): seam for closing connections whose credential or trust lapsed.
-    pub fn revalidate(&self, principal: &PoolPrincipal) -> Result<(), AuthRefusal> {
-        let presented = PresentedIdentity {
-            issuer: Some(principal.issuer.clone()),
-            subject: Some(format!(
-                "{SERVICE_ACCOUNT_SUBJECT_PREFIX}{}:{}",
-                principal.identity.namespace, principal.identity.service_account
-            )),
-            pod_name: principal.pod_name.clone(),
-        };
-        let refuse = |reason| AuthRefusal::with_presented(reason, presented.clone());
+    /// registry and returns it with the current declared models and routing
+    /// keys. Fails when the token expired (plus leeway), the issuer or
+    /// identity left the registry, any right granted at authentication was
+    /// withdrawn, or the routing key the connection is bound to changed. No
+    /// I/O; does not count or log.
+    // D-SEC-03 (SRD PSA-06): close connections whose credential expired or whose trust lapsed.
+    // D-SEC-07 (SRD PSA-11): narrowed model lists apply to live streams.
+    pub fn revalidate(&self, principal: &PoolPrincipal) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        let refuse = |reason| AuthRefusal::with_presented(reason, principal.presented());
         if (self.verifier.clock)() > principal.expires_at + self.verifier.leeway {
             return Err(refuse(AuthRefusalReason::Expired));
         }
@@ -538,14 +639,25 @@ impl ProjectedTokenAuthenticator {
             .cluster_for_issuer(&principal.issuer)
             .filter(|cluster| cluster.config.cluster_id == principal.identity.cluster_id)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIssuer))?;
-        let rights = cluster
+        let policy = cluster
             .namespace(&principal.identity.namespace)
-            .and_then(|policy| policy.identities.get(&principal.identity.service_account))
+            .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
+        let rights = policy
+            .identities
+            .get(&principal.identity.service_account)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
         if !principal.rights.iter().all(|right| rights.contains(right)) {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
-        Ok(())
+        if bind_routing_key(policy).ok() != Some(principal.routing_key.clone()) {
+            return Err(refuse(AuthRefusalReason::RoutingKeyRevoked));
+        }
+        Ok(Arc::new(PoolPrincipal {
+            allowed_models: policy.models.clone(),
+            allowed_routing_keys: policy.routing_keys.clone(),
+            registry_revision: snapshot.revision,
+            ..principal.clone()
+        }))
     }
 
     fn refuse(&self, refusal: AuthRefusal, context: &str) -> anyhow::Error {
@@ -556,8 +668,11 @@ impl ProjectedTokenAuthenticator {
 
 #[async_trait::async_trait]
 impl WorkerAuthenticator for ProjectedTokenAuthenticator {
+    /// Without a purpose, the strictest one applies: the identity must hold
+    /// both rights and bind to one routing key.
     async fn authenticate(&self, token: Option<&str>) -> anyhow::Result<AuthResult> {
-        self.authenticate_for(token, AuthPurpose::Any).await
+        self.authenticate_for(token, AuthPurpose::ServeAndPublish)
+            .await
     }
 
     async fn authenticate_for(
@@ -595,22 +710,66 @@ impl WorkerAuthenticator for ProjectedTokenAuthenticator {
     ) -> anyhow::Result<()> {
         self.metrics.register(registry, prefix)
     }
+
+    fn revalidate_pool(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        self.revalidate(principal).inspect_err(|refusal| {
+            self.metrics
+                .record(AuthSurface::Pool, refusal, "revalidate");
+        })
+    }
+
+    fn revalidation_interval(&self) -> Option<Duration> {
+        Some(self.revalidation_interval)
+    }
+
+    fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {
+        self.metrics.record(AuthSurface::Pool, refusal, context);
+    }
+}
+
+/// Bounded set of claims already logged as ignored on one stream.
+#[derive(Debug, Default)]
+pub struct WarnedClaims {
+    seen: HashSet<String>,
+}
+
+impl WarnedClaims {
+    /// Whether `key` should be logged now: true the first time, false after
+    /// that and once [`MAX_WARNED_CLAIMS`] distinct keys were logged.
+    pub fn first(&mut self, key: String) -> bool {
+        if self.seen.len() >= MAX_WARNED_CLAIMS || self.seen.contains(&key) {
+            return false;
+        }
+        self.seen.insert(key)
+    }
+
+    /// Number of distinct claims logged.
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether nothing was logged.
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
 }
 
 /// Binds one registration update to its authenticated pool: the cluster claim
 /// is replaced by the pool ID and models the namespace does not declare are
-/// removed. `warned` remembers models already logged so a heartbeat stream
-/// does not repeat the warning every second.
+/// removed. Ignored claims are logged once each, up to [`MAX_WARNED_CLAIMS`]
+/// per stream.
 // D-SEC-05 (SRD PSA-09, DSC-10): state accepted only for the authenticated pool; claims for another cluster ignored.
 // D-SEC-07 (SRD PSA-11): undeclared announced models are ignored.
 pub fn bind_registration_update(
     update: &mut InferenceServerRegistration,
     principal: &PoolPrincipal,
-    warned: &mut HashSet<String>,
+    warned: &mut WarnedClaims,
 ) {
     if update.cluster_id != principal.pool_id {
-        if !update.cluster_id.is_empty() && warned.insert(format!("cluster:{}", update.cluster_id))
-        {
+        if !update.cluster_id.is_empty() && warned.first(format!("cluster:{}", update.cluster_id)) {
             warn!(
                 pool_id = %principal.pool_id,
                 claimed_cluster_id = %update.cluster_id,
@@ -622,7 +781,7 @@ pub fn bind_registration_update(
     }
     update.models.retain(|model_id, _| {
         let allowed = principal.is_model_allowed(model_id);
-        if !allowed && warned.insert(format!("model:{model_id}")) {
+        if !allowed && warned.first(format!("model:{model_id}")) {
             warn!(
                 pool_id = %principal.pool_id,
                 model_id = %model_id,
@@ -632,4 +791,108 @@ pub fn bind_registration_update(
         }
         allowed
     });
+}
+
+/// A registration stream after pool binding.
+pub type BoundRegistrationStream =
+    Pin<Box<dyn Stream<Item = Result<InferenceServerRegistration, Status>> + Send>>;
+
+/// Wraps a registration stream for an authenticated pool.
+///
+/// Legacy streams (`pool` is `None`) pass through unchanged. For a projected
+/// pool, every update is bound with [`bind_registration_update`] against the
+/// current principal, and every revalidation interval the principal is
+/// re-checked with [`WorkerAuthenticator::revalidate_pool`]. On failure the
+/// stream yields `unauthenticated` and ends, so the registration session
+/// deregisters the pool: new requests stop at once and requests already on
+/// the tunnel finish.
+// D-SEC-03 (SRD PSA-06): revoked or expired pool credentials end the registration within the revalidation interval.
+// D-SEC-05 (SRD PSA-09, DSC-10): state accepted only for the authenticated pool.
+pub fn bind_registration_stream<S>(
+    stream: S,
+    pool: Option<Arc<PoolPrincipal>>,
+    authenticator: Arc<dyn WorkerAuthenticator>,
+) -> BoundRegistrationStream
+where
+    S: Stream<Item = Result<InferenceServerRegistration, Status>> + Send + Unpin + 'static,
+{
+    let Some(mut principal) = pool else {
+        return Box::pin(stream);
+    };
+    let interval = authenticator.revalidation_interval();
+    Box::pin(async_stream::stream! {
+        let mut stream = stream;
+        let mut warned = WarnedClaims::default();
+        let mut ticker = interval.map(|period| {
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker
+        });
+        loop {
+            let next = match ticker.as_mut() {
+                Some(ticker) => tokio::select! {
+                    biased;
+                    _ = ticker.tick() => None,
+                    next = stream.next() => Some(next),
+                },
+                None => Some(stream.next().await),
+            };
+            let Some(next) = next else {
+                match authenticator.revalidate_pool(&principal) {
+                    Ok(current) => principal = current,
+                    Err(refusal) => {
+                        warn!(
+                            pool_id = %principal.pool_id,
+                            reason = refusal.reason.as_str(),
+                            "closing registration stream: pool credential no longer valid"
+                        );
+                        yield Err(Status::unauthenticated(format!(
+                            "pool credential no longer valid: {}",
+                            refusal.reason
+                        )));
+                        return;
+                    }
+                }
+                continue;
+            };
+            match next {
+                None => return,
+                Some(Ok(mut update)) => {
+                    bind_registration_update(&mut update, &principal, &mut warned);
+                    yield Ok(update);
+                }
+                Some(Err(status)) => {
+                    yield Err(status);
+                    return;
+                }
+            }
+        }
+    })
+}
+
+/// A principal for tests that do not exercise token verification: rights
+/// `serve` and `publish`, all models, unscoped, expiring in an hour.
+#[cfg(test)]
+pub(crate) fn test_principal(pool_id: &str) -> PoolPrincipal {
+    let mut parts = pool_id.splitn(3, '/');
+    let mut next = || parts.next().unwrap_or("").to_string();
+    let identity = PoolIdentity {
+        cluster_id: next(),
+        namespace: next(),
+        service_account: next(),
+    };
+    PoolPrincipal {
+        pool_id: pool_id.to_string(),
+        identity,
+        issuer: "https://issuer.test".to_string(),
+        region: "test".to_string(),
+        scopes: BTreeMap::new(),
+        rights: [PoolRight::Serve, PoolRight::Publish].into_iter().collect(),
+        allowed_models: Arc::new(AllowList::All),
+        allowed_routing_keys: Arc::new(AllowList::Only([String::new()].into_iter().collect())),
+        routing_key: None,
+        expires_at: SystemTime::now() + Duration::from_secs(3600),
+        pod_name: None,
+        registry_revision: 1,
+    }
 }

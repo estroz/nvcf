@@ -62,8 +62,13 @@ pub const INITIAL_FETCH_BACKOFF: Duration = Duration::from_secs(1);
 /// Longest retry delay after failed fetches (also capped by the refresh
 /// interval).
 pub const MAX_FETCH_BACKOFF: Duration = Duration::from_secs(60);
-/// Timeout for one JWKS HTTP fetch.
+/// Timeout for one JWKS HTTP fetch, including reading the body.
 pub const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest JWKS body accepted; larger responses fail the fetch, so a
+/// misbehaving issuer endpoint cannot exhaust replica memory.
+pub const MAX_JWKS_BODY_BYTES: usize = 256 * 1024;
+/// Most keys kept from one JWKS document.
+pub const MAX_JWKS_KEYS: usize = 64;
 
 /// Wall-clock source. Injected so tests can move time.
 pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -124,6 +129,9 @@ pub fn parse_jwks_document(text: &str) -> Result<Vec<VerificationKey>> {
     let Some(entries) = document.get("keys").and_then(|keys| keys.as_array()) else {
         bail!("JWKS has no \"keys\" array");
     };
+    if entries.len() > MAX_JWKS_KEYS {
+        bail!("JWKS has {} keys, more than {MAX_JWKS_KEYS}", entries.len());
+    }
     Ok(entries.iter().filter_map(parse_jwk).collect())
 }
 
@@ -186,48 +194,72 @@ pub trait JwksFetcher: Send + Sync + 'static {
 /// HTTPS fetcher using the platform trust store plus an optional extra CA.
 #[derive(Default)]
 pub struct HttpJwksFetcher {
-    clients: Mutex<HashMap<Option<PathBuf>, reqwest::Client>>,
+    platform_client: Mutex<Option<reqwest::Client>>,
 }
 
 impl HttpJwksFetcher {
-    fn client(&self, ca_cert_path: Option<&PathBuf>) -> Result<reqwest::Client> {
-        let key = ca_cert_path.cloned();
-        if let Some(client) = self.clients.lock().get(&key) {
-            return Ok(client.clone());
-        }
-        let mut builder = reqwest::Client::builder()
+    /// Client for one fetch. With a CA bundle the bundle replaces the
+    /// platform roots, so a private issuer is trusted only through its own CA;
+    /// the bundle is re-read on every fetch so a rotated CA needs no restart.
+    async fn client(&self, ca_cert_path: Option<&PathBuf>) -> Result<reqwest::Client> {
+        let builder = reqwest::Client::builder()
             .timeout(JWKS_FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none());
-        if let Some(path) = ca_cert_path {
-            let pem = std::fs::read(path)
-                .with_context(|| format!("failed to read JWKS CA bundle {}", path.display()))?;
-            for cert in reqwest::Certificate::from_pem_bundle(&pem)
-                .with_context(|| format!("invalid JWKS CA bundle {}", path.display()))?
-            {
-                builder = builder.add_root_certificate(cert);
+        let Some(path) = ca_cert_path else {
+            if let Some(client) = self.platform_client.lock().as_ref() {
+                return Ok(client.clone());
             }
+            let client = builder
+                .build()
+                .context("failed to build JWKS HTTP client")?;
+            *self.platform_client.lock() = Some(client.clone());
+            return Ok(client);
+        };
+        let pem = tokio::fs::read(path)
+            .await
+            .with_context(|| format!("failed to read JWKS CA bundle {}", path.display()))?;
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("invalid JWKS CA bundle {}", path.display()))?;
+        if certs.is_empty() {
+            bail!("JWKS CA bundle {} has no certificate", path.display());
         }
-        let client = builder
+        builder
+            .tls_certs_only(certs)
             .build()
-            .context("failed to build JWKS HTTP client")?;
-        self.clients.lock().insert(key, client.clone());
-        Ok(client)
+            .context("failed to build JWKS HTTP client")
     }
 }
 
 #[async_trait::async_trait]
 impl JwksFetcher for HttpJwksFetcher {
     async fn fetch(&self, source: &JwksUrlSource) -> Result<String> {
-        let response = self
-            .client(source.ca_cert_path.as_ref())?
-            .get(&source.url)
-            .header("accept", "application/json, application/jwk-set+json")
-            .send()
-            .await
-            .context("JWKS request failed")?
-            .error_for_status()
-            .context("JWKS request returned an error status")?;
-        response.text().await.context("failed to read JWKS body")
+        let client = self.client(source.ca_cert_path.as_ref()).await?;
+        tokio::time::timeout(JWKS_FETCH_TIMEOUT, async {
+            let mut response = client
+                .get(&source.url)
+                .header("accept", "application/json, application/jwk-set+json")
+                .send()
+                .await
+                .context("JWKS request failed")?
+                .error_for_status()
+                .context("JWKS request returned an error status")?;
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_JWKS_BODY_BYTES as u64)
+            {
+                bail!("JWKS body exceeds {MAX_JWKS_BODY_BYTES} bytes");
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.context("failed to read JWKS body")? {
+                if body.len() + chunk.len() > MAX_JWKS_BODY_BYTES {
+                    bail!("JWKS body exceeds {MAX_JWKS_BODY_BYTES} bytes");
+                }
+                body.extend_from_slice(&chunk);
+            }
+            String::from_utf8(body).context("JWKS body is not UTF-8")
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("JWKS fetch timed out after {JWKS_FETCH_TIMEOUT:?}"))?
     }
 }
 
@@ -258,7 +290,7 @@ pub struct IssuerKeys {
     config: JwksSourceConfig,
     source: KeySource,
     state: RwLock<KeyState>,
-    refresh: Notify,
+    refresh: Arc<Notify>,
     last_on_demand: Mutex<Option<Instant>>,
     cancel: CancellationToken,
 }
@@ -302,7 +334,7 @@ impl IssuerKeys {
                 attempts: 0,
                 consecutive_failures: 0,
             }),
-            refresh: Notify::new(),
+            refresh: Arc::new(Notify::new()),
             last_on_demand: Mutex::new(None),
             cancel: CancellationToken::new(),
         }
@@ -489,6 +521,7 @@ impl JwksCache {
         let cache = Arc::downgrade(self);
         let weak_entry = Arc::downgrade(entry);
         let cancel = entry.cancel.clone();
+        let refresh = entry.refresh.clone();
         tokio::spawn(async move {
             loop {
                 let (Some(cache), Some(entry)) = (cache.upgrade(), weak_entry.upgrade()) else {
@@ -501,11 +534,14 @@ impl JwksCache {
                         fetch_backoff(failures, refresh_interval)
                     }
                 };
+                // Hold no strong reference while waiting, so dropping the
+                // entry (issuer removed or changed) cancels this task at once.
+                drop(entry);
                 drop(cache);
                 tokio::select! {
                     _ = cancel.cancelled() => return,
                     _ = tokio::time::sleep(delay) => {}
-                    _ = entry.refresh.notified() => {}
+                    _ = refresh.notified() => {}
                 }
             }
         });
@@ -562,6 +598,67 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kid.as_deref(), Some("good"));
         assert_eq!(keys[0].algorithms, vec![Algorithm::ES256]);
+    }
+
+    async fn serve_body(body: String, chunked: bool) -> String {
+        let app = axum::Router::new().route(
+            "/keys",
+            axum::routing::get(move || {
+                let body = body.clone();
+                async move {
+                    if chunked {
+                        // No content-length: the running cap must catch it.
+                        axum::body::Body::from_stream(futures::stream::iter(
+                            body.into_bytes()
+                                .chunks(8 * 1024)
+                                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                                .collect::<Vec<_>>(),
+                        ))
+                    } else {
+                        axum::body::Body::from(body)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/keys")
+    }
+
+    // D-SEC-04 (SRD PSA-07): a JWKS response is size-capped.
+    #[tokio::test]
+    async fn http_fetch_caps_the_body() {
+        let fetcher = HttpJwksFetcher::default();
+        let small = serve_body(r#"{"keys":[]}"#.to_string(), false).await;
+        let body = fetcher
+            .fetch(&JwksUrlSource {
+                url: small,
+                ca_cert_path: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(body, r#"{"keys":[]}"#);
+        for chunked in [false, true] {
+            let large = serve_body("x".repeat(MAX_JWKS_BODY_BYTES + 1), chunked).await;
+            let error = fetcher
+                .fetch(&JwksUrlSource {
+                    url: large,
+                    ca_cert_path: None,
+                })
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("exceeds"), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn parse_rejects_too_many_keys() {
+        let keys: Vec<_> = (0..=MAX_JWKS_KEYS)
+            .map(|i| serde_json::json!({"kty": "oct", "k": "AA", "kid": i.to_string()}))
+            .collect();
+        let document = serde_json::json!({ "keys": keys }).to_string();
+        assert!(parse_jwks_document(&document).is_err());
     }
 
     #[test]

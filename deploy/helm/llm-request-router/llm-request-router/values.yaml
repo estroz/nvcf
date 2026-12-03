@@ -291,6 +291,11 @@ llmRequestRouter:
     # Requires vault.noVaultAnnotations=true.
     existingSecret:
       name: ""
+    # Development only. Stargate refuses pool connections when no worker-auth
+    # endpoint (or issuer registry) is configured; set this to accept pools
+    # without a credential instead. Rendered as an environment variable so
+    # older Stargate images ignore it.
+    allowUnauthenticatedPools: false
 
   vault:
     audience: ""

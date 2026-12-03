@@ -1253,7 +1253,7 @@
           "FILE:@@//src/libraries/rust/stargate/crates/protocol/Cargo.toml c08e2034ca5c02374a6bb44a3f4ec1aee43af82a097880624ed1fa77811ee241",
           "FILE:@@//src/libraries/rust/stargate/crates/pylon/Cargo.toml 681f4d77101aacb261932dc14e1ebaf0c3be5dc71307fed5500565ce4c0c8192",
           "FILE:@@//src/libraries/rust/stargate/crates/pylon-lib/Cargo.toml 59ce94eb94686e6b2a53a383c03f3090b23c7a4e488e52b1ac3c06e0e4aec935",
-          "FILE:@@//src/libraries/rust/stargate/crates/stargate/Cargo.toml 994e53088c85ffea3331ce7d25eb21c3aeea927005c5c8c2c9dac7179c21aa3b",
+          "FILE:@@//src/libraries/rust/stargate/crates/stargate/Cargo.toml 4a1583093f16d60a5f45d5eba913352c42e14f52e3fd959cb10e858add5b99db",
           "FILE:@@//src/libraries/rust/stargate/crates/stargate-auth/Cargo.toml ad4fa3683e83b0f0f5a952fb85ebda91ef04967c348f1fc0be01ee2b08c14818",
           "FILE:@@//src/libraries/rust/stargate/crates/stargate-bench/Cargo.toml 93eb4c79a40d25cd89c6e234b6282684897e2493ac429af1034ae2c4b91c7129",
           "FILE:@@//src/libraries/rust/stargate/crates/stargate-forwarding/Cargo.toml 2795d6674b217f0d4512e57376d9a68583c14c161eba438c9ef33ae9d2b384fc",

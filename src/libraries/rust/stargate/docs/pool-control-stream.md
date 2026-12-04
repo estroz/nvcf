@@ -1,0 +1,319 @@
+# Pool Control Stream and Pool View
+
+This page describes how Stargate accepts the L2 tunnel handshake v2 and the pool
+control stream, and how the control stream feeds the pool view that routing
+reads. It is the Stargate side only; the pool side (Pylon and the Dynamo
+frontend, through pool-link's tunnel client and relay role) is listed under
+[What a pool proxy must send](#what-a-pool-proxy-must-send).
+
+Design items (L2 SDD): D-API-04 and D-API-05 (SDD 3.8); D-SG-07, D-SG-08,
+D-SG-19, D-SG-21 (SDD 3.3); D-SG-23, D-SG-30 (SDD 3.4); D-PRL-01, D-PRL-02,
+D-PRL-03, D-PRL-04, D-PRL-08 (SDD 3.6); D-DSC-05 (SDD 3.7); D-SEC-03 (server
+side), D-SEC-05, D-SEC-07 (SDD 4.7). Requirements: SRD PXY-01, SVC-04, PRL-01,
+PRL-02, PRL-03, PRL-04, PRL-06, DSC-04, DSC-05, DSC-06, DSC-07, DSC-11,
+DSC-12, DSC-14, SEL-04, SEL-13, RES-08, RES-09, MDL-07, PSA-02, PSA-06,
+PSA-08 to PSA-11, OBS-11.
+
+## Source Checked
+
+- `crates/stargate/src/tunnel/reverse/handshake.rs`: v1 and v2 handshake,
+  `accept_v2_handshake`
+- `crates/stargate/src/tunnel/reverse/control.rs`: `run_control_session`,
+  `PoolControlConfig`, frame handling, token refresh, `goAway`
+- `crates/stargate/src/tunnel/reverse/control/share.rs`: `ReplicaShares`
+  (replace-per-model state, freshness, mapping to `ModelStats`)
+- `crates/stargate/src/routing_state/pool_view.rs`: `PoolView` (members,
+  incarnations, leases, withdraw, drains, coverage)
+- `crates/stargate/src/routing_state/registration.rs`: `RegistrationSource`
+  (one membership path per pool), `PoolDrainDeadline`
+- `crates/stargate/src/load_balancer/first_turn_rendezvous.rs`:
+  `pool_drain_state` reads `RoutedClusterSnapshot::drain_deadline`
+- Wire types: pool-link `wire::control` and `wire::protocol` (re-exported by
+  `stargate-protocol`), `state::PoolShare`, `names`
+
+## Handshake
+
+The reverse listener reads the capnp handshake on the first bidirectional
+stream, as before. What happens next depends on the client:
+
+| Client | Condition | Result |
+| --- | --- | --- |
+| v1 (`protocolVersion` 0 or 1) | any | Unchanged v1 path: attaches to the gRPC registration of the same principal; v1 ack (`accepted`, `reason`, every v2 field at its default) |
+| v2 | `replicaId` missing or empty, or `incarnation` 0 | NACK with the validation message |
+| v2 | projected pool identity, raw QUIC | v2 path below |
+| v2 | legacy worker token, development open authenticator, or HTTP/3 tunnel | Served as v1 (needs a gRPC registration); the ack's `protocolVersion` is 0 |
+
+v2 path:
+
+1. Authenticate with the `serve` right (as v1).
+2. Refuse `stale incarnation: ...` when the pool view has seen a higher
+   incarnation for this replica ID of this pool (D-SG-08).
+3. Refuse `pool registers over the registration stream` when the pool has live
+   gRPC registrations (D-SG-30).
+4. Ack with `accepted`, `protocolVersion` (the lower of the offer and 2),
+   `stargateId` (`--stargate-id`), `leaseMs` (`--pool-lease-ms`) and
+   `heartbeatMs` (`--pool-heartbeat-ms`).
+5. Wait up to `--quic-connect-timeout-ms` for the control stream (the next
+   bidirectional stream the client opens). Without it the tunnel is closed.
+6. Close the tunnel when no `poolHello` is accepted within
+   `--quic-connect-timeout-ms` of opening it. A session that stops being a
+   member because its pool was withdrawn gets one lease to send a new
+   `poolHello`.
+
+A v2 tunnel needs no gRPC registration. It receives requests only while its
+replica is a member, that is after an accepted `poolHello`.
+
+## Control Stream Frames
+
+Every proxy frame gets an `ack` with `acceptedRevision` (the highest revision
+applied on this stream) and, when the frame was refused, `rejectedReason`. The
+stream stays open after a refused frame. A frame that does not decode (size
+cap, per-list limits, unknown union member) ends the stream.
+
+| Frame | Not a member | Member |
+| --- | --- | --- |
+| `poolHello` | validated, then admitted | newer revision: replaces the announcement; otherwise acked without being applied |
+| `stateUpdate` | refused (`not a member: send poolHello first`) | needs the `publish` right; newer revision, or the same revision with no entries (a heartbeat): applied; otherwise acked without being applied |
+| `withdraw` | acked | the pool leaves the view at once, every replica included |
+| `tokenRefresh` | verified | verified |
+| `ack`, `goAway` | refused | refused |
+
+`poolHello` validation (D-PRL-01, D-SEC-05, D-SEC-07, D-PRL-07):
+
+- `replicaId` and `incarnation` equal the handshake's;
+- the identity holds the `publish` right (refusals count in
+  `auth_refusals_total{reason="missing_right"}`);
+- `routingKey` equals the routing key the handshake bound (the namespace's single
+  declared key);
+- `backendKind` is a pool-link backend kind;
+- unknown feature names are logged once and ignored;
+- models the namespace does not declare are dropped and counted
+  (`reason="undeclared"`); the rest are the replica's announced models.
+
+A later `poolHello` that no longer lists a model removes that replica's state for
+it at once. `desiredState` `unknown` keeps the previous desired state.
+
+`stateUpdate` (D-PRL-03): each entry replaces that model's state for this
+replica; models not listed keep their state; entries for models the replica has
+not announced (or that were dropped as undeclared) are ignored and counted
+(`reason="unannounced"`).
+
+## Pool View
+
+Pool identity is the authenticated pool ID `<cluster>/<namespace>/<service
+account>` (D-SEC-05); it never comes from a frame.
+
+- **Member.** A replica with an accepted `poolHello`. Each member is one
+  registration: `inference_server_id` = replica ID, `cluster_id` = pool ID,
+  keyed by `(pool ID, replica ID)`. Its tunnel is installed into that
+  registration. The existing `cluster_snapshots` aggregation sums the members'
+  shares into one cluster per pool (D-SG-07, D-PRL-04): one replica is never
+  counted twice.
+- **Cluster IDs (D-SEC-05).** An authenticated pool's cluster ID is always its
+  own pool ID, on every path. The registry refuses a registration whose
+  principal is a pool and whose `cluster_id` is anything else, and the gRPC
+  registration path replaces whatever `cluster_id` a projected Pylon sends with
+  its pool ID (logged once and ignored, as before). Legacy registrations cannot
+  use `/` in a cluster ID. So no principal can occupy, or block, another pool's
+  cluster.
+- **Stats.** Wire `ModelState` converts to pool-link `PoolShare` and through
+  `PoolShare::to_legacy` into the `ModelStats` the load balancers read
+  (D-PRL-08). Unknown optional fields take their existing "not reported" value.
+- **Freshness (D-SG-07).** Status and admission, and stats, each have an
+  observation time: the entry's own, else the update's `observedAtUnixMs`, else
+  the receipt time. A group older than `--pool-state-freshness-ms` is missing.
+  Every update refreshes the models it does not list (heartbeat). A model whose
+  status is stale or not `active`, whose stats are stale, or whose
+  `queue_size`, `queued_input_size` or `num_running_queries` are unknown, is not
+  offered by that replica: stale is missing, never zero. The model stays
+  registered (`503`, not `404`).
+- **Incarnations (D-SG-08).** A `poolHello` from a replica ID that is already a
+  member, with the same or a higher incarnation, supersedes the old member: its
+  routes go first, then the new member's registration starts, and the old
+  tunnel closes once idle. Admissions of one replica run one at a time, so with
+  two connections of the same incarnation the later hello wins and neither is
+  refused. A lower incarnation is refused, at the handshake and at admission,
+  and still for one lease after the pool left the view (withdraw or lease
+  expiry).
+- **Lease (D-SG-08).** When a member's control stream or tunnel closes, its
+  share goes at once. When the last member of a pool goes, the pool stays in the
+  view for `--pool-lease-ms`, keeping its incarnation memory; a reconnect within
+  the lease resumes it. Then it expires (`pool_lease_expiries_total`).
+- **Withdraw.** Removes the pool from the view at once with no lease, ending
+  every member's registration. Replicas that are still connected rejoin only
+  with a new `poolHello`.
+- **Drains (D-SG-23).** A member announcing `desiredState: draining` sets its
+  drain deadline: `drainDeadlineUnixMs`, else the pool's default, 5 minutes
+  after the pool's first drain announcement on this Stargate replica (the same
+  for every member and every re-announcement). The pool drains while any member
+  announces a drain; the earliest deadline wins. The deadline is published to the pool's routing
+  snapshots as `RoutedClusterSnapshot::drain_deadline`, which
+  `first-turn-rendezvous` reads (new conversations skip the pool, continuing
+  turns keep it until the deadline). At the deadline every member stops being
+  offered, so no algorithm uses the pool. A replica that reports model status
+  `draining` is offered only while its pool drains; on its own (for example on
+  SIGTERM) it leaves the work to the pool's other replicas.
+- **One path per pool (D-SG-30).** A pool with live gRPC registrations cannot
+  join through the control stream, and a pool in the view (members or lease)
+  cannot register over gRPC. A v1 handshake never attaches a tunnel to a
+  control-stream member's registration. Legacy Pylons are unaffected.
+- **Coverage (D-DSC-05).** Each member's `connectedStargates` is recorded; the
+  union size per pool is the `pool_coverage_stargates` gauge.
+
+## Token Refresh and Revalidation (D-SEC-03)
+
+The control session revalidates its principal every
+`--pool-revalidation-interval-ms`, like v1 tunnels. `tokenRefresh` is what
+keeps a v2 connection alive across token rotation. Stargate verifies the new
+token for the rights the session uses: `serve`, plus `publish` once the replica
+is a member.
+
+- It authenticates the same pool ID and routing key with at least the current
+  rights: it becomes the session's credential, so the expiry the revalidation
+  checks moves forward and the expiry close does not fire. Its declared models
+  filter the member's models at once (D-SEC-07).
+- It authenticates another pool, another routing key, no pool, or fewer rights:
+  the session's credential is revoked. The frame is refused, the member's routes
+  go at once, and the tunnel closes once idle, within 5 minutes. The old rights
+  are never kept.
+- It does not verify (for example a malformed token, or an identity that lost
+  `publish`): the frame is refused (`token refresh refused: <reason>`), the
+  current credential stays and is revalidated at once, so a trust change on the
+  identity still ends the member.
+
+When revalidation fails, the member's routes go at once and the tunnel closes
+once idle, within `--pool-expiry-close-grace-ms` for expiry and 5 minutes for
+revoked trust, as for v1 tunnels. Token contents are never logged.
+
+## Graceful Shutdown (D-SG-21)
+
+When Stargate starts draining, every control session sends `goAway` with
+`drainDeadlineUnixMs` = now + the goAway drain (`--pool-go-away-drain-ms`,
+default five sixths of `--shutdown-drain-timeout-ms`, so 25 s), removes its
+replica's routes (no new requests on the tunnel), and closes the tunnel with
+`StreamStopCode::GoAway` (3) once no request is in flight, or at the deadline.
+The goAway drain is shorter than the process shutdown budget, so a tunnel with
+a request still in flight closes with GoAway before the process exits. The
+listener waits for the control sessions (the goAway drain plus 250 ms) before
+it closes the remaining (v1) tunnels.
+
+## Command-Line Options
+
+| Option | Environment variable | Default | Effect |
+| --- | --- | --- | --- |
+| `--pool-lease-ms` | `STARGATE_POOL_LEASE_MS` | `30000` | Lease after a pool's last control stream closes; announced as `leaseMs`; `1` to `4294967295` |
+| `--pool-state-freshness-ms` | `STARGATE_POOL_STATE_FRESHNESS_MS` | `5000` | Freshness window per reported value; must exceed the heartbeat |
+| `--pool-heartbeat-ms` | `STARGATE_POOL_HEARTBEAT_MS` | `1000` | `stateUpdate` heartbeat interval announced as `heartbeatMs`; `1` to `4294967295` |
+| `--pool-go-away-drain-ms` | `STARGATE_POOL_GO_AWAY_DRAIN_MS` | five sixths of `--shutdown-drain-timeout-ms` | Drain announced in `goAway` and the longest time a v2 tunnel keeps in-flight requests on shutdown; must be less than `--shutdown-drain-timeout-ms` |
+
+The default drain deadline (5 minutes) is a constant
+(`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
+
+## Metrics
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `stargate_pool_control_frames_total` | Counter | `frame`, `result` | Proxy frames by type (`pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`) and result (`applied`, `stale`, `rejected`, `error`); also `frame="go_away"` with `sent` or `error` |
+| `stargate_pool_control_ignored_models_total` | Counter | `pool_id`, `reason` | `undeclared`: announced models outside the namespace's declaration; `unannounced`: state entries for models the replica did not announce |
+| `stargate_pool_members` | Gauge | `pool_id` | Replicas holding an accepted control stream; `0` during the lease; removed when the pool leaves the view |
+| `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
+| `stargate_pool_coverage_stargates` | Gauge | `pool_id` | Distinct Stargate replicas the pool's members report reaching |
+
+Pool IDs are bounded by the issuer registry. The per-pool gauges are removed
+when a pool leaves the view; the per-pool counters keep their totals for the
+life of the process.
+
+## What a Pool Proxy Must Send
+
+For a pool proxy replica (Pylon or the Dynamo frontend, with pool-link's tunnel
+client and relay role) to become routable on a Stargate replica:
+
+1. Dial the reverse listener over raw QUIC (no ALPN), with a projected
+   service-account token whose identity holds `serve` and `publish` and whose
+   namespace declares exactly one routing key and the models it serves.
+2. Send the handshake with `protocolVersion` 2, `authToken`, `replicaId` (pod
+   UID; also in `inferenceServerId`) and `incarnation` from
+   `new_incarnation_for_process_start` (never 0). Treat an ack whose
+   `protocolVersion` is below 2 as v1 (no control stream; use the gRPC
+   registration). Use `leaseMs` and `heartbeatMs` from the ack.
+3. Open the control stream and send `poolHello` within the connect timeout
+   (default 2 s): the handshake's `replicaId` and `incarnation`, a revision,
+   `backendKind` (`dynamo` or `openai_http`), declared `features`, the bound
+   `routingKey` (none for unscoped), `models`, `desiredState`, optional
+   `weight`, and `connectedStargates`. `desiredState` is the pool's declared
+   state, never the replica's own. When it is `draining`, always send
+   `drainDeadlineUnixMs`, computed once from the declaration (its deadline, or
+   the declaration's drain start plus the default 5 minutes), so every Stargate
+   replica gets the same deadline. Stargate's own default is only a fallback.
+4. Send `stateUpdate` with every announced model's status, admission and stats
+   right after `poolHello` (Stargate keeps no state across streams), then on
+   change and at least every `heartbeatMs`. Fill `queue_size`,
+   `queued_input_size` and `num_running_queries`; without them the model is not
+   offered. Set `observedAtUnixMs` (and per-group times when they differ).
+   Revisions increase within the incarnation; an empty update may repeat the
+   current revision.
+5. Read every `ack`; a `rejectedReason` means the frame was not applied. After a
+   `not a member` rejection, send `poolHello` and then the full state again
+   (every announced model): Stargate cleared the replica's shares.
+6. Send `poolHello` again whenever any announced field changes (models,
+   desired state, routing key, connected Stargates).
+7. Send `tokenRefresh` with the rotated projected token before the current one
+   expires (the kubelet rotates at 80 percent). This keeps the connection and
+   its streams alive across rotation; the token must be for the same pool and
+   routing key with the same rights.
+8. Replica shutdown (SIGTERM, scale-in, rolling restart): send a `stateUpdate`
+   with every model's status `draining` (Stargate stops sending new requests to
+   this replica; the pool's other replicas take them), keep serving in-flight
+   request streams until they finish, then finish the control stream and close
+   the tunnel. Stargate drops only this replica's share, and starts the lease
+   only if it was the pool's last member. Never send `withdraw` or
+   `desiredState: draining` for a replica's own shutdown: `withdraw` ends the
+   whole pool's membership on that Stargate replica, every replica included,
+   and `desiredState: draining` stops new conversations for the whole pool.
+9. Send `withdraw` only when the pool declaration is deleted (every replica
+   reads the same declaration and withdraws).
+10. On `goAway`, keep serving in-flight request streams until the deadline,
+    open no new work on that tunnel, and dial the other discovered replicas.
+11. After a restart, use the new incarnation; a lower one is refused.
+
+## Design Notes and Deviations
+
+- Revisions are compared per control stream; across streams of one replica the
+  newest accepted `poolHello` supersedes (same or higher incarnation). The
+  `ack`'s `acceptedRevision` is therefore the highest revision applied on this
+  stream; pool-link's `Ack` docs say "from the replica's current incarnation".
+- An empty `stateUpdate` with the current revision is a heartbeat (pool-link
+  allows heartbeats to repeat the revision); any other not-newer frame is acked
+  without being applied.
+- Stale or unknown load counters make the replica not offered for the model
+  rather than offered with zeros, because `ModelStats` has no "unknown" for
+  counters and no policy has a fallback for an unknown in-flight count.
+- `withdraw` ends the whole pool's membership, as SDD D-SG-08 and pool-link's
+  `Withdraw` say, not only the sending replica's.
+- A leased pool has no backend (its tunnels are gone), so the lease keeps its
+  place in the view and its incarnation memory, not its routes.
+- The handshake still binds one routing key per namespace, so a `poolHello`
+  cannot pick among several declared keys yet.
+- Freshness compares the proxy's observation times with Stargate's wall clock;
+  clock skew counts against freshness, and future times count as the receipt
+  time.
+- The default drain deadline is counted from the pool's first drain
+  announcement on each Stargate replica; a Stargate restart restarts it. Relays
+  therefore send `drainDeadlineUnixMs` (step 3).
+- A pool's incarnation memory outlives the pool by one lease, so a zombie
+  process of a restarted pod cannot rejoin right after a withdraw or a lease
+  expiry.
+
+## Not Covered Yet
+
+- D-SG-23 drain completion: a pool's drain completes at zero in-flight requests
+  or its deadline, but completion is not reported (no operator API or metric
+  yet). A pool past its deadline stays draining, with no routes, until its
+  members announce `active`.
+- Admission state and ramp weight in placement (the snapshot carries only the
+  drain; `provisional_admission` and `pool_ramp_weight` are unchanged).
+- Feature gating per model (D-SG-24) and the D-SG-09 eligibility filter for
+  draining pools before the fallback algorithms.
+- Region and scope attributes on snapshots; comparing coverage with the
+  discovered Stargate set (D-DSC-05 report).
+- WebTransport and HTTP/3 tunnels with a control stream.

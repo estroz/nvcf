@@ -27,6 +27,7 @@ use stargate_proto::pb::{InferenceServerRegistration, InferenceServerStatus, Mod
 mod cluster_snapshots;
 mod clusters;
 mod keys;
+mod pool_view;
 mod registration;
 mod reservations;
 mod snapshots;
@@ -36,6 +37,10 @@ pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
+pub(crate) use pool_view::{
+    AdmitRefusal, AdmittedMember, AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd,
+    MemberSlot, PoolMember, PoolView,
+};
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;
@@ -50,6 +55,8 @@ use snapshots::RoutingTargetState;
 pub struct StargateState {
     registrations: registration::RegistrationRegistry,
     routing: clusters::RoutingLifecycle,
+    /// Pools that are members through control streams (D-SG-08).
+    pools: PoolView,
 }
 
 impl StargateState {
@@ -69,7 +76,8 @@ impl StargateState {
     pub fn new_with_metrics(metrics: Arc<StargateMetrics>) -> Self {
         Self {
             registrations: registration::RegistrationRegistry::default(),
-            routing: clusters::RoutingLifecycle::new(Some(metrics)),
+            routing: clusters::RoutingLifecycle::new(Some(metrics.clone())),
+            pools: PoolView::new(Some(metrics)),
         }
     }
 
@@ -79,11 +87,84 @@ impl StargateState {
         self
     }
 
+    /// Begins a registration from the gRPC registration stream.
+    ///
+    /// A projected pool that is in the pool view (it has control-stream members, or its lease
+    /// runs) is refused: a pool uses one membership path at a time.
     pub(crate) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
     ) -> Result<RunningRegistration, Status> {
-        self.registrations.begin_registration(identity)
+        let source = registration::RegistrationSource::Registration;
+        let Some(pool_id) = identity.pool_id.as_deref() else {
+            return self.registrations.begin_registration(identity, source);
+        };
+        // D-SG-30 (SRD PSA-13, MDL-06): one membership path per pool; checked and claimed
+        // under the pool view's lock.
+        self.pools
+            .while_absent(pool_id, || {
+                self.registrations.begin_registration(identity, source)
+            })
+            .unwrap_or_else(|| {
+                warn!(
+                    inference_server_id = %identity.inference_server_id,
+                    pool_id = %pool_id,
+                    "pool is a member through the control stream; denying registration"
+                );
+                Err(Status::failed_precondition(
+                    "pool already registers over the control stream",
+                ))
+            })
+    }
+
+    /// The pool view's member table (D-SG-08).
+    pub(crate) fn pools(&self) -> &PoolView {
+        &self.pools
+    }
+
+    // D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-SG-30 (SRD PSA-13): admission of a control-stream
+    // member; the registration-path check runs under the pool view's lock.
+    /// Admits a pool proxy replica as a member of its pool. See [`PoolView::admit`].
+    pub(crate) fn admit_pool_member(
+        &self,
+        admission: MemberAdmission<'_>,
+    ) -> Result<AdmittedMember, AdmitRefusal> {
+        self.pools.admit(admission, |pool_id| {
+            self.registrations
+                .has_pool_source(pool_id, registration::RegistrationSource::Registration)
+        })
+    }
+
+    /// Whether `pool_id` has live registrations from the gRPC registration stream.
+    // D-SG-30 (SRD PSA-13, MDL-06): a pool on the registration path cannot use the control
+    // stream at the same time.
+    pub(crate) fn pool_uses_registration_stream(&self, pool_id: &str) -> bool {
+        self.registrations
+            .has_pool_source(pool_id, registration::RegistrationSource::Registration)
+    }
+
+    /// Begins the registration of an admitted control-stream member: one backend for the
+    /// replica in the cluster `identity.cluster_id` (the pool ID).
+    pub(crate) fn begin_control_stream_registration(
+        &self,
+        identity: &RegistrationIdentity,
+    ) -> Result<RunningRegistration, Status> {
+        self.registrations
+            .begin_registration(identity, registration::RegistrationSource::ControlStream)
+    }
+
+    /// Ends `member` for `reason` and removes its routes. Returns its registration generation,
+    /// for the caller to retire its tunnel; `None` when the member had no registration (it was
+    /// still pending or had already ended).
+    pub(crate) async fn end_pool_member(
+        &self,
+        member: &PoolMember,
+        reason: MemberEnd,
+    ) -> Option<Arc<RegistrationGeneration>> {
+        let running = member.take(reason).await?;
+        let generation = running.generation();
+        self.end_registration(running).await;
+        Some(generation)
     }
 
     /// Ends `running` and removes its routes. Returns the model ids that were
@@ -262,8 +343,10 @@ impl StargateState {
     /// Looks up a registered reverse-tunnel server during QUIC handshake validation, returning its auth-derived routing key for comparison with handshake auth; returns `None` for missing or direct registrations.
     /// `pool_id` is the handshake's authenticated pool (`None` for legacy
     /// tokens): a handshake finds only registrations made by the same
-    /// principal.
+    /// principal, and only ones the registration stream made (a control-stream
+    /// member's registration is owned by its own tunnel).
     // D-SEC-05 (SRD PSA-09): a tunnel attaches only to its own pool's registration.
+    // D-SG-30 (SRD PSA-13, MDL-06): one membership path per pool also covers tunnels.
     pub(crate) fn reverse_tunnel_registration(
         &self,
         pool_id: Option<&str>,

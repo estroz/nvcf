@@ -3020,6 +3020,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             snapshot_updated_at: Instant::now(),
             status: Active,
             active_backend_count: 1,
+            drain_deadline: None,
         },
         RoutedClusterSnapshot {
             cluster_id: "cluster-1".to_string(),
@@ -3028,6 +3029,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             snapshot_updated_at: Instant::now(),
             status: Active,
             active_backend_count: 1,
+            drain_deadline: None,
         },
     ];
     let first_generation = state.routing.target_state_or_insert(&target).await;
@@ -3971,5 +3973,18 @@ fn cluster_ids_belong_to_one_principal() {
         .begin_registration(&identity("y", Some("c2/team-b/pool")))
         .err()
         .expect("another pool cannot join an active pool's cluster");
-    assert!(other_pool.message().contains("another"), "{other_pool:?}");
+    assert!(
+        other_pool.message().contains("its pool ID"),
+        "{other_pool:?}"
+    );
+    // D-SEC-05 (SRD PSA-09): an authenticated pool's cluster is always its own pool ID, so it
+    // cannot occupy another pool's cluster before that pool registers either.
+    let squatter = state
+        .begin_registration(&RegistrationIdentity {
+            cluster_id: "c3/team-c/pool".to_string(),
+            ..identity("z", Some("c2/team-b/pool"))
+        })
+        .err()
+        .expect("a pool cannot claim an inactive pool's cluster");
+    assert_eq!(squatter.code(), tonic::Code::InvalidArgument);
 }

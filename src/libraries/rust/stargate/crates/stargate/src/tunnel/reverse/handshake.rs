@@ -13,27 +13,41 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The reverse tunnel handshake: authenticate the pool proxy and bind the tunnel.
+//!
+//! - v1 handshakes (released Pylons, `protocolVersion` 0 or 1) attach the tunnel to a gRPC
+//!   registration of the same principal and get the unchanged v1 ack (SDD 3.3, D-SG-30; SRD
+//!   PSA-13, MDL-06). Compatibility: the ack a v1 client receives is the one released Stargates
+//!   send (`accepted`, `reason`; every v2 field at its v1 default).
+//! - v2 handshakes (SDD 3.8, D-API-04; SRD PXY-01, SVC-04) from a projected pool identity over
+//!   raw QUIC get the v2 ack (selected version, Stargate ID, lease and heartbeat) and then run the
+//!   pool control stream (`control`, D-API-05). They need no registration: membership comes from
+//!   the control stream. A v2 handshake without a pool identity, or over HTTP/3, is served as v1.
+
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use quinn::{Connection, SendStream};
-use tokio_util::task::TaskTracker;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
-use crate::routing_state::StargateState;
-use crate::tunnel::QuicHttpProxy;
+use stargate_protocol::{HandshakeRequest, TunnelTransportProtocol};
 
+use crate::auth::PoolPrincipal;
+
+use super::control::{ControlHandshake, run_control_session};
 use super::{
-    ReverseConnectionCleanupKind, spawn_reverse_connection_cleanup,
+    ReverseConnectionCleanupKind, ReverseDispatchContext, spawn_reverse_connection_cleanup,
     spawn_reverse_connection_revalidation,
 };
 
 pub(super) async fn handle_reverse_handshake(
     connection: Connection,
-    proxy: &QuicHttpProxy,
-    state: &StargateState,
-    task_tracker: &TaskTracker,
+    dispatch: &ReverseDispatchContext,
 ) -> Result<()> {
+    let proxy = dispatch.proxy.as_ref();
+    let state = dispatch.state.as_ref();
+    let task_tracker = &dispatch.task_tracker;
     let (mut quinn_send, mut quinn_recv) = connection
         .accept_bi()
         .await
@@ -42,7 +56,18 @@ pub(super) async fn handle_reverse_handshake(
     let handshake = stargate_protocol::read_handshake(&mut quinn_recv)
         .await
         .context("read handshake message")?;
-    let inference_server_id = handshake.inference_server_id;
+    // D-API-04 (SRD PXY-01, SVC-04), D-SG-08 (SRD DSC-07): a v2 handshake names its replica and a
+    // non-zero incarnation; v1 handshakes always pass.
+    if let Err(error) = handshake.validate() {
+        send_handshake_nack(
+            &mut quinn_send,
+            &error.to_string(),
+            proxy.config.connect_timeout,
+        )
+        .await?;
+        bail!("invalid v2 reverse handshake: {error}");
+    }
+    let inference_server_id = handshake.inference_server_id.clone();
 
     if inference_server_id.is_empty() {
         send_handshake_nack(
@@ -83,8 +108,31 @@ pub(super) async fn handle_reverse_handshake(
     info!(
         inference_server_id = %inference_server_id,
         routing_key = ?result.routing_key,
+        protocol_version = handshake.protocol_version,
         "reverse handshake authenticated"
     );
+
+    // D-API-04 (SRD PXY-01, SVC-04), D-SEC-05 (SRD PSA-09): v2 needs a pool identity and raw QUIC.
+    if !handshake.is_legacy() {
+        match &result.pool {
+            Some(pool) if proxy.config.tunnel_protocol == TunnelTransportProtocol::RawQuic => {
+                return accept_v2_handshake(
+                    connection,
+                    quinn_send,
+                    dispatch,
+                    pool.clone(),
+                    &handshake,
+                )
+                .await;
+            }
+            _ => debug!(
+                inference_server_id = %inference_server_id,
+                tunnel_protocol = %proxy.config.tunnel_protocol,
+                has_pool_identity = result.pool.is_some(),
+                "serving a v2 reverse handshake as v1"
+            ),
+        }
+    }
 
     // D-SEC-05 (SRD PSA-09): the tunnel attaches only to a registration made
     // by the same principal (same pool ID, or legacy to legacy).
@@ -173,6 +221,94 @@ pub(super) async fn handle_reverse_handshake(
         ReverseConnectionCleanupKind::Tunnel,
     );
 
+    Ok(())
+}
+
+// D-API-04 (SRD PXY-01, SVC-04): the v2 ack; D-SG-08 (SRD DSC-06, DSC-07): lease and heartbeat;
+// D-SEC-05 (SRD PSA-09): the control stream that follows is bound to `pool`.
+/// Accepts a v2 handshake from `pool` and runs its control session until it ends.
+async fn accept_v2_handshake(
+    connection: Connection,
+    mut quinn_send: SendStream,
+    dispatch: &ReverseDispatchContext,
+    pool: Arc<PoolPrincipal>,
+    handshake: &HandshakeRequest,
+) -> Result<()> {
+    let proxy = dispatch.proxy.as_ref();
+    let replica_id = handshake
+        .replica_id
+        .clone()
+        .context("validated v2 handshake has a replica_id")?;
+    // D-SG-08 (SRD DSC-07): refuse a stale incarnation before the tunnel opens a control stream.
+    if let Err(refusal) =
+        dispatch
+            .state
+            .pools()
+            .check_incarnation(&pool.pool_id, &replica_id, handshake.incarnation)
+    {
+        warn!(
+            pool_id = %pool.pool_id,
+            replica_id = %replica_id,
+            incarnation = handshake.incarnation,
+            "reverse handshake NACK: {refusal}"
+        );
+        send_handshake_nack(
+            &mut quinn_send,
+            &refusal.to_string(),
+            proxy.config.connect_timeout,
+        )
+        .await?;
+        bail!("stale incarnation in v2 reverse handshake: {replica_id}");
+    }
+    // D-SG-30 (SRD PSA-13, MDL-06): a pool uses the registration stream or the control stream.
+    if dispatch.state.pool_uses_registration_stream(&pool.pool_id) {
+        warn!(
+            pool_id = %pool.pool_id,
+            replica_id = %replica_id,
+            "reverse handshake NACK: pool registers over the registration stream"
+        );
+        send_handshake_nack(
+            &mut quinn_send,
+            "pool registers over the registration stream",
+            proxy.config.connect_timeout,
+        )
+        .await?;
+        bail!("v2 handshake from a pool on the registration path: {replica_id}");
+    }
+    let protocol_version =
+        stargate_protocol::negotiate_protocol_version(handshake.protocol_version)
+            .context("v2 handshake offers a supported version")?;
+    let ack = stargate_protocol::HandshakeAck {
+        accepted: true,
+        reason: String::new(),
+        protocol_version,
+        stargate_id: Some(proxy.stargate_id.clone()),
+        lease_ms: proxy.pool_control.lease_ms(),
+        heartbeat_ms: proxy.pool_control.heartbeat_ms(),
+    };
+    stargate_protocol::write_handshake_ack(&mut quinn_send, &ack)
+        .await
+        .context("send v2 ACK")?;
+    quinn_send.finish().context("finish v2 ACK stream")?;
+    info!(
+        pool_id = %pool.pool_id,
+        replica_id = %replica_id,
+        incarnation = handshake.incarnation,
+        protocol_version,
+        "reverse tunnel v2 established; awaiting its control stream"
+    );
+    dispatch
+        .control_sessions
+        .track_future(run_control_session(
+            dispatch.control.clone(),
+            ControlHandshake {
+                connection,
+                principal: pool,
+                replica_id,
+                incarnation: handshake.incarnation,
+            },
+        ))
+        .await;
     Ok(())
 }
 

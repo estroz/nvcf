@@ -337,6 +337,8 @@ impl ClusterRoutingGeneration {
             snapshot_updated_at: source_backend.snapshot_updated_at,
             status: source_backend.status,
             active_backend_count,
+            // Filled from the cluster generation on every read (`routing_snapshot`).
+            drain_deadline: None,
         };
 
         self.snapshot_state = Some(ClusterSnapshotState {
@@ -467,6 +469,8 @@ impl RoutedClusterState {
             .stats
             .num_running_queries
             .max(self.cluster_generation.capacity.running_queries());
+        // D-SG-23 (SRD MDL-07): the pool's current drain, shared by every model it serves.
+        snapshot.drain_deadline = self.cluster_generation.drain.get();
         Some(snapshot)
     }
 

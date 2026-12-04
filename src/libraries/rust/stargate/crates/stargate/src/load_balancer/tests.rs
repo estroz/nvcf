@@ -197,6 +197,7 @@ fn candidate(id: &str, kv_cache_free_tokens: u64) -> RoutedClusterSnapshot {
         snapshot_updated_at: Instant::now(),
         status: InferenceServerStatus::Active,
         active_backend_count: 1,
+        drain_deadline: None,
     }
 }
 

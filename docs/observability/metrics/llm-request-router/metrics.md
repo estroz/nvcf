@@ -14,8 +14,9 @@ The self-managed stack maps
 ## Label Boundaries
 
 Use bounded labels only. Keep `routing_key`, `model`, `inference_server_id`,
-`algorithm`, `selection`, `session_state`, `status`, `result`, `reason`, and
-`cache` to bounded service dimensions. Routing expression content never becomes
+`algorithm`, `selection`, `session_state`, `status`, `result`, `reason`,
+`frame`, `pool_id`, and `cache` to bounded service dimensions. Pool IDs are
+bounded by the issuer registry. Routing expression content never becomes
 a label value. Do not add request IDs, session IDs, function IDs, organization
 IDs, project IDs, raw URLs, raw prompts, authorization values, or other
 unbounded request fields as metric labels.
@@ -44,3 +45,8 @@ unbounded request fields as metric labels.
 | `stargate_active_inference_servers` | Gauge | `llm-request-router:9090/metrics` | `routing_key`, `model` | Currently routable inference servers for a routing target. |
 | `stargate_routing_reservations_active` | Gauge | `llm-request-router:9090/metrics` | `routing_key`, `model` | Local routing reservations not yet released or pruned. A reservation counts until its backend sends a registration update received at or after the soft TTL; time alone never ends it. Release after a queue estimate mismatch and removing or deregistering the backend also end it, so a backend that stops reporting keeps this gauge raised until it reports or deregisters. |
 | `stargate_routing_reservation_ttl_seconds` | Histogram | `llm-request-router:9090/metrics` | `routing_key`, `model` | RTT-based soft reservation TTL in seconds after applying the configured bounds. After it, the next registration update from the backend ends the reservation. |
+| `stargate_pool_control_frames_total` | Counter | `llm-request-router:9090/metrics` | `frame`, `result` | Pool control-stream frames. `frame` is `pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`, or `go_away` (sent by the router on graceful shutdown). `result` is `applied`, `stale` (revision not newer, acked without being applied), `rejected`, `error`, or `sent`. |
+| `stargate_pool_control_ignored_models_total` | Counter | `llm-request-router:9090/metrics` | `pool_id`, `reason` | Model entries ignored on pool control streams. `undeclared`: announced models the issuer registry does not declare for the pool's namespace. `unannounced`: state entries for models the replica did not announce. |
+| `stargate_pool_members` | Gauge | `llm-request-router:9090/metrics` | `pool_id` | Pool proxy replicas holding an accepted control stream to this router replica. `0` while the pool's membership lease runs; the series is removed when the pool leaves the pool view. |
+| `stargate_pool_lease_expiries_total` | Counter | `llm-request-router:9090/metrics` | `pool_id` | Pools removed from the pool view because their membership lease expired after their last control stream closed. Withdrawals are not counted. |
+| `stargate_pool_coverage_stargates` | Gauge | `llm-request-router:9090/metrics` | `pool_id` | Distinct router replicas the pool's members report being connected to. |

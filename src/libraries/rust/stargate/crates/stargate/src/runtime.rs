@@ -41,7 +41,7 @@ use crate::http_proxy::{
 use crate::load_balancer::{LoadBalancerConfig, LoadBalancerRouter};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
-use crate::tunnel::QuicHttpProxy;
+use crate::tunnel::{PoolControlConfig, QuicHttpProxy};
 use server_tasks::{
     into_tokio_tcp_listener, spawn_control_plane_grpc_server, spawn_http_proxy_server,
     spawn_model_discovery_grpc_server,
@@ -96,6 +96,9 @@ pub struct StargateRuntimeConfig {
     pub upstream_authenticator: Option<Arc<UpstreamAuthenticator>>,
     /// Startup readiness warmup configuration.
     pub warmup: WarmupConfig,
+    /// Pool control stream and pool view: membership lease, value freshness, heartbeat and
+    /// shutdown drain (SDD 3.3 D-SG-07, D-SG-08, D-SG-21; SDD 3.6 D-PRL-03).
+    pub pool_control: PoolControlConfig,
 }
 
 /// Startup readiness warmup and stabilization configuration.
@@ -306,11 +309,20 @@ impl StargateRuntime {
             into_tokio_tcp_listener(model_discovery_listener, "model-discovery")?;
         let http_listener = into_tokio_tcp_listener(http_listener, "HTTP")?;
 
+        self.config
+            .pool_control
+            .validate()
+            .map_err(anyhow::Error::msg)
+            .context("invalid pool control configuration")?;
         let quic_proxy = QuicHttpProxy::new(
             self.config.proxy_transport.quic.clone(),
             self.config.authenticator.clone(),
         )
-        .context("failed to initialize quic proxy")?;
+        .context("failed to initialize quic proxy")?
+        .with_pool_control(
+            self.config.stargate_id.clone(),
+            self.config.pool_control.clone(),
+        );
         let quic_proxy = Arc::new(quic_proxy);
         let shared_state = Arc::new(
             StargateState::new_with_metrics(metrics.clone())
@@ -683,6 +695,7 @@ mod tests {
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
             upstream_authenticator: None,
             warmup: WarmupConfig::default(),
+            pool_control: PoolControlConfig::default(),
         }
     }
 

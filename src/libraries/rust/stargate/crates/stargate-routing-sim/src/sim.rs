@@ -384,6 +384,7 @@ impl Simulation<'_> {
                     snapshot_updated_at: now,
                     status: InferenceServerStatus::Active,
                     active_backend_count: 1,
+                    drain_deadline: None,
                 }
             })
             .collect()

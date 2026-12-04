@@ -589,6 +589,7 @@ pub fn base_config(
         authenticator: Arc::new(stargate::auth::OpenAuthenticator),
         upstream_authenticator: None,
         warmup: WarmupConfig::default(),
+        pool_control: stargate::proxy::PoolControlConfig::default(),
     }
 }
 

@@ -31,6 +31,18 @@ use tracing::{error, info};
 
 pub const DEFAULT_PREFIX: &str = "stargate_";
 
+/// `frame` label values of `pool_control_frames_total` for frames a pool proxy sends.
+const POOL_CONTROL_FRAMES: [&str; 6] = [
+    "pool_hello",
+    "state_update",
+    "withdraw",
+    "token_refresh",
+    "unexpected",
+    "undecodable",
+];
+/// `result` label values of `pool_control_frames_total` for proxy frames.
+const POOL_CONTROL_RESULTS: [&str; 4] = ["applied", "stale", "rejected", "error"];
+
 macro_rules! define_stargate_metrics {
     (
         counters { $($counter:ident($counter_name:literal, $counter_help:literal, [$($counter_label:literal),*]);)* }
@@ -110,6 +122,9 @@ define_stargate_metrics! {
         quic_hot_path_reconnect_total("quic_hot_path_reconnect_total", "Total number of direct QUIC reconnects attempted on the proxy hot path", ["inference_server_id", "result"]);
         tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         routing_expressions_total("routing_expressions_total", "Accepted routing expressions by algorithm and cache result", ["algorithm", "cache"]);
+        pool_control_frames_total("pool_control_frames_total", "Pool control-stream frames by frame type and result", ["frame", "result"]);
+        pool_control_ignored_models_total("pool_control_ignored_models_total", "Model entries ignored on pool control streams, by pool and reason", ["pool_id", "reason"]);
+        pool_lease_expiries_total("pool_lease_expiries_total", "Pools removed from the pool view because their membership lease expired", ["pool_id"]);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
@@ -121,6 +136,8 @@ define_stargate_metrics! {
         active_inference_servers("active_inference_servers", "Active inference servers available for a routing target", ["routing_key", "model"]);
         routing_reservations_active("routing_reservations_active", "Routing reservations not yet released or pruned; a reservation counts until its backend reports at or after the soft TTL, or until the backend is removed", ["routing_key", "model"]);
         tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
+        pool_members("pool_members", "Pool proxy replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
+        pool_coverage_stargates("pool_coverage_stargates", "Distinct Stargate replicas a pool's members report being connected to", ["pool_id"]);
     }
 }
 
@@ -156,6 +173,17 @@ impl StargateMetrics {
             metrics
                 .tls_reloads_total
                 .with_label_values(&[stargate_tls::SERVER_IDENTITY_MATERIAL, outcome.as_str()])
+                .inc_by(0);
+        }
+        // D-API-05 (SRD PRL-01, PRL-03): every control-stream frame and result starts at zero.
+        for frame in POOL_CONTROL_FRAMES {
+            for result in POOL_CONTROL_RESULTS {
+                metrics.pool_control_frames_total(frame, result).inc_by(0);
+            }
+        }
+        for result in ["sent", "error"] {
+            metrics
+                .pool_control_frames_total("go_away", result)
                 .inc_by(0);
         }
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
@@ -217,6 +245,9 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, quic_hot_path_reconnect_total(inference_server_id: &str, result: &str) => [inference_server_id, result];
         GenericCounter<AtomicU64>, tls_reloads_total(outcome: stargate_tls::TlsReloadOutcome) => [stargate_tls::SERVER_IDENTITY_MATERIAL, outcome.as_str()];
         GenericCounter<AtomicU64>, routing_expressions_total(algorithm: &str, cache: &str) => [algorithm, cache];
+        GenericCounter<AtomicU64>, pool_control_frames_total(frame: &str, result: &str) => [frame, result];
+        GenericCounter<AtomicU64>, pool_control_ignored_models_total(pool_id: &str, reason: &str) => [pool_id, reason];
+        GenericCounter<AtomicU64>, pool_lease_expiries_total(pool_id: &str) => [pool_id];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
@@ -233,6 +264,27 @@ impl StargateMetrics {
         self.routing_reservations_active
             .with_label_values(&[routing_key.unwrap_or(""), model])
             .dec();
+    }
+
+    // D-SG-08 (SRD DSC-06, DSC-07): members per pool.
+    pub(crate) fn set_pool_members(&self, pool_id: &str, members: usize) {
+        self.pool_members
+            .with_label_values(&[pool_id])
+            .set(members.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): Stargate replicas a pool reports reaching.
+    pub(crate) fn set_pool_coverage_stargates(&self, pool_id: &str, stargates: usize) {
+        self.pool_coverage_stargates
+            .with_label_values(&[pool_id])
+            .set(stargates.try_into().unwrap_or(i64::MAX));
+    }
+
+    /// Drops the per-pool gauge series of a pool that left the view, so a departed pool does
+    /// not keep reporting its last values.
+    pub(crate) fn remove_pool_series(&self, pool_id: &str) {
+        let _ = self.pool_members.remove_label_values(&[pool_id]);
+        let _ = self.pool_coverage_stargates.remove_label_values(&[pool_id]);
     }
 
     #[inline]

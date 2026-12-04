@@ -36,6 +36,7 @@ pub(crate) use connection::RegistrationConnections;
 pub use direct::QuicHttpProxy;
 pub(crate) use direct::parse_quic_addr;
 pub use registration_tunnel::{EnsureConnectedResult, RegistrationTunnel};
+pub use reverse::PoolControlConfig;
 
 #[derive(Clone, Debug)]
 pub struct QuicTunnelConfig {
@@ -89,5 +90,7 @@ pub struct StreamingResponse {
     pub body_stream: StreamingBody,
 }
 
+#[cfg(test)]
+mod control_tests;
 #[cfg(test)]
 mod tests;

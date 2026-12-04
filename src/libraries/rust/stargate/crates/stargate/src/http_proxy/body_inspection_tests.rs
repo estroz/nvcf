@@ -105,7 +105,7 @@ fn lb_config() -> LoadBalancerConfig {
 enum Reply {
     /// Read the whole request body, then answer 200.
     AfterBody,
-    /// Answer 200 as soon as the request head arrives.
+    /// Answer 200 as soon as the request head arrives, then drain the body.
     AfterHeaders,
 }
 
@@ -208,6 +208,12 @@ async fn serve_stream(
         && send.send_body(Bytes::from_static(b"{}")).await.is_ok()
     {
         let _ = send.finish();
+    }
+    // Keep reading, so Stargate can finish sending the body.
+    while let Ok(frame) = recv.recv_body().await {
+        if frame.into_body().is_none() {
+            break;
+        }
     }
 }
 
@@ -1269,4 +1275,108 @@ fn stateful_requests_is_a_validated_model_setting() {
         .unwrap();
     assert_eq!(resolved.config().algorithm().to_string(), "pulsar");
     assert_eq!(router.stateful_requests("m").as_str(), "refuse");
+}
+
+// ---------------------------------------------------------------------------
+// Measurement
+
+/// Chat messages or Responses input items of about `size` bytes: a first turn,
+/// then a history after it, as a long conversation sends.
+fn conversation_items(size: usize) -> Vec<serde_json::Value> {
+    let mut items = vec![
+        serde_json::json!({"role": "system", "content": "You are a coding agent."}),
+        serde_json::json!({"role": "user", "content": "Fix the parser."}),
+    ];
+    let filler = "The change compiles and the tests pass. ".repeat(25);
+    while serde_json::to_vec(&items).unwrap().len() < size {
+        items.push(serde_json::json!({"role": "assistant", "content": filler}));
+        items.push(serde_json::json!({"role": "user", "content": "Continue."}));
+    }
+    items
+}
+
+// D-PERF-01 (SRD PER-01): the time to first byte that reading the body before placement
+// adds, on a warm local connection, for the `body_inspection` module docs. Run with
+// `cargo test --release -p stargate --lib -- --ignored --nocapture prefetch_time_to_first_byte`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "manual measurement; run in release"]
+async fn prefetch_time_to_first_byte() {
+    // A pool that reads the whole body before it answers, as Pylon and the Dynamo
+    // frontend do; then one that answers on the request head, the upper bound.
+    for reply in [Reply::AfterBody, Reply::AfterHeaders] {
+        measure_time_to_first_byte(reply).await;
+    }
+}
+
+async fn measure_time_to_first_byte(reply: Reply) {
+    let fleet = Fleet::start(1, reply).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = make_router(fleet.app.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(1)
+        .build()
+        .unwrap();
+
+    for size in [2 * 1024, 64 * 1024, 200 * 1024] {
+        let items = conversation_items(size);
+        let chat =
+            serde_json::to_vec(&serde_json::json!({"messages": items, "stream": true})).unwrap();
+        let responses =
+            serde_json::to_vec(&serde_json::json!({"input": items, "stream": true})).unwrap();
+        let cases = [
+            ("chat, power-of-n (no read)", CHAT, PLAIN, &chat),
+            ("chat, first-turn-rendezvous", CHAT, KEYED, &chat),
+            (
+                "responses, power-of-n pass (no read)",
+                RESPONSES,
+                PLAIN,
+                &responses,
+            ),
+            (
+                "responses, power-of-n refuse",
+                RESPONSES,
+                REFUSING,
+                &responses,
+            ),
+        ];
+        let mut samples = vec![Vec::new(); cases.len()];
+        for round in 0..520 {
+            for (index, (_, endpoint, model, body)) in cases.iter().enumerate() {
+                let started = std::time::Instant::now();
+                let response = client
+                    .post(format!("http://{addr}{}", endpoint.path))
+                    .header(HEADER_REQUEST_ID, format!("measure-{round}-{index}"))
+                    .header(HEADER_MODEL, *model)
+                    .header(HEADER_INPUT_TOKENS, "1")
+                    .header("content-type", "application/json")
+                    .body((*body).clone())
+                    .send()
+                    .await
+                    .unwrap();
+                let first_byte = started.elapsed();
+                assert_eq!(response.status(), 200);
+                let _ = response.bytes().await;
+                // The first rounds warm the connections and caches.
+                if round >= 20 {
+                    samples[index].push(first_byte);
+                }
+            }
+        }
+        for ((name, _, _, body), samples) in cases.iter().zip(&mut samples) {
+            samples.sort();
+            println!(
+                "{}, {} bytes, {name}: median {:?}, p99 {:?}",
+                match reply {
+                    Reply::AfterBody => "pool reads the body",
+                    Reply::AfterHeaders => "pool answers on the head",
+                },
+                body.len(),
+                samples[samples.len() / 2],
+                samples[samples.len() * 99 / 100]
+            );
+        }
+    }
+    fleet.shutdown().await;
 }

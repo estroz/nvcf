@@ -69,6 +69,34 @@
 //! `stargate_request_body_scan_seconds` histogram and the
 //! `routing.body_scan_us` span field.
 //!
+//! # Added time to first byte (D-PERF-01)
+//!
+//! Reading the body first means Stargate opens the pool stream once the
+//! first 256 KiB (or the whole body) have arrived, instead of while they
+//! arrive. Measured with the ignored test `prefetch_time_to_first_byte`
+//! (`body_inspection_tests`; release build, loopback, one warm HTTP/1
+//! connection from the client and one warm QUIC tunnel to a mock pool,
+//! medians of 500 requests, December 2026). "Added" is against the same body
+//! on `power-of-n` with `stateful_requests: pass`, which reads nothing:
+//!
+//! | Body | Pool reads the whole body first | Pool answers on the request head |
+//! |---|---|---|
+//! | 2.2 KB | +2 to +6 us (of 0.22 ms) | +7 to +8 us |
+//! | 66 KB | +20 to +50 us (of 1.1 ms) | +0.13 ms (of 0.95 ms) |
+//! | 205 KB | within noise (of 3.1 ms) | +2.6 ms (of 1.0 ms) |
+//!
+//! The first column is the real case and the same for `first-turn-rendezvous`
+//! chat requests and for Responses with `refuse`: Pylon buffers the whole
+//! body before it calls the engine, and an LLM engine reads the whole prompt
+//! before its first token, so the body has to reach the pool before the
+//! first byte anyway; the prefetch only stops overlapping the upload to
+//! Stargate with the send to the pool. The second column is the bound for a
+//! pool that answers before it has the body: the prefetch then adds the time
+//! the body takes to reach Stargate. Over a real network the first column
+//! grows by at most the time to send the prefetched bytes from Stargate to
+//! the pool, which the prefetch no longer overlaps with the upload. Requests
+//! outside the table's first three rows are not affected at all.
+//!
 //! # Key inputs
 //!
 //! The `ck1` spec (pool-link `conversation_key`) takes the endpoint, the

@@ -37,17 +37,24 @@ use super::http3::build_h3_client_connection;
 use super::raw_quic::RawQuicConnectionHandle;
 use super::request::OpenTunnelRequest;
 use super::webtransport::build_webtransport_client_connection;
-use super::{QuicTunnelConfig, StreamingResponse};
+use super::{PoolControlConfig, QuicTunnelConfig, StreamingResponse};
 
 /// Deadline for one health probe, kept separate from the proxy request
 /// timeout, which is sized for queued inference.
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default Stargate ID announced in v2 handshake acks until the runtime sets the real one.
+const DEFAULT_STARGATE_ID: &str = "stargate";
 
 pub struct QuicHttpProxy {
     pub(super) config: QuicTunnelConfig,
     pub(super) endpoint_v4: Arc<Endpoint>,
     pub(super) endpoint_v6: Arc<Endpoint>,
     pub(super) authenticator: Arc<dyn WorkerAuthenticator>,
+    /// This replica's ID, announced in v2 handshake acks (D-API-04).
+    pub(super) stargate_id: String,
+    /// Pool control-stream settings (D-API-05, D-SG-07, D-SG-08).
+    pub(super) pool_control: PoolControlConfig,
 }
 
 impl QuicHttpProxy {
@@ -80,7 +87,22 @@ impl QuicHttpProxy {
             endpoint_v4: Arc::new(endpoint_v4),
             endpoint_v6: Arc::new(endpoint_v6),
             authenticator,
+            stargate_id: DEFAULT_STARGATE_ID.to_string(),
+            pool_control: PoolControlConfig::default(),
         })
+    }
+
+    /// Sets the Stargate ID announced to v2 pool proxies and the pool control-stream settings.
+    /// Without it the proxy announces `stargate` and uses [`PoolControlConfig::default`].
+    // D-API-04 (SRD SVC-04), D-SG-08 (SRD DSC-06, DSC-07): what the v2 ack announces.
+    pub fn with_pool_control(
+        mut self,
+        stargate_id: impl Into<String>,
+        pool_control: PoolControlConfig,
+    ) -> Self {
+        self.stargate_id = stargate_id.into();
+        self.pool_control = pool_control;
+        self
     }
 
     pub(crate) async fn connect_direct_registration(

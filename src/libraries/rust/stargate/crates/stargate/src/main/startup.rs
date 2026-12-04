@@ -30,7 +30,8 @@ use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
 use stargate::proxy::{
-    ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig, ReverseTunnelLiveness,
+    PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
+    ReverseTunnelLiveness,
 };
 use stargate::runtime::{
     BoundStargateListeners, ReverseTunnelConfig, StargateRuntime, StargateRuntimeConfig,
@@ -259,7 +260,27 @@ pub(super) fn runtime_config_from_args(
             sample_interval: millis(args.readiness_stabilization_sample_interval_ms),
             stabilization_window: args.readiness_stabilization_window,
         },
+        pool_control: pool_control_config_from_args(args)?,
     })
+}
+
+/// Reads the pool control-stream settings (SDD D-SG-07, D-SG-08, D-SG-21, D-PRL-03). The
+/// `goAway` drain period is the process shutdown timeout, so pool proxies learn how long their
+/// in-flight requests may run.
+// D-SG-08 (SRD DSC-06, DSC-07), D-SG-07 (SRD SEL-04), D-PRL-03 (SRD PRL-03): lease, freshness
+// and heartbeat flags with the SDD defaults.
+pub(super) fn pool_control_config_from_args(args: &Args) -> Result<PoolControlConfig> {
+    let config = PoolControlConfig {
+        lease: Duration::from_millis(args.pool_lease_ms),
+        freshness: Duration::from_millis(args.pool_state_freshness_ms),
+        heartbeat: Duration::from_millis(args.pool_heartbeat_ms),
+        shutdown_drain: Duration::from_millis(args.shutdown_drain_timeout_ms),
+        ..PoolControlConfig::default()
+    };
+    config.validate().map_err(|error| {
+        anyhow::anyhow!("{error} (--pool-lease-ms, --pool-state-freshness-ms, --pool-heartbeat-ms)")
+    })?;
+    Ok(config)
 }
 
 pub(super) fn make_discovery_with_resolver_and_addresses(

@@ -22,6 +22,7 @@ use stargate::auth::projected::{
     DEFAULT_EXPIRY_CLOSE_GRACE, DEFAULT_REVALIDATION_INTERVAL, DEFAULT_TOKEN_LEEWAY,
     MAX_EXPIRY_CLOSE_GRACE, MAX_REVALIDATION_INTERVAL, MAX_TOKEN_LEEWAY,
 };
+use stargate::proxy::PoolControlConfig;
 use stargate::registration::{
     DEFAULT_DEREGISTERED_MODEL_GRACE, DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT,
     DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
@@ -359,6 +360,38 @@ struct Args {
         value_name = "MS"
     )]
     pool_expiry_close_grace_ms: u64,
+    /// How long a pool stays a member of this replica's pool view after its last control
+    /// stream closes (SDD D-SG-08). Announced to pool proxies in the v2 handshake ack. An
+    /// explicit `withdraw` ends membership at once.
+    #[arg(
+        long,
+        default_value_t = PoolControlConfig::DEFAULT_LEASE.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX)),
+        env = "STARGATE_POOL_LEASE_MS",
+        value_name = "MS"
+    )]
+    pool_lease_ms: u64,
+    /// How long a value a pool reports on its control stream counts as current after its
+    /// observation time (SDD D-SG-07). Older values are missing, never zero. Must be greater
+    /// than `--pool-heartbeat-ms`.
+    #[arg(
+        long,
+        default_value_t = PoolControlConfig::DEFAULT_FRESHNESS.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_POOL_STATE_FRESHNESS_MS",
+        value_name = "MS"
+    )]
+    pool_state_freshness_ms: u64,
+    /// Interval of the `stateUpdate` heartbeats pool proxies are asked to send on their control
+    /// streams (SDD D-PRL-03). Announced in the v2 handshake ack.
+    #[arg(
+        long,
+        default_value_t = PoolControlConfig::DEFAULT_HEARTBEAT.as_millis() as u64,
+        value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX)),
+        env = "STARGATE_POOL_HEARTBEAT_MS",
+        value_name = "MS"
+    )]
+    pool_heartbeat_ms: u64,
     /// Development only: accept pool connections without a credential when no
     /// pool authenticator is configured. Without it such pools are refused.
     /// Rejected by `--production-config-check`.
@@ -567,10 +600,41 @@ mod tests {
 
     use super::startup::{
         DiscoveryAndForwarding, WorkerAuthStartup, bind_reverse_tunnel_from_args,
-        make_discovery_with_resolver_and_addresses, make_resolver, proxy_retry_config_from_args,
-        proxy_transport_config_from_args, runtime_config_from_args, worker_auth_startup_from_args,
+        make_discovery_with_resolver_and_addresses, make_resolver, pool_control_config_from_args,
+        proxy_retry_config_from_args, proxy_transport_config_from_args, runtime_config_from_args,
+        worker_auth_startup_from_args,
     };
     use super::*;
+
+    // D-SG-08 (SRD DSC-06, DSC-07), D-SG-07 (SRD SEL-04), D-PRL-03 (SRD PRL-03), D-SG-21 (SRD
+    // RES-08): the pool control flags default to the SDD values, the goAway drain follows the
+    // shutdown timeout, and a heartbeat that is not shorter than the freshness window is refused.
+    #[test]
+    fn pool_control_flags_default_to_the_sdd_values() {
+        let config = pool_control_config_from_args(&parse_args("")).expect("defaults are valid");
+        assert_eq!(config.lease, Duration::from_secs(30));
+        assert_eq!(config.freshness, Duration::from_secs(5));
+        assert_eq!(config.heartbeat, Duration::from_secs(1));
+        assert_eq!(config.shutdown_drain, Duration::from_secs(30));
+
+        let config = pool_control_config_from_args(&parse_args(
+            "--pool-lease-ms 1000 --pool-state-freshness-ms 800 --pool-heartbeat-ms 200 \
+             --shutdown-drain-timeout-ms 1234",
+        ))
+        .expect("custom values are valid");
+        assert_eq!(config.lease, Duration::from_millis(1000));
+        assert_eq!(config.freshness, Duration::from_millis(800));
+        assert_eq!(config.heartbeat, Duration::from_millis(200));
+        assert_eq!(config.shutdown_drain, Duration::from_millis(1234));
+
+        let error = pool_control_config_from_args(&parse_args(
+            "--pool-state-freshness-ms 500 --pool-heartbeat-ms 500",
+        ))
+        .expect_err("heartbeat must be shorter than freshness");
+        assert_error_contains(&error, "shorter than the pool state freshness");
+        assert_parse_error("--pool-lease-ms 0", "--pool-lease-ms");
+        assert_parse_error("--pool-lease-ms 4294967296", "--pool-lease-ms");
+    }
 
     // Long options and environment variables listed by `stargate --help` in
     // v0.19.2 (d12dd96dfbefb63c7c405baa0d1feba4e14f397b), the oldest supported

@@ -122,6 +122,7 @@ mod tests {
             snapshot_updated_at: Instant::now(),
             status: InferenceServerStatus::Active,
             active_backend_count: 1,
+            drain_deadline: None,
         }
     }
 

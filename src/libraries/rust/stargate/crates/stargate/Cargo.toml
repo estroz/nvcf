@@ -61,6 +61,9 @@ stargate-auth = { workspace = true }
 stargate-forwarding = { workspace = true }
 stargate-proto = { workspace = true }
 stargate-protocol = { workspace = true }
+# D-PRL-08 (SRD PRL-03, SEL-04): the pool state type and backend-kind and feature names the
+# control stream maps from; the wire frames come through `stargate-protocol`.
+dynamo-pool-link = { workspace = true }
 stargate-runtime = { workspace = true }
 stargate-telemetry = { workspace = true }
 async-stream = { workspace = true }

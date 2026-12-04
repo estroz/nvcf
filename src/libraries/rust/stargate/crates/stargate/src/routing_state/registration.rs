@@ -44,6 +44,30 @@ struct RegistrationMembership {
     /// Expiry per target whose last advertiser left; keeps it known while a replacement registers.
     recently_advertised: HashMap<RoutingTargetKey, Instant>,
     deregistered_model_grace: Duration,
+    /// Membership path and live registration count per authenticated pool.
+    // D-SG-30 (SRD PSA-13, MDL-06): a pool uses the registration stream or the control stream,
+    // never both at once.
+    pool_sources: HashMap<String, (RegistrationSource, usize)>,
+}
+
+/// Which surface created a registration.
+// D-SG-30 (SRD PSA-13, MDL-06): the legacy registration path and the control stream coexist
+// per Stargate replica but never for one pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistrationSource {
+    /// The gRPC `RegisterInferenceServer` stream (legacy and projected Pylons).
+    Registration,
+    /// A pool proxy replica's control stream after a v2 handshake (D-API-05).
+    ControlStream,
+}
+
+impl RegistrationSource {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Registration => "registration stream",
+            Self::ControlStream => "control stream",
+        }
+    }
 }
 
 /// Aggregation key of a capacity domain: routing key, cluster ID and the
@@ -74,6 +98,7 @@ impl RegistrationClusterKey {
 struct RegistrationRecord {
     state: Arc<RegistrationGeneration>,
     models: RegisteredModelState,
+    source: RegistrationSource,
 }
 
 #[derive(Debug)]
@@ -86,6 +111,40 @@ struct ActiveRegistrationCluster {
 pub(super) struct RegistrationClusterGeneration {
     retired: AtomicBool,
     pub(super) capacity: CapacityDomain,
+    /// The pool's drain deadline, shared by every model the cluster serves; see
+    /// [`PoolDrainDeadline`].
+    pub(super) drain: PoolDrainDeadline,
+}
+
+/// A pool's drain deadline (D-SG-23), read lock-free on every routing snapshot.
+///
+/// Stored as milliseconds after a process-wide base instant, plus one, so `0` means "not
+/// draining". Millisecond resolution is enough for a deadline measured in minutes.
+// D-SG-23 (SRD MDL-07, UC-3): the drain placement reads, from the pool's desired state.
+#[derive(Debug, Default)]
+pub(super) struct PoolDrainDeadline(AtomicU64);
+
+fn drain_base() -> Instant {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *BASE.get_or_init(Instant::now)
+}
+
+impl PoolDrainDeadline {
+    pub(super) fn set(&self, deadline: Option<Instant>) {
+        let encoded = deadline.map_or(0, |deadline| {
+            u64::try_from(deadline.saturating_duration_since(drain_base()).as_millis())
+                .unwrap_or(u64::MAX - 1)
+                .saturating_add(1)
+        });
+        self.0.store(encoded, Ordering::Release);
+    }
+
+    pub(super) fn get(&self) -> Option<Instant> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            encoded => Some(drain_base() + Duration::from_millis(encoded - 1)),
+        }
+    }
 }
 
 /// Engine load of one capacity domain, `(routing_key, cluster_id)`, shared
@@ -166,6 +225,15 @@ impl RegistrationGeneration {
     /// Authenticated pool ID, `None` for legacy registrations.
     pub(crate) fn pool_id(&self) -> Option<&str> {
         self.identity.pool_id.as_deref()
+    }
+
+    /// Publishes the drain deadline of this registration's pool to every routing snapshot of
+    /// its cluster; `None` means not draining. All registrations of one pool share the cluster,
+    /// so the last writer wins, and every control-stream session of the pool writes the same
+    /// pool-level value.
+    // D-SG-23 (SRD MDL-07, UC-3): placement reads the pool's drain from its snapshots.
+    pub(crate) fn set_pool_drain_deadline(&self, deadline: Option<Instant>) {
+        self.cluster_generation.drain.set(deadline);
     }
 
     pub(crate) fn tunnel_connections(&self) -> &RegistrationConnections {
@@ -264,8 +332,18 @@ impl RegistrationRegistry {
     pub(super) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
+        source: RegistrationSource,
     ) -> Result<RunningRegistration, Status> {
-        self.membership.write().begin(identity)
+        self.membership.write().begin(identity, source)
+    }
+
+    /// Whether `pool_id` has a live registration created by `source`.
+    pub(super) fn has_pool_source(&self, pool_id: &str, source: RegistrationSource) -> bool {
+        self.membership
+            .read()
+            .pool_sources
+            .get(pool_id)
+            .is_some_and(|(current, _)| *current == source)
     }
 
     pub(super) fn end_registration(
@@ -346,12 +424,34 @@ impl RegistrationRegistry {
 }
 
 impl RegistrationMembership {
-    fn begin(&mut self, identity: &RegistrationIdentity) -> Result<RunningRegistration, Status> {
+    fn begin(
+        &mut self,
+        identity: &RegistrationIdentity,
+        source: RegistrationSource,
+    ) -> Result<RunningRegistration, Status> {
         let RegistrationMembership {
             registrations_by_id,
             active_clusters,
+            pool_sources,
             ..
         } = self;
+        // D-SG-30 (SRD PSA-13, MDL-06): one membership path per pool.
+        if let Some(pool_id) = &identity.pool_id
+            && let Some((current, _)) = pool_sources.get(pool_id)
+            && *current != source
+        {
+            warn!(
+                inference_server_id = %identity.inference_server_id,
+                pool_id = %pool_id,
+                current = current.as_str(),
+                requested = source.as_str(),
+                "pool already uses the other membership path; denying registration"
+            );
+            return Err(Status::failed_precondition(format!(
+                "pool already registers over the {}",
+                current.as_str()
+            )));
+        }
         // D-SEC-05 (SRD PSA-09): one principal per cluster ID.
         if identity.pool_id.is_none() && identity.cluster_id.contains('/') {
             return Err(Status::invalid_argument(
@@ -418,7 +518,14 @@ impl RegistrationMembership {
         registration_entry.insert(RegistrationRecord {
             state: state.clone(),
             models: RegisteredModelState::Stable(BTreeSet::new()),
+            source,
         });
+        if let Some(pool_id) = &identity.pool_id {
+            let (_, count) = pool_sources.entry(pool_id.clone()).or_insert((source, 0));
+            *count = count
+                .checked_add(1)
+                .expect("pool registration count overflow");
+        }
         Ok(RunningRegistration(state))
     }
 
@@ -445,6 +552,19 @@ impl RegistrationMembership {
             now,
         );
         let cleanup_model_ids = removed.models.cleanup_model_ids();
+        if let Some(pool_id) = &registration.identity.pool_id
+            && let Entry::Occupied(mut sources) = self.pool_sources.entry(pool_id.clone())
+        {
+            let (source, count) = sources.get_mut();
+            debug_assert_eq!(
+                *source, removed.source,
+                "pool source must match its records"
+            );
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                sources.remove();
+            }
+        }
 
         let cluster_key = RegistrationClusterKey::of(&registration.identity);
         let Entry::Occupied(mut cluster_entry) = self.active_clusters.entry(cluster_key) else {

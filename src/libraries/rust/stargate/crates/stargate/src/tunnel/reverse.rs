@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use quinn::{Connection, Endpoint, EndpointConfig};
+use quinn::{Connection, Endpoint, EndpointConfig, VarInt};
 use tokio_util::task::TaskTracker;
 use tracing::{Instrument, info, info_span, warn};
 
@@ -37,9 +37,12 @@ use super::http3::build_h3_client_connection;
 use super::raw_quic::RawQuicConnectionHandle;
 use crate::metrics::StargateMetrics;
 
+mod control;
 mod handshake;
 mod webtransport;
 
+use self::control::ControlRuntime;
+pub use self::control::PoolControlConfig;
 use self::handshake::handle_reverse_handshake;
 use self::webtransport::handle_reverse_webtransport_connect;
 
@@ -99,6 +102,36 @@ pub(crate) const REVOKED_TUNNEL_DRAIN: Duration = Duration::from_secs(5 * 60);
 /// How often a closing tunnel checks whether it is idle.
 const CLOSE_IDLE_POLL: Duration = Duration::from_millis(50);
 
+/// Extra time the listener gives control sessions, beyond their drain period, before it closes
+/// every tunnel on shutdown.
+const CONTROL_SESSION_SHUTDOWN_SLACK: Duration = Duration::from_secs(1);
+
+/// Closes `connection` as soon as no request is in flight on it, or once `grace` has passed,
+/// with application error `code` and `reason`. Returns early if the peer closes first.
+///
+/// Waits one poll before the first idle check: a request that chose the connection just before
+/// it was removed from its registration takes its in-flight guard synchronously right after,
+/// well within one poll.
+pub(super) async fn close_connection_when_idle(
+    connection: &Connection,
+    in_flight: &AtomicUsize,
+    grace: Duration,
+    code: VarInt,
+    reason: &[u8],
+) {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        tokio::select! {
+            _ = connection.closed() => return,
+            _ = tokio::time::sleep(CLOSE_IDLE_POLL) => {}
+        }
+        if in_flight.load(Ordering::Acquire) == 0 || tokio::time::Instant::now() >= deadline {
+            connection.close(code, reason);
+            return;
+        }
+    }
+}
+
 /// Revalidates a projected pool's tunnel every revalidation interval.
 ///
 /// When the principal stops validating, the connection is removed from the
@@ -154,25 +187,12 @@ pub(super) fn spawn_reverse_connection_revalidation(
         registration
             .tunnel_connections()
             .remove_connection(stable_id);
-        let deadline = tokio::time::Instant::now() + grace;
-        loop {
-            // Wait before every idle check, the first included: a request
-            // that chose this connection just before its removal takes its
-            // in-flight guard synchronously right after, well within one poll.
-            tokio::select! {
-                _ = connection.closed() => return,
-                _ = tokio::time::sleep(CLOSE_IDLE_POLL) => {}
-            }
-            if in_flight.load(Ordering::Acquire) == 0 || tokio::time::Instant::now() >= deadline {
-                let reason: &[u8] = if expired {
-                    b"pool credential expired"
-                } else {
-                    b"pool credential revoked"
-                };
-                connection.close(0u32.into(), reason);
-                return;
-            }
-        }
+        let reason: &[u8] = if expired {
+            b"pool credential expired"
+        } else {
+            b"pool credential revoked"
+        };
+        close_connection_when_idle(&connection, &in_flight, grace, 0u32.into(), reason).await;
     });
 }
 
@@ -269,6 +289,7 @@ impl QuicHttpProxy {
             .context("build relay endpoints")?,
         );
 
+        let control_metrics = metrics.clone();
         if let Some(reloader) = self.config.server_identity_reloader.clone() {
             let status = metrics.tls_identity();
             status.set_validity(reloader.current_validity());
@@ -295,14 +316,24 @@ impl QuicHttpProxy {
             });
         }
 
+        let control_sessions = TaskTracker::new();
         let dispatch = ReverseDispatchContext {
             proxy: self.clone(),
-            state,
+            state: state.clone(),
             forwarding,
             relay_endpoints,
             listen_port: bound_addr.port(),
             task_tracker: tasks.task_tracker(),
+            control: ControlRuntime {
+                proxy: self.clone(),
+                state,
+                metrics: control_metrics,
+                task_tracker: tasks.task_tracker(),
+                shutdown: tasks.shutdown_signal(),
+            },
+            control_sessions: control_sessions.clone(),
         };
+        let shutdown_drain = self.pool_control.shutdown_drain;
         let listener_tasks = dispatch.task_tracker.clone();
         let listener_span = info_span!("reverse_tunnel_listener", addr = %bound_addr);
         tasks.spawn_critical("reverse tunnel listener", move |stop| {
@@ -322,6 +353,14 @@ impl QuicHttpProxy {
                         }
                     }
                 }
+                // D-SG-21 (SRD RES-08, SVC-03): control sessions send goAway and let their
+                // in-flight requests finish before the remaining tunnels close.
+                control_sessions.close();
+                let _ = tokio::time::timeout(
+                    shutdown_drain + CONTROL_SESSION_SHUTDOWN_SLACK,
+                    control_sessions.wait(),
+                )
+                .await;
                 endpoint.close(0u32.into(), b"shutdown");
                 Ok(())
             }
@@ -341,6 +380,10 @@ struct ReverseDispatchContext {
     relay_endpoints: Arc<forwarding::RelayEndpoints>,
     listen_port: u16,
     task_tracker: TaskTracker,
+    /// What v2 control sessions need (D-API-05).
+    control: ControlRuntime,
+    /// Tracks running control sessions, so shutdown waits for their drain (D-SG-21).
+    control_sessions: TaskTracker,
 }
 
 async fn dispatch_incoming(
@@ -386,13 +429,7 @@ async fn dispatch_incoming(
             .await
         }
         TunnelTransportProtocol::RawQuic | TunnelTransportProtocol::Http3 => {
-            handle_reverse_handshake(
-                connection,
-                &dispatch.proxy,
-                &dispatch.state,
-                &dispatch.task_tracker,
-            )
-            .await
+            handle_reverse_handshake(connection, &dispatch).await
         }
     }
 }

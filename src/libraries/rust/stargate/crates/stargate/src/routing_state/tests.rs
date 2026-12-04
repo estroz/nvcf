@@ -3020,6 +3020,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             snapshot_updated_at: Instant::now(),
             status: Active,
             active_backend_count: 1,
+            drain_deadline: None,
         },
         RoutedClusterSnapshot {
             cluster_id: "cluster-1".to_string(),
@@ -3028,6 +3029,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             snapshot_updated_at: Instant::now(),
             status: Active,
             active_backend_count: 1,
+            drain_deadline: None,
         },
     ];
     let first_generation = state.routing.target_state_or_insert(&target).await;

@@ -298,6 +298,11 @@ pub struct RoutedClusterSnapshot {
     pub snapshot_updated_at: Instant,
     pub status: InferenceServerStatus,
     pub active_backend_count: usize,
+    /// When the cluster is a pool that announced a drain (desired state `draining`), the drain
+    /// deadline: until then it takes continuing turns only, after it nothing (SDD 3.4, D-SG-23).
+    /// `None` when not draining, and always for registration-stream clusters.
+    // D-SG-23 (SRD MDL-07, UC-3): the drain field placement reads.
+    pub drain_deadline: Option<Instant>,
 }
 
 #[derive(Debug)]

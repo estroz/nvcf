@@ -90,13 +90,18 @@
 //! then `provisional_admission` derives it from engine stats. Replace that one
 //! function when the field exists.
 //!
-//! Design note: drain state and deadline (D-SG-23) are not in the snapshots
-//! yet. `pool_drain_state` reports every pool as serving. Wiring it changes
-//! the hint step and the keyed step as D-SG-23 requires (see above). It does
-//! not change keyless requests, or requests that step 2 hands to the
-//! fallback: the fallback algorithms know nothing about drains, so draining
-//! pools must also leave the D-SG-09 eligibility filter for new sessions
-//! before candidates reach any load balancer.
+//! Drain state and deadline (D-SG-23) come from the snapshot's
+//! `drain_deadline`, which the pool control stream fills from the pool's
+//! announced desired state (`pool_drain_state`). They change the hint step
+//! and the keyed step as D-SG-23 requires (see above). Past its deadline a
+//! pool also loses its routes in the routing state, so every algorithm stops
+//! using it.
+//!
+//! Design note: before its deadline a draining pool is still a candidate for
+//! keyless requests and for requests that step 2 hands to the fallback: the
+//! fallback algorithms know nothing about drains, so draining pools must also
+//! leave the D-SG-09 eligibility filter for new sessions before candidates
+//! reach any load balancer. That filter is not built yet.
 //!
 //! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07) is
 //! not in the snapshots yet. `pool_in_local_region` treats every pool as
@@ -201,8 +206,6 @@ pub fn provisional_admission(candidate: &RoutedClusterSnapshot, priority: u32) -
 }
 
 /// D-SG-23 (SRD MDL-07, UC-3): a pool's drain state for placement.
-// Only tests construct the draining states until snapshots carry the drain.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrainState {
     /// Not draining.
@@ -214,10 +217,15 @@ pub(super) enum DrainState {
     PastDeadline,
 }
 
-/// D-SG-23 seam: drain state of `candidate`. Snapshots carry no drain state
-/// yet, so every pool is `Serving`.
-fn pool_drain_state(_candidate: &RoutedClusterSnapshot) -> DrainState {
-    DrainState::Serving
+// D-SG-23 (SRD MDL-07, UC-3): drain state from the pool's announced desired state and deadline.
+/// Drain state of `candidate` from its snapshot's `drain_deadline`: `Serving`
+/// without one, `Draining` before it, `PastDeadline` from it on.
+fn pool_drain_state(candidate: &RoutedClusterSnapshot) -> DrainState {
+    match candidate.drain_deadline {
+        None => DrainState::Serving,
+        Some(deadline) if std::time::Instant::now() >= deadline => DrainState::PastDeadline,
+        Some(_) => DrainState::Draining,
+    }
 }
 
 /// D-SG-12 (SRD SEL-07) seam: whether `candidate` is in the receiving
@@ -828,6 +836,7 @@ mod tests {
             snapshot_updated_at: Instant::now(),
             status: InferenceServerStatus::Active,
             active_backend_count: 1,
+            drain_deadline: None,
         }
     }
 
@@ -1214,6 +1223,18 @@ mod tests {
                 .iter()
                 .all(|candidate| candidate.stats.num_running_queries <= home_load)
         );
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): the production drain signal reads the
+    // snapshot's drain deadline, which the pool control stream fills.
+    #[test]
+    fn drain_state_follows_the_snapshot_drain_deadline() {
+        let mut candidate = pool("p", 1000.0);
+        assert_eq!(pool_drain_state(&candidate), DrainState::Serving);
+        candidate.drain_deadline = Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(pool_drain_state(&candidate), DrainState::Draining);
+        candidate.drain_deadline = Some(Instant::now() - Duration::from_millis(1));
+        assert_eq!(pool_drain_state(&candidate), DrainState::PastDeadline);
     }
 
     // D-SG-23 (SRD MDL-07, UC-3): draining pools take continuing turns until

@@ -546,27 +546,28 @@ class L2PathTest(unittest.TestCase):
         model = l2.LB_MODEL_CONFIG["models"][l2.MODEL]
         self.assertEqual(model, {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"})
 
-    def test_block_policy_denies_only_the_one_address(self):
-        pol = l2.block_egress_policy("pool-dyn", "172.21.0.7")
-        self.assertEqual(pol["spec"]["policyTypes"], ["Egress"])
-        self.assertEqual(pol["spec"]["podSelector"]["matchLabels"], {"app.kubernetes.io/instance": "pool-dyn"})
-        block = pol["spec"]["egress"][0]["to"][0]["ipBlock"]
-        self.assertEqual((block["cidr"], block["except"]), ("0.0.0.0/0", ["172.21.0.7/32"]))
+    def test_region_a_seeds_name_the_router_and_the_replica_sni(self):
+        with mock.patch.object(l2, "node_ip", lambda c: "172.21.0.4"), \
+                mock.patch.object(l2, "stargate_pods", lambda c: ["p1", "p2"]):
+            self.assertEqual(l2.region_a_seeds(), ["172.21.0.4:50072=p1.router.a.l2-e2e.test",
+                                                   "172.21.0.4:50072=p2.router.a.l2-e2e.test"])
 
     def test_patch_sets_the_replica_ingress_and_sni_for_the_replica_list(self):
         patch = l2.stargate_registry_patch("c", federation=True, ingress="172.21.0.4:50072",
                                            sni_suffix="router.a.l2-e2e.test")
-        env = {e["name"]: e["value"] for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]}
+        env = {e["name"]: e.get("value") for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]}
         self.assertEqual(env["STARGATE_REPLICA_INGRESS_ADDRESS"], "172.21.0.4:50072")
-        self.assertEqual(env["STARGATE_REPLICA_SNI_NAME"], "$(POD_NAME).router.a.l2-e2e.test")
+        self.assertEqual(env["STARGATE_REPLICA_SNI_NAME"], "$(L2E2E_POD_NAME).router.a.l2-e2e.test")
+        names = [e["name"] for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]]
+        self.assertLess(names.index("L2E2E_POD_NAME"), names.index("STARGATE_REPLICA_SNI_NAME"))  # defined before use
         plain = l2.stargate_registry_patch("c")["spec"]["template"]["spec"]["containers"][0]["env"]
         self.assertNotIn("STARGATE_REPLICA_INGRESS_ADDRESS", [e["name"] for e in plain])
 
     def test_removal_covers_the_replica_ingress_env(self):
         d = {"spec": {"template": {"spec": {"volumes": [], "containers": [{"name": "c", "env": [
-            {"name": "STARGATE_REPLICA_INGRESS_ADDRESS"}, {"name": "STARGATE_REPLICA_SNI_NAME"}, {"name": "A"}]}]}}}}
+            {"name": "STARGATE_REPLICA_INGRESS_ADDRESS"}, {"name": "STARGATE_REPLICA_SNI_NAME"}, {"name": "L2E2E_POD_NAME"}, {"name": "A"}]}]}}}}
         self.assertEqual([o["path"] for o in l2.registry_removal_ops(d, "c")],
-                         ["/spec/template/spec/containers/0/env/1", "/spec/template/spec/containers/0/env/0"])
+                         ["/spec/template/spec/containers/0/env/2", "/spec/template/spec/containers/0/env/1", "/spec/template/spec/containers/0/env/0"])
 
     def test_never_below_flags_a_dip_on_a_named_replica_only(self):
         samples = [(1.0, {"a": 2, "b": 2, "v": 2}), (2.0, {"a": 2, "b": None, "v": 0}), (3.0, {"a": 1, "b": 2, "v": 2})]

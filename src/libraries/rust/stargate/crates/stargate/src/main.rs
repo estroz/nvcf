@@ -531,8 +531,8 @@ struct Args {
     remote_region: Vec<(String, String)>,
     /// Longest wait after startup for every `--remote-region` seed to be read once before the
     /// WatchStargates v2 environment list is served anyway; unread regions are then listed as
-    /// pending (SDD D-DSC-04, Proposed 10 s). At most two `--watch-heartbeat-ms`. 0 serves it
-    /// at once.
+    /// pending (SDD D-DSC-04, Proposed 10 s). Clamped, with a warning, to two
+    /// `--watch-heartbeat-ms`. 0 serves it at once.
     #[arg(
         long,
         default_value_t = stargate::replica_discovery::DEFAULT_REMOTE_STARTUP_WAIT.as_millis() as u64,

@@ -284,6 +284,25 @@ fn apply_remote_list(
         replicas.truncate(MAX_SOURCE_REPLICAS);
     }
     let v2 = list.version >= WATCH_STARGATES_VERSION;
+    // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): `v2` is sticky per seed. A v1 answer from
+    // a seed that answered v2 before is reachable but not authoritative: the source keeps its
+    // last v2 set as stale until a v2 answer comes again, so IDs do not flip between the
+    // bare and the region-qualified form while the other region upgrades.
+    if !v2 && source.v2 {
+        if source.state != SourceState::Stale {
+            debug!(
+                source = %seed,
+                "remote WatchStargates source answered v1 after v2; keeping its last v2 list \
+                 as stale"
+            );
+        }
+        enter(
+            &mut source.state,
+            &mut source.since_unix_ms,
+            SourceState::Stale,
+        );
+        return;
+    }
     source.v2 = v2;
     // A v1 source has no region; its entries have no v2 fields either.
     source.reported_region = if v2 { list.region } else { String::new() };
@@ -1196,25 +1215,14 @@ mod tests {
             "unavailable since now"
         );
 
-        let v1 = WatchStargatesResponse {
-            stargates: vec![stargate("sg-b-0", "b0:50071", "")],
-            watch_stargate_urls: vec!["https://region-a:443".to_owned()],
-            ..WatchStargatesResponse::default()
-        };
         apply_update(
             &mut inputs,
             &peers,
             "region-a",
             SourceId::Remote(seed.clone()),
-            FollowUpdate::List(v1),
+            FollowUpdate::List(list(&["sg-b-0"])),
         );
         let source = &inputs.remotes[&seed];
-        assert_eq!(source.reported_region, "", "a v1 source reports no region");
-        assert_eq!(
-            source.region(),
-            "region-b",
-            "the configured one attributes it"
-        );
         assert_eq!(source.state, SourceState::Live);
         assert_eq!(source.replicas.len(), 1, "removed by a readable list");
 
@@ -1265,6 +1273,97 @@ mod tests {
             FollowUpdate::List(v2_list(vec![], "region-b")),
         );
         assert!(inputs.remotes[&seed].own_region);
+    }
+
+    // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): once a seed answered v2, a v1 answer from
+    // it (an old pod during the region's upgrade) keeps the last v2 set as stale; the next
+    // v2 answer replaces it.
+    #[tokio::test]
+    async fn a_v1_answer_after_v2_keeps_the_v2_set_as_stale() {
+        let mut inputs = ListInputs::default();
+        let peers = HashMap::new();
+        let seed = "https://region-b:443".to_owned();
+        inputs.remotes.insert(
+            seed.clone(),
+            RemoteSource::pending(Some("region-b".to_owned())),
+        );
+        let apply = |inputs: &mut ListInputs, list| {
+            apply_update(
+                inputs,
+                &peers,
+                "region-a",
+                SourceId::Remote(seed.clone()),
+                FollowUpdate::List(list),
+            );
+        };
+        let ids = |inputs: &ListInputs| -> Vec<String> {
+            inputs.remotes[&seed]
+                .replicas
+                .iter()
+                .map(|info| info.stargate_id.clone())
+                .collect()
+        };
+        let v2 = |ids: &[&str]| {
+            v2_list(
+                ids.iter()
+                    .map(|id| stargate(id, &format!("{id}:50071"), ""))
+                    .collect(),
+                "region-b",
+            )
+        };
+        let v1 = WatchStargatesResponse {
+            stargates: vec![stargate("b-0", "b-0:50071", "")],
+            watch_stargate_urls: vec!["https://region-a:443".to_owned()],
+            ..WatchStargatesResponse::default()
+        };
+
+        apply(&mut inputs, v2(&["region-b/b-0", "region-b/b-1"]));
+        assert_eq!(inputs.remotes[&seed].state, SourceState::Live);
+        apply(&mut inputs, v1.clone());
+        let source = &inputs.remotes[&seed];
+        assert_eq!(
+            source.state,
+            SourceState::Stale,
+            "reachable, not authoritative"
+        );
+        assert!(source.v2, "sticky");
+        assert_eq!(source.reported_region, "region-b");
+        assert_eq!(
+            ids(&inputs),
+            ["region-b/b-0", "region-b/b-1"],
+            "IDs do not flip"
+        );
+
+        apply(&mut inputs, v2(&["region-b/b-0"]));
+        assert_eq!(inputs.remotes[&seed].state, SourceState::Live);
+        assert_eq!(
+            ids(&inputs),
+            ["region-b/b-0"],
+            "the next v2 answer replaces it"
+        );
+
+        // A seed that never answered v2 is still read as v1.
+        let other = "https://region-c:443".to_owned();
+        inputs.remotes.insert(
+            other.clone(),
+            RemoteSource::pending(Some("region-c".to_owned())),
+        );
+        apply_update(
+            &mut inputs,
+            &peers,
+            "region-a",
+            SourceId::Remote(other.clone()),
+            FollowUpdate::List(v1),
+        );
+        let source = &inputs.remotes[&other];
+        assert_eq!((source.state, source.v2), (SourceState::Live, false));
+        assert_eq!(source.replicas.len(), 1);
+        assert_eq!(source.reported_region, "", "a v1 source reports no region");
+        assert_eq!(
+            source.region(),
+            "region-c",
+            "the configured one attributes it"
+        );
     }
 
     // D-DSC-04 (SRD DSC-09): a frame from a region whose own DNS is stale only adds to the

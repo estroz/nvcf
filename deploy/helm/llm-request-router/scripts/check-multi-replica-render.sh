@@ -217,6 +217,19 @@ region_args="$(workload_args "${region_manifest}" Deployment)"
 printf '%s\n' "${region_args}" | grep -qx -- '--stargate-id=region-a/$(POD_NAME)' || fail "Stargate ID is not region-qualified"
 printf '%s\n' "${region_args}" | grep -qx -- '--region=region-a' || fail "Stargate missing --region"
 printf '%s\n' "${region_args}" | grep -qx -- '--remote-region=region-b=https://region-b.example.test:50071' || fail "Stargate missing --remote-region"
+printf '%s\n' "${region_args}" | grep -qx -- '--remote-regions-startup-wait-ms=10000' || fail "default startup hold is not 10000 ms"
+if printf '%s\n' "${default_region_args}" | grep -q -- '^--remote-regions-startup-wait-ms='; then
+  fail "startup hold rendered without remoteRegions"
+fi
+# SDD D-DSC-04: a short heartbeat shortens the startup hold to two heartbeats, so
+# Stargate never has to clamp it.
+short_heartbeat_manifest="${tmp_dir}/short-heartbeat.yaml"
+render "${short_heartbeat_manifest}" \
+  --set llmRequestRouter.discovery.region=region-a \
+  --set llmRequestRouter.discovery.watchHeartbeatMs=2000 \
+  --set-string 'llmRequestRouter.discovery.remoteRegions.region-b=https://region-b.example.test:50071'
+short_heartbeat_args="$(workload_args "${short_heartbeat_manifest}" Deployment)"
+printf '%s\n' "${short_heartbeat_args}" | grep -qx -- '--remote-regions-startup-wait-ms=4000' || fail "startup hold is not two heartbeats"
 assert_render_fails "llmRequestRouter.discovery.region must not contain /" \
   --set llmRequestRouter.discovery.region=a/b
 assert_render_fails "llmRequestRouter.discovery.remoteRegions requires llmRequestRouter.discovery.region" \

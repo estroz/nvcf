@@ -321,7 +321,7 @@ impl StargateRuntime {
             .context("invalid pool control configuration")?;
         self.config
             .watch_stargates
-            .validate(self.config.watch_heartbeat_interval)
+            .validate()
             .map_err(anyhow::Error::msg)
             .context("invalid WatchStargates configuration")?;
         // D-DSC-01 (SRD DSC-01), D-DSC-05 (SRD OBS-11): the v2 handshake ack announces this

@@ -130,6 +130,11 @@ spec:
             {{- range $remoteRegion, $remoteUrl := $remoteRegions }}
             - --remote-region={{ $remoteRegion }}={{ $remoteUrl }}
             {{- end }}
+            {{- if $remoteRegions }}
+            {{- /* The startup hold of the v2 environment list: Stargate's 10 s default, at most
+                   two heartbeats so readers do not time out on it (SDD D-DSC-04). */}}
+            - --remote-regions-startup-wait-ms={{ min 10000 (mul 2 $watchHeartbeatMs) }}
+            {{- end }}
             - --listen-addr=0.0.0.0:{{ .Values.llmRequestRouter.service.grpcPort }}
             - --http-listen-addr=0.0.0.0:{{ .Values.llmRequestRouter.service.httpPort }}
             - --advertise-addr=$(POD_IP):{{ .Values.llmRequestRouter.service.grpcPort }}

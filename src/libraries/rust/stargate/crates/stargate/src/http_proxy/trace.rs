@@ -19,7 +19,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::load_balancer::{
     ClusterComparator, LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PlacementLabel,
-    PulsarRendezvousWeight,
+    PulsarRendezvousWeight, first_turn_weight_source,
 };
 use crate::routing_state::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 use crate::telemetry::parent_context_from_headers;
@@ -138,6 +138,7 @@ pub(super) fn record_routing_to_span(
     config: &LoadBalancerAlgorithmConfig,
 ) {
     let stats = &routing.cluster.stats;
+    let weight_source = pulsar_weight_source(config, routing.placement, routing.cluster);
     record_fields!(span;
         "routing.algorithm" = routing.routing_algorithm,
         "routing.requested_algorithm" = routing.requested_algorithm.unwrap_or(""),
@@ -149,7 +150,7 @@ pub(super) fn record_routing_to_span(
         "selected_inst.output_tps" = stats.output_tps,
         "selected_inst.last_mean_input_tps" = stats.last_mean_input_tps,
         "selected_inst.max_input_tps" = stats.max_input_tps,
-        "selected_inst.pulsar_weight_source" = pulsar_weight_source(config, routing.placement, stats),
+        "selected_inst.pulsar_weight_source" = weight_source,
         "selected_inst.max_output_tps" = stats.max_output_tps,
         "selected_inst.queue_size" = stats.queue_size,
         "selected_inst.queued_input_size" = stats.queued_input_size,
@@ -175,20 +176,22 @@ pub(super) fn record_routing_to_span(
 fn pulsar_weight_source(
     config: &LoadBalancerAlgorithmConfig,
     placement: Option<PlacementLabel>,
-    stats: &stargate_proto::pb::ModelStats,
+    cluster: &RoutedClusterSnapshot,
 ) -> Option<&'static str> {
+    let stats = &cluster.stats;
     // A first-turn fallback choice came from the fallback algorithm, which
     // used no rendezvous weight.
     if placement == Some(PlacementLabel::Fallback) {
         return None;
     }
-    if !matches!(
-        config.algorithm(),
-        LoadBalancerAlgorithm::Pulsar
-            | LoadBalancerAlgorithm::PulsarWaitAndWiden
-            | LoadBalancerAlgorithm::FirstTurnRendezvous
-    ) {
-        return None;
+    match config.algorithm() {
+        LoadBalancerAlgorithm::Pulsar | LoadBalancerAlgorithm::PulsarWaitAndWiden => {}
+        // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): first-turn placement weighs a pool
+        // without a capacity signal with the default (`default`), never skips it.
+        LoadBalancerAlgorithm::FirstTurnRendezvous => {
+            return Some(first_turn_weight_source(cluster).as_str());
+        }
+        _ => return None,
     }
     Some(match config.rendezvous_weight {
         PulsarRendezvousWeight::LastMeanInputTps => "last-mean-input-tps",
@@ -205,6 +208,7 @@ mod tests {
     use crate::load_balancer::{
         LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, PlacementLabel, PulsarRendezvousWeight,
     };
+    use crate::routing_state::RoutedClusterSnapshot;
     use crate::telemetry::parent_context_from_headers;
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
     use opentelemetry::global;
@@ -249,6 +253,18 @@ mod tests {
         assert!(fields.field("selected_inst.pulsar_weight_source").is_some());
     }
 
+    fn cluster(stats: stargate_proto::pb::ModelStats) -> RoutedClusterSnapshot {
+        RoutedClusterSnapshot {
+            cluster_id: "pool-a".to_owned(),
+            stats,
+            rtt: std::time::Duration::from_millis(1),
+            snapshot_updated_at: std::time::Instant::now(),
+            status: stargate_proto::pb::InferenceServerStatus::Active,
+            active_backend_count: 1,
+            drain_deadline: None,
+        }
+    }
+
     #[test]
     fn pulsar_weight_source_distinguishes_fallback_from_explicit_mean() {
         use stargate_proto::pb::ModelStats;
@@ -261,28 +277,32 @@ mod tests {
             let mut config = LoadBalancerAlgorithmConfig::from(algorithm);
             let mut stats = ModelStats {
                 max_input_tps: Some(2000.0),
+                last_mean_input_tps: 1500.0,
                 ..Default::default()
             };
             assert_eq!(
-                pulsar_weight_source(&config, None, &stats),
+                pulsar_weight_source(&config, None, &cluster(stats.clone())),
                 Some("max-input-tps")
             );
             stats.max_input_tps = None;
             assert_eq!(
-                pulsar_weight_source(&config, None, &stats),
+                pulsar_weight_source(&config, None, &cluster(stats.clone())),
                 Some("last-mean-input-tps-fallback")
             );
-            config.rendezvous_weight = PulsarRendezvousWeight::LastMeanInputTps;
-            assert_eq!(
-                pulsar_weight_source(&config, None, &stats),
-                Some("last-mean-input-tps")
-            );
+            if algorithm != LoadBalancerAlgorithm::FirstTurnRendezvous {
+                // First-turn placement does not accept the mean mode.
+                config.rendezvous_weight = PulsarRendezvousWeight::LastMeanInputTps;
+                assert_eq!(
+                    pulsar_weight_source(&config, None, &cluster(stats)),
+                    Some("last-mean-input-tps")
+                );
+            }
         }
         assert_eq!(
             pulsar_weight_source(
                 &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::PowerOfN),
                 None,
-                &ModelStats::default(),
+                &cluster(ModelStats::default()),
             ),
             None
         );
@@ -290,9 +310,36 @@ mod tests {
             pulsar_weight_source(
                 &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous),
                 Some(PlacementLabel::Fallback),
-                &ModelStats::default(),
+                &cluster(ModelStats::default()),
             ),
             None
+        );
+    }
+
+    // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): a pool that reports no capacity is
+    // placed with the default weight, and the trace says so.
+    #[test]
+    fn first_turn_weight_source_reports_the_default_weight() {
+        use stargate_proto::pb::ModelStats;
+
+        let config = LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous);
+        assert_eq!(
+            pulsar_weight_source(
+                &config,
+                Some(PlacementLabel::Home),
+                &cluster(ModelStats::default())
+            ),
+            Some("default")
+        );
+        let invalid = ModelStats {
+            max_input_tps: Some(f64::NAN),
+            last_mean_input_tps: 1000.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            pulsar_weight_source(&config, None, &cluster(invalid)),
+            Some("default"),
+            "an invalid maximum is no capacity, as in the weight"
         );
     }
 

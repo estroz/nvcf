@@ -361,7 +361,9 @@ change its weight relative to clusters with a known maximum. A fallback mean
 can count cached prompt tokens as prefill and inflate the weight relative to
 peers with calibrated maxima. The selected request span records
 `selected_inst.pulsar_weight_source`: `max-input-tps`,
-`last-mean-input-tps-fallback`, or explicit `last-mean-input-tps`. Use it with
+`last-mean-input-tps-fallback`, or explicit `last-mean-input-tps`; with
+`first-turn-rendezvous`, also `default` for a cluster placed with the default
+weight (see [`first-turn-rendezvous`](#first-turn-rendezvous)). Use it with
 `selected_cluster.id` to identify traffic using fallback weights.
 
 `rendezvous_weight` is a field of a detailed algorithm configuration object.
@@ -527,16 +529,23 @@ Each candidate cluster is one pool. For each request, in order:
      ranked clusters without a free slot. Draining and hard-full clusters are
      never spill targets.
 3. Otherwise, the `fallback` algorithm chooses, with its default settings.
-   This covers requests without a conversation key, a step 2 that found no
-   eligible cluster (for example every cluster hard-full), and clusters
-   without a positive capacity weight. Placement itself never refuses a
-   request; the fallback algorithm's own wait and refusal rules apply.
+   This covers requests without a conversation key and a step 2 that found
+   no eligible cluster (for example every cluster hard-full). Placement
+   itself never refuses a request; the fallback algorithm's own wait and
+   refusal rules apply.
 
 The weight is the cluster's `max_input_tps`, or `last_mean_input_tps` when the
 maximum is absent. `rendezvous_weight` is not accepted: the stable maximum
 keeps every replica's ranking the same. A cluster that reports only the live
 mean can rank differently across replicas and over time, which moves some
 conversations and costs them a full prefill.
+
+A cluster that reports neither (for example a Dynamo frontend pool, which
+reports no input rate) is not skipped: it gets the median weight of the
+candidate clusters that report one, or `1` when none does, and is ranked,
+bounded and spilled with it like any other cluster. The default depends only
+on the candidate set, not on load, so every replica computes the same order.
+When a defaulted cluster starts reporting a rate, only its own keys move.
 
 Until pools publish an admission state, a cluster is hard-full when it has no
 free engine slot and its queue-time estimate for the request priority is above

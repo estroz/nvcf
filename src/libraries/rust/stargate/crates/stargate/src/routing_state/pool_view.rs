@@ -238,8 +238,9 @@ pub(crate) struct LeaseTicket(u64);
 
 struct MemberRecord {
     member: Arc<PoolMember>,
-    /// This member's announced desired state.
-    drain: AnnouncedDrain,
+    /// This member's announced desired state; `None` until it announces. A member that
+    /// supersedes another of the same replica starts with that member's announcement.
+    drain: Option<AnnouncedDrain>,
     /// Stargate replica IDs this member reported (D-DSC-05).
     connected_stargates: BTreeSet<String>,
 }
@@ -251,8 +252,9 @@ struct PoolEntry {
     incarnations: HashMap<String, u64>,
     lease: Option<(LeaseTicket, Instant)>,
     drain: watch::Sender<Option<Instant>>,
-    /// When a member of the pool first announced the current drain; kept while the pool has no
-    /// member (lease), cleared when its members announce `active`.
+    /// When a member of the pool first announced the current drain. Cleared only when no member
+    /// announces a drain and at least one member has announced `active`: it survives a member
+    /// leaving, the lease, and the re-admission of a draining member.
     drain_started_at: Option<Instant>,
     /// Deadline after `drain_started_at` for drains announced without one.
     default_drain_deadline: Duration,
@@ -274,15 +276,19 @@ impl PoolEntry {
     // D-SG-23 (SRD MDL-07): the pool drains while any member announces a drain; the earliest
     // deadline wins, so a drain stops new conversations as soon as the first replica reads the
     // new declaration (D-PERF-03). A drain without a deadline ends the pool's default deadline
-    // after the pool's first drain announcement, the same for every member.
+    // after the pool's first drain announcement, the same for every member, and it does not
+    // restart when a draining member reconnects.
     fn publish_drain(&mut self, now: Instant) {
-        let draining = self
-            .members
-            .values()
-            .any(|record| matches!(record.drain, AnnouncedDrain::Draining(_)));
+        let announced = |wanted: fn(&AnnouncedDrain) -> bool| {
+            self.members
+                .values()
+                .any(|record| record.drain.as_ref().is_some_and(wanted))
+        };
+        let draining = announced(|drain| matches!(drain, AnnouncedDrain::Draining(_)));
+        let declared_active = announced(|drain| matches!(drain, AnnouncedDrain::Active));
         if draining {
             self.drain_started_at.get_or_insert(now);
-        } else if !self.members.is_empty() {
+        } else if declared_active {
             self.drain_started_at = None;
         }
         let default_deadline = self
@@ -291,7 +297,7 @@ impl PoolEntry {
         let drain = self
             .members
             .values()
-            .filter_map(|record| match record.drain {
+            .filter_map(|record| match record.drain? {
                 AnnouncedDrain::Active => None,
                 AnnouncedDrain::Draining(Some(deadline)) => Some(deadline),
                 AnnouncedDrain::Draining(None) => default_deadline,
@@ -535,17 +541,22 @@ impl PoolView {
         pool.routing_key = admission.routing_key.map(ToOwned::to_owned);
         pool.lease = None;
         let member = Arc::new(PoolMember::new(&admission, session));
-        let superseded = pool
-            .members
-            .insert(
-                admission.replica_id.to_owned(),
-                MemberRecord {
-                    member: member.clone(),
-                    drain: AnnouncedDrain::Active,
-                    connected_stargates: BTreeSet::new(),
-                },
-            )
-            .map(|record| record.member);
+        // D-SG-23 (SRD MDL-07): the replica's last announcement carries over to the member that
+        // replaces it, so a reconnect neither flaps the pool's drain nor restarts its default.
+        let previous = pool.members.remove(admission.replica_id);
+        let (drain, connected_stargates) = previous
+            .as_ref()
+            .map(|record| (record.drain, record.connected_stargates.clone()))
+            .unwrap_or_default();
+        pool.members.insert(
+            admission.replica_id.to_owned(),
+            MemberRecord {
+                member: member.clone(),
+                drain,
+                connected_stargates,
+            },
+        );
+        let superseded = previous.map(|record| record.member);
         pool.remember_incarnation(admission.replica_id, admission.incarnation);
         pool.publish_drain(now);
         let admitted = AdmittedMember {
@@ -576,7 +587,7 @@ impl PoolView {
             .members
             .get_mut(&member.replica_id)
             .filter(|record| record.member.session == member.session)?;
-        record.drain = drain;
+        record.drain = Some(drain);
         record.connected_stargates = connected_stargates;
         pool.default_drain_deadline = default_drain_deadline;
         pool.publish_drain(Instant::now());
@@ -871,6 +882,56 @@ mod tests {
             announce(member, AnnouncedDrain::Active);
         }
         assert_eq!(*a.drain.borrow(), None);
+    }
+
+    // D-SG-23 (SRD MDL-07): the pool-wide default deadline does not restart when the only
+    // draining member reconnects (while still registered, or within the lease); an explicit
+    // `active` declaration ends the drain, and so does the last draining member leaving while
+    // another member declares `active`.
+    #[test]
+    fn drain_start_survives_reconnects_of_the_draining_member() {
+        let view = PoolView::default();
+        let default = Duration::from_secs(300);
+        let announce = |member: &PoolMember, drain| {
+            view.announce(member, drain, default, BTreeSet::new())
+                .expect("current member")
+        };
+        let a = view.admit(admission("p", "r1", 1), |_| false).unwrap();
+        let b = view.admit(admission("p", "r2", 1), |_| false).unwrap();
+        announce(&b.member, AnnouncedDrain::Active);
+        let first = announce(&a.member, AnnouncedDrain::Draining(None)).expect("draining");
+
+        // Reconnect while the old member is still registered: no flap, same deadline.
+        let a2 = view.admit(admission("p", "r1", 1), |_| false).unwrap();
+        assert_eq!(*a2.drain.borrow(), Some(first), "inherited announcement");
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(
+            announce(&a2.member, AnnouncedDrain::Draining(None)),
+            Some(first)
+        );
+
+        // Every member gone (lease), then the draining replica returns.
+        view.release(&b.member, LEASE);
+        assert!(view.release(&a2.member, LEASE).lease.is_some());
+        let a3 = view.admit(admission("p", "r1", 2), |_| false).unwrap();
+        assert_eq!(
+            announce(&a3.member, AnnouncedDrain::Draining(None)),
+            Some(first)
+        );
+
+        // An explicit active declaration ends the drain; a new drain starts afresh.
+        assert_eq!(announce(&a3.member, AnnouncedDrain::Active), None);
+        std::thread::sleep(Duration::from_millis(5));
+        let restarted = announce(&a3.member, AnnouncedDrain::Draining(None)).unwrap();
+        assert!(restarted > first);
+
+        // The last draining member leaving while another declares active ends it too.
+        let b2 = view.admit(admission("p", "r2", 2), |_| false).unwrap();
+        announce(&b2.member, AnnouncedDrain::Active);
+        view.release(&a3.member, LEASE);
+        std::thread::sleep(Duration::from_millis(5));
+        let fresh = announce(&b2.member, AnnouncedDrain::Draining(None)).unwrap();
+        assert!(fresh > restarted);
     }
 
     // D-SG-08 (SRD DSC-07): admissions of one replica are serialized.

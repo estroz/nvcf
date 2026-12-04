@@ -145,7 +145,11 @@ account>` (D-SEC-05); it never comes from a frame.
 - **Drains (D-SG-23).** A member announcing `desiredState: draining` sets its
   drain deadline: `drainDeadlineUnixMs`, else the pool's default, 5 minutes
   after the pool's first drain announcement on this Stargate replica (the same
-  for every member and every re-announcement). The pool drains while any member
+  for every member and every re-announcement). The default does not restart
+  when a draining member reconnects, even if it was the only one or the pool
+  was in its lease: a reconnecting replica keeps its last announcement until it
+  announces again. It ends only when no member announces a drain and a member
+  announces `active`. The pool drains while any member
   announces a drain; the earliest deadline wins. The deadline is published to the pool's routing
   snapshots as `RoutedClusterSnapshot::drain_deadline`, which
   `first-turn-rendezvous` reads (new conversations skip the pool, continuing
@@ -189,7 +193,8 @@ revoked trust, as for v1 tunnels. Token contents are never logged.
 
 When Stargate starts draining, every control session sends `goAway` with
 `drainDeadlineUnixMs` = now + the goAway drain (`--pool-go-away-drain-ms`,
-default five sixths of `--shutdown-drain-timeout-ms`, so 25 s), removes its
+default five sixths of `--shutdown-drain-timeout-ms`, so 25 s, and always at
+least 250 ms below it), removes its
 replica's routes (no new requests on the tunnel), and closes the tunnel with
 `StreamStopCode::GoAway` (3) once no request is in flight, or at the deadline.
 The goAway drain is shorter than the process shutdown budget, so a tunnel with
@@ -204,7 +209,7 @@ it closes the remaining (v1) tunnels.
 | `--pool-lease-ms` | `STARGATE_POOL_LEASE_MS` | `30000` | Lease after a pool's last control stream closes; announced as `leaseMs`; `1` to `4294967295` |
 | `--pool-state-freshness-ms` | `STARGATE_POOL_STATE_FRESHNESS_MS` | `5000` | Freshness window per reported value; must exceed the heartbeat |
 | `--pool-heartbeat-ms` | `STARGATE_POOL_HEARTBEAT_MS` | `1000` | `stateUpdate` heartbeat interval announced as `heartbeatMs`; `1` to `4294967295` |
-| `--pool-go-away-drain-ms` | `STARGATE_POOL_GO_AWAY_DRAIN_MS` | five sixths of `--shutdown-drain-timeout-ms` | Drain announced in `goAway` and the longest time a v2 tunnel keeps in-flight requests on shutdown; must be less than `--shutdown-drain-timeout-ms` |
+| `--pool-go-away-drain-ms` | `STARGATE_POOL_GO_AWAY_DRAIN_MS` | five sixths of `--shutdown-drain-timeout-ms`, capped at that budget less 250 ms | Drain announced in `goAway` and the longest time a v2 tunnel keeps in-flight requests on shutdown; must be at least 250 ms (the listener's slack) below `--shutdown-drain-timeout-ms` |
 
 The default drain deadline (5 minutes) is a constant
 (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).

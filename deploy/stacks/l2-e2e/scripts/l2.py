@@ -1,0 +1,1821 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Local multi-cluster k3d topology for L2 end-to-end tests.
+
+D-TST-01 (SRD PRC-01): four k3d clusters on one Docker network.
+
+    l2-a        region a: 2 Stargate replicas behind stargate-k8s-router
+    l2-b        region b: 1 Stargate replica behind its router
+    pool-dyn    pool "pool-dyn": placeholder for the Dynamo frontend pool;
+                today a Pylon + mock-dynamo pair (legacy registration path)
+    pool-pylon  pool "pool-pylon": two Pylon + mock-dynamo pairs that share one
+                cluster id (docs/multi-backend-clusters.md)
+
+Commands: up, images, deploy, issuers, status, smoke, scenario, down.
+Every command is idempotent. State (kubeconfig, CA, tokens, image digests,
+issuer registry) lives in ../.state, which Git ignores.
+
+D-SEC-04 (SRD PSA-03, PSA-05): `issuers` writes the pool clusters' issuers and
+JWKS in the l2/auth issuer-registry format; `up --auth projected` mounts it
+into Stargate and gives the pools projected service-account tokens.
+
+D-TST-03 (SRD RES-05): `scenario` is the runner for the failure scenarios;
+see SCENARIOS below for what is implemented today.
+
+Only the Python standard library is used. External tools: docker, k3d,
+kubectl, helm, openssl.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+STACK_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = STACK_DIR.parents[2]
+DEFAULT_STATE_DIR = STACK_DIR / ".state"
+STATE_DIR = Path(os.environ.get("L2_STATE_DIR", DEFAULT_STATE_DIR))
+STATE_MARKER = ".l2-e2e-state"  # written into every state dir the harness creates
+
+
+def kubeconfig() -> Path:
+    """The harness's own kubeconfig (read STATE_DIR at call time, so tests that
+    point STATE_DIR elsewhere never touch the real one)."""
+    return STATE_DIR / "kubeconfig"
+
+
+def default_stargate_src() -> Path:
+    """The merged POC checkout (sibling worktree `nvcf-l2`, branch l2-sdd-poc) when it
+    exists next to this one, else this checkout's own Stargate workspace."""
+    sibling = REPO_ROOT.parent / "nvcf-l2" / "src/libraries/rust/stargate"
+    return sibling if sibling.is_dir() else REPO_ROOT / "src/libraries/rust/stargate"
+
+
+# Stargate workspace the images are built from (read-only: docker only reads it).
+# Override with L2_STARGATE_SRC to test another branch or worktree.
+STARGATE_SRC = Path(os.environ.get("L2_STARGATE_SRC", default_stargate_src()))
+# ai-dynamo checkout that holds lib/global/pool-link, which the Stargate workspace
+# on the POC branches depends on by relative path. Override with L2_POOL_LINK_SRC.
+POOL_LINK_SRC = Path(os.environ.get("L2_POOL_LINK_SRC", REPO_ROOT.parents[1] / "ai-dynamo" / "dynamo-l2"))
+ROUTER_CHART = REPO_ROOT / "deploy/helm/llm-request-router/llm-request-router"
+AUTH_CHART = REPO_ROOT / "deploy/stacks/stargate-dev/charts/stargate-dev-auth"
+POOL_CHART = STACK_DIR / "charts/l2-pool"
+
+NETWORK = os.environ.get("L2_NETWORK", "l2-e2e")
+REGISTRY = f"{NETWORK}-registry"
+REGISTRY_CONTAINER = f"k3d-{REGISTRY}"
+REGISTRY_PORT_IN_NETWORK = 5000
+REGISTRY_HOST_PORT = int(os.environ.get("L2_REGISTRY_PORT", "5055"))
+API_PORT_BASE = int(os.environ.get("L2_API_PORT_BASE", "6441"))
+# Everything the harness creates in Docker/k3d carries this label; `down` and
+# the recreate retry touch only labelled resources (review of l2/e2e, finding 1).
+HARNESS_LABEL = "l2-e2e.harness"
+HARNESS_LABEL_KV = f"{HARNESS_LABEL}=1"
+NAMESPACE = "l2-e2e"
+POOL_SERVICE_ACCOUNT = "pool-proxy"
+POOL_TOKEN_AUDIENCE = "stargate"
+AUTH_MODES = ("legacy", "projected")
+MODEL = "l2-model"
+ROUTING_KEY = "l2-e2e"
+IMAGE_TAG = "l2e2e"
+DOMAIN = "l2-e2e.test"
+
+# docker/Dockerfile runtime target -> image repository. One cargo build feeds all
+# four (the dev worker-auth fixture is a binary of the stargate crate).
+IMAGES = {
+    "stargate-runtime": "stargate",
+    "pylon-runtime": "pylon",
+    "mock-dynamo-runtime": "mock-dynamo",
+    "dev-auth-runtime": "stargate-dev-auth",
+}
+DEV_AUTH_REPO = "stargate-dev-auth"
+DOCKERFILE = STACK_DIR / "docker/Dockerfile"
+
+
+class Cluster:
+    """Static description of one k3d cluster in the topology."""
+
+    def __init__(self, name, role, region, api_offset, **kw):
+        self.name = name
+        self.role = role  # "l2" or "pool"
+        self.region = region
+        self.api_port = API_PORT_BASE + api_offset
+        self.context = f"k3d-{name}"
+        self.replicas = kw.get("replicas", 0)  # Stargate replicas (l2)
+        self.seed_region = kw.get("seed_region")  # pool: region whose router it seeds from
+        self.backends = kw.get("backends", 0)  # pool: Pylon+mock pairs
+        self.issuer = f"https://{name}.{DOMAIN}"
+
+    @property
+    def router_hostname(self):
+        return f"router.{self.region}.{DOMAIN}"
+
+
+# Pool region is the nominal placement label for the issuer registry; pools
+# have no region of their own in the current code.
+CLUSTERS = [
+    Cluster("l2-a", "l2", "a", 0, replicas=2),
+    Cluster("l2-b", "l2", "b", 1, replicas=1),
+    Cluster("pool-dyn", "pool", "a", 2, backends=1, seed_region="a"),
+    Cluster("pool-pylon", "pool", "b", 3, backends=2, seed_region="b"),
+]
+BY_NAME = {c.name: c for c in CLUSTERS}
+L2_CLUSTERS = [c for c in CLUSTERS if c.role == "l2"]
+POOL_CLUSTERS = [c for c in CLUSTERS if c.role == "pool"]
+TOTAL_BACKENDS = sum(c.backends for c in POOL_CLUSTERS)
+TOTAL_STARGATE_REPLICAS = sum(c.replicas for c in L2_CLUSTERS)
+
+
+class L2Error(Exception):
+    pass
+
+
+def log(message: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {message}", flush=True)
+
+
+def run(cmd, *, check=True, capture=True, input_text=None, env=None, cwd=None, timeout=None):
+    e = dict(os.environ)
+    if env:
+        e.update(env)
+    try:
+        proc = subprocess.run(
+            [str(c) for c in cmd],
+            check=False,
+            text=True,
+            input=input_text,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            env=e,
+            cwd=cwd,
+            timeout=timeout,
+        )
+    except FileNotFoundError as error:
+        raise L2Error(f"required command not found: {cmd[0]}") from error
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess([str(c) for c in cmd], 124, "", "timed out")
+    if check and proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-2000:]
+        raise L2Error(f"command failed ({proc.returncode}): {' '.join(map(str, cmd))}\n{tail}")
+    return proc
+
+
+def kenv() -> dict:
+    return {"KUBECONFIG": str(kubeconfig())}
+
+
+def kubectl(context, *args, check=True, input_text=None, timeout=None):
+    return run(["kubectl", "--context", context, "--request-timeout=30s", *args], env=kenv(), check=check,
+               input_text=input_text, timeout=timeout)
+
+
+def helm(context, *args, capture=True):
+    return run(["helm", "--kube-context", context, *args], env=kenv(), capture=capture)
+
+
+def require_tools(*tools: str) -> None:
+    missing = [t for t in tools if shutil.which(t) is None]
+    if missing:
+        raise L2Error(f"required tools not on PATH: {', '.join(missing)}")
+
+
+def port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        return s.connect_ex(("127.0.0.1", port)) != 0
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+# --------------------------------------------------------------------------
+# Docker network, registry, clusters
+# --------------------------------------------------------------------------
+
+
+def docker_exists(kind: str, name: str) -> bool:
+    return run(["docker", kind, "inspect", name], check=False).returncode == 0
+
+
+def docker_label(kind: str, name: str, label: str = HARNESS_LABEL) -> str | None:
+    """Value of a Docker label on a network or container, None if absent."""
+    # Containers keep their labels under .Config, networks directly under .Labels.
+    field = ".Config.Labels" if kind == "container" else ".Labels"
+    r = run(["docker", kind, "inspect", "--format", "{{json " + field + "}}", name], check=False)
+    if r.returncode != 0:
+        return None
+    return (json.loads(r.stdout or "null") or {}).get(label)
+
+
+def existing_clusters() -> set:
+    out = run(["k3d", "cluster", "list", "-o", "json"]).stdout
+    return {c["name"] for c in json.loads(out or "[]")}
+
+
+def cluster_owned(c: Cluster) -> bool:
+    """True when the cluster's server container carries the harness label."""
+    return docker_label("container", f"k3d-{c.name}-server-0") == "1"
+
+
+def network_owned() -> bool:
+    return docker_label("network", NETWORK) == "1"
+
+
+def registry_owned() -> bool:
+    """The registry is k3d-created (no label support), so it is ours when it
+    sits on the harness-labelled network."""
+    if not docker_exists("container", REGISTRY_CONTAINER) or not network_owned():
+        return False
+    r = run(["docker", "container", "inspect", "--format", "{{json .NetworkSettings.Networks}}",
+             REGISTRY_CONTAINER], check=False)
+    return NETWORK in (json.loads(r.stdout or "{}") or {})
+
+
+def ensure_network() -> None:
+    if docker_exists("network", NETWORK):
+        if not network_owned():
+            raise L2Error(
+                f"Docker network {NETWORK} exists but was not created by this harness "
+                f"(no {HARNESS_LABEL} label). Pick another name with L2_NETWORK or remove it yourself.")
+        log(f"reusing Docker network {NETWORK}")
+        return
+    run(["docker", "network", "create", "--label", HARNESS_LABEL_KV, NETWORK])
+    log(f"created Docker network {NETWORK}")
+
+
+def ensure_registry() -> None:
+    if docker_exists("container", REGISTRY_CONTAINER):
+        if not registry_owned():
+            raise L2Error(
+                f"container {REGISTRY_CONTAINER} exists but is not on the harness network {NETWORK}; "
+                "refusing to reuse or delete it. Set L2_NETWORK to another name.")
+        log(f"reusing registry {REGISTRY_CONTAINER}")
+        return
+    if not port_free(REGISTRY_HOST_PORT):
+        raise L2Error(f"127.0.0.1:{REGISTRY_HOST_PORT} is busy; set L2_REGISTRY_PORT")
+    run(["k3d", "registry", "create", REGISTRY, "--port", f"127.0.0.1:{REGISTRY_HOST_PORT}",
+         "--default-network", NETWORK, "--no-help"])
+    log(f"created registry {REGISTRY_CONTAINER} (host 127.0.0.1:{REGISTRY_HOST_PORT})")
+
+
+def create_cluster(c: Cluster) -> None:
+    if not port_free(c.api_port):
+        raise L2Error(f"127.0.0.1:{c.api_port} is busy; set L2_API_PORT_BASE")
+    # D-TST-01 (SRD PRC-01): each cluster gets a distinct service-account issuer so the
+    # issuer registry for the auth workstream has one unambiguous entry per
+    # compute cluster (k3s would otherwise use the same default everywhere).
+    cmd = [
+        "k3d", "cluster", "create", c.name,
+        "--agents", "0",
+        "--api-port", f"127.0.0.1:{c.api_port}",
+        "--network", NETWORK,
+        "--registry-use", f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}",
+        "--timeout", "5m",
+        "--runtime-label", f"{HARNESS_LABEL_KV}@server:*",
+        "--k3s-arg", "--disable=traefik@server:*",
+        "--k3s-arg", "--disable=metrics-server@server:*",
+        "--k3s-arg", f"--kube-apiserver-arg=service-account-issuer={c.issuer}@server:*",
+        "--k3s-arg", f"--kube-apiserver-arg=service-account-jwks-uri={c.issuer}/openid/v1/jwks@server:*",
+        # A busy workstation disk (common with Docker build caches) would taint
+        # the node with disk-pressure and leave every Pod Pending. These are
+        # throwaway clusters, so only evict when the disk is almost completely
+        # full (50 MiB; a percentage is too coarse on a 100 GB Docker VM disk).
+        "--k3s-arg", "--kubelet-arg=eviction-hard=imagefs.available<50Mi,nodefs.available<50Mi,nodefs.inodesFree<1%@server:*",
+        "--k3s-arg", "--kubelet-arg=image-gc-high-threshold=100@server:*",
+        "--kubeconfig-update-default=false",
+        "--kubeconfig-switch-context=false",
+        "--wait",
+    ]
+    run(cmd, capture=False)
+
+
+def api_ready(c: Cluster, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = kubectl(c.context, "get", "nodes", "--no-headers", check=False, timeout=30)
+        if r.returncode == 0 and " Ready" in r.stdout:
+            return True
+        time.sleep(3)
+    return False
+
+
+def cluster_healthy(c: Cluster) -> bool:
+    """API answers twice, 10 s apart (k3s can answer once and then exit)."""
+    if not api_ready(c, 60):
+        return False
+    time.sleep(10)
+    return api_ready(c, 20)
+
+
+def delete_cluster(c: Cluster) -> None:
+    """Delete a cluster this harness owns; never anything else."""
+    if not cluster_owned(c):
+        raise L2Error(f"refusing to delete k3d cluster {c.name}: it lacks the {HARNESS_LABEL} label")
+    # k3d prunes k3d-<name> from the default kubeconfig on delete; point it at ours.
+    run(["k3d", "cluster", "delete", c.name], env=kenv())
+
+
+def ensure_clusters() -> None:
+    """Create or reuse the four clusters.
+
+    Ownership rule (D-TST-01 (SRD PRC-01) harness safety): a cluster with a harness name that lacks
+    the harness label is foreign and stops the run. A reused (pre-existing,
+    labelled) cluster that is unhealthy is never deleted automatically; the
+    user runs `down` and `up`. Only a cluster created earlier in this same
+    invocation, and labelled, may be deleted and recreated once.
+    """
+    existing = existing_clusters()
+    for c in CLUSTERS:
+        created_now = False
+        if c.name in existing:
+            if not cluster_owned(c):
+                raise L2Error(
+                    f"k3d cluster {c.name} exists but was not created by this harness "
+                    f"(no {HARNESS_LABEL} label); refusing to touch it. Remove it yourself "
+                    "or run with a different state (clusters are named l2-a, l2-b, pool-dyn, pool-pylon). "
+                    "A failed earlier `up` can leave a half-created cluster without the label; "
+                    f"remove it with `k3d cluster delete {c.name}` after checking it is yours.")
+            log(f"reusing k3d cluster {c.name}")
+            run(["k3d", "cluster", "start", c.name], check=False)
+        else:
+            t0 = time.time()
+            create_cluster(c)
+            created_now = True
+            log(f"created cluster {c.name} in {time.time() - t0:.0f}s")
+        write_kubeconfig()
+        for attempt in range(2):
+            if cluster_healthy(c):
+                break
+            # k3s occasionally exits during first start (cloud-controller-manager
+            # RBAC race) and a restart does not recover the data dir.
+            if not created_now or attempt == 1:
+                raise L2Error(
+                    f"{c.name}: API server did not become healthy; see `docker logs k3d-{c.name}-server-0`. "
+                    + ("Run `l2.py down` then `l2.py up`." if not created_now else "Recreate also failed."))
+            log(f"{c.name}: API not healthy right after creation, recreating it once")
+            delete_cluster(c)
+            create_cluster(c)
+            write_kubeconfig()
+
+
+def ensure_state_dir() -> None:
+    """Create the state dir (0700) and drop the marker `down --purge` requires.
+
+    The marker may only go into a directory this harness owns: one that does not
+    exist yet, is empty, already has the marker, or is the default `.state` of
+    this stack. A non-empty unmarked directory (for example an L2_STATE_DIR that
+    points at a directory with someone's files) is refused, so the marker can
+    never make `down --purge` delete a directory the harness did not create.
+    """
+    marker = STATE_DIR / STATE_MARKER
+    if STATE_DIR.exists():
+        if not marker.exists() and any(STATE_DIR.iterdir()) and STATE_DIR != DEFAULT_STATE_DIR:
+            raise L2Error(f"{STATE_DIR} is not empty and was not created by this harness; "
+                          "set L2_STATE_DIR to a new or empty directory")
+    else:
+        STATE_DIR.mkdir(mode=0o700, parents=True)
+    if not marker.exists():
+        marker.write_text("created by deploy/stacks/l2-e2e/scripts/l2.py; safe to delete with `down --purge`\n")
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a file readable by the owner only (tokens live in values files)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(path, 0o600)
+
+
+def write_kubeconfig() -> None:
+    ensure_state_dir()
+    names = [c.name for c in CLUSTERS if c.name in existing_clusters()]
+    run(["k3d", "kubeconfig", "merge", *names, "-o", str(kubeconfig()),
+         "--kubeconfig-switch-context=false"])
+    os.chmod(kubeconfig(), 0o600)
+
+
+def node_ip(c: Cluster) -> str:
+    """InternalIP of the cluster's only node on the shared Docker network.
+
+    k3s ServiceLB answers LoadBalancer ports on this address, so it is the
+    cross-cluster address of a router (TCP 50071 gRPC, UDP 50072 QUIC).
+    """
+    nodes = json.loads(kubectl(c.context, "get", "nodes", "-o", "json").stdout)
+    ips = [a["address"] for n in nodes["items"] for a in n["status"].get("addresses", [])
+           if a["type"] == "InternalIP"]
+    if len(ips) != 1:
+        raise L2Error(f"{c.context} must have exactly one node InternalIP, found {ips}")
+    return ips[0]
+
+
+# --------------------------------------------------------------------------
+# CA, router certificates, tokens
+# --------------------------------------------------------------------------
+
+def find_openssl() -> str:
+    """Prefer OpenSSL 3 (Homebrew) over macOS LibreSSL, whose EC keys and
+    certificates this topology's Stargate TLS stack rejects (KeyMismatch)."""
+    for candidate in ("/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"):
+        if Path(candidate).exists():
+            return candidate
+    return "openssl"
+
+
+OPENSSL = find_openssl()
+NEW_KEY = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+
+
+def openssl_conf(hostname: str | None) -> str:
+    lines = ["[req]", "distinguished_name = dn", "[dn]", "[ca]",
+             "basicConstraints = critical,CA:TRUE", "keyUsage = critical,keyCertSign,cRLSign",
+             "subjectKeyIdentifier = hash"]
+    if hostname:
+        lines += ["[router]", "basicConstraints = critical,CA:FALSE",
+                  "keyUsage = critical,digitalSignature", "extendedKeyUsage = serverAuth",
+                  f"subjectAltName = DNS:{hostname},DNS:*.{hostname}",
+                  "subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid"]
+    return "\n".join(lines) + "\n"
+
+
+def ensure_pki() -> None:
+    ensure_state_dir()
+    ca_crt, ca_key = STATE_DIR / "ca.crt", STATE_DIR / "ca.key"
+    if ca_crt.is_file() and run([OPENSSL, "x509", "-checkend", "86400", "-noout", "-in", ca_crt],
+                                check=False).returncode != 0:
+        # An expired CA would re-sign leaves it already cannot vouch for.
+        log("local CA expired or expiring; regenerating the CA and router certificates")
+        for f in [ca_crt, ca_key, *STATE_DIR.glob("router-*")]:
+            f.unlink(missing_ok=True)
+    if not (ca_crt.is_file() and ca_key.is_file()):
+        conf = STATE_DIR / "ca.cnf"
+        conf.write_text(openssl_conf(None))
+        run([OPENSSL, "req", "-x509", *NEW_KEY, "-config", conf, "-extensions", "ca",
+             "-subj", "/CN=l2-e2e local CA", "-sha256", "-days", "365",
+             "-keyout", ca_key, "-out", ca_crt])
+        log("created local CA")
+    for c in L2_CLUSTERS:
+        crt, key = STATE_DIR / f"router-{c.region}.crt", STATE_DIR / f"router-{c.region}.key"
+        ok = key.is_file() and crt.is_file() and run(
+            [OPENSSL, "verify", "-CAfile", ca_crt, crt], check=False).returncode == 0
+        if ok:
+            continue
+        conf = STATE_DIR / f"router-{c.region}.cnf"
+        csr = STATE_DIR / f"router-{c.region}.csr"
+        conf.write_text(openssl_conf(c.router_hostname))
+        run([OPENSSL, "req", "-new", *NEW_KEY, "-config", conf, "-subj",
+             f"/CN={c.router_hostname}", "-keyout", key, "-out", csr])
+        # macOS LibreSSL writes EC keys as SEC1 ("BEGIN EC PRIVATE KEY"), which
+        # rustls rejects with KeyMismatch; convert to PKCS#8 (a no-op on OpenSSL 3).
+        pkcs8 = STATE_DIR / f"router-{c.region}.pkcs8"
+        run([OPENSSL, "pkcs8", "-topk8", "-nocrypt", "-in", key, "-out", pkcs8])
+        os.replace(pkcs8, key)
+        run([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
+             "-set_serial", str(secrets.randbits(63) + 1), "-sha256", "-days", "365",
+             "-extfile", conf, "-extensions", "router", "-out", crt])
+        csr.unlink(missing_ok=True)
+        log(f"created router certificate for {c.router_hostname}")
+    tokens = STATE_DIR / "credentials.json"
+    if not tokens.exists():
+        fd = os.open(tokens, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"serviceToken": secrets.token_urlsafe(32),
+                       "workerToken": secrets.token_urlsafe(32)}, f)
+        log("created credential bundle")
+
+
+def credentials() -> dict:
+    return json.loads((STATE_DIR / "credentials.json").read_text())
+
+
+def apply_manifest(context: str, create_args: list) -> None:
+    manifest = kubectl(context, *create_args, "--dry-run=client", "-o", "json").stdout
+    # The k3d load balancer can answer before the API server is ready; retry.
+    for attempt in range(20):
+        r = kubectl(context, "apply", "-f", "-", input_text=manifest, check=False)
+        if r.returncode == 0:
+            return
+        if attempt == 19:
+            raise L2Error(f"kubectl apply failed in {context}: {r.stderr.strip()[-500:]}")
+        time.sleep(3)
+
+
+def apply_secrets() -> None:
+    ca = STATE_DIR / "ca.crt"
+    for c in CLUSTERS:
+        apply_manifest(c.context, ["create", "namespace", NAMESPACE])
+        if c.role == "l2":
+            apply_manifest(c.context, [
+                "-n", NAMESPACE, "create", "secret", "generic", "stargate-router-tls",
+                f"--from-file=tls.crt={STATE_DIR / f'router-{c.region}.crt'}",
+                f"--from-file=tls.key={STATE_DIR / f'router-{c.region}.key'}",
+                f"--from-file=ca.crt={ca}"])
+        else:
+            apply_manifest(c.context, [
+                "-n", NAMESPACE, "create", "secret", "generic", "stargate-router-ca",
+                f"--from-file=ca.crt={ca}"])
+
+
+# --------------------------------------------------------------------------
+# Images (built from this worktree with the Stargate Dockerfile)
+# --------------------------------------------------------------------------
+
+
+def images_file() -> Path:
+    return STATE_DIR / "images.json"
+
+
+POOL_LINK_DEP = re.compile(r'^dynamo-pool-link\s*=\s*\{[^}]*?path\s*=\s*"([^"]+)"', re.M)
+POOL_LINK_REL = Path("lib/global/pool-link")
+
+
+def pool_link_layout(cargo_toml_text: str, ancestor_depth_default: int = 0) -> tuple:
+    """Where to put the Stargate workspace and the dynamo checkout in the build
+    container so a relative `dynamo-pool-link` path dependency resolves as on the host.
+
+    Returns (stargate_dir, dynamo_root, rel_path or None), all POSIX paths. With no
+    such dependency (an older branch) the workspace builds as is and the dynamo
+    context is an empty placeholder.
+    """
+    m = POOL_LINK_DEP.search(cargo_toml_text)
+    if not m:
+        return "/usr/src/stargate", "/usr/src/dynamo-unused", None
+    rel = m.group(1)
+    ups = len(Path(rel).parts) - len([x for x in Path(rel).parts if x != ".."])
+    stargate_dir = "/b" + "".join(f"/d{i}" for i in range(ups))  # n levels below /b
+    pool_link = os.path.normpath(os.path.join(stargate_dir, rel))
+    if not pool_link.endswith("/" + POOL_LINK_REL.as_posix()):
+        raise L2Error(f"dynamo-pool-link path {rel!r} does not end in {POOL_LINK_REL}; "
+                      "the harness cannot locate the dynamo workspace root")
+    dynamo_root = pool_link[: -len("/" + POOL_LINK_REL.as_posix())]
+    return stargate_dir, dynamo_root, rel
+
+
+def stage_pool_link(dest: Path) -> None:
+    """Copy the minimum cargo needs from the dynamo checkout into `dest`.
+
+    Found by trying: the dynamo workspace root Cargo.toml (pool-link inherits
+    version, edition and more from it) and lib/global/pool-link. Cargo does not
+    need the other workspace members to resolve a path dependency.
+    """
+    root = POOL_LINK_SRC
+    if not (root / "Cargo.toml").is_file() or not (root / POOL_LINK_REL / "Cargo.toml").is_file():
+        raise L2Error(f"{root} has no Cargo.toml and {POOL_LINK_REL}/Cargo.toml; set L2_POOL_LINK_SRC to "
+                      "the ai-dynamo checkout (branch with lib/global/pool-link)")
+    if dest.exists():
+        shutil.rmtree(dest)
+    (dest / POOL_LINK_REL).parent.mkdir(parents=True)
+    shutil.copy2(root / "Cargo.toml", dest / "Cargo.toml")
+    shutil.copytree(root / POOL_LINK_REL, dest / POOL_LINK_REL,
+                    ignore=shutil.ignore_patterns("target", ".git"))
+
+
+def registry_host_port() -> str:
+    out = run(["docker", "port", REGISTRY_CONTAINER, f"{REGISTRY_PORT_IN_NETWORK}/tcp"]).stdout
+    for line in out.splitlines():
+        host, _, port = line.strip().rpartition(":")
+        if host in ("127.0.0.1", "0.0.0.0") and port.isdigit():
+            return port
+    raise L2Error(f"cannot find the host port of {REGISTRY_CONTAINER}")
+
+
+def build_images() -> dict:
+    """Build the four images from STARGATE_SRC with docker/Dockerfile and push them.
+
+    The Stargate workspace on the POC branches has a path dependency outside its
+    directory (dynamo-pool-link). A staging directory with just what cargo needs
+    goes in as the named build context `dynamo`, and the workspace is placed at a
+    container path where the relative dependency path resolves (see pool_link_layout).
+    """
+    require_tools("docker")
+    if not docker_exists("container", REGISTRY_CONTAINER):
+        raise L2Error(f"{REGISTRY_CONTAINER} is missing; run `l2.py up` first")
+    if not (STARGATE_SRC / "Cargo.toml").is_file():
+        raise L2Error(f"{STARGATE_SRC} is not a Stargate workspace; set L2_STARGATE_SRC")
+    host_port = registry_host_port()
+    stargate_dir, dynamo_root, rel = pool_link_layout((STARGATE_SRC / "Cargo.toml").read_text())
+    ensure_state_dir()
+    stage = STATE_DIR / "pool-link-ctx"
+    if rel is None:
+        if stage.exists():
+            shutil.rmtree(stage)
+        stage.mkdir()
+        (stage / "README").write_text("placeholder: this Stargate branch has no dynamo-pool-link dependency\n")
+        log(f"building from {STARGATE_SRC} (no dynamo-pool-link dependency)")
+    else:
+        stage_pool_link(stage)
+        log(f"building from {STARGATE_SRC} with dynamo-pool-link from {POOL_LINK_SRC}")
+    digests = {}
+    for target, repo in IMAGES.items():
+        ref = f"127.0.0.1:{host_port}/{repo}:{IMAGE_TAG}"
+        t0 = time.time()
+        log(f"docker build {repo} (target {target})")
+        run(["docker", "build", "-f", DOCKERFILE, "--target", target,
+             "--build-context", f"dynamo={stage}",
+             "--build-arg", f"STARGATE_DIR={stargate_dir}", "--build-arg", f"DYNAMO_ROOT={dynamo_root}",
+             "-t", ref, STARGATE_SRC], capture=False)
+        run(["docker", "push", ref], capture=False)
+        info = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", ref]).stdout
+        prefix = f"127.0.0.1:{host_port}/{repo}@"
+        found = {d.removeprefix(prefix) for d in json.loads(info or "null") or []
+                 if d.startswith(prefix)}
+        if len(found) != 1:
+            raise L2Error(f"cannot read one registry digest for {ref}: {info}")
+        digests[repo] = f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}@{found.pop()}"
+        log(f"  {repo} -> {digests[repo]} ({time.time() - t0:.0f}s)")
+    images_file().write_text(json.dumps(digests, indent=2) + "\n")
+    return digests
+
+
+# The cargo `target` cache mount id in docker/Dockerfile. Matching the id, not the RUN command,
+# keeps the shared cargo registry and git cache mounts of the same RUN out of the prune.
+BUILD_MARK = 'with id "l2e2e-target"'
+
+
+def prune_build_cache() -> None:
+    """Delete the harness's own cargo `target` cache mount (docker/Dockerfile).
+
+    The mount keeps about 1.2 GB so rebuilds are incremental. On a nearly full
+    Docker VM disk that space is better returned once the images are built: the
+    cached layers still serve an unchanged source tree, only a changed one then
+    recompiles from scratch. Only records whose description carries this
+    Dockerfile's marker are removed; other builders' caches are never touched.
+    """
+    out = run(["docker", "buildx", "du", "--verbose", "--filter", "type=exec.cachemount"], check=False).stdout
+    freed = 0
+    for block in out.split("\n\n"):
+        if BUILD_MARK not in block:
+            continue
+        m = re.search(r"^ID:\s+(\S+)", block, re.M)
+        if m and run(["docker", "buildx", "prune", "-f", "--filter", f"id={m.group(1)}"], check=False).returncode == 0:
+            freed += 1
+    log(f"pruned {freed} harness build cache record(s)")
+
+
+def images_missing() -> list:
+    """Recorded images the registry no longer has (for example after `down`)."""
+    if not images_file().exists():
+        return list(IMAGES.values())
+    host_port = registry_host_port()
+    missing = []
+    for repo, ref in json.loads(images_file().read_text()).items():
+        digest = ref.partition("@")[2]
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{digest}", method="HEAD",
+            headers={"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+                               "application/vnd.docker.distribution.manifest.v2+json, "
+                               "application/vnd.docker.distribution.manifest.list.v2+json"})
+        try:
+            urllib.request.urlopen(req, timeout=10).close()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                missing.append(repo)
+            else:
+                raise L2Error(f"registry check for {repo} failed: HTTP {e.code}") from e
+        except OSError as e:
+            raise L2Error(f"cannot reach the registry on 127.0.0.1:{host_port}: {e}") from e
+    return missing
+
+
+def load_images() -> dict:
+    if not images_file().exists():
+        raise L2Error("no image digests recorded; run `l2.py images` (or `up`) first")
+    return json.loads(images_file().read_text())
+
+
+# --------------------------------------------------------------------------
+# Deploy
+# --------------------------------------------------------------------------
+
+
+def write_values(name: str, values: dict) -> Path:
+    ensure_state_dir()
+    path = STATE_DIR / f"values-{name}.json"
+    write_private(path, json.dumps(values, indent=2) + "\n")
+    return path
+
+
+def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None = None) -> None:
+    ip, peer_ip = node_ip(c), node_ip(peer)
+    creds = credentials()
+    repo, _, digest = imgs["stargate"].partition("@")
+    log(f"{c.name}: router address {ip} (gRPC tcp/50071, QUIC udp/50072); watching {peer.name} at {peer_ip}")
+    auth_repo, _, auth_digest = imgs[DEV_AUTH_REPO].partition("@")
+    helm(c.context, "upgrade", "--install", "stargate-dev-auth", AUTH_CHART, "-n", NAMESPACE,
+         "--wait", "--timeout", "3m", "-f", write_values(f"{c.name}-auth", {
+             "image": {"repository": auth_repo, "digest": auth_digest},
+             "credentials": {"serviceToken": creds["serviceToken"],
+                             "workerToken": creds["workerToken"],
+                             "routingKey": ROUTING_KEY}}))
+    values = {"llmRequestRouter": {
+        "image": {"repository": repo, "digest": digest, "tag": ""},
+        "replicaCount": c.replicas,
+        "discovery": {"remoteWatchUrls": [f"http://{peer_ip}:50071"],
+                      "allowInsecureRemoteWatchHttp": True},
+        "readiness": {"warmupMs": 5000, "stabilizationSampleIntervalMs": None,
+                      "stabilizationWindow": None},
+        "podAnnotations": {"prometheus.io/scrape": "true", "prometheus.io/path": "/metrics",
+                           "prometheus.io/port": "9090"},
+        "kubernetes": {"advertisedHostnameTemplate": "{pod_name}." + c.router_hostname},
+        "backendRouter": {
+            "enabled": True,
+            "replicaCount": 1,
+            "image": {"tag": ""},
+            "podDisruptionBudget": {"enabled": False},
+            "pylonGrpcDialAddress": f"http://{ip}:50071",
+            "pylonReverseTunnelDialAddress": f"{ip}:50072",
+            "service": {"type": "LoadBalancer"},
+        },
+        "auth": {"workerAuthEndpoint": f"http://stargate-dev-auth.{NAMESPACE}.svc.cluster.local:50051",
+                 "existingSecret": {"name": "stargate-dev-auth-credentials"}},
+        "vault": {"noVaultAnnotations": True},
+        "tls": {"mode": "existingSecret", "secretName": "stargate-router-tls",
+                "mountPath": "/var/run/stargate/tls",
+                "certPath": "/var/run/stargate/tls/tls.crt",
+                "keyPath": "/var/run/stargate/tls/tls.key",
+                "upstreamCaPath": "/var/run/stargate/tls/ca.crt", "quicInsecure": False},
+        "metrics": {"enabled": True},
+    }}
+    router_values = write_values(f"{c.name}-router", values)
+    if registry_path is None:
+        # legacy: remove a registry patch left by an earlier projected deploy, then converge
+        strip_registry_patch(c)
+        helm(c.context, "upgrade", "--install", "llm-request-router", ROUTER_CHART, "-n", NAMESPACE,
+             "--wait", "--timeout", "5m", "-f", router_values)
+        return
+    # projected: helm does not wait, the registry patch lands right after, and one
+    # rollout of the final spec is awaited, so Stargate does not first roll out
+    # (and be waited for) without the registry.
+    apply_manifest(c.context, ["-n", NAMESPACE, "create", "configmap", REGISTRY_CONFIGMAP,
+                               f"--from-file=registry.json={registry_path}"])
+    helm(c.context, "upgrade", "--install", "llm-request-router", ROUTER_CHART, "-n", NAMESPACE,
+         "--timeout", "5m", "-f", router_values)
+    patch_registry(c)
+    for deployment in ("llm-request-router", "llm-request-router-backend-router"):
+        kubectl(c.context, "-n", NAMESPACE, "rollout", "status", f"deployment/{deployment}",
+                "--timeout=300s", timeout=320)
+
+
+def auth_mode_file() -> Path:
+    return STATE_DIR / "auth-mode"
+
+
+def get_auth_mode() -> str:
+    """Pool authentication mode recorded by the last `up`/`deploy` (default legacy)."""
+    try:
+        mode = auth_mode_file().read_text().strip()
+    except OSError:
+        return "legacy"
+    return mode if mode in AUTH_MODES else "legacy"
+
+
+def set_auth_mode(mode: str) -> None:
+    ensure_state_dir()
+    auth_mode_file().write_text(mode + "\n")
+
+
+def pool_identity(c: Cluster, mode: str | None = None) -> str:
+    """The `x-stargate-cluster-id` a pool shows: its cluster id for legacy
+    registrations, `<cluster>/<namespace>/<service account>` for projected
+    ones (D-SEC-05 (SRD PSA-08): the pool ID replaces the announced cluster id)."""
+    mode = mode or get_auth_mode()
+    return c.name if mode == "legacy" else f"{c.name}/{NAMESPACE}/{POOL_SERVICE_ACCOUNT}"
+
+
+def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None) -> dict:
+    mode = mode or get_auth_mode()
+    return {
+        "clusterId": c.name,
+        "modelName": MODEL,
+        "routingKey": ROUTING_KEY,
+        "backendCount": c.backends,
+        "stargate": {"seedAddress": f"http://{seed_ip}:50071"},
+        "images": {"mockDynamo": imgs["mock-dynamo"], "pylon": imgs["pylon"]},
+        "workerToken": credentials()["workerToken"],
+        "auth": {"mode": mode, "serviceAccount": POOL_SERVICE_ACCOUNT,
+                 "tokenAudience": POOL_TOKEN_AUDIENCE},
+    }
+
+
+def deploy_pool(c: Cluster, imgs: dict) -> None:
+    seed = next(x for x in L2_CLUSTERS if x.region == c.seed_region)
+    seed_ip = node_ip(seed)
+    log(f"{c.name}: Pylon seed {seed.name} at http://{seed_ip}:50071; {c.backends} backend(s), "
+        f"cluster id {c.name}, auth {get_auth_mode()}")
+    helm(c.context, "upgrade", "--install", c.name, POOL_CHART, "-n", NAMESPACE,
+         "--wait", "--timeout", "5m", "-f", write_values(c.name, pool_values(c, imgs, seed_ip)))
+
+
+REGISTRY_MOUNT = "/etc/stargate/issuer-registry"
+REGISTRY_CONFIGMAP = "l2-issuer-registry"
+
+
+def stargate_registry_patch(container: str) -> dict:
+    """Strategic-merge patch that mounts the issuer registry into the Stargate
+    Deployment and sets STARGATE_ISSUER_REGISTRY_PATH (D-SEC-04 (SRD PSA-03)).
+    `container` is the chart's container name (the chart name, read from the
+    live Deployment): a strategic merge matches containers by name.
+
+    The llm-request-router chart on this branch has no registry option, so the
+    harness patches the Deployment after `helm upgrade` (shared chart left
+    untouched). Stargate also keeps the worker-auth endpoint, so legacy worker
+    tokens still work next to projected ones (SRD PSA-13).
+    """
+    return {"spec": {"template": {"spec": {
+        "volumes": [{"name": "issuer-registry", "configMap": {"name": REGISTRY_CONFIGMAP}}],
+        "containers": [{
+            "name": container,
+            "volumeMounts": [{"name": "issuer-registry", "mountPath": REGISTRY_MOUNT, "readOnly": True}],
+            "env": [{"name": "STARGATE_ISSUER_REGISTRY_PATH", "value": f"{REGISTRY_MOUNT}/registry.json"}],
+        }]}}}}
+
+
+def chart_name() -> str:
+    """The router chart's name, which is the Stargate container's name."""
+    m = re.search(r"^name:\s*(\S+)", (ROUTER_CHART / "Chart.yaml").read_text(), re.M)
+    if not m:
+        raise L2Error(f"cannot read the chart name from {ROUTER_CHART}/Chart.yaml")
+    return m.group(1)
+
+
+def patch_registry(c: Cluster) -> None:
+    kubectl(c.context, "-n", NAMESPACE, "patch", "deployment", "llm-request-router", "--type", "strategic",
+            "-p", json.dumps(stargate_registry_patch(chart_name())))
+
+
+def registry_removal_ops(deployment: dict, container: str) -> list:
+    """JSON-patch operations that undo stargate_registry_patch on a Deployment."""
+    spec = deployment["spec"]["template"]["spec"]
+    ops = []
+    for i, cont in enumerate(spec["containers"]):
+        if cont["name"] != container:
+            continue
+        for key, field, value in (("env", "name", "STARGATE_ISSUER_REGISTRY_PATH"),
+                                  ("volumeMounts", "name", "issuer-registry")):
+            for j in reversed([j for j, e in enumerate(cont.get(key, [])) if e.get(field) == value]):
+                ops.append({"op": "remove", "path": f"/spec/template/spec/containers/{i}/{key}/{j}"})
+    for j in reversed([j for j, v in enumerate(spec.get("volumes", [])) if v.get("name") == "issuer-registry"]):
+        ops.append({"op": "remove", "path": f"/spec/template/spec/volumes/{j}"})
+    return ops
+
+
+def strip_registry_patch(c: Cluster) -> None:
+    """Remove the projected-mode registry volume, mount and env from a Stargate
+    Deployment (a switch to legacy; helm's three-way merge keeps them otherwise)."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "deployment", "llm-request-router", "-o", "json", check=False)
+    if r.returncode != 0:
+        return  # first install
+    ops = registry_removal_ops(json.loads(r.stdout), chart_name())
+    if ops:
+        log(f"{c.name}: removing the issuer registry patch (switch to legacy)")
+        kubectl(c.context, "-n", NAMESPACE, "patch", "deployment", "llm-request-router", "--type", "json",
+                "-p", json.dumps(ops))
+    kubectl(c.context, "-n", NAMESPACE, "delete", "configmap", REGISTRY_CONFIGMAP, "--ignore-not-found", check=False)
+
+
+def deploy_all() -> None:
+    imgs = load_images()
+    apply_secrets()
+    t0 = time.time()
+    # The registry needs the pool clusters' issuer keys, which exist as soon as
+    # the clusters do, so it can be written before any workload.
+    registry_path = write_issuer_registry()
+    if get_auth_mode() == "projected":
+        status, detail = check_registry(registry_path)
+        log(f"issuer registry check with Stargate's parser: {status}: {detail}")
+        if status != "ok":
+            raise L2Error(f"the issuer registry was not accepted ({status}): {detail}")
+    for c, peer in zip(L2_CLUSTERS, reversed(L2_CLUSTERS)):
+        deploy_l2(c, imgs, peer, registry_path if get_auth_mode() == "projected" else None)
+    for c in POOL_CLUSTERS:
+        deploy_pool(c, imgs)
+    log(f"deploy finished in {time.time() - t0:.0f}s")
+
+
+# --------------------------------------------------------------------------
+# Issuer registry (D-SEC-04 (SRD PSA-03) format, read by Stargate's --issuer-registry-path)
+# --------------------------------------------------------------------------
+
+
+def build_issuer_registry(entries: list) -> dict:
+    """Build the issuer registry document l2/auth's Stargate parses.
+
+    D-SEC-04 (SRD PSA-03, PSA-05): version 1, one entry per trusted cluster
+    with issuer, region and the verification keys. The issuer host names do
+    not resolve, so keys are `jwks: {pinned: <JWKS document>}`. D-SEC-05 (SRD
+    PSA-08, PSA-10) and D-SEC-07 (SRD PSA-11): the `l2-e2e` namespace lists the
+    pool service account with rights serve+publish, the one model and the one
+    routing key (a namespace with several routing keys is refused as
+    ambiguous). The schema is the one in docs/pool-authentication.md on the
+    l2/auth branch (`deny_unknown_fields` everywhere), so add no extra keys.
+
+    `entries` items: {cluster_id, region, issuer, jwks}.
+    """
+    return {"version": 1, "clusters": [{
+        "cluster_id": e["cluster_id"],
+        "region": e["region"],
+        "issuer": e["issuer"],
+        "jwks": {"pinned": e["jwks"]},
+        "namespaces": [{
+            "name": NAMESPACE,
+            "models": [MODEL],
+            "routing_keys": [ROUTING_KEY],
+            "identities": [{"service_account": POOL_SERVICE_ACCOUNT, "rights": ["serve", "publish"]}],
+        }],
+    } for e in entries]}
+
+
+def check_registry(path: Path, timeout: float = 20.0) -> tuple:
+    """Validate an issuer registry file with Stargate's own parser.
+
+    D-SEC-04 (SRD PSA-03): starts the built Stargate image offline (no network,
+    read-only mount) with `--issuer-registry-path`; Stargate loads and validates
+    the file at startup and exits non-zero on an invalid one, so "issuer registry
+    loaded" in its log is the real `IssuerRegistryConfig::validate` passing.
+    Returns (status, detail) with status "ok", "invalid" (the parser's error is
+    the detail) or "unsupported" (the image predates D-SEC-04).
+    """
+    ensure_state_dir()
+    ref = f"127.0.0.1:{registry_host_port()}/stargate:{IMAGE_TAG}"
+    # under the state dir (inside $HOME): the Docker VM shares home, not macOS temp dirs
+    tmp = Path(tempfile.mkdtemp(prefix="regcheck-", dir=STATE_DIR))
+    name = f"l2e2e-regcheck-{uuid.uuid4().hex[:8]}"
+    try:
+        shutil.copy2(path, tmp / "registry.json")
+        os.chmod(tmp, 0o755)
+        os.chmod(tmp / "registry.json", 0o644)
+        proc = subprocess.Popen(
+            ["docker", "run", "--rm", "--name", name, "--network", "none", "-v", f"{tmp}:/r:ro", ref,
+             "--stargate-id", "regcheck", "--advertise-addr", "127.0.0.1:50071",
+             "--stargate-discovery-dns-name", "regcheck.invalid", "--disable-dns-discovery",
+             "--issuer-registry-path", "/r/registry.json"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines, done = [], threading.Event()
+
+        def reader():
+            for line in proc.stdout:
+                line = re.sub(r"\x1b\[[0-9;]*m", "", line.rstrip())
+                lines.append(line)
+                if "issuer registry loaded" in line:
+                    done.set()
+            done.set()
+        threading.Thread(target=reader, daemon=True).start()
+        done.wait(timeout)
+        loaded = any("issuer registry loaded" in l for l in lines)
+        run(["docker", "kill", name], check=False)
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        text = "\n".join(lines)
+        if loaded:
+            return "ok", next(l for l in lines if "issuer registry loaded" in l)[-160:]
+        if "unexpected argument '--issuer-registry-path'" in text:
+            return "unsupported", "this Stargate image has no --issuer-registry-path (no D-SEC-04)"
+        err = [l for l in lines if "starting stargate" not in l][-6:]
+        return "invalid", " | ".join(err) or f"no output within {timeout:.0f}s"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def write_issuer_registry() -> Path:
+    """Read each pool cluster's service-account issuer and JWKS and write
+    .state/issuer-registry.json (see build_issuer_registry)."""
+    entries = []
+    for c in POOL_CLUSTERS:
+        disc = json.loads(kubectl(c.context, "get", "--raw", "/.well-known/openid-configuration").stdout)
+        jwks = json.loads(kubectl(c.context, "get", "--raw", "/openid/v1/jwks").stdout)
+        if disc["issuer"] != c.issuer:
+            log(f"WARNING {c.name}: issuer is {disc['issuer']}, expected {c.issuer}")
+        entries.append({"cluster_id": c.name, "region": c.region, "issuer": disc["issuer"], "jwks": jwks})
+    ensure_state_dir()
+    path = STATE_DIR / "issuer-registry.json"
+    path.write_text(json.dumps(build_issuer_registry(entries), indent=2) + "\n")  # public keys only
+    log(f"wrote {path} ({len(entries)} issuers: {', '.join(e['issuer'] for e in entries)})")
+    return path
+
+
+# --------------------------------------------------------------------------
+# Stargate access: port-forward, metrics, requests
+# --------------------------------------------------------------------------
+
+
+class Forward:
+    """`kubectl port-forward` to a pod; maps remote port -> local port.
+
+    kubectl prints a line per proxied connection, so a reader thread keeps
+    draining its output for the life of the forward; an unread pipe fills after
+    a couple of thousand requests and stalls the forward (review finding 4).
+    """
+
+    def __init__(self, context: str, pod: str, remote_ports):
+        self.proc = subprocess.Popen(
+            ["kubectl", "--context", context, "-n", NAMESPACE, "port-forward", "--address",
+             "127.0.0.1", f"pod/{pod}", *[f":{p}" for p in remote_ports]],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env={**os.environ, **kenv()})
+        self.ports = {}
+        self._ready = threading.Event()
+        self._want = len(remote_ports)
+        self.tail = []
+        self._reader = threading.Thread(target=self._drain, daemon=True)
+        self._reader.start()
+        if not self._ready.wait(20) or len(self.ports) < self._want:
+            self.close()
+            raise L2Error(f"port-forward to {pod} did not start: {' | '.join(self.tail[-3:])}")
+
+    def _drain(self):
+        for line in self.proc.stdout:
+            m = re.match(r"Forwarding from 127\.0\.0\.1:(\d+) -> (\d+)", line)
+            if m:
+                self.ports[int(m.group(2))] = int(m.group(1))
+                if len(self.ports) >= self._want:
+                    self._ready.set()
+            else:
+                self.tail = (self.tail + [line.strip()])[-5:]
+        self._ready.set()  # process exited: unblock the constructor
+
+    def close(self):
+        self.proc.terminate()
+        with contextlib.suppress(Exception):
+            self.proc.wait(timeout=5)
+        with contextlib.suppress(Exception):
+            self.proc.stdout.close()
+
+
+@contextlib.contextmanager
+def forward(context, pod, remote_ports):
+    f = Forward(context, pod, remote_ports)
+    try:
+        yield f.ports
+    finally:
+        f.close()
+
+
+def stargate_pods(c: Cluster, ready_only=True) -> list:
+    out = json.loads(kubectl(
+        c.context, "-n", NAMESPACE, "get", "pods", "-l",
+        "app.kubernetes.io/name=llm-request-router,app.kubernetes.io/instance=llm-request-router",
+        "-o", "json").stdout)
+    pods = []
+    for p in out["items"]:
+        if p["metadata"].get("deletionTimestamp"):
+            continue
+        conds = {x["type"]: x["status"] for x in p["status"].get("conditions", [])}
+        if ready_only and conds.get("Ready") != "True":
+            continue
+        pods.append(p["metadata"]["name"])
+    return sorted(pods)
+
+
+ACTIVE_RE = re.compile(
+    r'^(?:stargate|llm_request_router)_active_inference_servers\{([^}]*)\}\s+([0-9.]+)', re.M)
+
+
+def http_get(url: str, timeout=5) -> str:
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read().decode()
+
+
+def active_servers(metrics_port: int, model=MODEL) -> int:
+    body = http_get(f"http://127.0.0.1:{metrics_port}/metrics")
+    total = 0
+    for labels, value in ACTIVE_RE.findall(body):
+        if f'model="{model}"' in labels:
+            total += int(float(value))
+    return total
+
+
+def fleet_active_servers() -> dict:
+    """Active inference-server count per Stargate pod (all regions)."""
+    result = {}
+    for c in L2_CLUSTERS:
+        for pod in stargate_pods(c):
+            try:
+                with forward(c.context, pod, [9090]) as ports:
+                    result[f"{c.name}/{pod}"] = active_servers(ports[9090])
+            except Exception as error:  # noqa: BLE001 - status probe, report as -1
+                result[f"{c.name}/{pod}"] = -1
+                log(f"  metrics probe failed for {c.name}/{pod}: {error}")
+    return result
+
+
+def wait_fleet(expected: int, timeout: float, expected_pods: int = TOTAL_STARGATE_REPLICAS) -> float:
+    """Wait until every expected Stargate pod reports `expected` active servers."""
+    t0 = time.time()
+    last = {}
+    while time.time() - t0 < timeout:
+        last = fleet_active_servers()
+        if len(last) >= expected_pods and all(v == expected for v in last.values()):
+            return time.time() - t0
+        time.sleep(2)
+    raise L2Error(f"timeout waiting for {expected} active servers on {expected_pods} Stargate pods; last={last}")
+
+
+def chat(http_port: int, request_id: str, model=MODEL, affinity=None, stream=True, timeout=30,
+         routing_method=None, max_tokens=16, on_headers=None) -> dict:
+    """One OpenAI chat completion through a Stargate HTTP port.
+
+    Sends the headers the gateway contract requires (x-request-id, x-model,
+    x-input-tokens) plus x-routing-key (the dev auth routing key). No gateway
+    token is sent: the LLM Gateway stand-in of D-TST-01 is not built yet.
+    Returns status, response headers, the SSE events seen, whether [DONE]
+    arrived and the usage chunk. `on_headers(headers)` is called as soon as the
+    response headers arrive, before the stream is read (used to learn which
+    backend a long stream landed on).
+    """
+    body = json.dumps({"model": model, "stream": stream, "max_tokens": max_tokens,
+                       "stream_options": {"include_usage": True},
+                       "messages": [{"role": "user", "content": "hello"}]}).encode()
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{http_port}/v1/chat/completions", data=body, method="POST",
+        headers={"content-type": "application/json", "x-request-id": request_id,
+                 "x-model": model, "x-input-tokens": "8", "x-routing-key": ROUTING_KEY,
+                 "x-cache-affinity-key": affinity or request_id,
+                 **({"x-routing-method": routing_method} if routing_method else {})})
+    out = {"status": 0, "headers": {}, "events": 0, "done": False, "usage": None, "error": None}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            out["status"] = r.status
+            out["headers"] = {k.lower(): v for k, v in r.headers.items()}
+            if on_headers:
+                on_headers(out["headers"])
+            for raw in r:
+                line = raw.decode().strip()
+                if line == "data: [DONE]":
+                    out["done"] = True
+                elif line.startswith("data: {"):
+                    out["events"] += 1
+                    ev = json.loads(line[6:])
+                    if ev.get("usage"):
+                        out["usage"] = ev["usage"]
+    except urllib.error.HTTPError as e:
+        out["status"] = e.code
+        out["headers"] = {k.lower(): v for k, v in e.headers.items()}
+        out["error"] = e.read().decode()[:300]
+        if on_headers:
+            on_headers(out["headers"])
+    except Exception as e:  # noqa: BLE001
+        out["error"] = repr(e)
+        if on_headers:
+            on_headers({})
+    return out
+
+
+def chat_ok(r: dict) -> bool:
+    return r["status"] == 200 and r["done"] and r["events"] > 0
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+
+def cmd_up(args) -> None:
+    require_tools("docker", "k3d", "kubectl", "helm")
+    if shutil.which(OPENSSL) is None and not Path(OPENSSL).exists():
+        raise L2Error(f"openssl not found ({OPENSSL})")
+    t0 = time.time()
+    ensure_state_dir()
+    if args.auth:
+        set_auth_mode(args.auth)
+    log(f"pool authentication: {get_auth_mode()}")
+    ensure_network()
+    ensure_registry()
+    # Images first: the build cache and the clusters together can exceed a small
+    # Docker VM disk, so the cache goes before the clusters exist.
+    if args.skip_images:
+        missing = images_missing()
+        if missing:
+            log(f"--skip-images: the registry has no {', '.join(missing)} (fresh registry); building")
+            args.skip_images = False
+    t1 = time.time()
+    if not args.skip_images:
+        build_images()
+        if args.prune_build_cache:
+            prune_build_cache()
+    t2 = time.time()
+    ensure_clusters()
+    ensure_pki()
+    apply_secrets()
+    t_deploy = 0.0
+    if not args.no_deploy:
+        t_dep0 = time.time()
+        deploy_all()
+        log("waiting for every Stargate replica to see every backend")
+        try:
+            took = wait_fleet(TOTAL_BACKENDS, 180)
+        except L2Error as error:
+            raise L2Error(f"{error} (pool authentication mode was {get_auth_mode()}; a Stargate image "
+                          "without D-SEC-04 cannot register projected-token pools)") from error
+        log(f"all {TOTAL_STARGATE_REPLICAS} Stargate replicas see all {TOTAL_BACKENDS} backends ({took:.0f}s after deploy)")
+        t_deploy = time.time() - t_dep0
+    log(f"up finished: images {t2 - t1:.0f}s, infra {time.time() - t2 - t_deploy:.0f}s, deploy+converge {t_deploy:.0f}s")
+    print_endpoints()
+
+
+def print_endpoints() -> None:
+    print("\nKubeconfig: export KUBECONFIG=" + str(kubeconfig()))
+    for c in CLUSTERS:
+        extra = ""
+        with contextlib.suppress(Exception):
+            extra = f"  node {node_ip(c)}"
+        print(f"  {c.name:11s} context {c.context:16s} API 127.0.0.1:{c.api_port}{extra}")
+
+
+def cmd_images(_args) -> None:
+    build_images()
+
+
+def cmd_deploy(args) -> None:
+    if args.auth:
+        set_auth_mode(args.auth)
+    missing = images_missing()
+    if missing:
+        raise L2Error(f"the registry has no {', '.join(missing)}; run `l2.py images` first")
+    deploy_all()
+
+
+def cmd_issuers(args) -> None:
+    path = write_issuer_registry()
+    if args.check:
+        status, detail = check_registry(path)
+        print(f"{status}: {detail}")
+        if status != "ok":
+            raise L2Error(f"issuer registry check failed ({status})")
+
+
+def purge_state() -> None:
+    """Delete the state dir, but only one this harness created.
+
+    A custom L2_STATE_DIR (for example $HOME) is refused unless it carries the
+    marker file ensure_state_dir() writes (review finding 6).
+    """
+    if STATE_DIR != DEFAULT_STATE_DIR and not (STATE_DIR / STATE_MARKER).exists():
+        raise L2Error(f"refusing to purge {STATE_DIR}: it has no {STATE_MARKER} marker, so this harness "
+                      "did not create it. Delete it yourself if you are sure.")
+    shutil.rmtree(STATE_DIR)
+
+
+def cmd_down(args) -> None:
+    """Delete the harness's clusters, registry and network, and only those.
+
+    Resources without the harness label (a same-named cluster or network that
+    something else created) are left alone with a warning.
+    """
+    require_tools("docker", "k3d")
+    if args.purge and STATE_DIR != DEFAULT_STATE_DIR and not (STATE_DIR / STATE_MARKER).exists():
+        purge_state()  # raises before anything is deleted
+    existing = existing_clusters()
+    left = []
+    for c in CLUSTERS:
+        if c.name not in existing:
+            continue
+        if cluster_owned(c):
+            delete_cluster(c)
+        else:
+            left.append(f"k3d cluster {c.name}")
+    if docker_exists("container", REGISTRY_CONTAINER):
+        if registry_owned():
+            run(["k3d", "registry", "delete", REGISTRY_CONTAINER], capture=False)
+        else:
+            left.append(f"registry {REGISTRY_CONTAINER}")
+    if docker_exists("network", NETWORK):
+        if network_owned():
+            run(["docker", "network", "rm", NETWORK], check=False)
+        else:
+            left.append(f"Docker network {NETWORK}")
+    kubeconfig().unlink(missing_ok=True)
+    # The registry is gone, and the next `up` must not inherit this run's mode.
+    if not left:
+        images_file().unlink(missing_ok=True)
+    auth_mode_file().unlink(missing_ok=True)
+    for what in left:
+        log(f"left {what} alone: it was not created by this harness (no {HARNESS_LABEL} label)")
+    if args.purge and STATE_DIR.exists():
+        purge_state()
+    log("removed the harness's clusters, registry, network" + ("" if args.purge else f"; state kept in {STATE_DIR}"))
+
+
+def cmd_status(_args) -> None:
+    require_tools("docker", "k3d", "kubectl")
+    print(f"network {NETWORK}: {'present' if docker_exists('network', NETWORK) else 'missing'}")
+    print(f"registry {REGISTRY_CONTAINER}: {'present' if docker_exists('container', REGISTRY_CONTAINER) else 'missing'}")
+    existing = existing_clusters()
+    if not kubeconfig().exists():
+        print("no kubeconfig; topology is not up")
+    for c in CLUSTERS:
+        if c.name not in existing:
+            print(f"\n{c.name}: missing")
+            continue
+        print(f"\n{c.name} ({c.role}, region {c.region}, API 127.0.0.1:{c.api_port}):")
+        r = kubectl(c.context, "-n", NAMESPACE, "get", "pods", "-o", "wide", check=False)
+        print(r.stdout.strip() or r.stderr.strip())
+        with contextlib.suppress(Exception):
+            print(f"  node address {node_ip(c)}")
+    if kubeconfig().exists() and all(c.name in existing for c in L2_CLUSTERS):
+        print("\nactive inference servers per Stargate pod (want %d each):" % TOTAL_BACKENDS)
+        for k, v in fleet_active_servers().items():
+            print(f"  {k}: {v}")
+    if images_file().exists():
+        print("\nimages:")
+        for k, v in load_images().items():
+            print(f"  {k}: {v}")
+
+
+def expect_replicas(c: Cluster) -> list:
+    """Ready Stargate pods of a cluster, failing if fewer than the topology says."""
+    pods = stargate_pods(c)
+    if len(pods) != c.replicas:
+        raise L2Error(f"{c.name}: {len(pods)} ready Stargate pod(s), expected {c.replicas}")
+    return pods
+
+
+def cmd_smoke(args) -> None:
+    """Chat completion through every Stargate replica, and registration checks."""
+    require_tools("kubectl")
+    t0 = time.time()
+    failures = []
+    mode = get_auth_mode()
+    log(f"smoke with pool authentication {mode}")
+    log(f"check 1/3: every Stargate replica sees all {TOTAL_BACKENDS} backends "
+        f"(pool-dyn x{BY_NAME['pool-dyn'].backends}, pool-pylon x{BY_NAME['pool-pylon'].backends})")
+    took = wait_fleet(TOTAL_BACKENDS, args.timeout)
+    counts = fleet_active_servers()
+    if len(counts) != TOTAL_STARGATE_REPLICAS or any(v != TOTAL_BACKENDS for v in counts.values()):
+        raise L2Error(f"registration check failed: {counts}")
+    for k, v in counts.items():
+        print(f"  {k}: active_inference_servers={v}")
+    log(f"  ok after {took:.1f}s")
+
+    log("check 2/3: OpenAI chat completion through each Stargate replica (x-request-id, x-model, x-input-tokens)")
+    pods = {c.name: expect_replicas(c) for c in L2_CLUSTERS}
+    for c in L2_CLUSTERS:
+        for pod in pods[c.name]:
+            with forward(c.context, pod, [8000]) as ports:
+                for i in range(args.requests):
+                    rid = f"smoke-{c.name}-{pod[-5:]}-{i}-{uuid.uuid4().hex[:6]}"
+                    r = chat(ports[8000], rid)
+                    served = r["headers"].get("x-inference-server-id")
+                    cluster = r["headers"].get("x-stargate-cluster-id")
+                    if not chat_ok(r):
+                        failures.append(f"{c.name}/{pod} {rid}: status={r['status']} err={r['error']}")
+                    elif not r["usage"] or r["usage"].get("completion_tokens") != 16:
+                        failures.append(f"{c.name}/{pod} {rid}: unexpected usage {r['usage']}")
+                    if i == 0:
+                        print(f"  {c.name}/{pod}: status={r['status']} events={r['events']} "
+                              f"done={r['done']} usage={r['usage']} served_by={served} cluster={cluster}")
+    log("check 3/3: both pool clusters are routable from every Stargate replica (x-routing-method: round-robin)")
+    # The default power-of-n policy keeps choosing the larger pool-pylon when the
+    # mocks are idle, so ask for round-robin across clusters to exercise both.
+    want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS]
+    for c in L2_CLUSTERS:
+        for pod in pods[c.name]:
+            with forward(c.context, pod, [8000]) as ports:
+                got = set()
+                for i in range(args.spread_requests):
+                    r = chat(ports[8000], f"smoke-rr-{i}-{uuid.uuid4().hex[:6]}",
+                             affinity=f"rr-{uuid.uuid4().hex}", routing_method="round-robin")
+                    if chat_ok(r):
+                        got.add(r["headers"].get("x-stargate-cluster-id"))
+                    else:
+                        failures.append(f"{c.name}/{pod} round-robin: status={r['status']} err={r['error']}")
+                    if set(want_ids) <= got:
+                        break
+                print(f"  {c.name}/{pod}: clusters served = {sorted(g for g in got if g)}")
+                for want in want_ids:
+                    if want not in got:
+                        failures.append(f"{c.name}/{pod}: never served from {want} in {args.spread_requests} round-robin requests")
+    if failures:
+        for f in failures:
+            print("FAIL", f)
+        raise L2Error(f"smoke failed: {len(failures)} check(s) did not pass")
+    log(f"smoke PASSED in {time.time() - t0:.0f}s")
+
+
+# --------------------------------------------------------------------------
+# D-TST-03 (SRD RES-05) scenarios
+# --------------------------------------------------------------------------
+
+
+class FleetWatcher:
+    """Samples every Stargate replica's active-server count in the background.
+
+    Keeps one port-forward per replica open and records
+    (time, {pod: count}) about every half second, so a scenario can measure
+    when the count changed instead of probing after the fact. Resolution is the
+    sampling period (a sweep of three replicas takes roughly 0.5 s).
+    """
+
+    def __init__(self, interval=0.3):
+        self.interval = interval
+        self.samples = []  # (monotonic time, {pod: count})
+        self._stop = threading.Event()
+        self._fwds = {}
+        self._thread = None
+
+    def __enter__(self):
+        for c in L2_CLUSTERS:
+            for pod in expect_replicas(c):
+                self._fwds[f"{c.name}/{pod}"] = Forward(c.context, pod, [9090])
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop.is_set():
+            snap = {}
+            for name, f in self._fwds.items():
+                try:
+                    snap[name] = active_servers(f.ports[9090])
+                except Exception:  # noqa: BLE001 - a missed sample is just a gap
+                    snap[name] = None
+            self.samples.append((time.monotonic(), snap))
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=15)
+        for f in self._fwds.values():
+            f.close()
+
+    def first(self, pred, after: float):
+        """Monotonic time of the first sample at or after `after` where pred(snap) holds."""
+        for t, snap in list(self.samples):
+            if t >= after and pred(snap):
+                return t
+        return None
+
+    def all_equal(self, n):
+        return lambda snap: len(snap) == TOTAL_STARGATE_REPLICAS and all(v == n for v in snap.values())
+
+    def every_replica_reached(self, n, after: float) -> bool:
+        """True when each replica reported `n` at some sample after `after`."""
+        seen = {name: False for name in self._fwds}
+        for t, snap in list(self.samples):
+            if t >= after:
+                for name, v in snap.items():
+                    if v == n:
+                        seen[name] = True
+        return all(seen.values())
+
+
+class Load:
+    """Background request workers through one Stargate pod; records outcomes."""
+
+    def __init__(self, context, pod, interval=0.05, routing_method="round-robin"):
+        self.ctx, self.pod, self.interval, self.routing_method = context, pod, interval, routing_method
+        self.results = []  # (monotonic time, ok, status, x-inference-server-id, error)
+        self._stop = threading.Event()
+        self._fwd = None
+        self._thread = None
+
+    def __enter__(self):
+        self._fwd = Forward(self.ctx, self.pod, [8000])
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        port = self._fwd.ports[8000]
+        while not self._stop.is_set():
+            t = time.monotonic()
+            r = chat(port, f"load-{uuid.uuid4().hex[:8]}", routing_method=self.routing_method,
+                     affinity=f"load-{uuid.uuid4().hex}")
+            self.results.append((t, chat_ok(r), r["status"], r["headers"].get("x-inference-server-id"), r["error"]))
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=30)
+        self._fwd.close()
+
+    def failures(self):
+        return [r for r in self.results if not r[1]]
+
+    def served_by(self, server_id: str) -> int:
+        return sum(1 for r in self.results if r[1] and r[3] == server_id)
+
+
+def scenario_pool_join(args) -> None:
+    """D-TST-03 (SRD RES-05): pool join and routable time.
+
+    Adds a third Pylon+mock pair to pool-pylon (same cluster id). A background
+    watcher samples every Stargate replica's active-server count from before
+    `helm upgrade` starts, so the times below are measured, not upper bounds:
+    `Pod Ready` is when helm returns, `routable` is the first sample at which
+    every replica counted the new backend (sampling period about 0.5 s). The
+    baseline is restored in a `finally`, so a failure does not leave a third
+    backend behind.
+    """
+    pool = BY_NAME["pool-pylon"]
+    imgs = load_images()
+    base = TOTAL_BACKENDS
+    wait_fleet(base, 60)
+    seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
+    join_values = pool_values(pool, imgs, seed_ip)
+    join_values["backendCount"] = pool.backends + 1
+    base_values = pool_values(pool, imgs, seed_ip)
+    with FleetWatcher() as watcher:
+        time.sleep(1.5)
+        try:
+            t0 = time.monotonic()
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(f"{pool.name}-join", join_values))
+            ready_s = time.monotonic() - t0
+            deadline = time.monotonic() + 60
+            routable = None
+            while routable is None and time.monotonic() < deadline:
+                routable = watcher.first(watcher.all_equal(base + 1), t0)
+                time.sleep(0.5)
+            if routable is None:
+                raise L2Error(f"pool-join: not every replica counted {base + 1} backends within 60 s")
+            routable_s = routable - t0
+            print(f"  new backend {pool.name}-{pool.backends}: helm returned (Pod Ready) at {ready_s:.1f}s, "
+                  f"counted by all {TOTAL_STARGATE_REPLICAS} Stargate replicas at {routable_s:.1f}s "
+                  f"(from the start of `helm upgrade`)")
+        finally:
+            t1 = time.monotonic()
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(pool.name, base_values))
+            deadline = time.monotonic() + 120
+            back = None
+            while back is None and time.monotonic() < deadline:
+                back = watcher.first(watcher.all_equal(base), t1)
+                time.sleep(0.5)
+            if back is None:
+                log("WARNING: baseline not restored within 120 s; run `l2.py status`")
+            else:
+                print(f"  baseline restored: every replica back to {base} backends at {back - t1:.1f}s "
+                      f"after the removal started")
+    log("scenario pool-join PASSED")
+
+
+def pylon_proof(c: Cluster, pod: str) -> dict:
+    """Pylon's own view of itself: requests it completed and Stargate
+    registration streams it holds (one per Stargate replica)."""
+    with forward(c.context, pod, [9089]) as ports:
+        body = http_get(f"http://127.0.0.1:{ports[9089]}/metrics")
+    requests = sum(float(m.group(1)) for m in
+                   re.finditer(r"^pylon_request_duration_seconds_count\{[^}]*\}\s+([0-9.]+)", body, re.M))
+    streams = sum(float(m.group(1)) for m in
+                  re.finditer(r"^pylon_registration_stream_connected\{[^}]*\}\s+([0-9.]+)", body, re.M))
+    return {"requests_completed": int(requests), "registration_streams": int(streams)}
+
+
+LONG_STREAM_TOKENS = 600  # mock-dynamo emits up to --num-tokens; 600 x 20 ms is about 12 s
+DRAIN_MIN_LOAD_REQUESTS = 50
+
+
+def scenario_drain(args) -> None:
+    """D-TST-03 (SRD RES-05): drain without a deadline (graceful SIGTERM).
+
+    Victim: pool-pylon-0, chosen because it served traffic in this run (shown
+    by the load's x-inference-server-id and by Pylon's own request counter).
+    Sequence: start load through a Stargate replica in each region (round-robin
+    so both pools and both backends are used), pin long streams on the victim,
+    delete the victim pod, then assert:
+
+    - at least 50 load requests ran and none failed;
+    - every long stream, including the one on the victim, completed with [DONE];
+    - every Stargate replica's count for the pool dropped by one (the old
+      registration is gone) and then recovered when the replacement registered,
+      and settled at exactly the baseline (no stale duplicate);
+    - the victim Pod was replaced (its UID changed);
+    - the stream on the victim was still running when the Pod was deleted (it
+      started less than 90% of its nominal duration before the delete).
+
+    The pool Pods are StatefulSets, so the replacement starts only after the
+    old Pod is fully gone and the dip is observable.
+    """
+    pool = BY_NAME["pool-pylon"]
+    base = TOTAL_BACKENDS
+    wait_fleet(base, 60)
+    victim_id = f"{pool.name}-0"
+    victim_pod = f"{pool.name}-0-0"
+    old_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod,
+                      "-o", "jsonpath={.metadata.uid}").stdout.strip()
+    entry = [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]
+    long_results = []  # dicts from chat()
+    long_on_victim = threading.Event()
+    long_lock = threading.Lock()
+    long_threads = []
+
+    def start_long(port):
+        landed = threading.Event()
+        holder = {}
+
+        def on_headers(h):
+            holder["server"] = h.get("x-inference-server-id")
+            if holder["server"] == victim_id:
+                long_on_victim.set()
+            landed.set()
+
+        started = time.monotonic()
+
+        def work():
+            r = chat(port, f"long-{uuid.uuid4().hex[:8]}", max_tokens=LONG_STREAM_TOKENS, timeout=90,
+                     routing_method="round-robin", affinity=f"long-{uuid.uuid4().hex}", on_headers=on_headers)
+            r["server"] = holder.get("server")
+            r["started"] = started
+            with long_lock:
+                long_results.append(r)
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        long_threads.append(t)
+        landed.wait(10)
+
+    with contextlib.ExitStack() as stack:
+        watcher = stack.enter_context(FleetWatcher())
+        loads = [stack.enter_context(Load(c.context, p)) for c, p in entry]
+        long_fwd = stack.enter_context(forward(entry[0][0].context, entry[0][1], [8000]))
+        # 1. Warm up until the victim has served load, and prove it from Pylon.
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and sum(l.served_by(victim_id) for l in loads) < 3:
+            time.sleep(0.5)
+        served = sum(l.served_by(victim_id) for l in loads)
+        if served < 3:
+            raise L2Error(f"drain: victim {victim_id} served only {served} load requests in 30 s")
+        proof = pylon_proof(pool, victim_pod)
+        print(f"  victim {victim_id} served {served} load requests (Stargate view); Pylon's own metrics: "
+              f"{proof['requests_completed']} requests completed, {proof['registration_streams']} "
+              f"registration stream(s) (one per Stargate replica: {TOTAL_STARGATE_REPLICAS})")
+        if proof["requests_completed"] < 1 or proof["registration_streams"] != TOTAL_STARGATE_REPLICAS:
+            raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
+        # 2. Pin long streams on the victim (round-robin lands on it eventually).
+        attempts = 0
+        while not long_on_victim.is_set() and attempts < 16:
+            start_long(long_fwd[8000])
+            attempts += 1
+        if not long_on_victim.is_set():
+            raise L2Error(f"drain: could not pin a long stream on {victim_id} in {attempts} tries")
+        n_load_before = sum(len(l.results) for l in loads)
+        print(f"  {attempts} long stream(s) started ({LONG_STREAM_TOKENS} tokens), at least one on {victim_id}; "
+              f"{n_load_before} load requests so far")
+        # 3. Delete the victim while its stream is in flight.
+        t_del = time.monotonic()
+        kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", victim_pod, "--wait=false")
+        gone_at = None
+        recovered = None
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline:
+            uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod, "-o",
+                          "jsonpath={.metadata.uid}", check=False).stdout.strip()
+            if gone_at is None and uid != old_uid:
+                gone_at = time.monotonic()
+            if gone_at is not None:
+                recovered = watcher.first(watcher.all_equal(base), gone_at)
+                if recovered is not None and watcher.every_replica_reached(base - 1, t_del):
+                    break
+            time.sleep(1)
+        # let the long streams finish and the count settle
+        for t in long_threads:
+            t.join(timeout=60)
+        time.sleep(5)
+        last = [snap for _, snap in watcher.samples[-3:]]
+        settled = {name: v for snap in last for name, v in snap.items() if v is not None}
+        settled_ok = bool(last) and len(settled) == TOTAL_STARGATE_REPLICAS and all(v == base for v in settled.values()) \
+            and all(v in (base, None) for snap in last for v in snap.values())
+        dipped = watcher.every_replica_reached(base - 1, t_del)
+        dip_t = watcher.first(lambda snap: all(v == base - 1 for v in snap.values() if v is not None)
+                              and len(snap) == TOTAL_STARGATE_REPLICAS, t_del)
+    # 4. Assertions and measured times.
+    total = sum(len(l.results) for l in loads)
+    failed = [f for l in loads for f in l.failures()]
+    long_ok = [r for r in long_results if r["status"] == 200 and r["done"]]
+    on_victim = [r for r in long_results if r["server"] == victim_id]
+    on_victim_ok = [r for r in on_victim if r in long_ok]
+    print(f"  pod terminated (UID changed) {gone_at - t_del:.1f}s after delete" if gone_at else "  pod never replaced")
+    if dip_t:
+        print(f"  every replica counted {base - 1} backends at {dip_t - t_del:.1f}s (old registration gone)")
+    if recovered:
+        print(f"  every replica counted {base} again at {recovered - t_del:.1f}s "
+              f"({recovered - gone_at:.1f}s after the old Pod was gone: replacement registered)")
+    print(f"  load requests: {total}, failed: {len(failed)}; long streams: {len(long_results)}, "
+          f"completed: {len(long_ok)}, on victim: {len(on_victim)} (completed {len(on_victim_ok)})")
+    problems = []
+    if total < DRAIN_MIN_LOAD_REQUESTS:
+        problems.append(f"only {total} load requests ran (need {DRAIN_MIN_LOAD_REQUESTS})")
+    if failed:
+        problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
+    if len(long_ok) != len(long_results) or not long_results:
+        bad = [r for r in long_results if r not in long_ok]
+        problems.append(f"{len(bad)} of {len(long_results)} long stream(s) did not complete "
+                        f"(servers {[r['server'] for r in bad]}, errors {[r['error'] for r in bad][:2]}, "
+                        f"events {[r['events'] for r in bad][:2]})")
+    if not on_victim or len(on_victim_ok) != len(on_victim):
+        problems.append("the in-flight stream pinned on the victim did not complete")
+    if gone_at is None:
+        problems.append("old Pod was never replaced")
+    if not dipped:
+        problems.append(f"not every replica ever counted {base - 1} backends: the old registration "
+                        "never went away before the replacement registered")
+    if recovered is None:
+        problems.append("replacement did not register on every replica within 150 s")
+    if not settled_ok:
+        problems.append(f"counts did not settle at {base} in the last samples: {last}")
+    stream_seconds = LONG_STREAM_TOKENS * 0.020  # mock token delay in the chart (20 ms)
+    if on_victim and any(t_del - r["started"] > 0.9 * stream_seconds for r in on_victim):
+        problems.append("the stream on the victim was nearly finished before the Pod was deleted, so it "
+                        "did not prove an in-flight drain")
+    if problems:
+        for p in problems:
+            print("FAIL", p)
+        raise L2Error("drain: " + "; ".join(problems))
+    log("scenario drain PASSED")
+
+
+def not_implemented(name, sdd):
+    def run_it(_args):
+        raise L2Error(f"scenario {name} is a skeleton: {sdd}")
+    return run_it
+
+
+SCENARIOS = {
+    "pool-join": (scenario_pool_join, "pool join and routable time"),
+    "drain": (scenario_drain, "drain without deadline (graceful SIGTERM)"),
+    "drain-deadline": (not_implemented("drain-deadline",
+        "drain with a deadline shorter than the longest in-flight request; needs a long-stream "
+        "mock setting and the pool proxy drain deadline flag"), "drain with deadline"),
+    "proxy-kill": (not_implemented("proxy-kill",
+        "kubectl delete pod --force --grace-period=0 on one pool Pylon under load; assert "
+        "requests are retried on the sibling backend and the fleet count drops by one"),
+        "proxy replica kill"),
+    "stargate-restart": (not_implemented("stargate-restart",
+        "kubectl rollout restart the l2-a Stargate Deployment under load; assert pools "
+        "re-register with the restarted replicas within the heartbeat window"),
+        "Stargate replica restart"),
+    "region-down": (not_implemented("region-down",
+        "`k3d cluster stop l2-b`; assert l2-a keeps serving from both pools and recovers "
+        "membership after `k3d cluster start l2-b`"), "region l2-b stopped"),
+}
+
+
+def cmd_scenario(args) -> None:
+    if args.name == "list":
+        for k, (_, desc) in SCENARIOS.items():
+            print(f"  {k:18s} {desc}")
+        return
+    if args.name not in SCENARIOS:
+        raise L2Error(f"unknown scenario {args.name}; try `scenario list`")
+    SCENARIOS[args.name][0](args)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = p.add_subparsers(dest="command", required=True)
+    up = sub.add_parser("up", help="create network, registry, clusters; build+push images; deploy")
+    up.add_argument("--skip-images", action="store_true", help="reuse recorded image digests")
+    up.add_argument("--prune-build-cache", action="store_true",
+                    help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
+                         "Docker VM disk; the next changed build recompiles from scratch")
+    up.add_argument("--no-deploy", action="store_true", help="stop after cluster creation and images")
+    up.add_argument("--auth", choices=AUTH_MODES, default=None,
+                    help="pool authentication: legacy (stargate-dev-auth worker tokens, default) or "
+                         "projected (issuer registry + projected service-account tokens; needs a "
+                         "Stargate with D-SEC-04, see README)")
+    sub.add_parser("images", help="build from this worktree and push images to the registry")
+    dp = sub.add_parser("deploy", help="helm install auth, Stargate+router, and the pools")
+    dp.add_argument("--auth", choices=AUTH_MODES, default=None)
+    iss = sub.add_parser("issuers", help="write .state/issuer-registry.json from the pool clusters")
+    iss.add_argument("--check", action="store_true",
+                     help="also validate it with Stargate's own parser (runs the built Stargate image offline)")
+    sub.add_parser("status", help="show clusters, pods, and Stargate registration counts")
+    sm = sub.add_parser("smoke", help="chat completion through each Stargate replica; check registration")
+    sm.add_argument("--timeout", type=float, default=120)
+    sm.add_argument("--requests", type=int, default=3, help="requests per Stargate replica")
+    sm.add_argument("--spread-requests", type=int, default=12)
+    sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
+    sc.add_argument("name")
+    dn = sub.add_parser("down", help="delete clusters, registry, network")
+    dn.add_argument("--purge", action="store_true", help="also delete .state")
+    args = p.parse_args(argv)
+    handlers = {"up": cmd_up, "images": cmd_images, "deploy": cmd_deploy, "issuers": cmd_issuers,
+                "status": cmd_status, "smoke": cmd_smoke, "scenario": cmd_scenario, "down": cmd_down}
+    try:
+        handlers[args.command](args)
+    except L2Error as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

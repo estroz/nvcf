@@ -18,12 +18,15 @@
 //! changes, withdraw, SIGTERM drain). See the parent module for the SDD items.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_pool_link::client::{
-    ReplicaStatus, ReplicaTarget, TunnelClient, TunnelClientConfig, TunnelError,
+    BackoffConfig, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelClientConfig, TunnelError,
+    TunnelHandler,
 };
 use dynamo_pool_link::control::{
     MemberState, PoolDeclaration, RelayError, RelayRole, RelayTiming, RolePhase,
@@ -42,7 +45,7 @@ use crate::registration::REVERSE_TUNNEL_ACCEPT_WINDOW;
 use crate::runtime_state::PylonRuntimeState;
 use crate::stats::StartupReadiness;
 
-use super::declaration::parse_declaration_text;
+use super::declaration::{DeclarationError, read_declaration, warn_unknown_features};
 use super::load::RuntimeLoadSource;
 
 /// How often the declaration file is read for changes (1 s).
@@ -105,7 +108,8 @@ pub enum PoolProxyError {
     NoReplicas,
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-01..06: everything the projected-token path needs.
+// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-06 (SRD DSC-11): everything the projected-token path
+// needs: the client, the declaration and its file, the replicas to dial, the timings.
 /// Configuration of the projected-token pool path.
 #[derive(Debug, Clone)]
 pub struct PoolProxyConfig {
@@ -271,6 +275,7 @@ pub fn start_pool_proxy(
     let role = role.build()?;
     let replica_id = client_config.replica_id.clone();
     let incarnation = client_config.incarnation;
+    let backoff = client_config.backoff.clone();
     let handler = PylonTunnelHandler::new(&replica_id, upstream_http_base_url, forwarding);
     let client = TunnelClient::new(client_config, handler)?
         .with_control_hook(role.hook())
@@ -301,10 +306,8 @@ pub fn start_pool_proxy(
         move |stop| async move {
             tokio::join!(
                 supervise_replicas(
-                    client,
+                    ReplicaSupervisor::new(client, backoff, tunnels.clone(), statuses),
                     replicas,
-                    tunnels.clone(),
-                    statuses,
                     tunnels_stopped_tx,
                     stop.clone(),
                 ),
@@ -313,6 +316,7 @@ pub fn start_pool_proxy(
                 watch_declaration(
                     DeclarationWatch {
                         path: declaration_path,
+                        replica_id,
                         poll_interval: declaration_poll_interval,
                         withdraw_timeout,
                     },
@@ -410,34 +414,200 @@ impl PoolProxyHandle {
     }
 }
 
+/// The future that runs one replica's tunnel until its shutdown token is cancelled.
+type TunnelRun = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+// D-PXY-01 (SRD PXY-01, RES-07): what the supervisor starts for each listed Stargate replica:
+// pool-link's client in production, a fake in tests.
+/// Starts the long-running tunnel to one Stargate replica.
+pub(crate) trait ReplicaRunner: Send + Sync + 'static {
+    /// The tunnel's status and the future that runs it, reconnecting, until `shutdown` is
+    /// cancelled. Fails for a malformed target.
+    fn start(
+        &self,
+        target: &ReplicaTarget,
+        shutdown: CancellationToken,
+    ) -> Result<(watch::Receiver<ReplicaStatus>, TunnelRun), TunnelError>;
+}
+
+impl<H: TunnelHandler> ReplicaRunner for TunnelClient<H> {
+    fn start(
+        &self,
+        target: &ReplicaTarget,
+        shutdown: CancellationToken,
+    ) -> Result<(watch::Receiver<ReplicaStatus>, TunnelRun), TunnelError> {
+        let (tunnel, status) = self.replica(target.clone())?;
+        Ok((status, Box::pin(tunnel.run(shutdown))))
+    }
+}
+
 // D-PXY-01 (SRD PXY-01, RES-07), D-DSC-03 (SRD PRL-05, RES-07): one long-running tunnel per
-// listed Stargate replica, each reconnecting with pool-link's jittered backoff.
-async fn supervise_replicas(
-    client: TunnelClient<PylonTunnelHandler>,
-    mut replicas: StargateReplicas,
+// listed Stargate replica, each reconnecting with pool-link's jittered backoff; a tunnel task
+// that panics is started again with a backoff of its own.
+/// Keeps one tunnel task per listed Stargate replica.
+pub(crate) struct ReplicaSupervisor<R> {
+    runner: R,
+    /// The client's reconnect backoff bounds, reused to space the restarts of a panicked task.
+    backoff: BackoffConfig,
     tunnels: CancellationToken,
     statuses: ReplicaStatuses,
+    /// Per listed replica, the token that drains its tunnel.
+    running: HashMap<ReplicaTarget, CancellationToken>,
+    tasks: JoinSet<()>,
+    /// The replica each task runs, and when the task was started.
+    task_targets: HashMap<tokio::task::Id, (ReplicaTarget, Instant)>,
+    /// Consecutive abnormal ends per replica, for the restart backoff.
+    failures: HashMap<ReplicaTarget, u32>,
+}
+
+impl<R: ReplicaRunner> ReplicaSupervisor<R> {
+    pub(crate) fn new(
+        runner: R,
+        backoff: BackoffConfig,
+        tunnels: CancellationToken,
+        statuses: ReplicaStatuses,
+    ) -> Self {
+        Self {
+            runner,
+            backoff,
+            tunnels,
+            statuses,
+            running: HashMap::new(),
+            tasks: JoinSet::new(),
+            task_targets: HashMap::new(),
+            failures: HashMap::new(),
+        }
+    }
+
+    /// Starts a tunnel for every listed replica without one and drains the tunnels of replicas
+    /// no longer listed. A malformed target from a live list is logged and skipped.
+    fn reconcile(&mut self, targets: &[ReplicaTarget]) {
+        let statuses = &self.statuses;
+        let failures = &mut self.failures;
+        self.running.retain(|target, token| {
+            let keep = targets.contains(target);
+            if !keep {
+                info!(
+                    server_name = %target.server_name,
+                    dial_addr = %target.dial_addr,
+                    "Stargate replica left the list; draining its tunnel"
+                );
+                token.cancel();
+                statuses.lock().remove(target);
+                failures.remove(target);
+            }
+            keep
+        });
+        for target in targets {
+            if !self.running.contains_key(target) {
+                self.start(target, Duration::ZERO);
+            }
+        }
+    }
+
+    /// Starts `target`'s tunnel after `delay`. The delay ends early, and the tunnel never starts,
+    /// when its token is cancelled.
+    fn start(&mut self, target: &ReplicaTarget, delay: Duration) {
+        let token = self.tunnels.child_token();
+        let (status, run) = match self.runner.start(target, token.clone()) {
+            Ok(started) => started,
+            Err(error) => {
+                warn!(
+                    server_name = %target.server_name,
+                    dial_addr = %target.dial_addr,
+                    %error,
+                    "skipping a Stargate replica with an invalid target"
+                );
+                return;
+            }
+        };
+        self.statuses.lock().insert(target.clone(), status);
+        let shutdown = token.clone();
+        let handle = self.tasks.spawn(async move {
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            run.await;
+        });
+        self.task_targets
+            .insert(handle.id(), (target.clone(), Instant::now()));
+        self.running.insert(target.clone(), token);
+    }
+
+    /// A tunnel task ended. A task ends normally only after its token was cancelled; any other
+    /// end (a panic, or a return it should not make) restarts the replica's tunnel after a
+    /// backoff that doubles from the client's initial delay up to its maximum, and starts over
+    /// once a task lived the client's reset time.
+    fn on_task_end(&mut self, ended: Result<(tokio::task::Id, ()), JoinError>) {
+        let (id, panicked) = match &ended {
+            Ok((id, ())) => (*id, false),
+            Err(error) => (error.id(), error.is_panic()),
+        };
+        let Some((target, started_at)) = self.task_targets.remove(&id) else {
+            return;
+        };
+        let expected = self
+            .running
+            .get(&target)
+            .is_none_or(CancellationToken::is_cancelled);
+        if expected || self.tunnels.is_cancelled() {
+            if panicked {
+                warn!(
+                    server_name = %target.server_name,
+                    "L2 replica tunnel task panicked while draining"
+                );
+            }
+            return;
+        }
+        if started_at.elapsed() >= self.backoff.reset_after {
+            self.failures.remove(&target);
+        }
+        let failures = self.failures.entry(target.clone()).or_default();
+        *failures = failures.saturating_add(1);
+        let delay = restart_delay(&self.backoff, *failures);
+        warn!(
+            server_name = %target.server_name,
+            dial_addr = %target.dial_addr,
+            panicked,
+            consecutive_failures = *failures,
+            retry_in_ms = delay.as_millis(),
+            "L2 replica tunnel task ended abnormally; redialing after a backoff"
+        );
+        self.start(&target, delay);
+    }
+}
+
+/// The delay before restarting a tunnel task after `failures` consecutive abnormal ends:
+/// `initial * 2^(failures - 1)`, at most `max`.
+fn restart_delay(backoff: &BackoffConfig, failures: u32) -> Duration {
+    let doubling = 2u32.saturating_pow(failures.saturating_sub(1));
+    backoff
+        .initial
+        .checked_mul(doubling)
+        .unwrap_or(backoff.max)
+        .min(backoff.max)
+}
+
+async fn supervise_replicas<R: ReplicaRunner>(
+    mut supervisor: ReplicaSupervisor<R>,
+    mut replicas: StargateReplicas,
     tunnels_stopped: watch::Sender<bool>,
     stop: CancellationToken,
 ) {
-    let mut running: HashMap<ReplicaTarget, CancellationToken> = HashMap::new();
-    let mut tasks = JoinSet::new();
-    let mut targets = replicas.current();
+    let tunnels = supervisor.tunnels.clone();
+    supervisor.reconcile(&replicas.current());
     loop {
-        reconcile(
-            &client,
-            &targets,
-            &tunnels,
-            &mut running,
-            &statuses,
-            &mut tasks,
-        );
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
             () = tunnels.cancelled() => break,
-            next = replicas.changed() => targets = next,
-            Some(joined) = tasks.join_next(), if !tasks.is_empty() => log_join(joined),
+            next = replicas.changed() => supervisor.reconcile(&next),
+            Some(ended) = supervisor.tasks.join_next_with_id(), if !supervisor.tasks.is_empty() => {
+                supervisor.on_task_end(ended);
+            }
         }
     }
     // Shutdown or withdraw: every tunnel drains (each run returns after its drain).
@@ -445,62 +615,14 @@ async fn supervise_replicas(
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            joined = tasks.join_next() => match joined {
-                Some(joined) => log_join(joined),
+            ended = supervisor.tasks.join_next_with_id() => match ended {
+                Some(ended) => supervisor.on_task_end(ended),
                 None => break,
             },
         }
     }
     tunnels_stopped.send_replace(true);
     stop.cancelled().await;
-}
-
-/// Starts a tunnel for every listed replica without one and drains the tunnels of replicas no
-/// longer listed. A malformed target from a live list is logged and skipped.
-fn reconcile(
-    client: &TunnelClient<PylonTunnelHandler>,
-    targets: &[ReplicaTarget],
-    tunnels: &CancellationToken,
-    running: &mut HashMap<ReplicaTarget, CancellationToken>,
-    statuses: &ReplicaStatuses,
-    tasks: &mut JoinSet<()>,
-) {
-    running.retain(|target, token| {
-        let keep = targets.contains(target);
-        if !keep {
-            info!(server_name = %target.server_name, dial_addr = %target.dial_addr, "Stargate replica left the list; draining its tunnel");
-            token.cancel();
-            statuses.lock().remove(target);
-        }
-        keep
-    });
-    for target in targets {
-        if running.contains_key(target) {
-            continue;
-        }
-        match client.replica(target.clone()) {
-            Ok((tunnel, status)) => {
-                let token = tunnels.child_token();
-                statuses.lock().insert(target.clone(), status);
-                tasks.spawn(tunnel.run(token.clone()));
-                running.insert(target.clone(), token);
-            }
-            Err(error) => warn!(
-                server_name = %target.server_name,
-                dial_addr = %target.dial_addr,
-                %error,
-                "skipping a Stargate replica with an invalid target"
-            ),
-        }
-    }
-}
-
-fn log_join(joined: Result<(), JoinError>) {
-    if let Err(error) = joined
-        && error.is_panic()
-    {
-        warn!("L2 replica tunnel task panicked");
-    }
 }
 
 // D-PRL-03 (SRD PRL-03, PRL-06): change-driven publication from Pylon's accounting. The runtime
@@ -539,12 +661,20 @@ async fn follow_membership(readiness: Arc<MembershipReadiness>, stop: Cancellati
 
 struct DeclarationWatch {
     path: PathBuf,
+    /// The replica that announces it: a changed declaration must fit its `poolHello`.
+    replica_id: String,
     poll_interval: Duration,
     withdraw_timeout: Duration,
 }
 
 // D-PRL-06 (SRD DSC-11): the desired state, and every announced field, follow the mounted file.
 // D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration withdraws the pool.
+/// Reads the declaration file every poll interval, starting at once, with the same bounded,
+/// strict reader as startup. A declaration that differs from the one the relay role announces
+/// is announced; so a change made while Pylon started, after its startup read, is announced at
+/// the first poll instead of being taken for the baseline. A file that cannot be read or is
+/// invalid keeps the current declaration (logged once per distinct failure); a file missing on
+/// two reads in a row withdraws the pool.
 async fn watch_declaration(
     watch: DeclarationWatch,
     role: RelayRole,
@@ -552,52 +682,69 @@ async fn watch_declaration(
     tunnels: CancellationToken,
     stop: CancellationToken,
 ) {
-    let mut last = tokio::fs::read(&watch.path).await.ok();
+    // Contents already handled, so an unchanged file is not parsed again.
+    let mut last_text: Option<String> = None;
+    let mut last_error: Option<String> = None;
     let mut missing = 0;
     let mut interval = tokio::time::interval(watch.poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval.tick().await;
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = interval.tick() => {}
         }
-        match tokio::fs::read(&watch.path).await {
-            Ok(contents) => {
+        let read = {
+            let path = watch.path.clone();
+            let replica_id = watch.replica_id.clone();
+            tokio::task::spawn_blocking(move || read_declaration(&path, &replica_id)).await
+        };
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => Err(DeclarationError::Read {
+                path: watch.path.display().to_string(),
+                source: std::io::Error::other(error),
+            }),
+        };
+        let error = match read {
+            Ok(read) => {
                 missing = 0;
-                if last.as_ref() == Some(&contents) {
+                last_error = None;
+                if last_text.as_deref() == Some(read.text.as_str()) {
                     continue;
                 }
-                let text = String::from_utf8_lossy(&contents).into_owned();
-                last = Some(contents);
-                match parse_declaration_text(&watch.path, &text) {
-                    Ok(declaration) => match role.set_declaration(declaration) {
-                        Ok(()) => info!(
+                last_text = Some(read.text);
+                if read.declaration == role.declaration() {
+                    continue;
+                }
+                warn_unknown_features(&watch.path, &read.unknown_features);
+                match role.set_declaration(read.declaration) {
+                    Ok(()) => {
+                        info!(
                             path = %watch.path.display(),
                             "L2 pool declaration changed; announcing it"
-                        ),
-                        Err(error) => warn!(
-                            %error,
-                            "L2 relay role refused the changed declaration; keeping the current one"
-                        ),
-                    },
-                    Err(error) => warn!(
-                        %error,
-                        "keeping the current L2 pool declaration"
-                    ),
+                        );
+                        continue;
+                    }
+                    Err(error) => format!("the relay role refused it: {error}"),
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) if error.is_not_found() => {
                 missing += 1;
+                last_text = None;
                 if missing >= MISSING_READS_BEFORE_WITHDRAW {
                     break;
                 }
+                continue;
             }
-            Err(error) => warn!(
-                path = %watch.path.display(),
-                %error,
-                "cannot read the L2 pool declaration; keeping the current one"
-            ),
+            Err(error) => {
+                // A file that becomes valid again with the old contents is handled again.
+                last_text = None;
+                error.to_string()
+            }
+        };
+        if last_error.as_deref() != Some(error.as_str()) {
+            warn!(%error, "keeping the current L2 pool declaration");
+            last_error = Some(error);
         }
     }
     info!(
@@ -615,4 +762,263 @@ async fn watch_declaration(
     // closes its tunnels and stays up, unready, until it is stopped.
     tunnels.cancel();
     stop.cancelled().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use dynamo_pool_link::client::ConnectedStargates;
+    use dynamo_pool_link::control::RolePhase;
+    use stargate_proto::pb::InferenceServerStatus;
+
+    use super::*;
+    use crate::l2::parse_pool_declaration;
+
+    /// Starts tunnels that panic on their first `panics` starts and otherwise run until their
+    /// shutdown token is cancelled; records every start.
+    #[derive(Clone)]
+    struct FlakyRunner {
+        starts: Arc<Mutex<Vec<(ReplicaTarget, Instant)>>>,
+        panics: Arc<AtomicUsize>,
+        panicking: ReplicaTarget,
+    }
+
+    impl ReplicaRunner for FlakyRunner {
+        fn start(
+            &self,
+            target: &ReplicaTarget,
+            shutdown: CancellationToken,
+        ) -> Result<(watch::Receiver<ReplicaStatus>, TunnelRun), TunnelError> {
+            let panic = *target == self.panicking
+                && self
+                    .panics
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+            let starts = self.starts.clone();
+            let target = target.clone();
+            let (status_tx, status) = watch::channel(ReplicaStatus::Idle);
+            Ok((
+                status,
+                Box::pin(async move {
+                    // Counted when the tunnel runs, after any restart delay.
+                    starts.lock().push((target, Instant::now()));
+                    let _status = status_tx;
+                    if panic {
+                        panic!("injected tunnel task panic");
+                    }
+                    shutdown.cancelled().await;
+                }),
+            ))
+        }
+    }
+
+    async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    // D-PXY-01 (SRD PXY-01, RES-07): a tunnel task that panics is logged and redialed through the
+    // supervisor with a growing backoff; its sibling is untouched, and a drain still completes.
+    #[tokio::test]
+    async fn a_panicked_tunnel_task_is_redialed_with_backoff() {
+        let flaky = ReplicaTarget::new("127.0.0.1:1", "stargate-0");
+        let steady = ReplicaTarget::new("127.0.0.1:2", "stargate-1");
+        let runner = FlakyRunner {
+            starts: Arc::default(),
+            panics: Arc::new(AtomicUsize::new(2)),
+            panicking: flaky.clone(),
+        };
+        let backoff = BackoffConfig {
+            initial: Duration::from_millis(40),
+            max: Duration::from_millis(80),
+            reset_after: Duration::from_secs(60),
+        };
+        let tunnels = CancellationToken::new();
+        let statuses = ReplicaStatuses::default();
+        let (stopped_tx, mut stopped) = watch::channel(false);
+        let stop = CancellationToken::new();
+        let supervisor = tokio::spawn(supervise_replicas(
+            ReplicaSupervisor::new(runner.clone(), backoff, tunnels.clone(), statuses.clone()),
+            StargateReplicas::Static(vec![flaky.clone(), steady.clone()]),
+            stopped_tx,
+            stop.clone(),
+        ));
+
+        let starts_of = |target: &ReplicaTarget| -> Vec<Instant> {
+            runner
+                .starts
+                .lock()
+                .iter()
+                .filter(|(started, _)| started == target)
+                .map(|(_, at)| *at)
+                .collect()
+        };
+        wait_for("three starts of the panicking replica", || {
+            starts_of(&flaky).len() == 3
+        })
+        .await;
+        let flaky_starts = starts_of(&flaky);
+        // First restart after 40 ms, the second after 80 ms.
+        assert!(flaky_starts[1] - flaky_starts[0] >= Duration::from_millis(40));
+        assert!(flaky_starts[2] - flaky_starts[1] >= Duration::from_millis(80));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(starts_of(&flaky).len(), 3, "a healthy run is not restarted");
+        assert_eq!(starts_of(&steady).len(), 1, "the sibling ran once");
+        assert_eq!(statuses.lock().len(), 2);
+
+        tunnels.cancel();
+        tokio::time::timeout(Duration::from_secs(5), stopped.wait_for(|stopped| *stopped))
+            .await
+            .expect("the tunnels drained")
+            .unwrap();
+        stop.cancel();
+        supervisor.await.unwrap();
+    }
+
+    #[test]
+    fn restart_delay_doubles_up_to_the_maximum() {
+        let backoff = BackoffConfig {
+            initial: Duration::from_secs(1),
+            max: Duration::from_secs(30),
+            reset_after: Duration::from_secs(60),
+        };
+        let delays: Vec<u64> = (1..=7)
+            .map(|failures| restart_delay(&backoff, failures).as_secs())
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30]);
+        assert_eq!(restart_delay(&backoff, u32::MAX), Duration::from_secs(30));
+    }
+
+    const POOL_A: &str = r#"{"models": [{"name": "model-a"}]}"#;
+    const POOL_B: &str = r#"{"models": [{"name": "model-b"}]}"#;
+
+    struct Watched {
+        dir: tempfile::TempDir,
+        role: RelayRole,
+        readiness: Arc<MembershipReadiness>,
+        tunnels: CancellationToken,
+        stop: CancellationToken,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Watched {
+        /// A relay role that announces `announced` (the declaration startup read) and a watcher
+        /// of a file that now holds `file`.
+        fn start(announced: &str, file: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("pool.json"), file).unwrap();
+            let (declaration, _) = parse_pool_declaration(announced).unwrap();
+            let role = RelayRole::builder(
+                declaration,
+                Arc::new(RuntimeLoadSource::new(PylonRuntimeState::new(
+                    InferenceServerStatus::Active,
+                    &[],
+                ))),
+                ConnectedStargates::new(),
+            )
+            .build()
+            .unwrap();
+            let readiness = Arc::new(MembershipReadiness {
+                role: role.clone(),
+                readiness: StartupReadiness::default(),
+                closed: Mutex::new(false),
+            });
+            let tunnels = CancellationToken::new();
+            let stop = CancellationToken::new();
+            let task = tokio::spawn(watch_declaration(
+                DeclarationWatch {
+                    path: dir.path().join("pool.json"),
+                    replica_id: "pod-1".to_owned(),
+                    poll_interval: Duration::from_millis(20),
+                    withdraw_timeout: Duration::from_millis(100),
+                },
+                role.clone(),
+                readiness.clone(),
+                tunnels.clone(),
+                stop.clone(),
+            ));
+            Self {
+                dir,
+                role,
+                readiness,
+                tunnels,
+                stop,
+                task,
+            }
+        }
+
+        fn write(&self, contents: impl AsRef<[u8]>) {
+            std::fs::write(self.dir.path().join("pool.json"), contents).unwrap();
+        }
+
+        fn announced_model(&self) -> String {
+            self.role.declaration().models[0].name.clone()
+        }
+
+        async fn finish(self) {
+            self.stop.cancel();
+            self.task.await.unwrap();
+        }
+    }
+
+    // D-PRL-06 (SRD DSC-11): a change made while Pylon starts, after its startup read, is not
+    // taken for the baseline: the first poll announces it.
+    #[tokio::test]
+    async fn a_change_made_during_startup_is_announced() {
+        let watched = Watched::start(POOL_A, POOL_B);
+        wait_for("the startup-time change announced", || {
+            watched.announced_model() == "model-b"
+        })
+        .await;
+        watched.finish().await;
+    }
+
+    // D-PRL-06 (SRD DSC-11): the watcher reads with startup's bounded, strict reader: a change to
+    // a non-UTF-8, oversize or unannounceable file keeps the current declaration; a valid change
+    // after them is announced.
+    #[tokio::test]
+    async fn the_watcher_refuses_what_startup_would_refuse() {
+        let watched = Watched::start(POOL_A, POOL_A);
+        let mut non_utf8 = br#"{"models": [{"name": "model-"#.to_vec();
+        non_utf8.extend([0xff, b'"', b'}', b']', b'}']);
+        watched.write(non_utf8);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(watched.announced_model(), "model-a");
+
+        watched.write(format!(
+            "{POOL_B}{}",
+            " ".repeat(crate::l2::MAX_POOL_DECLARATION_BYTES as usize)
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(watched.announced_model(), "model-a");
+
+        watched.write(POOL_B);
+        wait_for("the valid change announced", || {
+            watched.announced_model() == "model-b"
+        })
+        .await;
+        assert_eq!(watched.role.phase(), RolePhase::Serving);
+        watched.finish().await;
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration withdraws the pool, closes readiness
+    // and shuts the tunnels down.
+    #[tokio::test]
+    async fn a_deleted_declaration_withdraws_the_pool() {
+        let watched = Watched::start(POOL_A, POOL_A);
+        std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
+        wait_for("the withdraw", || watched.tunnels.is_cancelled()).await;
+        assert!(matches!(watched.role.phase(), RolePhase::Withdrawn { .. }));
+        assert!(*watched.readiness.closed.lock());
+        assert!(!watched.readiness.readiness.is_ready());
+        watched.finish().await;
+    }
 }

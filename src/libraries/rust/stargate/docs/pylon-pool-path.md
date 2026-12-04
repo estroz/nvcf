@@ -89,11 +89,18 @@ JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`:
 - `desired_state: draining` needs `drain_deadline_unix_ms`, or
   `drain_started_unix_ms` (deadline = start plus 5 minutes).
 - `weight` is 0 to 100.
+- The file is at most 256 KiB (the control-frame cap) and UTF-8, and the
+  declaration must fit one `poolHello` frame, with room for 256 connected
+  Stargate IDs (the Dynamo frontend's check).
 
-Every replica of the pool mounts the same file. Pylon reads it every second:
-a change is announced at once on every control stream (an invalid change is
-logged and the current declaration kept); a file missing on two reads in a row
-withdraws the pool ([Withdraw](#withdraw)).
+Every replica of the pool mounts the same file. Pylon reads it at startup and
+then every second, with the same reader. A declaration that differs from the
+one announced is announced at once on every control stream, also when the file
+changed while Pylon was starting. A file that is too large, not UTF-8, invalid
+or too large for one `poolHello` is logged once and the current declaration
+kept. A file missing on two reads in a row withdraws the pool
+([Withdraw](#withdraw)). Pylon warns at startup about declared models its own
+model source does not serve.
 
 The declaration controls what is announced. Pylon's own model source
 (`--model-name` or discovery) controls which models have state; a declared
@@ -106,7 +113,8 @@ For each seed, pool-link's client dials over raw QUIC (no ALPN), sends
 handshake v2 (protocol version, pool token, replica ID, incarnation), runs the
 relay role on the control stream, and serves one request stream per request
 with Pylon's `forward_tunnel_request`. Reconnects back off with jitter from
-1 s to 30 s. The client sets QUIC keep-alive 5 s and idle timeout 15 s.
+1 s to 30 s. If a replica's tunnel task fails (a panic), Pylon logs it and
+starts the tunnel again after a backoff that doubles from 1 s to 30 s. The client sets QUIC keep-alive 5 s and idle timeout 15 s.
 
 The handler is Pylon's forwarding: validation, generation gating, queue
 admission, stream timeouts and accounting are unchanged. What differs from the
@@ -159,6 +167,11 @@ replica's shutdown never sends `withdraw` and never changes the pool's desired
 state: the pool's other replicas keep serving. Stargate retries a `draining`
 refusal on another replica of the same pool first, and on another pool only
 when none is left (D-SG-04, [API gateway contract](api-gateway-contract.md#retry-rules)).
+Refusals are rare while the pool is active, because Stargate stops offering
+the replica once it acknowledged the report. While the pool itself drains
+(its declaration's `desired_state`), Stargate keeps offering a replica that
+drains on its own, so its new streams reach the drain window and are retried
+on a sibling (`pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_them`).
 
 ## Withdraw
 

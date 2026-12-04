@@ -51,23 +51,47 @@
 //!   deadline (D-SG-23); an active one may have neither.
 //! - `weight`: optional, 0 to 100 (D-SG-25).
 //!
+//! # Reading the file
+//!
+//! [`read_declaration`] is the one reader, for startup and for the watcher: it reads at most
+//! [`MAX_POOL_DECLARATION_BYTES`] (the control-frame cap; a larger file is refused without being
+//! read whole), refuses text that is not UTF-8 instead of decoding it lossily, parses
+//! ([`parse_pool_declaration`]) and checks that the declaration fits one `poolHello`
+//! ([`check_announcement_size`], the Dynamo frontend's rule). A declaration that cannot be
+//! announced therefore fails startup, and a change to one is refused by the watcher, instead of
+//! failing every control stream at runtime.
+//!
 //! Design note (D-DEP-01, D-PRL-06): both pool proxies must parse this file identically, so by
-//! the placement rule of D-DEP-01 the parser belongs in pool-link (`control::declaration`). It is
-//! not there yet; this copy follows the Dynamo frontend's rules and its tests mirror them.
+//! the placement rule of D-DEP-01 the parser belongs in pool-link (`control::declaration`), where
+//! it is moving. This copy follows the Dynamo frontend's rules and its tests mirror them. To
+//! switch, replace the bodies of [`parse_pool_declaration`] and [`check_announcement_size`] with
+//! pool-link's; [`read_declaration`] and everything that calls it stay.
+//!
+//! Design note (D-PRL-06): the size cap is the control-frame cap (256 KiB), not the frontend's
+//! 1 MiB: a declaration must fit one `poolHello` frame anyway, and its JSON is no smaller than
+//! the frame's encoding unless it carries padding.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::Path;
 
 use dynamo_pool_link::control::{DEFAULT_POOL_DRAIN, PoolDeclaration};
-use dynamo_pool_link::names::{BackendKind, parse_declared_features};
+use dynamo_pool_link::names::{BackendKind, Feature, parse_declared_features};
 use dynamo_pool_link::wire::control::{
-    DesiredState, MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT,
-    ModelAnnouncement,
+    ControlFrame, DesiredState, MAX_CONNECTED_STARGATES, MAX_CONTROL_FRAME_BYTES,
+    MAX_METADATA_ENTRIES_PER_MODEL, MAX_MODELS_PER_FRAME, MAX_POOL_WEIGHT, ModelAnnouncement,
+    PoolHello, encode_control_frame,
 };
 use serde::Deserialize;
 
-/// Largest declaration file read (1 MiB), as the Dynamo frontend; a real one is a few KiB.
-pub const MAX_POOL_DECLARATION_BYTES: u64 = 1024 * 1024;
+/// Largest declaration file read: the control-frame cap (256 KiB,
+/// `wire::control::MAX_CONTROL_FRAME_BYTES`). A real declaration is a few KiB.
+pub const MAX_POOL_DECLARATION_BYTES: u64 = MAX_CONTROL_FRAME_BYTES as u64;
+
+/// Room reserved per connected Stargate ID (`<region>/<pod>`, D-DSC-01) when checking that a
+/// declaration fits one `poolHello`: 128 bytes for each of `MAX_CONNECTED_STARGATES` IDs, as the
+/// Dynamo frontend reserves.
+pub const ANNOUNCEMENT_STARGATE_ID_BYTES: usize = 128;
 
 /// Why a declaration file was refused. Startup fails with it; the watcher logs it and keeps the
 /// declaration it has.
@@ -217,35 +241,134 @@ pub fn parse_pool_declaration(json: &str) -> Result<(PoolDeclaration, Vec<String
     Ok((declaration, declared.unknown))
 }
 
-/// Reads and validates the declaration file at `path` ([`parse_pool_declaration`]), logging
-/// unknown feature names. Fails on a file larger than [`MAX_POOL_DECLARATION_BYTES`].
-pub fn load_pool_declaration(path: &Path) -> Result<PoolDeclaration, DeclarationError> {
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): a declaration that cannot be announced
+// is refused when it is read, not at the first announcement.
+/// Checks that a `poolHello` carrying `declaration` fits one control frame
+/// (`MAX_CONTROL_FRAME_BYTES`, 256 KiB) with `replica_id`, the largest incarnation and revision,
+/// and `MAX_CONNECTED_STARGATES` connected Stargate IDs of [`ANNOUNCEMENT_STARGATE_ID_BYTES`]
+/// bytes each: the Dynamo frontend's `check_announcement_size`, rule for rule. Fails with the
+/// encoder's message otherwise.
+pub fn check_announcement_size(
+    declaration: &PoolDeclaration,
+    replica_id: &str,
+) -> Result<(), String> {
+    let features: BTreeSet<Feature> = declaration.features.iter().copied().collect();
+    let hello = PoolHello {
+        replica_id: replica_id.to_owned(),
+        incarnation: u64::MAX,
+        revision: u64::MAX,
+        backend_kind: declaration.backend_kind.as_str().to_owned(),
+        features: features
+            .into_iter()
+            .map(|feature| feature.as_str().to_owned())
+            .collect(),
+        routing_key: declaration.routing_key.clone(),
+        models: declaration.models.clone(),
+        desired_state: Some(declaration.desired_state),
+        drain_deadline_unix_ms: declaration.drain_deadline_unix_ms,
+        weight: declaration.weight,
+        connected_stargates: vec![
+            "s".repeat(ANNOUNCEMENT_STARGATE_ID_BYTES);
+            MAX_CONNECTED_STARGATES
+        ],
+    };
+    encode_control_frame(&ControlFrame::PoolHello(hello))
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "the declaration does not fit one poolHello control frame (limit \
+                 {MAX_CONTROL_FRAME_BYTES} bytes, with room for {MAX_CONNECTED_STARGATES} \
+                 connected Stargate IDs): {error}"
+            )
+        })
+}
+
+/// A declaration read from its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadDeclaration {
+    /// The file's contents, as read.
+    pub text: String,
+    /// The declaration.
+    pub declaration: PoolDeclaration,
+    /// Declared feature names this build does not know; not announced.
+    pub unknown_features: Vec<String>,
+}
+
+impl DeclarationError {
+    /// Whether the file does not exist (the watcher's sign of a deleted declaration).
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Read { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+/// The file's text: at most [`MAX_POOL_DECLARATION_BYTES`], read with a bound (a file that grows
+/// past the cap is refused without being read whole), and strictly UTF-8. Blocking.
+fn read_declaration_text(path: &Path) -> Result<String, DeclarationError> {
+    let invalid = |message: String| DeclarationError::Invalid {
+        path: path.display().to_string(),
+        message,
+    };
     let read_error = |source| DeclarationError::Read {
         path: path.display().to_string(),
         source,
     };
-    let metadata = std::fs::metadata(path).map_err(read_error)?;
-    if metadata.len() > MAX_POOL_DECLARATION_BYTES {
-        return Err(DeclarationError::Invalid {
-            path: path.display().to_string(),
-            message: format!("larger than {MAX_POOL_DECLARATION_BYTES} bytes"),
-        });
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let mut contents = Vec::new();
+    file.take(MAX_POOL_DECLARATION_BYTES + 1)
+        .read_to_end(&mut contents)
+        .map_err(read_error)?;
+    if contents.len() as u64 > MAX_POOL_DECLARATION_BYTES {
+        return Err(invalid(format!(
+            "larger than {MAX_POOL_DECLARATION_BYTES} bytes"
+        )));
     }
-    let text = std::fs::read_to_string(path).map_err(read_error)?;
-    parse_declaration_text(path, &text)
+    String::from_utf8(contents).map_err(|_| invalid("not UTF-8".to_owned()))
 }
 
-/// [`parse_pool_declaration`] for the contents of the file at `path`, logging unknown feature
-/// names and naming the file in errors.
-pub(crate) fn parse_declaration_text(
+/// Parses already read `text` ([`parse_pool_declaration`]) and checks that `replica_id` can
+/// announce it ([`check_announcement_size`]), naming `path` in errors.
+fn declaration_from_text(
     path: &Path,
-    text: &str,
+    text: String,
+    replica_id: &str,
+) -> Result<ReadDeclaration, DeclarationError> {
+    let invalid = |message: String| DeclarationError::Invalid {
+        path: path.display().to_string(),
+        message,
+    };
+    let (declaration, unknown_features) = parse_pool_declaration(&text).map_err(invalid)?;
+    check_announcement_size(&declaration, replica_id).map_err(invalid)?;
+    Ok(ReadDeclaration {
+        text,
+        declaration,
+        unknown_features,
+    })
+}
+
+// D-PRL-06 (SRD DSC-11): one bounded, strict reader for startup and for the watcher.
+/// Reads the declaration file at `path`: bounded, strictly UTF-8, parsed
+/// ([`parse_pool_declaration`]) and checked to fit one `poolHello` from `replica_id`
+/// ([`check_announcement_size`]). Blocking; the watcher calls it off the async runtime.
+pub fn read_declaration(
+    path: &Path,
+    replica_id: &str,
+) -> Result<ReadDeclaration, DeclarationError> {
+    declaration_from_text(path, read_declaration_text(path)?, replica_id)
+}
+
+/// Reads the declaration file at startup ([`read_declaration`]) and logs the feature names this
+/// build does not know.
+pub fn load_pool_declaration(
+    path: &Path,
+    replica_id: &str,
 ) -> Result<PoolDeclaration, DeclarationError> {
-    let (declaration, unknown) =
-        parse_pool_declaration(text).map_err(|message| DeclarationError::Invalid {
-            path: path.display().to_string(),
-            message,
-        })?;
+    let read = read_declaration(path, replica_id)?;
+    warn_unknown_features(path, &read.unknown_features);
+    Ok(read.declaration)
+}
+
+/// Logs declared feature names this build does not know (they are not announced).
+pub(crate) fn warn_unknown_features(path: &Path, unknown: &[String]) {
     if !unknown.is_empty() {
         tracing::warn!(
             path = %path.display(),
@@ -253,7 +376,6 @@ pub(crate) fn parse_declaration_text(
             "L2 pool declaration names features this build does not know; they are not announced"
         );
     }
-    Ok(declaration)
 }
 
 #[cfg(test)]
@@ -356,17 +478,81 @@ mod tests {
 
     #[test]
     fn declaration_file_errors_name_the_path() {
-        let missing = load_pool_declaration(Path::new("/nonexistent/l2/pool.json")).unwrap_err();
+        let missing =
+            load_pool_declaration(Path::new("/nonexistent/l2/pool.json"), "pod-1").unwrap_err();
         assert!(matches!(missing, DeclarationError::Read { .. }));
+        assert!(missing.is_not_found());
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("pool.json");
         std::fs::write(&bad, "{").unwrap();
-        let error = load_pool_declaration(&bad).unwrap_err().to_string();
-        assert!(error.contains(bad.to_str().unwrap()), "{error}");
+        let error = load_pool_declaration(&bad, "pod-1").unwrap_err();
+        assert!(!error.is_not_found());
+        assert!(error.to_string().contains(bad.to_str().unwrap()), "{error}");
         std::fs::write(&bad, POOL).unwrap();
         assert_eq!(
-            load_pool_declaration(&bad).unwrap().models[0].name,
+            load_pool_declaration(&bad, "pod-1").unwrap().models[0].name,
             "model-a"
         );
+    }
+
+    // D-PRL-06 (SRD DSC-11): the reader is bounded and strict, so the watcher can never announce
+    // what startup would refuse.
+    #[test]
+    fn declaration_reader_refuses_oversize_and_non_utf8_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let oversize = format!(
+            r#"{{"models": [{{"name": "model-a"}}]}}{}"#,
+            " ".repeat(MAX_POOL_DECLARATION_BYTES as usize)
+        );
+        std::fs::write(&path, oversize).unwrap();
+        let error = read_declaration(&path, "pod-1").unwrap_err().to_string();
+        assert!(error.contains("larger than 262144 bytes"), "{error}");
+
+        let mut non_utf8 = br#"{"models": [{"name": "model-"#.to_vec();
+        non_utf8.extend([0xff, b'"', b'}', b']', b'}']);
+        std::fs::write(&path, non_utf8).unwrap();
+        let error = read_declaration(&path, "pod-1").unwrap_err().to_string();
+        assert!(error.contains("not UTF-8"), "{error}");
+
+        std::fs::write(&path, POOL).unwrap();
+        let read = read_declaration(&path, "pod-1").unwrap();
+        assert_eq!(read.text, POOL);
+        assert_eq!(read.declaration.models[0].name, "model-a");
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04): a declaration that cannot be announced in one poolHello is
+    // refused when it is read, as the Dynamo frontend refuses it.
+    #[test]
+    fn declaration_that_does_not_fit_one_pool_hello_is_refused() {
+        let (small, _) = parse_pool_declaration(POOL).unwrap();
+        check_announcement_size(&small, "pod-uid-1").unwrap();
+
+        // Every rule passes, but the hello would be about 290 KiB.
+        let models: Vec<serde_json::Value> = (0..256)
+            .map(|index| {
+                let metadata: serde_json::Map<String, serde_json::Value> = (0..16)
+                    .map(|entry| (format!("key-{entry}"), "v".repeat(40).into()))
+                    .collect();
+                serde_json::json!({"name": format!("model-{index}"), "metadata": metadata})
+            })
+            .collect();
+        let json = serde_json::json!({"models": models}).to_string();
+        assert!(
+            json.len() as u64 <= MAX_POOL_DECLARATION_BYTES,
+            "{}",
+            json.len()
+        );
+        let (large, _) = parse_pool_declaration(&json).unwrap();
+        let error = check_announcement_size(&large, "pod-uid-1").unwrap_err();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        std::fs::write(&path, json).unwrap();
+        let error = read_declaration(&path, "pod-uid-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
     }
 }

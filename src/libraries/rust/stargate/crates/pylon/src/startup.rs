@@ -74,11 +74,11 @@ pub(crate) fn deprecated_options(args: &Args) -> Vec<&'static str> {
 /// tunnels, the gRPC registration (tonic), pool-link's tunnel client and its discovery follower
 /// (tonic). Without one, each falls back to a provider chosen by its crate features, and with
 /// pool-link's `discovery` feature tonic gains `tls-ring` next to Pylon's `tls-aws-lc`, so its
-/// fallback would become ring. Installing aws-lc-rs first keeps every path on it, as Pylon's
-/// legacy tunnel code already installs it (`ensure_rustls_provider`), and as Stargate does in
-/// its `main`. Idempotent: a provider already installed stays.
+/// fallback would become ring. Installing aws-lc-rs first keeps every path on it, as every
+/// binary of the workspace does (`stargate_tls::install_default_crypto_provider`). Idempotent:
+/// a provider already installed stays.
 pub(crate) fn install_crypto_provider() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    stargate_tls::install_default_crypto_provider();
 }
 
 pub(super) async fn run(args: Args) -> Result<()> {
@@ -107,6 +107,18 @@ pub(super) async fn run(args: Args) -> Result<()> {
         warn!(
             protocol = %protocol,
             "--readiness-gate checks only HTTP health checks; using the upstream health paths"
+        );
+    }
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): say so before anything connects, not at the first call.
+    if let Some(seed) = plan
+        .backend_tunnel
+        .pool()
+        .and_then(PoolPathStartup::plaintext_discovery_seed)
+    {
+        warn!(
+            seed,
+            "--l2-discovery-seed is plaintext http: the pool token is sent to it without TLS; use \
+             https outside development (D-SEC-02)"
         );
     }
     let signal = wait_for_termination_signal();
@@ -235,6 +247,20 @@ pub(crate) struct PoolPathStartup {
     pub(crate) replicas: PoolReplicas,
     pub(crate) replica_id: String,
     pub(crate) tls: TlsTrust,
+}
+
+impl PoolPathStartup {
+    /// The discovery seed when it is plaintext `http://`, which sends the pool token without TLS
+    /// (development only).
+    pub(crate) fn plaintext_discovery_seed(&self) -> Option<&str> {
+        let PoolReplicas::Discovery(discovery) = &self.replicas else {
+            return None;
+        };
+        let seed = discovery.seed.trim();
+        seed.get(..7)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+            .then_some(seed)
+    }
 }
 
 // D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07): one environment seed, or fixed replicas.
@@ -621,8 +647,9 @@ fn pool_path_from_args(
 // environment seed, read with the pool token over TLS verified against the L2 CA.
 /// The discovery follower for `--l2-discovery-seed`: the pool token from `token_file`, and the
 /// seed's certificate verified against `--grpc-tls-ca-cert-path` (the legacy path's gRPC CA
-/// option), else the L2 CA bundle of `--tls-cert-path` (which signs Stargate's gRPC listener
-/// too, D-SEC-02), else the platform roots. An `http://` seed uses no TLS (development).
+/// option), else the L2 CA bundle of `--tls-cert-path` (which also signs the seed's
+/// certificate, D-SEC-02), else the platform roots. An `http://` seed uses no TLS (development;
+/// warned about at startup).
 fn discovery_from_args(args: &Args, seed: &str, token_file: &str) -> Result<DiscoveryConfig> {
     let mut config = DiscoveryConfig::new(seed);
     config.token = Some(TokenProvider::File(token_file.into()));
@@ -1596,6 +1623,7 @@ mod tests {
         let plan = try_plan(&args, &[("POD_UID", "uid-1"), ("HOSTNAME", "pod-a")]).unwrap();
         let pool = plan.backend_tunnel.pool().unwrap();
         assert!(plan.direct_tunnel_listen_addr().is_none());
+        assert_eq!(pool.plaintext_discovery_seed(), None);
         let PoolReplicas::Seeds(seeds) = &pool.replicas else {
             panic!("static seeds expected: {:?}", pool.replicas);
         };
@@ -1668,6 +1696,11 @@ mod tests {
             panic!("discovery expected: {:?}", pool.replicas);
         };
         assert_eq!(discovery.seed, "https://stargate.l2.test:443");
+        assert_eq!(
+            pool.plaintext_discovery_seed(),
+            None,
+            "https sends the token over TLS"
+        );
         assert!(matches!(&discovery.token, Some(TokenProvider::File(path))
             if path.display().to_string() == files.path("token")));
         assert!(
@@ -1694,11 +1727,16 @@ mod tests {
             "http://127.0.0.1:50071",
         ]);
         let plan = try_plan(&insecure, &[]).unwrap();
-        let PoolReplicas::Discovery(discovery) = &plan.backend_tunnel.pool().unwrap().replicas
-        else {
+        let pool = plan.backend_tunnel.pool().unwrap();
+        let PoolReplicas::Discovery(discovery) = &pool.replicas else {
             panic!("discovery expected");
         };
         assert!(matches!(discovery.trust, SeedTrust::Platform));
+        // D-SEC-02 (SRD SEC-L2-02): an http seed is warned about at startup.
+        assert_eq!(
+            pool.plaintext_discovery_seed(),
+            Some("http://127.0.0.1:50071")
+        );
         let mut grpc_ca = insecure.clone();
         grpc_ca.extend(strings(&["--grpc-tls-ca-cert-path", &files.path("ca.pem")]));
         let plan = try_plan(&grpc_ca, &[]).unwrap();

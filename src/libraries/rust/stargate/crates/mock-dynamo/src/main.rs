@@ -66,7 +66,7 @@ struct Args {
     /// HTTP listen address for the mock inference server
     #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
     http_listen_addr: String,
-    /// After SIGTERM or SIGINT, keep accepting requests this long, then stop accepting and let in-flight requests finish. A sidecar engine must outlive its proxy's accept window: Pylon accepts for up to 2 s after SIGTERM, and the default leaves 1 s of margin
+    /// After SIGTERM or SIGINT, keep accepting requests this long, then stop accepting and let in-flight requests finish; a second signal exits at once. A sidecar engine must outlive its proxy's accept window: Pylon accepts for up to 2 s after SIGTERM, and the default leaves 1 s of margin. Scripts that do not test a drain can pass 0
     #[arg(long, default_value_t = 3000, value_name = "MS")]
     shutdown_delay_ms: u64,
     /// Longest wait for in-flight requests after the shutdown delay; mock-dynamo then exits anyway, ending long-lived streams such as the stats stream
@@ -610,7 +610,8 @@ async fn main() -> Result<()> {
 // D-TST-01 (SRD PRC-01), D-TST-03 (SRD RES-05): as the engine sidecar of a pool Pod, end with
 // the Pod: the drain scenario measures when a deleted replica is gone.
 /// Serves until SIGTERM or SIGINT, then keeps accepting for `delay`, stops accepting, and waits
-/// at most `drain_timeout` for in-flight requests before it returns.
+/// at most `drain_timeout` for in-flight requests before it returns. A second SIGTERM or SIGINT
+/// returns at once.
 ///
 /// In a container mock-dynamo runs as PID 1, which the kernel delivers no signal to unless the
 /// process handles it: without this handler SIGTERM was ignored and every Pod that ran it waited
@@ -622,26 +623,44 @@ async fn serve_until_terminated(
     delay: Duration,
     drain_timeout: Duration,
 ) -> Result<()> {
-    let (signalled_tx, mut signalled) = tokio::sync::watch::channel(false);
+    let mut signals = TerminationSignals::listen()?;
+    let (received_tx, received) = tokio::sync::watch::channel(0u32);
+    let mut first = received.clone();
     let graceful = async move {
-        let signal = termination_signal().await;
-        info!(
-            signal,
-            delay_ms = delay.as_millis() as u64,
-            "mock-dynamo received a termination signal; still accepting until the shutdown delay ends"
-        );
-        let _ = signalled_tx.send(true);
+        if first.wait_for(|count| *count >= 1).await.is_err() {
+            std::future::pending::<()>().await;
+        }
         tokio::time::sleep(delay).await;
         info!("mock-dynamo stopped accepting; in-flight requests finish");
     };
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(graceful)
         .into_future();
+    let mut signalled = received.clone();
     let deadline = async move {
-        if signalled.wait_for(|signalled| *signalled).await.is_err() {
+        if signalled.wait_for(|count| *count >= 1).await.is_err() {
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(delay + drain_timeout).await;
+    };
+    let count_signals = async move {
+        loop {
+            let signal = signals.next().await;
+            received_tx.send_modify(|count| *count += 1);
+            if *received_tx.borrow() >= 2 {
+                warn!(
+                    signal,
+                    "mock-dynamo received a second termination signal; exiting now"
+                );
+                return;
+            }
+            info!(
+                signal,
+                delay_ms = delay.as_millis() as u64,
+                "mock-dynamo received a termination signal; still accepting until the shutdown \
+                 delay ends"
+            );
+        }
     };
     tokio::select! {
         result = server => {
@@ -655,29 +674,49 @@ async fn serve_until_terminated(
             );
             Ok(())
         }
+        () = count_signals => Ok(()),
     }
 }
 
-/// Waits for SIGTERM or SIGINT and names it.
-async fn termination_signal() -> &'static str {
+/// SIGTERM and SIGINT, listened for from startup so that none is missed between two.
+struct TerminationSignals {
     #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
-            return tokio::select! {
-                _ = terminate.recv() => "SIGTERM",
-                _ = ctrl_c() => "SIGINT",
-            };
-        }
-    }
-    ctrl_c().await;
-    "SIGINT"
+    terminate: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
 }
 
-/// Completes on SIGINT; never if the handler cannot be installed.
-async fn ctrl_c() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending::<()>().await;
+impl TerminationSignals {
+    fn listen() -> Result<Self> {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Ok(Self {
+                terminate: signal(SignalKind::terminate())?,
+                interrupt: signal(SignalKind::interrupt())?,
+            })
+        }
+        #[cfg(not(unix))]
+        Ok(Self {})
+    }
+
+    /// The next signal's name.
+    async fn next(&mut self) -> &'static str {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                Some(()) = self.terminate.recv() => "SIGTERM",
+                Some(()) = self.interrupt.recv() => "SIGINT",
+                else => std::future::pending().await,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            "SIGINT"
+        }
     }
 }
 

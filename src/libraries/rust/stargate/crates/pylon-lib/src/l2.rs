@@ -89,14 +89,14 @@
 //!   it explicitly allows (D-SEC-08). pool-link's follower asks for v2 and reads a v1 answer
 //!   only as its fallback (D-DSC-06).
 //! - Design note (D-DSC-03, D-PXY-01): on the discovery path `TunnelSet` alone restarts a
-//!   replica tunnel whose task panicked: it counts as stopped and is dialed again at the next
-//!   reconciliation, at once and without a backoff of its own. Pylon does not wrap `TunnelSet`
-//!   with its supervisor, which could only restart the whole set. A panic in Pylon's request
-//!   handler or in the relay role never ends a tunnel (pool-link runs each in its own task), so
-//!   only a pool-link fault can panic a tunnel task; a panic of the whole set ends the pool
-//!   proxy's task, which the `pylon` binary treats as critical (it exits). The supervisor with
-//!   its doubling backoff stays for `--l2-seed`. A restart backoff inside `TunnelSet` is a
-//!   pool-link follow-up.
+//!   replica tunnel whose task panicked, or ended while its replica is still listed: after a
+//!   per-replica jittered backoff from 1 s to 30 s, reset once a tunnel ran for 60 s
+//!   (`TunnelState::Restarting`), never in a tight loop. Pylon does not wrap `TunnelSet` with
+//!   its supervisor, which could only restart the whole set. A panic in Pylon's request handler
+//!   or in the relay role never ends a tunnel (pool-link runs each in its own task), so only a
+//!   pool-link fault can panic a tunnel task; a panic of the whole set ends the pool proxy's
+//!   task, which the `pylon` binary treats as critical (it exits). The supervisor, with the same
+//!   doubling schedule, stays for `--l2-seed`.
 //! - Design note (D-DSC-02): a `None` discovery token is filled in with the tunnel client's, so
 //!   the list and the tunnels present the same projected token.
 //! - Design note (D-PXY-06): the legacy accept window (keep accepting for 2 s after the
@@ -105,8 +105,9 @@
 //!   afterwards Stargate sends nothing new, and what it still sends is refused with `draining`
 //!   and retried on a sibling replica.
 //! - Design note (D-PRL-02): after a withdraw the process announces nothing again (pool-link's
-//!   relay role makes it final), so Pylon closes its tunnels and stays up, unready, until the
-//!   pod is stopped. Rejoining needs a restart with a declaration file present.
+//!   relay role makes it final), so Pylon closes its tunnels, stops the discovery follower, and
+//!   stays up, unready, until the pod is stopped. Rejoining needs a restart with a declaration
+//!   file present.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets
 //!   it both ways ([`crate::StartupReadiness::set_ready`]).
 

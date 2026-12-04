@@ -432,10 +432,7 @@ async fn start_router(config: RouterStartupConfig) -> Result<RouterRuntime> {
 }
 
 fn install_default_crypto_provider() {
-    if rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_err()
-    {
+    if !stargate_tls::install_default_crypto_provider() {
         debug!("rustls crypto provider was already installed");
     }
 }

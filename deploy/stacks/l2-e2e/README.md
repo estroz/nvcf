@@ -358,14 +358,13 @@ LLM Gateway and presents a token. The smoke and scenario clients send the
 trusted headers (`x-request-id`, `x-model`, `x-input-tokens`, `x-routing-key`)
 but no gateway token.
 
-## Dynamo-frontend pool (prepared, off by default)
+## Dynamo-frontend pool (off by default)
 
 `up --auth projected --dyn-pool dynamo` makes pool-dyn a real Dynamo frontend (`python -m
 dynamo.frontend` with the L2 pool proxy, backend kind `dynamo`) with a CPU mock engine
 (`python -m dynamo.mocker`) behind it, so the topology covers both backend kinds. pool-pylon
-stays Pylon in front of mock-dynamo. It is not deployed live yet and several scenarios are not
-adapted (they refuse with a clear message): the pool-request counters, `pool-withdraw` and
-`coverage` still assume Pylon. Legacy auth always uses Pylon.
+stays Pylon in front of mock-dynamo. Legacy auth always uses Pylon. Run it with `L2_DYNAMO_SRC` at a
+dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
 
 - Image: `l2.py dynamo-image [--no-push] [--prune-build-cache]` builds `docker/Dockerfile.dynamo`
   from `L2_DYNAMO_SRC` (default: the `ai-dynamo/dynamo-l2` checkout; point it at the frontend
@@ -388,13 +387,15 @@ adapted (they refuse with a clear message): the pool-request counters, `pool-wit
   image or model ConfigMap, a declared model that is not the served one, a `backend_kind`
   mismatch, `l2.seeds` (the frontend's `--l2-seed` names one replica), and the grpc path.
 
-Measured on the Colima VM (8 CPU, 12 GiB, arm64) against `dynamo-l2` `l2-sdd-poc` `3fcc66264b`,
-which has no L2 frontend flags yet (so this validates the build and the mock engine, not L2):
+Measured on the Colima VM (8 CPU, 12 GiB, arm64) in two stages.
+
+Stage 1, against `dynamo-l2` `l2-sdd-poc` `3fcc66264b`, which had no L2 frontend flags (this
+validated the build and the mock engine, not L2):
 
 | Item | Result |
 |---|---|
 | Cold build | about 9 min wall in two runs (a missing `libprotobuf-dev` stopped the first run in a build script after 3.5 min of compiling; the second finished in 3 min 30 s from the cached target), including pulling the Rust and Python base images |
-| Rebuild, nothing changed | 16 to 30 s (layer cache) |
+| Rebuild, nothing changed | 4 to 30 s (layer cache) |
 | Image size | 634 MB (the stripped `dynamo._core` extension is 195 MB, Python base 130 MB, dependencies about 150 MB); 875 MB with numpy and a wheel layer |
 | Disk | 4.9 GB used before, 16.8 GB peak (+11.8 GB: base images, cargo registry, 3.9 GB target cache), 13.0 GB after pruning the target cache mount (the 1.7 GB cargo registry cache is shared with the Stargate build and kept) |
 | `--help` of frontend and mocker | run with the short dependency list |
@@ -403,11 +404,53 @@ which has no L2 frontend flags yet (so this validates the build and the mock eng
 | Per-token pace, `--speedup-ratio 1.0` | 16 tokens in 0.13 s, 600 in 3.5 s (5.8 ms per token) |
 | Per-token pace, `--speedup-ratio 0.3` (chart default) | 16 tokens in 0.36 s, 600 in 11.6 s (19 ms per token), like mock-dynamo's 12 s long stream |
 | `/v1/responses` | works for the mocker model with `max_output_tokens` (terminal event `response.incomplete`); without it `response.failed` |
-| Frontend counter | `dynamo_frontend_requests_total{endpoint,status,...}`; validation errors are counted too, so cross-checks must sum `status="success"` |
+| Frontend counter | `dynamo_frontend_requests_total{endpoint,status,...}`; validation errors are counted too, so cross-checks sum `status="success"` |
 
 The mocker emits no content deltas: a stream is a role chunk, then a finish chunk when the
 tokens are done (3 SSE events), so the connection is in flight for the whole generation but a
 stream shows no token-by-token progress.
+
+Stage 2, live against the `l2/frontend` head `45e5129b36` (now merged in `dynamo-l2`):
+`up --auth projected --dyn-pool dynamo --prune-build-cache`, then every scenario, then `down`.
+Image `638 MB`. Cold build 6 min 15 s (375 s in the build step, base images cached); a rebuild after
+a one-line Rust change in `dynamo-llm` (`l2/start.rs`) took 153 s; an unchanged rebuild 4 s.
+
+| Check or scenario | Result |
+|---|---|
+| `up` | 2 min 53 s with the image cached; pool-dyn Pod 2/2 Ready 10 s after the pool helm release; all 3 replicas count 3 backends at once |
+| `smoke` | PASSED in 9 s. Every replica lists all three replicas; the Dynamo pool served 3 of 3 hinted requests on every replica with `completion_tokens` 16 and replica ID `pool-dyn-0` |
+| `conversation` | PASSED. 16 placed conversations (all on pool-pylon, see the finding below) plus 6 hinted ones on pool-dyn, 0 failures, 14 crossing regions; the frontend's own counters (12) match Stargate's attribution (12) |
+| `stateful` | PASSED: 400 on all replicas, counters unchanged across the refused requests (sum of Pylon and frontend counters), control completed |
+| `replica-shutdown` (pool-pylon) | PASSED: 110 requests, 0 failed; members 2 to 1 at 12.9 s and back to 2 at 14.5 s |
+| `drain` (pool-pylon) | PASSED: 120 requests, 0 failed; Pod gone 14.6 s |
+| `pool-join` (pool-pylon) | PASSED: counted at 1.0 s |
+| `stargate-restart` | PASSED: 78 requests, 0 failed; the frontend's follower dialed the replacement at once (member of every pool 2.8 s after the delete); pool Pods untouched |
+| `pool-withdraw` (pool-dyn) | PASSED: the frontend's `/health` turned 503 (`waiting_for: l2_membership`) and every replica dropped the pool at 14.5 to 15.2 s after the ConfigMap key was removed (about 5 s declaration poll, two polls, plus the kubelet sync); 281 requests, 0 failed (a hinted load kept pool-dyn busy until the drop, 93 requests after it all on pool-pylon); rejoined after the restore with a Pod restart |
+| `coverage` (moved to pool-pylon) | PASSED: gauge 1 at 30.9 s, missing replica named, cleared after the discovery seed was restored |
+
+Extra checks on the frontend (not scenarios):
+
+- SIGTERM drain of pool-dyn with a 600-token stream in flight: `/health` 503 `stage: draining` at
+  0.1 s, new requests went to pool-pylon from 0.4 s, the in-flight stream finished (11.6 s), the
+  replacement was a member again at 11.8 s and the Pod was gone at 13.6 s.
+- A declaration restored after a withdraw does not rejoin without a restart (150 s observed);
+  the frontend logs `L2 pool declaration deleted; withdrawing the pool and closing the L2 tunnel`.
+- Metrics: `dynamo_frontend_l2_stargate_replicas{state="member"} 3`, `..._tunnels{state="connected"} 3`,
+  `..._discovery_status{status="live"} 1`, `..._discovery_listed_replicas 3`.
+- Only the expected warnings: plaintext discovery seed, and `self_host_metadata is ON but
+  DYN_SYSTEM_PORT is unset`.
+
+Finding (frontend, not fixed here): the Dynamo pool is never chosen by first-turn placement. The
+frontend's load frame has token totals but no prefill throughput, so pool-link publishes
+`last_mean_input_tps` and `max_input_tps` as unknown (pool-link `state.rs`, table rows 1 and 18).
+Stargate's `first-turn-rendezvous` gives a pool a rendezvous weight from a declared capacity (a seam
+that returns none today), else `max_input_tps`, else `last_mean_input_tps`; a pool with none is
+skipped (`first_turn_rendezvous.rs::weight`). With both pools registered and `active_inference_servers`
+counting 3, 0 of 36 first-turn requests per replica were served by pool-dyn. A request carrying
+`x-stargate-last-cluster-id: <pool id>` is placed on it by step 1 (the hint) and is served
+correctly, which is how the harness exercises the Dynamo pool. Either the frontend must publish an
+input rate (or Stargate read the declared `weight` as capacity) for a Dynamo pool to take new
+conversations.
 
 ## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU, arm64, cold build)
 

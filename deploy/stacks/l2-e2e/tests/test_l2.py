@@ -527,12 +527,37 @@ class DynamoPoolTest(unittest.TestCase):
         self.assertNotIn("proxy", pyl)
         self.assertEqual(pyl["declaration"]["backend_kind"], "openai_http")
 
-    def test_pylon_counters_refuse_a_dynamo_pool_loudly(self):
+    def test_frontend_counter_sums_successes_only(self):
+        body = ('dynamo_frontend_requests_total{endpoint="chat_completions",error_type="",model="m",request_type="stream",status="success"} 4\n'
+                'dynamo_frontend_requests_total{endpoint="responses",error_type="",model="m",request_type="stream",status="success"} 2\n'
+                'dynamo_frontend_requests_total{endpoint="chat_completions",error_type="validation",model="m",request_type="stream",status="error"} 3\n'
+                'dynamo_frontend_other_total{status="success"} 9\n')
+        self.assertEqual(l2.frontend_request_count(body), 6)
+
+    def test_readiness_endpoint_per_proxy_kind(self):
+        l2.set_auth_mode("projected")
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-dyn"]), (9089, "/ready"))
+        l2.set_dyn_pool("dynamo")
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-dyn"]), (8000, "/health"))
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-pylon"]), (9089, "/ready"))
+
+    def test_request_counters_come_from_the_right_proxy(self):
         l2.set_auth_mode("projected")
         l2.set_dyn_pool("dynamo")
-        with self.assertRaises(l2.L2Error) as cm:
-            l2.pylon_pool_requests()
-        self.assertIn("not adapted", str(cm.exception))
+        seen = []
+
+        def fake_forward(ctx, pod, ports):
+            seen.append((pod, ports[0]))
+            import contextlib
+            return contextlib.nullcontext({ports[0]: 1})
+        bodies = {8000: 'dynamo_frontend_requests_total{status="success"} 5\n',
+                  9089: 'pylon_request_duration_seconds_count{status="complete"} 7\n'}
+        with mock.patch.object(l2, "forward", fake_forward), \
+                mock.patch.object(l2, "http_get", lambda url, timeout=5: bodies[8000] if ":1/" in url and seen[-1][1] == 8000 else bodies[9089]):
+            counts = l2.pylon_pool_requests()
+        self.assertEqual(counts, {"pool-dyn": 5, "pool-pylon": 14})
+        self.assertIn(("pool-dyn-0-0", 8000), seen)
+        self.assertIn(("pool-pylon-0-0", 9089), seen)
 
     def test_stage_copies_lib_components_and_build_files_only(self):
         src = Path(self.tmp.name) / "dynamo"

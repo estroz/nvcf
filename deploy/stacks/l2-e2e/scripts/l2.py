@@ -1681,7 +1681,11 @@ def cmd_smoke(args) -> None:
     # The legacy default power-of-n policy keeps choosing the larger pool-pylon when the
     # mocks are idle, so ask for round-robin across clusters to exercise both. On the
     # L2 path placement is first-turn-rendezvous: distinct first messages spread.
-    want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS]
+    # A Dynamo-frontend pool publishes no input-token rate (pool-link state.rs: the frontend frame has
+    # token totals, not prefill throughput), so first-turn-rendezvous gives it no capacity weight and
+    # never places a conversation on it. It is exercised through the gateway's pool hint instead.
+    want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS if pool_kind(c) == "pylon"]
+    hinted = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
     spread = args.spread_requests * (3 if l2_path() else 1)
     for c in L2_CLUSTERS:
         for pod in pods[c.name]:
@@ -1702,6 +1706,22 @@ def cmd_smoke(args) -> None:
                 for want in want_ids:
                     if want not in got:
                         failures.append(f"{c.name}/{pod}: never served from {want} in {spread} requests")
+                for dc in hinted:
+                    pid = pool_identity(dc, mode)
+                    unhinted = pid in got
+                    ok_hint = 0
+                    for i in range(3):
+                        r = chat(ports[8000], f"smoke-hint-{i}-{uuid.uuid4().hex[:6]}",
+                                 messages=first_turn(f"hinted {uuid.uuid4().hex}"),
+                                 headers={"x-stargate-last-cluster-id": pid})
+                        if chat_ok(r) and r["headers"].get("x-stargate-cluster-id") == pid \
+                                and (r["headers"].get("x-inference-server-id") or "").startswith(dc.name) \
+                                and (r["usage"] or {}).get("completion_tokens") == 16:
+                            ok_hint += 1
+                    print(f"  {c.name}/{pod}: Dynamo pool {pid}: {ok_hint}/3 hinted requests served by it; "
+                          f"placed by first-turn rendezvous without a hint: {unhinted}")
+                    if ok_hint != 3:
+                        failures.append(f"{c.name}/{pod}: only {ok_hint}/3 hinted requests were served by {pid}")
     if l2_path():
         log("check 4: every Stargate replica lists every replica of both regions (WatchStargates v2 federation)")
         want_replicas = sorted(stargate_replica_ids())
@@ -1789,13 +1809,14 @@ class FleetWatcher:
 class Load:
     """Background request workers through one Stargate pod; records outcomes."""
 
-    def __init__(self, context, pod, interval=0.05, routing_method="default"):
+    def __init__(self, context, pod, interval=0.05, routing_method="default", headers=None):
         # Legacy placement is spread with x-routing-method: round-robin. With
         # first-turn-rendezvous (L2 pool path) that override is not used: the first
         # message differs per request, so conversation keys spread over the pools.
         if routing_method == "default":
             routing_method = None if l2_path() else "round-robin"
         self.ctx, self.pod, self.interval, self.routing_method = context, pod, interval, routing_method
+        self.headers = headers
         self.results = []  # (monotonic time, ok, status, x-inference-server-id, error)
         self._stop = threading.Event()
         self._fwd = None
@@ -1812,7 +1833,8 @@ class Load:
         while not self._stop.is_set():
             t = time.monotonic()
             r = chat(port, f"load-{uuid.uuid4().hex[:8]}", routing_method=self.routing_method,
-                     affinity=f"load-{uuid.uuid4().hex}", messages=first_turn(f"load {uuid.uuid4().hex}"))
+                     affinity=f"load-{uuid.uuid4().hex}", messages=first_turn(f"load {uuid.uuid4().hex}"),
+                     headers=self.headers)
             self.results.append((t, chat_ok(r), r["status"], r["headers"].get("x-inference-server-id"), r["error"],
                                  r["headers"].get("x-stargate-cluster-id")))
             self._stop.wait(self.interval)
@@ -1891,20 +1913,36 @@ def pylon_request_count(metrics_body: str) -> int:
     return int(sum(float(m.group(1)) for m in PYLON_COUNT_RE.finditer(metrics_body)))
 
 
+FRONTEND_COUNT_RE = re.compile(r'^dynamo_frontend_requests_total\{[^}]*status="success"[^}]*\}\s+([0-9.]+)', re.M)
+
+
+def frontend_request_count(metrics_body: str) -> int:
+    """Successful requests a Dynamo frontend handled, from its /metrics text. Validation errors
+    are counted in the same family (status="error"), so only successes are summed."""
+    return int(sum(float(m.group(1)) for m in FRONTEND_COUNT_RE.finditer(metrics_body)))
+
+
+def readiness_endpoint(c: Cluster) -> tuple:
+    """(container port, path) whose HTTP status is the pool Pod's readiness: Pylon's /ready on
+    its metrics port, the Dynamo frontend's /health (200 only while a Stargate replica counts
+    the replica a member)."""
+    return (8000, "/health") if pool_kind(c) == "dynamo" else (9089, "/ready")
+
+
+def pool_pod_requests(c: Cluster, pod: str) -> int:
+    """Requests one pool Pod completed: Pylon's counter, or the Dynamo frontend's."""
+    if pool_kind(c) == "dynamo":
+        with forward(c.context, pod, [8000]) as ports:
+            return frontend_request_count(http_get(f"http://127.0.0.1:{ports[8000]}/metrics"))
+    with forward(c.context, pod, [9089]) as ports:
+        return pylon_request_count(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))
+
+
 def pylon_pool_requests() -> dict:
-    """Requests completed so far by each pool's Pylon replicas, keyed by pool cluster name.
-    Pylon's own counters are a second witness next to Stargate's response headers."""
-    out = {}
-    for c in POOL_CLUSTERS:
-        if pool_kind(c) == "dynamo":
-            raise L2Error(f"{c.name} runs the Dynamo frontend: Pylon's request counters do not exist there and "
-                          "this scenario is not adapted to a dynamo pool yet (dynamo-pool-plan.md, section 4)")
-        total = 0
-        for i in range(c.backends):
-            with forward(c.context, f"{c.name}-{i}-0", [9089]) as ports:
-                total += pylon_request_count(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))
-        out[c.name] = total
-    return out
+    """Requests completed so far by each pool's proxy replicas (Pylon or the Dynamo frontend),
+    keyed by pool cluster name: a second witness next to Stargate's response headers."""
+    return {c.name: sum(pool_pod_requests(c, f"{c.name}-{i}-0") for i in range(c.backends))
+            for c in POOL_CLUSTERS}
 
 
 def fleet_metric_pod(c: Cluster, pod: str, want: dict) -> dict:
@@ -2296,33 +2334,49 @@ def scenario_conversation(args) -> None:
     problems, per_pool, cross_region = [], {}, 0
     seen_requests = {}  # pool cluster name -> successful requests Stargate attributed to it
     before = pylon_pool_requests()
+    hinted_pools = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
+    placed_per_pool = {}
+
+    def run_conversation(i, hint_pool, entries):
+        """One two-turn conversation across two replicas; with `hint_pool` both turns carry the
+        gateway's pool hint (for a Dynamo pool, which placement alone never selects)."""
+        nonlocal cross_region
+        hdr = {"x-stargate-last-cluster-id": pool_identity(hint_pool)} if hint_pool else None
+        text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
+        first = entries[i % len(entries)]
+        second = entries[(i + 1 + (i // len(entries))) % len(entries)]
+        if second[1] == first[1]:
+            second = entries[(i + 1) % len(entries)]
+        r1 = chat(first[2], f"conv-{i}-t1-{uuid.uuid4().hex[:6]}", messages=first_turn(text), headers=hdr)
+        r2 = chat(second[2], f"conv-{i}-t2-{uuid.uuid4().hex[:6]}", messages=second_turn(text), headers=hdr)
+        if not (chat_ok(r1) and chat_ok(r2)):
+            problems.append(f"conversation {i}: turn statuses {r1['status']}/{r2['status']} "
+                            f"{r1['error'] or ''} {r2['error'] or ''}")
+            return
+        p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
+        s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
+        if p1 != p2:
+            problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
+        per_pool[p1] = per_pool.get(p1, 0) + 1
+        if not hint_pool:
+            placed_per_pool[p1] = placed_per_pool.get(p1, 0) + 1
+        for pid in (p1, p2):
+            owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
+            if owner:
+                seen_requests[owner] = seen_requests.get(owner, 0) + 1
+        pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
+        if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
+            problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
+        if hint_pool and p1 != pool_identity(hint_pool):
+            problems.append(f"conversation {i}: hinted to {pool_identity(hint_pool)} but served by {p1}")
+        cross_region += first[0].region != second[0].region
+
     with Replicas() as reps:
-        entries = reps.entries
         for i in range(n):
-            text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
-            first = entries[i % len(entries)]
-            second = entries[(i + 1 + (i // len(entries))) % len(entries)]
-            if second[1] == first[1]:
-                second = entries[(i + 1) % len(entries)]
-            r1 = chat(first[2], f"conv-{i}-t1-{uuid.uuid4().hex[:6]}", messages=first_turn(text))
-            r2 = chat(second[2], f"conv-{i}-t2-{uuid.uuid4().hex[:6]}", messages=second_turn(text))
-            if not (chat_ok(r1) and chat_ok(r2)):
-                problems.append(f"conversation {i}: turn statuses {r1['status']}/{r2['status']} "
-                                f"{r1['error'] or ''} {r2['error'] or ''}")
-                continue
-            p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
-            s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
-            if p1 != p2:
-                problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
-            per_pool[p1] = per_pool.get(p1, 0) + 1
-            for pid in (p1, p2):
-                owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
-                if owner:
-                    seen_requests[owner] = seen_requests.get(owner, 0) + 1
-            pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
-            if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
-                problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
-            cross_region += first[0].region != second[0].region
+            run_conversation(i, None, reps.entries)
+        for j, hc in enumerate(hinted_pools):
+            for i in range(6):
+                run_conversation(1000 * (j + 1) + i, hc, reps.entries)
     time.sleep(1)
     after = pylon_pool_requests()
     problems += pylon_cross_check(before, after, seen_requests)
@@ -2331,8 +2385,13 @@ def scenario_conversation(args) -> None:
           f"{ {k: after[k] - before[k] for k in after} } (Stargate attributed {seen_requests})")
     print(f"  {n} conversations, 2 turns each, in {elapsed:.1f}s; conversations per pool: {per_pool}; "
           f"{cross_region} with turns in different regions")
-    if len(per_pool) < 2:
-        problems.append(f"all conversations landed on one pool: {per_pool}")
+    expected_placed = len([c for c in POOL_CLUSTERS if pool_kind(c) == "pylon"])
+    if len(placed_per_pool) < min(2, expected_placed):
+        problems.append(f"all placed conversations landed on one pool: {placed_per_pool}")
+    if hinted_pools:
+        print(f"  Dynamo pool(s) {[pool_identity(c) for c in hinted_pools]} take no placed conversation (no input "
+              f"rate, so no capacity weight): placed {placed_per_pool}; the hinted ones: "
+              f"{ {k: v - placed_per_pool.get(k, 0) for k, v in per_pool.items()} }")
     if cross_region == 0:
         problems.append("no conversation had its turns in different regions")
     if problems:
@@ -2468,7 +2527,7 @@ def scenario_pool_withdraw(args) -> None:
     Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
     Pylon reads the file every second; once it is missing on two reads it sends
     `withdraw`, which removes the whole pool from every Stargate replica at once.
-    Asserts: the replica's /ready turns 503 (Pylon saw the file go; the kubelet
+    Asserts: the replica's readiness turns 503 (Pylon's /ready or the frontend's /health; the kubelet
     needs up to about a minute to remove it from the volume); then every Stargate
     replica drops the pool (its `stargate_pool_members` series disappears) within
     WITHDRAW_BOUND_S (10 s) of that, well inside the 30 s lease, so a lease expiry
@@ -2490,7 +2549,14 @@ def scenario_pool_withdraw(args) -> None:
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
-        pylon = stack.enter_context(forward(pool.context, pod, [9089]))
+        if pool_kind(pool) == "dynamo":
+            # first-turn placement never picks a Dynamo pool (no capacity weight), so a load
+            # with the gateway's pool hint keeps traffic on it until it is withdrawn
+            hint_cluster = L2_CLUSTERS[0]
+            loads.append(stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
+                                                  headers={"x-stargate-last-cluster-id": pool_id})))
+        ready_port, ready_path = readiness_endpoint(pool)
+        pylon = stack.enter_context(forward(pool.context, pod, [ready_port]))
         try:
             time.sleep(4)
             if not any(r[5] == pool_id for l in loads for r in l.results):
@@ -2502,7 +2568,7 @@ def scenario_pool_withdraw(args) -> None:
             deadline = time.monotonic() + 240
             while time.monotonic() < deadline and t_unready is None:
                 try:
-                    http_get(f"http://127.0.0.1:{pylon[9089]}/ready", timeout=3)
+                    http_get(f"http://127.0.0.1:{pylon[ready_port]}{ready_path}", timeout=3)
                 except urllib.error.HTTPError as e:
                     if e.code == 503:
                         t_unready = time.monotonic()
@@ -2531,10 +2597,10 @@ def scenario_pool_withdraw(args) -> None:
     failed = [r for r in results if not r[1]]
     after = requests_after_drop(results, dropped, t_restore)
     stray = [r for r in after if r[5] != other_id]
-    print(f"  pool.json removed from the ConfigMap at 0s; Pylon /ready -> 503 at "
+    print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 at "
           f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
           f"every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s "
-          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):+.1f}s relative to Pylon's /ready turning 503, "
+          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):+.1f}s relative to the readiness turning 503, "
           "sampling resolution about 1 s)")
     print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
           f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
@@ -2773,7 +2839,8 @@ def region_a_seeds() -> list:
 def scenario_coverage(args) -> None:
     """D-TST-03 (SRD RES-05): pool coverage of the Stargate replicas, exercising D-DSC-05 (SRD DSC-05, OBS-11).
 
-    Redeploys pool-dyn with fixed `--l2-seed`s for the region-a replicas only instead of
+    Redeploys pool-pylon (always the Pylon-backed pool: the Dynamo frontend's --l2-seed names one
+    replica, not a list) with fixed `--l2-seed`s for the region-a replicas only instead of
     the discovery seed, so the pool never reaches the region-b replica although
     WatchStargates lists it. (A NetworkPolicy does not cut this traffic: k3s does not
     enforce an egress ipBlock here.) Asserts on the region-a replicas, where the pool has a
@@ -2784,7 +2851,7 @@ def scenario_coverage(args) -> None:
     present at 0, the pool a member on the region-b replica, and `reached == listed`.
     """
     require_l2_path("coverage")
-    pool = BY_NAME["pool-dyn"]
+    pool = BY_NAME["pool-pylon"]
     pool_id = pool_identity(pool)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
@@ -2919,7 +2986,8 @@ def main(argv=None) -> int:
     up.add_argument("--dyn-pool", choices=DYN_POOL_KINDS, default=None,
                     help="backend kind of pool-dyn: pylon (default, mock-dynamo behind Pylon) or dynamo (the "
                          "Dynamo frontend with a mocker; needs the L2 path and builds docker/Dockerfile.dynamo "
-                         "from L2_DYNAMO_SRC). Several scenarios are not adapted to it yet.")
+                         "from L2_DYNAMO_SRC). First-turn placement never picks it (it publishes no input rate), so "
+                         "smoke, conversation and pool-withdraw reach it with the gateway's pool hint.")
     up.add_argument("--prune-build-cache", action="store_true",
                     help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
                          "Docker VM disk; the next changed build recompiles from scratch")

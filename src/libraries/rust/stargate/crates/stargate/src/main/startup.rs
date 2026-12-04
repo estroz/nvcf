@@ -265,16 +265,30 @@ pub(super) fn runtime_config_from_args(
 }
 
 /// Reads the pool control-stream settings (SDD D-SG-07, D-SG-08, D-SG-21, D-PRL-03). The
-/// `goAway` drain period is the process shutdown timeout, so pool proxies learn how long their
-/// in-flight requests may run.
+/// `goAway` drain is `--pool-go-away-drain-ms`, else five sixths of the process shutdown
+/// timeout, so tunnels close with GoAway before the process exits.
 // D-SG-08 (SRD DSC-06, DSC-07), D-SG-07 (SRD SEL-04), D-PRL-03 (SRD PRL-03): lease, freshness
 // and heartbeat flags with the SDD defaults.
 pub(super) fn pool_control_config_from_args(args: &Args) -> Result<PoolControlConfig> {
+    let shutdown_budget = Duration::from_millis(args.shutdown_drain_timeout_ms);
+    // D-SG-21 (SRD RES-08, SVC-03): the goAway drain has its own budget, under the process
+    // shutdown budget, so tunnels close with GoAway before the process exits.
+    let go_away_drain = match args.pool_go_away_drain_ms {
+        Some(millis) => {
+            let drain = Duration::from_millis(millis);
+            ensure!(
+                drain < shutdown_budget,
+                "--pool-go-away-drain-ms must be less than --shutdown-drain-timeout-ms"
+            );
+            drain
+        }
+        None => PoolControlConfig::go_away_drain_for(shutdown_budget),
+    };
     let config = PoolControlConfig {
         lease: Duration::from_millis(args.pool_lease_ms),
         freshness: Duration::from_millis(args.pool_state_freshness_ms),
         heartbeat: Duration::from_millis(args.pool_heartbeat_ms),
-        shutdown_drain: Duration::from_millis(args.shutdown_drain_timeout_ms),
+        go_away_drain,
         ..PoolControlConfig::default()
     };
     config.validate().map_err(|error| {

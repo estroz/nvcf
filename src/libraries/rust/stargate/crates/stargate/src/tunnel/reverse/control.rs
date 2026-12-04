@@ -26,13 +26,17 @@
 //! - SDD 4.7, D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10): the stream belongs to the pool the
 //!   handshake authenticated. The pool ID never comes from a frame; `poolHello` must repeat the
 //!   handshake's replica ID and incarnation and the connection's bound routing key, and needs
-//!   the `publish` right. A `tokenRefresh` must authenticate the same pool.
+//!   the `publish` right (so does every `stateUpdate`). A `tokenRefresh` that authenticates
+//!   another pool or routing key revokes the stream's credential.
 //! - SDD 4.7, D-SEC-07 (SRD PSA-11): announced models outside the namespace's declared models
 //!   are ignored and counted; revalidation narrows them on live streams.
-//! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06), server side: `tokenRefresh` is verified by the
-//!   pool authenticator; on success the stream's principal, and so the expiry the revalidation
-//!   loop checks, moves forward. On failure the current principal stays and is revalidated at
-//!   once; the existing expiry and revocation rules then decide (D-SEC-06). Token contents are
+//! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06), server side, and D-SEC-06 (SRD PSA-12):
+//!   `tokenRefresh` keeps the connection alive across token rotation. It is verified for the
+//!   rights the stream uses (`serve`, plus `publish` for a member). With the same pool, routing
+//!   key and at least the same rights it becomes the stream's principal, so the expiry the
+//!   revalidation checks moves forward. With another pool, routing key or fewer rights it
+//!   revokes the stream's credential; the old rights are never kept. A refresh that does not
+//!   verify leaves the current principal, which is revalidated at once. Token contents are
 //!   never logged.
 //! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): `poolHello` announces models, backend kind,
 //!   features, routing key, desired state, drain deadline, weight and connected Stargates.
@@ -44,7 +48,8 @@
 //!   cluster, with per-value freshness ([`share`]).
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): `goAway` with the drain deadline on graceful
 //!   shutdown, then no new requests, in-flight requests finish, and the tunnel closes with
-//!   `StreamStopCode::GoAway`.
+//!   `StreamStopCode::GoAway` at the latest at the deadline. The goAway drain has its own
+//!   budget, shorter than the process shutdown budget.
 //! - SDD 3.4, D-SG-23 (SRD MDL-07, UC-3): the pool's drain from its desired state and deadline.
 //! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): the Stargate replicas each member reports reaching.
 //!
@@ -53,18 +58,21 @@
 //! | Frame | Not a member | Member |
 //! |---|---|---|
 //! | `poolHello` | validated, then admitted (joins the pool) | revision newer: replaces the announcement; else acked, not applied |
-//! | `stateUpdate` | rejected (`ack` with a reason) | revision newer, or equal with no entries (a heartbeat): applied; else acked, not applied |
+//! | `stateUpdate` | rejected (`ack` with a reason) | needs `publish`; revision newer, or equal with no entries (a heartbeat): applied; else acked, not applied |
 //! | `withdraw` | acked | the pool leaves the view at once, every member included |
 //! | `tokenRefresh` | verified | verified |
 //! | `ack`, `goAway` | rejected | rejected |
 //!
 //! The `ack` carries the highest revision applied on this stream (`acceptedRevision`) and, for a
 //! rejected frame, the reason. A frame that does not decode (including over-size frames and
-//! over-long lists) ends the stream.
+//! over-long lists) ends the stream. A session that is not a member is closed unless a
+//! `poolHello` is accepted within the connect timeout of the tunnel opening (or within one lease
+//! after its pool was withdrawn).
 //!
 //! Design note (D-SG-08): revisions are compared per control stream. Across streams of one
 //! replica the newest accepted `poolHello` wins: it supersedes the older stream's membership
-//! (same incarnation, for example a make-before-break reconnect) or its older incarnation.
+//! (same incarnation: the same process reconnected, for example before Stargate noticed the old
+//! tunnel was gone) or its older incarnation.
 //!
 //! Design note (D-PRL-03): pool-link documents a revision as increasing "with every frame that
 //! changes state", so a heartbeat may repeat the last revision. An empty `stateUpdate` with the
@@ -105,8 +113,8 @@ use crate::auth::projected::WarnedClaims;
 use crate::auth::{AuthPurpose, AuthRefusal, AuthRefusalReason, PoolPrincipal, PoolRight};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
-    LeaseTicket, MemberAdmission, MemberEnd, MemberSlot, PoolMember, RegistrationIdentity,
-    StargateState,
+    AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd, MemberSlot, PoolMember,
+    RegistrationIdentity, StargateState,
 };
 
 use super::super::QuicHttpProxy;
@@ -117,8 +125,9 @@ use super::{REVOKED_TUNNEL_DRAIN, close_connection_when_idle};
 use share::{Receipt, ReplicaIdentity, ReplicaShares};
 
 /// Frames buffered between the stream reader and the session. The reader stops reading when
-/// it is full, so QUIC flow control slows a sender the session cannot keep up with.
-const CONTROL_FRAME_QUEUE: usize = 16;
+/// it is full, so QUIC flow control slows a sender the session cannot keep up with. Every frame
+/// needs an ack anyway, so read-ahead buys little; a decoded frame can reach about 2 MiB.
+const CONTROL_FRAME_QUEUE: usize = 2;
 
 /// Pool control-stream and pool-view settings (SDD 3.3, 3.6).
 ///
@@ -138,8 +147,10 @@ pub struct PoolControlConfig {
     /// Drain deadline applied when a pool announces `draining` without one (D-SG-23).
     pub default_drain_deadline: Duration,
     /// Drain period announced in `goAway` on graceful shutdown, and the longest time a tunnel
-    /// keeps its in-flight requests after it (D-SG-21). Matches the process shutdown timeout.
-    pub shutdown_drain: Duration,
+    /// keeps its in-flight requests after it (D-SG-21). Must be shorter than the process
+    /// shutdown budget (`--shutdown-drain-timeout-ms`), so every tunnel closes with
+    /// `StreamStopCode::GoAway` before the process exits.
+    pub go_away_drain: Duration,
 }
 
 impl PoolControlConfig {
@@ -151,8 +162,14 @@ impl PoolControlConfig {
     pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(1);
     /// SDD D-SG-23: default drain deadline (Proposed 5 min).
     pub const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(5 * 60);
-    /// Stargate's default `--shutdown-drain-timeout-ms` (30 s).
-    pub const DEFAULT_SHUTDOWN_DRAIN: Duration = Duration::from_secs(30);
+    /// Default goAway drain: 25 s, under Stargate's default 30 s `--shutdown-drain-timeout-ms`.
+    pub const DEFAULT_GO_AWAY_DRAIN: Duration = Duration::from_secs(25);
+
+    /// The goAway drain for a process shutdown budget when none is configured: five sixths of
+    /// it (25 s of the default 30 s), leaving the rest for the GoAway close and the exit.
+    pub fn go_away_drain_for(shutdown_budget: Duration) -> Duration {
+        shutdown_budget.saturating_mul(5) / 6
+    }
 
     /// Checks the values: each is non-zero, the lease and heartbeat fit the ack's `u32`
     /// milliseconds, and the heartbeat is shorter than the freshness window (otherwise a
@@ -163,6 +180,7 @@ impl PoolControlConfig {
             ("pool state freshness", self.freshness),
             ("pool heartbeat", self.heartbeat),
             ("pool default drain deadline", self.default_drain_deadline),
+            ("pool goAway drain", self.go_away_drain),
         ] {
             if value.is_zero() {
                 return Err(format!("{name} must be greater than zero"));
@@ -198,7 +216,7 @@ impl Default for PoolControlConfig {
             freshness: Self::DEFAULT_FRESHNESS,
             heartbeat: Self::DEFAULT_HEARTBEAT,
             default_drain_deadline: Self::DEFAULT_DRAIN_DEADLINE,
-            shutdown_drain: Self::DEFAULT_SHUTDOWN_DRAIN,
+            go_away_drain: Self::DEFAULT_GO_AWAY_DRAIN,
         }
     }
 }
@@ -234,8 +252,10 @@ enum Exit {
     SendFailed,
     /// A newer control stream of the same replica took over.
     Superseded,
-    /// Revalidation refused the stream's credential.
+    /// Revalidation, or a `tokenRefresh`, refused the stream's credential.
     CredentialRefused(AuthRefusal),
+    /// No `poolHello` was accepted in time while the session was not a member.
+    NoHello,
 }
 
 /// What happened to one proxy frame.
@@ -263,11 +283,8 @@ struct AcceptedHello {
     announced: Vec<String>,
     /// Announced models the namespace declares: the models this replica registers.
     models: BTreeSet<String>,
-    /// When this replica first announced the current drain; the default deadline counts from
-    /// it.
-    drain_started_at: Option<Instant>,
-    /// This replica's announced drain deadline; `None` while it announces `active`.
-    drain: Option<Instant>,
+    /// This replica's announced desired state.
+    drain: AnnouncedDrain,
 }
 
 struct Membership {
@@ -295,6 +312,15 @@ struct ControlSession {
     revision: u64,
     warned: WarnedClaims,
     revalidate_now: bool,
+    /// Set when a `tokenRefresh` revoked the stream's credential; the session ends after the
+    /// ack (D-SEC-03, D-SEC-06).
+    revoked: Option<AuthRefusal>,
+    /// While the session is not a member, when it is closed unless a `poolHello` is accepted.
+    hello_deadline: Option<Instant>,
+    /// The instant the routing state was last computed for. The next freshness or drain
+    /// transition is the first one after it, so a transition that passes while another event
+    /// is handled is still applied.
+    evaluated_at: Instant,
 }
 
 // D-API-05 (SRD PRL-01, PRL-03): accept and serve the control stream of one v2 tunnel.
@@ -328,6 +354,7 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
     };
     let url = format!("l2-pool://{}/{}", principal.pool_id, replica_id);
     let freshness = runtime.proxy.pool_control.freshness;
+    let hello_deadline = Some(Instant::now() + runtime.proxy.config.connect_timeout);
     let session = ControlSession {
         runtime,
         connection,
@@ -343,6 +370,9 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
         revision: 0,
         warned: WarnedClaims::default(),
         revalidate_now: false,
+        revoked: None,
+        hello_deadline,
+        evaluated_at: Instant::now(),
     };
     session.run(recv).await;
 }
@@ -446,6 +476,7 @@ impl ControlSession {
                     self.reapply().await;
                 }
                 _ = sleep_until_or_pending(wake) => self.reapply().await,
+                _ = sleep_until_or_pending(self.hello_deadline) => break Exit::NoHello,
                 _ = tick_or_pending(revalidation.as_mut()) => {
                     if let Err(refusal) = self.revalidate().await {
                         break Exit::CredentialRefused(refusal);
@@ -478,11 +509,13 @@ impl ControlSession {
         self.finish(exit).await;
     }
 
-    /// The next instant at which routability changes without a frame.
+    /// The next instant at which routability changes without a frame: the first transition
+    /// after the last evaluation. It may already have passed (another event was handled at
+    /// that moment); the timer then fires at once.
     fn next_wake(&self) -> Option<Instant> {
         let membership = self.membership.as_ref()?;
         let drain = *membership.drain.borrow();
-        self.shares.next_change(Instant::now(), drain)
+        self.shares.next_change(self.evaluated_at, drain)
     }
 
     fn on_member_ended(&mut self) -> Option<Exit> {
@@ -505,6 +538,7 @@ impl ControlSession {
                     replica_id = %self.replica_id,
                     "pool withdrawn by another replica; this replica is no longer a member"
                 );
+                self.hello_deadline = Some(Instant::now() + self.runtime.proxy.pool_control.lease);
                 None
             }
             Some(MemberEnd::Left) | None => None,
@@ -559,7 +593,7 @@ impl ControlSession {
             );
             return Some(Exit::SendFailed);
         }
-        None
+        self.revoked.take().map(Exit::CredentialRefused)
     }
 
     // D-SEC-07 (SRD PSA-11): only declared models are registered.
@@ -586,33 +620,23 @@ impl ControlSession {
         models
     }
 
-    // D-SG-23 (SRD MDL-07, UC-3): the replica's drain from its desired state and deadline.
-    /// This replica's drain deadline and drain start from `hello`: `active` clears both,
-    /// `draining` keeps the first start and takes the announced deadline or the default one
-    /// counted from that start, and an unknown desired state keeps the last values.
-    fn member_drain(
-        &self,
-        hello: &PoolHello,
-        receipt: Receipt,
-    ) -> (Option<Instant>, Option<Instant>) {
-        let previous = self.hello.as_ref();
+    // D-SG-23 (SRD MDL-07, UC-3): the pool's desired state as this replica announces it.
+    /// This replica's announced desired state: `draining` with its deadline (or none, and the
+    /// pool view applies its default from the pool's first drain announcement), `active`, or,
+    /// for an unknown desired state, the last announced value.
+    fn member_drain(&self, hello: &PoolHello, receipt: Receipt) -> AnnouncedDrain {
         match hello.desired_state {
             // Unknown: keep the last announced value (pool-link `PoolHello::desired_state`).
-            None => (
-                previous.and_then(|hello| hello.drain),
-                previous.and_then(|hello| hello.drain_started_at),
+            None => self
+                .hello
+                .as_ref()
+                .map_or(AnnouncedDrain::Active, |hello| hello.drain),
+            Some(DesiredState::Active) => AnnouncedDrain::Active,
+            Some(DesiredState::Draining) => AnnouncedDrain::Draining(
+                hello
+                    .drain_deadline_unix_ms
+                    .map(|deadline| receipt.instant_of(deadline)),
             ),
-            Some(DesiredState::Active) => (None, None),
-            Some(DesiredState::Draining) => {
-                let started_at = previous
-                    .and_then(|hello| hello.drain_started_at)
-                    .unwrap_or(receipt.at);
-                let deadline = match hello.drain_deadline_unix_ms {
-                    Some(deadline) => receipt.instant_of(deadline),
-                    None => started_at + self.runtime.proxy.pool_control.default_drain_deadline,
-                };
-                (Some(deadline), Some(started_at))
-            }
         }
     }
 
@@ -667,7 +691,7 @@ impl ControlSession {
             .map(|model| model.name.clone())
             .collect();
         let models = self.declared_models(&announced);
-        let (drain, drain_started_at) = self.member_drain(&hello, receipt);
+        let drain = self.member_drain(&hello, receipt);
         if self.membership.is_none()
             && let Err(reason) = self.join().await
         {
@@ -678,15 +702,16 @@ impl ControlSession {
         self.hello = Some(AcceptedHello {
             announced,
             models,
-            drain_started_at,
             drain,
         });
         let connected: BTreeSet<String> = hello.connected_stargates.iter().cloned().collect();
         if let Some(membership) = &self.membership {
-            self.runtime
-                .state
-                .pools()
-                .announce(&membership.member, drain, connected);
+            self.runtime.state.pools().announce(
+                &membership.member,
+                drain,
+                self.runtime.proxy.pool_control.default_drain_deadline,
+                connected,
+            );
         }
         info!(
             pool_id = %self.pool_id(),
@@ -696,7 +721,7 @@ impl ControlSession {
             backend_kind = %backend_kind,
             features = ?features.known,
             models = ?self.hello.as_ref().map(|hello| &hello.models),
-            draining = drain.is_some(),
+            draining = matches!(drain, AnnouncedDrain::Draining(_)),
             weight = ?hello.weight,
             connected_stargates = hello.connected_stargates.len(),
             "pool announcement applied"
@@ -705,10 +730,16 @@ impl ControlSession {
         FrameOutcome::Applied
     }
 
-    // D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-SG-19 (SRD SEL-13, SVC-02), D-PRL-04 (SRD PRL-04):
-    // join the pool view as one backend of the pool's cluster.
+    // D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-SG-19 (SRD SEL-13), D-PRL-04 (SRD PRL-04): join
+    // the pool view as one backend of the pool's cluster.
     async fn join(&mut self) -> std::result::Result<(), String> {
         let state = self.runtime.state.clone();
+        // D-SG-08 (SRD DSC-07): the replica's admissions run one at a time, so a newer hello
+        // supersedes a finished older one instead of racing it for the registration key.
+        let _admission = state
+            .pools()
+            .lock_admission(&self.principal.pool_id, &self.replica_id)
+            .await;
         let admitted = state
             .admit_pool_member(MemberAdmission {
                 pool_id: &self.principal.pool_id,
@@ -784,6 +815,7 @@ impl ControlSession {
             drain: admitted.drain,
             drain_open: true,
         });
+        self.hello_deadline = None;
         Ok(())
     }
 
@@ -811,7 +843,10 @@ impl ControlSession {
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(lease) => {}
             }
-            if state.pools().expire_lease(&principal.pool_id, ticket) {
+            if state
+                .pools()
+                .expire_lease(&principal.pool_id, ticket, lease)
+            {
                 info!(
                     pool_id = %principal.pool_id,
                     issuer = %principal.issuer,
@@ -829,6 +864,10 @@ impl ControlSession {
         let (Some(_), Some(hello)) = (&self.membership, &self.hello) else {
             return FrameOutcome::Rejected("not a member: send poolHello first".to_string());
         };
+        // D-SEC-05 (SRD PSA-10): publishing state needs the publish right, every frame.
+        if !self.principal.has_right(PoolRight::Publish) {
+            return FrameOutcome::Rejected("identity lacks the publish right".to_string());
+        }
         let heartbeat = update.models.is_empty() && update.revision == self.revision;
         if update.revision <= self.revision && !heartbeat {
             return FrameOutcome::Stale;
@@ -857,7 +896,8 @@ impl ControlSession {
             return FrameOutcome::Applied;
         }
         let state = self.runtime.state.clone();
-        let members = state.pools().withdraw(&self.principal.pool_id);
+        let lease = self.runtime.proxy.pool_control.lease;
+        let members = state.pools().withdraw(&self.principal.pool_id, lease);
         for member in &members {
             if let Some(generation) = state.end_pool_member(member, MemberEnd::Withdrawn).await {
                 generation.tunnel_connections().retire();
@@ -866,6 +906,7 @@ impl ControlSession {
         self.membership = None;
         self.hello = None;
         self.shares.clear();
+        self.hello_deadline = Some(Instant::now() + lease);
         info!(
             pool_id = %self.principal.pool_id,
             issuer = %self.principal.issuer,
@@ -879,39 +920,77 @@ impl ControlSession {
         FrameOutcome::Applied
     }
 
-    // D-SEC-03 (SRD PSA-02, PSA-06): in-band token refresh, bound to the same pool (D-SEC-05).
+    // D-SEC-03 (SRD PSA-02, PSA-06), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-06 (SRD PSA-12):
+    // in-band token refresh, verified for the rights the session uses and bound to the same pool.
+    /// Verifies a refreshed token for `serve`, plus `publish` when the session is a member.
+    ///
+    /// - It authenticates the same pool and routing key with at least the current rights: it
+    ///   becomes the session's credential (the expiry moves forward), and the declared models it
+    ///   carries filter the member's models at once (D-SEC-07).
+    /// - It authenticates, but another pool, another routing key, no pool, or fewer rights: the
+    ///   stream's credential is revoked. The frame is refused, the member's routes go and the
+    ///   tunnel closes once idle, as for a revalidation failure. The old rights are never kept.
+    /// - It does not authenticate: the frame is refused, the current credential stays and is
+    ///   revalidated at once, so a trust change on the identity (for example a withdrawn
+    ///   `publish` right) still ends the member through the revalidation path.
     async fn on_token_refresh(&mut self, refresh: TokenRefresh) -> FrameOutcome {
+        let purpose = if self.membership.is_some() {
+            AuthPurpose::ServeAndPublish
+        } else {
+            AuthPurpose::Serve
+        };
         let authenticator = self.runtime.proxy.authenticator().clone();
         match authenticator
-            .authenticate_for(Some(&refresh.token), AuthPurpose::Serve)
+            .authenticate_for(Some(&refresh.token), purpose)
             .await
         {
-            Ok(result) => match result.pool {
-                Some(principal)
-                    if principal.pool_id == self.principal.pool_id
-                        && principal.routing_key == self.principal.routing_key =>
-                {
-                    debug!(
-                        pool_id = %self.principal.pool_id,
-                        replica_id = %self.replica_id,
-                        "pool token refreshed on the control stream"
-                    );
-                    self.principal = principal;
-                    self.refilter_models().await;
-                    FrameOutcome::Applied
-                }
-                other => {
+            Ok(result) => {
+                let revoked = match &result.pool {
+                    None => Some((
+                        AuthRefusalReason::UnknownIdentity,
+                        "token refresh is not a pool credential",
+                    )),
+                    Some(principal) if principal.pool_id != self.principal.pool_id => Some((
+                        AuthRefusalReason::UnknownIdentity,
+                        "token refresh authenticates another pool",
+                    )),
+                    Some(principal) if principal.routing_key != self.principal.routing_key => {
+                        Some((
+                            AuthRefusalReason::RoutingKeyRevoked,
+                            "token refresh binds another routing key",
+                        ))
+                    }
+                    Some(principal) if !self.principal.rights.is_subset(&principal.rights) => {
+                        Some((
+                            AuthRefusalReason::MissingRight,
+                            "token refresh carries fewer rights",
+                        ))
+                    }
+                    Some(_) => None,
+                };
+                if let Some((reason, message)) = revoked {
+                    let refusal = AuthRefusal::new(reason);
+                    authenticator.record_refusal(&refusal, "token_refresh");
                     warn!(
                         pool_id = %self.principal.pool_id,
                         replica_id = %self.replica_id,
-                        presented_pool_id = other.as_ref().map_or("", |pool| pool.pool_id.as_str()),
-                        "token refresh authenticates another pool or routing key; ignored"
+                        presented_pool_id = result.pool.as_ref().map_or("", |pool| pool.pool_id.as_str()),
+                        reason = reason.as_str(),
+                        "{message}; revoking the control stream's credential"
                     );
-                    FrameOutcome::Rejected(
-                        "token refresh must authenticate the same pool".to_string(),
-                    )
+                    self.revoked = Some(refusal);
+                    return FrameOutcome::Rejected(format!("{message}: credential revoked"));
                 }
-            },
+                let principal = result.pool.expect("checked above");
+                debug!(
+                    pool_id = %self.principal.pool_id,
+                    replica_id = %self.replica_id,
+                    "pool token refreshed on the control stream"
+                );
+                self.principal = principal;
+                self.refilter_models().await;
+                FrameOutcome::Applied
+            }
             Err(error) => {
                 let reason = AuthRefusal::from_error(&error)
                     .map_or("refused", |refusal| refusal.reason.as_str());
@@ -919,7 +998,7 @@ impl ControlSession {
                     pool_id = %self.principal.pool_id,
                     replica_id = %self.replica_id,
                     reason,
-                    "token refresh refused; keeping the current credential"
+                    "token refresh refused; revalidating the current credential"
                 );
                 // D-SEC-03: the revalidation path decides what happens to the connection.
                 self.revalidate_now = true;
@@ -969,6 +1048,7 @@ impl ControlSession {
         };
         let drain = *membership.drain.borrow_and_update();
         let now = Instant::now();
+        self.evaluated_at = now;
         let update = self.shares.registration_update(
             &ReplicaIdentity {
                 pool_id: &self.principal.pool_id,
@@ -1026,7 +1106,7 @@ impl ControlSession {
             Exit::Shutdown => {
                 // D-SG-21 (SRD RES-08, DSC-03, SVC-03): announce the drain deadline first.
                 let deadline = share::unix_ms(std::time::SystemTime::now()).saturating_add(
-                    u64::try_from(pool_control.shutdown_drain.as_millis()).unwrap_or(u64::MAX),
+                    u64::try_from(pool_control.go_away_drain.as_millis()).unwrap_or(u64::MAX),
                 );
                 let go_away = ControlFrame::GoAway(GoAway {
                     reason: "stargate shutting down".to_string(),
@@ -1042,7 +1122,7 @@ impl ControlSession {
                     .pool_control_frames_total("go_away", result)
                     .inc();
                 close_code = StreamStopCode::GoAway.into();
-                (Some(pool_control.shutdown_drain), b"stargate shutting down")
+                (Some(pool_control.go_away_drain), b"stargate shutting down")
             }
             Exit::ConnectionClosed => (None, b""),
             Exit::Superseded => (Some(pool_control.lease), b"superseded"),
@@ -1053,6 +1133,14 @@ impl ControlSession {
             Exit::CredentialRefused(_) => (Some(REVOKED_TUNNEL_DRAIN), b"pool credential revoked"),
             Exit::StreamEnded | Exit::SendFailed => {
                 (Some(pool_control.lease), b"control stream closed")
+            }
+            Exit::NoHello => {
+                warn!(
+                    pool_id = %self.principal.pool_id,
+                    replica_id = %self.replica_id,
+                    "no poolHello accepted in time; closing the v2 tunnel"
+                );
+                (Some(pool_control.lease), b"no poolHello")
             }
         };
         if let Exit::CredentialRefused(refusal) = &exit {

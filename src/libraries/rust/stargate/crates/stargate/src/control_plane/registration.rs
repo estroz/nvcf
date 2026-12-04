@@ -97,7 +97,7 @@ impl RegistrationError {
     }
 }
 
-pub(super) async fn process_registration_stream(
+pub(crate) async fn process_registration_stream(
     stream: impl Stream<Item = Result<InferenceServerRegistration, Status>> + Send + Unpin + 'static,
     state: Arc<StargateState>,
     connection: RegistrationConnectionConfig,

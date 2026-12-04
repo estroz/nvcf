@@ -17,7 +17,7 @@
 //!
 //! Implements SDD 3.3, D-SG-08 (membership, leases, incarnations; SRD DSC-06, DSC-07, PRL-02,
 //! DSC-14), the Stargate side of SDD 3.6, D-PRL-02 (lease lifecycle; SRD PRL-02, DSC-07),
-//! D-SG-19 (pools join and leave by connecting and withdrawing; SRD SEL-13, SVC-02), the pool
+//! D-SG-19 (pools join and leave by connecting and withdrawing; SRD SEL-13), the pool
 //! level of D-SG-23 (drains from desired state; SRD MDL-07, UC-3), D-DSC-05 (coverage; SRD
 //! DSC-05, OBS-11) and D-SG-30 (one membership path per pool; SRD PSA-13, MDL-06).
 //!
@@ -44,7 +44,17 @@
 //! Design note (D-SG-08, D-PRL-02): `withdraw` ends the whole pool's membership, not just the
 //! sending replica's, as the SDD and the wire's `Withdraw` docs say ("ends this pool's membership
 //! at once"). Every replica reads the same pool declaration, so all of them withdraw together;
-//! a replica that still has a stale view rejoins with a new `poolHello`.
+//! a replica that still has a stale view rejoins with a new `poolHello`. A replica's own
+//! shutdown is never a withdraw (see `docs/pool-control-stream.md`).
+//!
+//! Design note (D-SG-08): "anything from a lower incarnation is dropped" must survive the pool
+//! leaving the view, or a zombie process of a restarted pod could rejoin right after a withdraw
+//! or a lease expiry. The pool's incarnation memory is therefore kept for one more lease after
+//! the pool leaves ([`PoolView::withdraw`], [`PoolView::expire_lease`]).
+//!
+//! Admissions of one replica are serialized ([`PoolView::lock_admission`]): a replica that
+//! reconnects with the same incarnation (the same process) always replaces the older control
+//! stream, in the order the hellos arrive, and never races it for the registration key.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -53,7 +63,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::RunningRegistration;
@@ -68,7 +78,7 @@ pub(crate) const MAX_REMEMBERED_INCARNATIONS: usize = 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberEnd {
     /// A newer control stream of the same replica, with the same or a higher incarnation, took
-    /// over (a restart, or a make-before-break reconnect).
+    /// over (a restart, or a reconnect of the same process).
     Superseded,
     /// A replica of the pool sent `withdraw`.
     Withdrawn,
@@ -171,6 +181,18 @@ pub(crate) struct MemberAdmission<'a> {
     pub(crate) routing_key: Option<&'a str>,
 }
 
+/// A member's announced desired state (D-SG-23, from `poolHello`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AnnouncedDrain {
+    /// Desired state `active`.
+    #[default]
+    Active,
+    /// Desired state `draining`, with the announced deadline; `None` when the announcement had
+    /// none, and the pool's default deadline applies, counted from the pool's first drain
+    /// announcement.
+    Draining(Option<Instant>),
+}
+
 /// An accepted admission.
 pub(crate) struct AdmittedMember {
     /// The new member; its slot is [`MemberSlot::Pending`].
@@ -216,8 +238,8 @@ pub(crate) struct LeaseTicket(u64);
 
 struct MemberRecord {
     member: Arc<PoolMember>,
-    /// This member's announced drain deadline (desired state `draining`).
-    drain: Option<Instant>,
+    /// This member's announced desired state.
+    drain: AnnouncedDrain,
     /// Stargate replica IDs this member reported (D-DSC-05).
     connected_stargates: BTreeSet<String>,
 }
@@ -229,27 +251,51 @@ struct PoolEntry {
     incarnations: HashMap<String, u64>,
     lease: Option<(LeaseTicket, Instant)>,
     drain: watch::Sender<Option<Instant>>,
+    /// When a member of the pool first announced the current drain; kept while the pool has no
+    /// member (lease), cleared when its members announce `active`.
+    drain_started_at: Option<Instant>,
+    /// Deadline after `drain_started_at` for drains announced without one.
+    default_drain_deadline: Duration,
 }
 
 impl PoolEntry {
-    fn new(routing_key: Option<&str>) -> Self {
+    fn new(routing_key: Option<&str>, incarnations: HashMap<String, u64>) -> Self {
         Self {
             routing_key: routing_key.map(ToOwned::to_owned),
             members: HashMap::new(),
-            incarnations: HashMap::new(),
+            incarnations,
             lease: None,
             drain: watch::Sender::new(None),
+            drain_started_at: None,
+            default_drain_deadline: Duration::ZERO,
         }
     }
 
     // D-SG-23 (SRD MDL-07): the pool drains while any member announces a drain; the earliest
     // deadline wins, so a drain stops new conversations as soon as the first replica reads the
-    // new declaration (D-PERF-03).
-    fn publish_drain(&self) {
+    // new declaration (D-PERF-03). A drain without a deadline ends the pool's default deadline
+    // after the pool's first drain announcement, the same for every member.
+    fn publish_drain(&mut self, now: Instant) {
+        let draining = self
+            .members
+            .values()
+            .any(|record| matches!(record.drain, AnnouncedDrain::Draining(_)));
+        if draining {
+            self.drain_started_at.get_or_insert(now);
+        } else if !self.members.is_empty() {
+            self.drain_started_at = None;
+        }
+        let default_deadline = self
+            .drain_started_at
+            .map(|started| started + self.default_drain_deadline);
         let drain = self
             .members
             .values()
-            .filter_map(|record| record.drain)
+            .filter_map(|record| match record.drain {
+                AnnouncedDrain::Active => None,
+                AnnouncedDrain::Draining(Some(deadline)) => Some(deadline),
+                AnnouncedDrain::Draining(None) => default_deadline,
+            })
             .min();
         self.drain.send_if_modified(|current| {
             let changed = *current != drain;
@@ -284,10 +330,56 @@ impl PoolEntry {
     }
 }
 
+/// Incarnation memory of a pool that left the view, kept until `until` (D-SG-08).
+struct Departed {
+    incarnations: HashMap<String, u64>,
+    until: Instant,
+}
+
+#[derive(Default)]
+struct PoolTable {
+    pools: HashMap<String, PoolEntry>,
+    departed: HashMap<String, Departed>,
+}
+
+impl PoolTable {
+    /// Highest incarnation seen for `replica_id` of `pool_id`, in the view or remembered after
+    /// it left.
+    fn highest_incarnation(&self, pool_id: &str, replica_id: &str, now: Instant) -> Option<u64> {
+        match self.pools.get(pool_id) {
+            Some(pool) => pool.incarnations.get(replica_id).copied(),
+            None => self
+                .departed
+                .get(pool_id)
+                .filter(|departed| now < departed.until)
+                .and_then(|departed| departed.incarnations.get(replica_id).copied()),
+        }
+    }
+
+    /// Removes `pool_id` from the view, remembering its incarnations for `remember_for`.
+    fn remove(&mut self, pool_id: &str, remember_for: Duration, now: Instant) -> Option<PoolEntry> {
+        let mut pool = self.pools.remove(pool_id)?;
+        self.departed.insert(
+            pool_id.to_owned(),
+            Departed {
+                incarnations: std::mem::take(&mut pool.incarnations),
+                until: now + remember_for,
+            },
+        );
+        Some(pool)
+    }
+}
+
+/// `(pool ID, replica ID)`.
+type ReplicaKey = (String, String);
+type AdmissionLock = Arc<tokio::sync::Mutex<()>>;
+
 /// The member table of this replica's pool view. See the module docs.
 #[derive(Default)]
 pub(crate) struct PoolView {
-    pools: Mutex<HashMap<String, PoolEntry>>,
+    table: Mutex<PoolTable>,
+    /// One async lock per `(pool ID, replica ID)` with an admission in progress.
+    admissions: Mutex<HashMap<ReplicaKey, AdmissionLock>>,
     next_id: AtomicU64,
     metrics: Option<Arc<StargateMetrics>>,
 }
@@ -296,8 +388,29 @@ impl fmt::Debug for PoolView {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PoolView")
-            .field("pools", &self.pools.lock().len())
+            .field("pools", &self.table.lock().pools.len())
             .finish()
+    }
+}
+
+/// Holds the admission lock of one replica; see [`PoolView::lock_admission`].
+pub(crate) struct AdmissionGuard<'a> {
+    view: &'a PoolView,
+    key: ReplicaKey,
+    guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl Drop for AdmissionGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut admissions = self.view.admissions.lock();
+        // Only the table holds the lock now: nobody else is admitting this replica.
+        if admissions
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            admissions.remove(&self.key);
+        }
     }
 }
 
@@ -326,20 +439,44 @@ impl PoolView {
         }
     }
 
+    // D-SG-08 (SRD DSC-07): the newest hello of a replica wins, in arrival order.
+    /// Serializes admissions of one replica of one pool: a session holds this from its
+    /// admission until its registration is active (or it gave up), so a second connection of
+    /// the same replica admits only after the first one finished, and then supersedes it.
+    pub(crate) async fn lock_admission(
+        &self,
+        pool_id: &str,
+        replica_id: &str,
+    ) -> AdmissionGuard<'_> {
+        let key = (pool_id.to_owned(), replica_id.to_owned());
+        let lock = self
+            .admissions
+            .lock()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        AdmissionGuard {
+            view: self,
+            key,
+            guard: Some(lock.lock_owned().await),
+        }
+    }
+
     // D-SG-08 (SRD DSC-07): early check, so a stale incarnation is refused at the handshake.
-    /// Refuses `incarnation` when the view has seen a higher one for this replica of this pool.
+    /// Refuses `incarnation` when the view has seen a higher one for this replica of this pool,
+    /// including within one lease after the pool left the view.
     pub(crate) fn check_incarnation(
         &self,
         pool_id: &str,
         replica_id: &str,
         incarnation: u64,
     ) -> Result<(), AdmitRefusal> {
-        let pools = self.pools.lock();
-        match pools
-            .get(pool_id)
-            .and_then(|pool| pool.incarnations.get(replica_id))
+        match self
+            .table
+            .lock()
+            .highest_incarnation(pool_id, replica_id, Instant::now())
         {
-            Some(&highest) if highest > incarnation => {
+            Some(highest) if highest > incarnation => {
                 Err(AdmitRefusal::StaleIncarnation { highest })
             }
             _ => Ok(()),
@@ -351,35 +488,50 @@ impl PoolView {
     // membership path per pool.
     /// Admits a replica as a member of its pool.
     ///
-    /// Refuses a lower incarnation than the highest seen for the replica, a pool that registers
-    /// over the gRPC registration stream (`uses_registration_path`, evaluated under this
-    /// table's lock), and a routing key that differs from the one the pool's current members
-    /// use. A same-or-higher incarnation of a current member supersedes it: the old member is
-    /// returned for the caller to end. Admission cancels a running lease.
+    /// Refuses a lower incarnation than the highest seen for the replica (also within one lease
+    /// after the pool left the view), a pool that registers over the gRPC registration stream
+    /// (`uses_registration_path`, evaluated under this table's lock), and a routing key that
+    /// differs from the one the pool's current members use. A same-or-higher incarnation of a
+    /// current member supersedes it: the old member is returned for the caller to end. Admission
+    /// cancels a running lease. Callers hold [`Self::lock_admission`] for the replica.
     pub(crate) fn admit(
         &self,
         admission: MemberAdmission<'_>,
         uses_registration_path: impl FnOnce(&str) -> bool,
     ) -> Result<AdmittedMember, AdmitRefusal> {
-        let mut pools = self.pools.lock();
+        let now = Instant::now();
+        let mut table = self.table.lock();
+        table.departed.retain(|_, departed| now < departed.until);
         if uses_registration_path(admission.pool_id) {
             return Err(AdmitRefusal::RegistrationPath);
         }
-        if let Some(pool) = pools.get(admission.pool_id) {
-            if let Some(&highest) = pool.incarnations.get(admission.replica_id)
-                && highest > admission.incarnation
-            {
-                return Err(AdmitRefusal::StaleIncarnation { highest });
-            }
-            if !pool.members.is_empty() && pool.routing_key.as_deref() != admission.routing_key {
-                return Err(AdmitRefusal::RoutingKeyConflict);
-            }
+        if let Some(highest) =
+            table.highest_incarnation(admission.pool_id, admission.replica_id, now)
+            && highest > admission.incarnation
+        {
+            return Err(AdmitRefusal::StaleIncarnation { highest });
+        }
+        if let Some(pool) = table.pools.get(admission.pool_id)
+            && !pool.members.is_empty()
+            && pool.routing_key.as_deref() != admission.routing_key
+        {
+            return Err(AdmitRefusal::RoutingKeyConflict);
         }
         let session = self.next_id();
-        let joined = !pools.contains_key(admission.pool_id);
-        let pool = pools
+        let joined = !table.pools.contains_key(admission.pool_id);
+        let remembered = if joined {
+            table
+                .departed
+                .remove(admission.pool_id)
+                .map(|departed| departed.incarnations)
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+        let pool = table
+            .pools
             .entry(admission.pool_id.to_owned())
-            .or_insert_with(|| PoolEntry::new(admission.routing_key));
+            .or_insert_with(|| PoolEntry::new(admission.routing_key, remembered));
         pool.routing_key = admission.routing_key.map(ToOwned::to_owned);
         pool.lease = None;
         let member = Arc::new(PoolMember::new(&admission, session));
@@ -389,15 +541,13 @@ impl PoolView {
                 admission.replica_id.to_owned(),
                 MemberRecord {
                     member: member.clone(),
-                    drain: None,
+                    drain: AnnouncedDrain::Active,
                     connected_stargates: BTreeSet::new(),
                 },
             )
             .map(|record| record.member);
         pool.remember_incarnation(admission.replica_id, admission.incarnation);
-        if superseded.is_some() {
-            pool.publish_drain();
-        }
+        pool.publish_drain(now);
         let admitted = AdmittedMember {
             member,
             superseded,
@@ -410,23 +560,26 @@ impl PoolView {
     }
 
     // D-SG-23 (SRD MDL-07, UC-3); D-DSC-05 (SRD DSC-05, OBS-11).
-    /// Records a member's latest announcement: its drain deadline and the Stargate replicas it
-    /// reports. Returns the pool's drain deadline, or `None` when `member` is no longer current.
+    /// Records a member's latest announcement: its desired state and the Stargate replicas it
+    /// reports. `default_drain_deadline` applies to drains announced without a deadline.
+    /// Returns the pool's drain deadline, or `None` when `member` is no longer current.
     pub(crate) fn announce(
         &self,
         member: &PoolMember,
-        drain: Option<Instant>,
+        drain: AnnouncedDrain,
+        default_drain_deadline: Duration,
         connected_stargates: BTreeSet<String>,
     ) -> Option<Option<Instant>> {
-        let mut pools = self.pools.lock();
-        let pool = pools.get_mut(&member.pool_id)?;
+        let mut table = self.table.lock();
+        let pool = table.pools.get_mut(&member.pool_id)?;
         let record = pool
             .members
             .get_mut(&member.replica_id)
             .filter(|record| record.member.session == member.session)?;
         record.drain = drain;
         record.connected_stargates = connected_stargates;
-        pool.publish_drain();
+        pool.default_drain_deadline = default_drain_deadline;
+        pool.publish_drain(Instant::now());
         let drain = *pool.drain.borrow();
         self.publish_members(&member.pool_id, Some(pool));
         Some(drain)
@@ -436,8 +589,8 @@ impl PoolView {
     /// Removes `member` if it is still current. When it was the pool's last member, the lease
     /// of `lease` starts and its ticket is returned.
     pub(crate) fn release(&self, member: &PoolMember, lease: Duration) -> Released {
-        let mut pools = self.pools.lock();
-        let Some(pool) = pools.get_mut(&member.pool_id) else {
+        let mut table = self.table.lock();
+        let Some(pool) = table.pools.get_mut(&member.pool_id) else {
             return Released::default();
         };
         let current = pool
@@ -450,11 +603,12 @@ impl PoolView {
                 members: pool.members.len(),
             };
         }
+        let now = Instant::now();
         pool.members.remove(&member.replica_id);
-        pool.publish_drain();
+        pool.publish_drain(now);
         let lease = pool.members.is_empty().then(|| {
             let ticket = LeaseTicket(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
-            pool.lease = Some((ticket, Instant::now() + lease));
+            pool.lease = Some((ticket, now + lease));
             ticket
         });
         let released = Released {
@@ -467,14 +621,20 @@ impl PoolView {
 
     // D-SG-08 (SRD DSC-07, PRL-02): lease expiry removes the pool from the view.
     /// Removes the pool if `ticket` is still its running lease (no member reconnected and no
-    /// newer lease started). Returns whether it expired.
-    pub(crate) fn expire_lease(&self, pool_id: &str, ticket: LeaseTicket) -> bool {
-        let mut pools = self.pools.lock();
-        let expired = pools.get(pool_id).is_some_and(|pool| {
+    /// newer lease started), remembering its incarnations for `remember_for`. Returns whether it
+    /// expired.
+    pub(crate) fn expire_lease(
+        &self,
+        pool_id: &str,
+        ticket: LeaseTicket,
+        remember_for: Duration,
+    ) -> bool {
+        let mut table = self.table.lock();
+        let expired = table.pools.get(pool_id).is_some_and(|pool| {
             pool.members.is_empty() && pool.lease.is_some_and(|(current, _)| current == ticket)
         });
         if expired {
-            pools.remove(pool_id);
+            table.remove(pool_id, remember_for, Instant::now());
             self.publish_members(pool_id, None);
             if let Some(metrics) = &self.metrics {
                 metrics.pool_lease_expiries_total(pool_id).inc();
@@ -484,10 +644,11 @@ impl PoolView {
     }
 
     // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends membership at once.
-    /// Removes the pool from the view and returns its members for the caller to end.
-    pub(crate) fn withdraw(&self, pool_id: &str) -> Vec<Arc<PoolMember>> {
-        let mut pools = self.pools.lock();
-        let Some(pool) = pools.remove(pool_id) else {
+    /// Removes the pool from the view and returns its members for the caller to end. The pool's
+    /// incarnations are remembered for `remember_for`.
+    pub(crate) fn withdraw(&self, pool_id: &str, remember_for: Duration) -> Vec<Arc<PoolMember>> {
+        let mut table = self.table.lock();
+        let Some(pool) = table.remove(pool_id, remember_for, Instant::now()) else {
             return Vec::new();
         };
         self.publish_members(pool_id, None);
@@ -501,21 +662,22 @@ impl PoolView {
     /// Runs `begin` with this table locked, unless `pool_id` is in the view (a member or
     /// leased). Returns `None` without running it when the pool is in the view.
     pub(crate) fn while_absent<T>(&self, pool_id: &str, begin: impl FnOnce() -> T) -> Option<T> {
-        let pools = self.pools.lock();
-        (!pools.contains_key(pool_id)).then(begin)
+        let table = self.table.lock();
+        (!table.pools.contains_key(pool_id)).then(begin)
     }
 
     /// Whether `pool_id` is in the view, as a member or within its lease.
     #[cfg(test)]
     pub(crate) fn contains(&self, pool_id: &str) -> bool {
-        self.pools.lock().contains_key(pool_id)
+        self.table.lock().pools.contains_key(pool_id)
     }
 
     /// Members of `pool_id`; `None` when the pool is not in the view.
     #[cfg(test)]
     pub(crate) fn member_count(&self, pool_id: &str) -> Option<usize> {
-        self.pools
+        self.table
             .lock()
+            .pools
             .get(pool_id)
             .map(|pool| pool.members.len())
     }
@@ -524,8 +686,9 @@ impl PoolView {
     /// the view.
     #[cfg(test)]
     pub(crate) fn lease_expires_at(&self, pool_id: &str) -> Option<Instant> {
-        self.pools
+        self.table
             .lock()
+            .pools
             .get(pool_id)
             .and_then(|pool| pool.lease.map(|(_, expires_at)| expires_at))
     }
@@ -534,6 +697,8 @@ impl PoolView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LEASE: Duration = Duration::from_secs(30);
 
     fn admission<'a>(
         pool_id: &'a str,
@@ -575,11 +740,38 @@ mod tests {
         assert_eq!(view.member_count("p"), Some(1));
         // A superseded member's release changes nothing.
         assert_eq!(
-            view.release(&first.member, Duration::from_secs(30)),
+            view.release(&first.member, LEASE),
             Released {
                 lease: None,
                 members: 1
             }
+        );
+    }
+
+    // D-SG-08 (SRD DSC-07): a lower incarnation stays refused for one lease after the pool left
+    // the view, by withdraw or by lease expiry.
+    #[test]
+    fn incarnation_memory_outlives_the_pool_for_a_lease() {
+        let view = PoolView::default();
+        view.admit(admission("p", "r", 20), |_| false).unwrap();
+        view.withdraw("p", LEASE);
+        assert!(!view.contains("p"));
+        assert_eq!(
+            view.check_incarnation("p", "r", 10),
+            Err(AdmitRefusal::StaleIncarnation { highest: 20 })
+        );
+        assert_eq!(
+            view.admit(admission("p", "r", 10), |_| false).err(),
+            Some(AdmitRefusal::StaleIncarnation { highest: 20 })
+        );
+        let back = view.admit(admission("p", "r", 30), |_| false).unwrap();
+        assert!(back.joined);
+        let ticket = view.release(&back.member, LEASE).lease.unwrap();
+        assert!(view.expire_lease("p", ticket, Duration::ZERO));
+        assert_eq!(
+            view.check_incarnation("p", "r", 10),
+            Ok(()),
+            "the memory ends with its own lease"
         );
     }
 
@@ -590,9 +782,9 @@ mod tests {
         let view = PoolView::default();
         let a = view.admit(admission("p", "a", 1), |_| false).unwrap();
         let b = view.admit(admission("p", "b", 1), |_| false).unwrap();
-        assert_eq!(view.release(&a.member, Duration::from_secs(30)).lease, None);
+        assert_eq!(view.release(&a.member, LEASE).lease, None);
         let ticket = view
-            .release(&b.member, Duration::from_secs(30))
+            .release(&b.member, LEASE)
             .lease
             .expect("last member starts the lease");
         assert!(view.contains("p"));
@@ -603,14 +795,11 @@ mod tests {
             "a reconnect within the lease resumes the pool"
         );
         assert!(
-            !view.expire_lease("p", ticket),
+            !view.expire_lease("p", ticket, LEASE),
             "the reconnect cancelled the lease"
         );
-        let ticket = view
-            .release(&back.member, Duration::from_secs(30))
-            .lease
-            .unwrap();
-        assert!(view.expire_lease("p", ticket));
+        let ticket = view.release(&back.member, LEASE).lease.unwrap();
+        assert!(view.expire_lease("p", ticket, LEASE));
         assert!(!view.contains("p"));
     }
 
@@ -629,30 +818,79 @@ mod tests {
         assert_eq!(view.while_absent("q", || 7), Some(7));
     }
 
-    // D-SG-23 (SRD MDL-07): the earliest announced drain deadline is the pool's.
+    // D-SG-08 (SRD DSC-07): a member with another routing key is refused while the pool has
+    // members.
+    #[test]
+    fn routing_key_conflicts_are_refused() {
+        let view = PoolView::default();
+        view.admit(admission("p", "a", 1), |_| false).unwrap();
+        let other_key = MemberAdmission {
+            routing_key: Some("tenant-b"),
+            ..admission("p", "b", 1)
+        };
+        assert_eq!(
+            view.admit(other_key, |_| false).err(),
+            Some(AdmitRefusal::RoutingKeyConflict)
+        );
+    }
+
+    // D-SG-23 (SRD MDL-07): the earliest drain deadline is the pool's; a drain without one
+    // counts the default from the pool's first drain announcement, for every member.
     #[test]
     fn pool_drain_is_the_earliest_member_drain() {
         let view = PoolView::default();
         let a = view.admit(admission("p", "a", 1), |_| false).unwrap();
         let b = view.admit(admission("p", "b", 1), |_| false).unwrap();
+        let default = Duration::from_secs(300);
         let now = Instant::now();
-        let late = now + Duration::from_secs(60);
+        let late = now + Duration::from_secs(600);
         let early = now + Duration::from_secs(30);
+        let announce = |member: &PoolMember, drain| {
+            view.announce(member, drain, default, BTreeSet::new())
+                .expect("current member")
+        };
         assert_eq!(
-            view.announce(&a.member, Some(late), BTreeSet::new()),
-            Some(Some(late))
+            announce(&a.member, AnnouncedDrain::Draining(Some(late))),
+            Some(late)
         );
         assert_eq!(
-            view.announce(&b.member, Some(early), BTreeSet::new()),
-            Some(Some(early))
+            announce(&b.member, AnnouncedDrain::Draining(Some(early))),
+            Some(early)
         );
         assert_eq!(*a.drain.borrow(), Some(early));
-        assert_eq!(
-            view.announce(&b.member, None, BTreeSet::new()),
-            Some(Some(late))
-        );
-        view.release(&a.member, Duration::from_secs(1));
-        assert_eq!(*b.drain.borrow(), None);
+        let defaulted = announce(&b.member, AnnouncedDrain::Draining(None))
+            .expect("draining with the default deadline");
+        assert!(defaulted < late && defaulted >= now + default);
+        // A later member without a deadline gets the same default: it counts from the pool's
+        // first drain announcement.
+        let c = view.admit(admission("p", "c", 1), |_| false).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        announce(&c.member, AnnouncedDrain::Draining(None));
+        assert_eq!(*c.drain.borrow(), Some(defaulted));
+        for member in [&a.member, &b.member, &c.member] {
+            announce(member, AnnouncedDrain::Active);
+        }
+        assert_eq!(*a.drain.borrow(), None);
+    }
+
+    // D-SG-08 (SRD DSC-07): admissions of one replica are serialized.
+    #[tokio::test]
+    async fn admissions_of_one_replica_are_serialized() {
+        let view = Arc::new(PoolView::default());
+        let first = view.lock_admission("p", "r").await;
+        let waiting = {
+            let view = view.clone();
+            tokio::spawn(async move {
+                let _second = view.lock_admission("p", "r").await;
+            })
+        };
+        let other = view.lock_admission("p", "other").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "the same replica waits");
+        drop(other);
+        drop(first);
+        waiting.await.unwrap();
+        assert!(view.admissions.lock().is_empty(), "idle locks are dropped");
     }
 
     #[test]
@@ -664,16 +902,16 @@ mod tests {
             let admitted = view
                 .admit(admission("p", &replica, index as u64 + 2), |_| false)
                 .unwrap();
-            view.release(&admitted.member, Duration::from_secs(1));
+            view.release(&admitted.member, LEASE);
         }
-        let pools = view.pools.lock();
-        let pool = pools.get("p").unwrap();
+        let table = view.table.lock();
+        let pool = table.pools.get("p").unwrap();
         assert!(pool.incarnations.len() <= MAX_REMEMBERED_INCARNATIONS);
         assert!(
             pool.incarnations.contains_key("live"),
             "members keep their incarnation"
         );
-        drop(pools);
+        drop(table);
         drop(member);
     }
 }

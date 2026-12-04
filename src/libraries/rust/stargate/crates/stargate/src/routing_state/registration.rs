@@ -409,6 +409,9 @@ impl RegistrationRegistry {
         self.membership.read().recently_advertised.len()
     }
 
+    /// The reverse-tunnel registration a v1 handshake may attach to: one made by the
+    /// registration stream. A control-stream member's registration owns its tunnel (D-SG-30), so
+    /// a v1 handshake never attaches to it.
     pub(super) fn reverse_tunnel_registration(
         &self,
         pool_id: Option<&str>,
@@ -418,7 +421,10 @@ impl RegistrationRegistry {
         membership
             .registrations_by_id
             .get(&(pool_id.map(str::to_owned), inference_server_id.to_owned()))
-            .filter(|record| record.state.identity.reverse_tunnel)
+            .filter(|record| {
+                record.state.identity.reverse_tunnel
+                    && record.source == RegistrationSource::Registration
+            })
             .map(|record| record.state.clone())
     }
 }
@@ -452,10 +458,25 @@ impl RegistrationMembership {
                 current.as_str()
             )));
         }
-        // D-SEC-05 (SRD PSA-09): one principal per cluster ID.
+        // D-SEC-05 (SRD PSA-09): one principal per cluster ID. Cluster IDs with `/` are
+        // reserved for pool IDs, and an authenticated pool's cluster is always its own pool
+        // ID, so no principal can occupy, or block, another pool's cluster.
         if identity.pool_id.is_none() && identity.cluster_id.contains('/') {
             return Err(Status::invalid_argument(
                 "cluster_id must not contain '/': reserved for authenticated pool IDs",
+            ));
+        }
+        if let Some(pool_id) = &identity.pool_id
+            && identity.cluster_id != *pool_id
+        {
+            warn!(
+                inference_server_id = %identity.inference_server_id,
+                cluster_id = %identity.cluster_id,
+                pool_id = %pool_id,
+                "authenticated pool claims another cluster; denying registration"
+            );
+            return Err(Status::invalid_argument(
+                "cluster_id of an authenticated pool must be its pool ID",
             ));
         }
         if active_clusters.keys().any(|key| {

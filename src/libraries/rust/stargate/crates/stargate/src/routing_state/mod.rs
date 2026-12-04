@@ -38,8 +38,8 @@ pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_view::{
-    AdmitRefusal, AdmittedMember, LeaseTicket, MemberAdmission, MemberEnd, MemberSlot, PoolMember,
-    PoolView,
+    AdmitRefusal, AdmittedMember, AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd,
+    MemberSlot, PoolMember, PoolView,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
@@ -343,8 +343,10 @@ impl StargateState {
     /// Looks up a registered reverse-tunnel server during QUIC handshake validation, returning its auth-derived routing key for comparison with handshake auth; returns `None` for missing or direct registrations.
     /// `pool_id` is the handshake's authenticated pool (`None` for legacy
     /// tokens): a handshake finds only registrations made by the same
-    /// principal.
+    /// principal, and only ones the registration stream made (a control-stream
+    /// member's registration is owned by its own tunnel).
     // D-SEC-05 (SRD PSA-09): a tunnel attaches only to its own pool's registration.
+    // D-SG-30 (SRD PSA-13, MDL-06): one membership path per pool also covers tunnels.
     pub(crate) fn reverse_tunnel_registration(
         &self,
         pool_id: Option<&str>,

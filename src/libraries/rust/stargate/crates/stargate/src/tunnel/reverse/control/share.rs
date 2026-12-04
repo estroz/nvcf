@@ -260,14 +260,18 @@ impl ReplicaShares {
         }
     }
 
-    /// The next instant after `now` at which some model's routability can change without a
+    /// The first instant after `after` at which some model's routability can change without a
     /// new frame: a group going stale, or the pool's drain deadline.
-    pub(crate) fn next_change(&self, now: Instant, pool_drain: Option<Instant>) -> Option<Instant> {
+    pub(crate) fn next_change(
+        &self,
+        after: Instant,
+        pool_drain: Option<Instant>,
+    ) -> Option<Instant> {
         self.models
             .values()
             .flat_map(|state| [state.state_fresh_until, state.stats_fresh_until])
             .chain(pool_drain)
-            .filter(|instant| *instant > now)
+            .filter(|instant| *instant > after)
             .min()
     }
 }

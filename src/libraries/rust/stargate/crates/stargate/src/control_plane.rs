@@ -43,6 +43,9 @@ use stargate_proto::pb::{
 mod registration;
 mod watch_stargates;
 
+/// The gRPC registration path, for tests that run it next to a control stream (D-SG-30).
+#[cfg(test)]
+pub(crate) use self::registration::process_registration_stream as process_registration_stream_for_test;
 pub use self::registration::{
     DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT, DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,
 };

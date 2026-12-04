@@ -392,6 +392,16 @@ struct Args {
         value_name = "MS"
     )]
     pool_heartbeat_ms: u64,
+    /// Drain period announced to pool proxies in `goAway` on graceful shutdown, and the longest
+    /// time a v2 tunnel keeps in-flight requests before it closes with GoAway (SDD D-SG-21).
+    /// Must be less than `--shutdown-drain-timeout-ms`; defaults to five sixths of it.
+    #[arg(
+        long,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_POOL_GO_AWAY_DRAIN_MS",
+        value_name = "MS"
+    )]
+    pool_go_away_drain_ms: Option<u64>,
     /// Development only: accept pool connections without a credential when no
     /// pool authenticator is configured. Without it such pools are refused.
     /// Rejected by `--production-config-check`.
@@ -615,17 +625,31 @@ mod tests {
         assert_eq!(config.lease, Duration::from_secs(30));
         assert_eq!(config.freshness, Duration::from_secs(5));
         assert_eq!(config.heartbeat, Duration::from_secs(1));
-        assert_eq!(config.shutdown_drain, Duration::from_secs(30));
+        assert_eq!(
+            config.go_away_drain,
+            Duration::from_secs(25),
+            "the goAway drain stays under the 30 s shutdown budget"
+        );
 
         let config = pool_control_config_from_args(&parse_args(
             "--pool-lease-ms 1000 --pool-state-freshness-ms 800 --pool-heartbeat-ms 200 \
-             --shutdown-drain-timeout-ms 1234",
+             --shutdown-drain-timeout-ms 1200",
         ))
         .expect("custom values are valid");
         assert_eq!(config.lease, Duration::from_millis(1000));
         assert_eq!(config.freshness, Duration::from_millis(800));
         assert_eq!(config.heartbeat, Duration::from_millis(200));
-        assert_eq!(config.shutdown_drain, Duration::from_millis(1234));
+        assert_eq!(config.go_away_drain, Duration::from_millis(1000));
+        let config = pool_control_config_from_args(&parse_args(
+            "--shutdown-drain-timeout-ms 10000 --pool-go-away-drain-ms 4000",
+        ))
+        .expect("an explicit goAway drain under the budget");
+        assert_eq!(config.go_away_drain, Duration::from_millis(4000));
+        let error = pool_control_config_from_args(&parse_args(
+            "--shutdown-drain-timeout-ms 10000 --pool-go-away-drain-ms 10000",
+        ))
+        .expect_err("the goAway drain must leave room for the GoAway close");
+        assert_error_contains(&error, "--pool-go-away-drain-ms");
 
         let error = pool_control_config_from_args(&parse_args(
             "--pool-state-freshness-ms 500 --pool-heartbeat-ms 500",

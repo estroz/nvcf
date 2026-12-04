@@ -79,6 +79,8 @@ serde_yaml_ng = { workspace = true }
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }
+# Builds malformed control frames in tests (over-long lists) that pool-link's writer refuses.
+capnp = { workspace = true }
 hyper-util = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prost = { workspace = true }

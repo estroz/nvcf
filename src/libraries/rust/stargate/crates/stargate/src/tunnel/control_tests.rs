@@ -22,7 +22,7 @@
 //! request streams with a fixed body naming its replica. The real client (pool-link `client`,
 //! D-PXY-01) arrives in a parallel slice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,7 +31,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method};
 use bytes::Bytes;
+use futures::StreamExt;
 use quinn::{Connection, Endpoint};
+use stargate_proto::pb::{
+    InferenceServerModelRegistration, InferenceServerRegistration, InferenceServerStatus,
+};
+use tokio_util::sync::CancellationToken;
 
 use stargate_protocol::control::{
     Ack, ControlFrame, DesiredState, ModelAnnouncement, ModelState, ModelStats, ModelStatus,
@@ -47,8 +52,12 @@ use super::endpoint::build_client_config;
 use super::{PoolControlConfig, QuicHttpProxy, QuicTunnelConfig};
 use crate::auth::issuer_registry::AllowList;
 use crate::auth::{
-    AuthRefusal, AuthRefusalReason, AuthResult, PoolIdentity, PoolPrincipal, PoolRight,
-    WorkerAuthenticator,
+    AuthPurpose, AuthRefusal, AuthRefusalReason, AuthResult, PoolIdentity, PoolPrincipal,
+    PoolRight, WorkerAuthenticator,
+};
+use crate::control_plane::{
+    RegistrationConnectionConfig, ReverseTunnelRegistrationConfig,
+    process_registration_stream_for_test,
 };
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
@@ -66,15 +75,26 @@ fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Test pool authenticator. Tokens: `pool:<pool id>` (both rights, valid one hour after the
-/// test start), `pool:<pool id>@<seconds>` (valid that long after the start),
-/// `serve-only:<pool id>` (no publish right) and `legacy` (a legacy worker token, no pool).
-/// Revalidation uses a controllable clock and the current declared-model list.
+/// Test pool authenticator. Tokens:
+/// - `pool:<pool id>[@<seconds>][#<routing key>]`: the pool's identity with the identity's
+///   current rights ([`Self::set_rights`], both by default), valid one hour (or `<seconds>`)
+///   after the test start, bound to `<routing key>` (unscoped without one);
+/// - `serve-only:<pool id>`: an identity that only holds `serve`;
+/// - `legacy`: a legacy worker token (no pool).
+///
+/// `authenticate_for` refuses a purpose the identity lacks a right for (`missing_right`), as
+/// the real projected authenticator does. Revalidation uses a controllable clock, the current
+/// rights and the current declared-model list.
 struct PoolTokens {
     start: SystemTime,
     now: parking_lot::Mutex<SystemTime>,
     models: parking_lot::Mutex<Option<BTreeSet<String>>>,
+    rights: parking_lot::Mutex<BTreeSet<PoolRight>>,
+    revalidation: parking_lot::Mutex<Option<Duration>>,
     revoked: AtomicBool,
+    /// Authenticate without checking the purpose's rights, like an authenticator that has no
+    /// separate rights; the session must still never widen or keep rights on a refresh.
+    ignore_purpose: AtomicBool,
 }
 
 impl PoolTokens {
@@ -84,12 +104,19 @@ impl PoolTokens {
             start,
             now: parking_lot::Mutex::new(start),
             models: parking_lot::Mutex::new(None),
+            rights: parking_lot::Mutex::new([PoolRight::Serve, PoolRight::Publish].into()),
+            revalidation: parking_lot::Mutex::new(Some(Duration::from_millis(20))),
             revoked: AtomicBool::new(false),
+            ignore_purpose: AtomicBool::new(false),
         })
     }
 
     fn declare_models(&self, models: &[&str]) {
         *self.models.lock() = Some(models.iter().map(|model| (*model).to_owned()).collect());
+    }
+
+    fn set_rights(&self, rights: &[PoolRight]) {
+        *self.rights.lock() = rights.iter().copied().collect();
     }
 
     fn advance(&self, by: Duration) {
@@ -103,7 +130,13 @@ impl PoolTokens {
         })
     }
 
-    fn principal(&self, pool_id: &str, lifetime: Duration, rights: &[PoolRight]) -> PoolPrincipal {
+    fn principal(
+        &self,
+        pool_id: &str,
+        lifetime: Duration,
+        rights: BTreeSet<PoolRight>,
+        routing_key: Option<&str>,
+    ) -> PoolPrincipal {
         let mut parts = pool_id.splitn(3, '/');
         let mut next = || parts.next().unwrap_or("").to_string();
         PoolPrincipal {
@@ -116,10 +149,14 @@ impl PoolTokens {
             issuer: "https://issuer.test".to_string(),
             region: "test".to_string(),
             scopes: BTreeMap::new(),
-            rights: rights.iter().copied().collect(),
+            rights,
             allowed_models: self.allowed_models(),
-            allowed_routing_keys: Arc::new(AllowList::Only([String::new()].into_iter().collect())),
-            routing_key: None,
+            allowed_routing_keys: Arc::new(AllowList::Only(
+                [routing_key.unwrap_or("").to_string()]
+                    .into_iter()
+                    .collect(),
+            )),
+            routing_key: routing_key.map(ToOwned::to_owned),
             expires_at: self.start + lifetime,
             pod_name: None,
             registry_revision: 1,
@@ -127,19 +164,36 @@ impl PoolTokens {
     }
 }
 
+fn refused(reason: AuthRefusalReason) -> anyhow::Error {
+    anyhow::Error::new(AuthRefusal::new(reason))
+}
+
 #[async_trait::async_trait]
 impl WorkerAuthenticator for PoolTokens {
     async fn authenticate(&self, token: Option<&str>) -> anyhow::Result<AuthResult> {
-        let both = [PoolRight::Serve, PoolRight::Publish];
+        self.authenticate_for(token, AuthPurpose::ServeAndPublish)
+            .await
+    }
+
+    async fn authenticate_for(
+        &self,
+        token: Option<&str>,
+        purpose: AuthPurpose,
+    ) -> anyhow::Result<AuthResult> {
         let principal = match token {
             Some("legacy") => return Ok(AuthResult::default()),
             Some(token) if token.starts_with("serve-only:") => self.principal(
                 &token["serve-only:".len()..],
                 Duration::from_secs(3600),
-                &[PoolRight::Serve],
+                [PoolRight::Serve].into(),
+                None,
             ),
             Some(token) if token.starts_with("pool:") => {
                 let rest = &token["pool:".len()..];
+                let (rest, routing_key) = match rest.split_once('#') {
+                    Some((rest, key)) => (rest, Some(key)),
+                    None => (rest, None),
+                };
                 let (pool_id, lifetime) = match rest.split_once('@') {
                     Some((pool_id, seconds)) => {
                         (pool_id, Duration::from_secs(seconds.parse().unwrap()))
@@ -147,20 +201,23 @@ impl WorkerAuthenticator for PoolTokens {
                     None => (rest, Duration::from_secs(3600)),
                 };
                 if *self.now.lock() > self.start + lifetime {
-                    return Err(anyhow::Error::new(AuthRefusal::new(
-                        AuthRefusalReason::Expired,
-                    )));
+                    return Err(refused(AuthRefusalReason::Expired));
                 }
-                self.principal(pool_id, lifetime, &both)
+                let rights = self.rights.lock().clone();
+                self.principal(pool_id, lifetime, rights, routing_key)
             }
-            _ => {
-                return Err(anyhow::Error::new(AuthRefusal::new(
-                    AuthRefusalReason::BadSignature,
-                )));
-            }
+            _ => return Err(refused(AuthRefusalReason::BadSignature)),
         };
+        if !self.ignore_purpose.load(Ordering::SeqCst)
+            && !purpose
+                .required_rights()
+                .iter()
+                .all(|right| principal.rights.contains(right))
+        {
+            return Err(refused(AuthRefusalReason::MissingRight));
+        }
         Ok(AuthResult {
-            routing_key: None,
+            routing_key: principal.routing_key.clone(),
             pool: Some(Arc::new(principal)),
         })
     }
@@ -175,6 +232,9 @@ impl WorkerAuthenticator for PoolTokens {
         if *self.now.lock() > principal.expires_at {
             return Err(AuthRefusal::new(AuthRefusalReason::Expired));
         }
+        if !principal.rights.is_subset(&self.rights.lock()) {
+            return Err(AuthRefusal::new(AuthRefusalReason::MissingRight));
+        }
         Ok(Arc::new(PoolPrincipal {
             allowed_models: self.allowed_models(),
             ..(**principal).clone()
@@ -182,7 +242,7 @@ impl WorkerAuthenticator for PoolTokens {
     }
 
     fn revalidation_interval(&self) -> Option<Duration> {
-        Some(Duration::from_millis(20))
+        *self.revalidation.lock()
     }
 
     fn expiry_close_grace(&self) -> Duration {
@@ -196,7 +256,7 @@ fn test_config() -> PoolControlConfig {
         freshness: Duration::from_millis(500),
         heartbeat: Duration::from_millis(100),
         default_drain_deadline: Duration::from_secs(60),
-        shutdown_drain: Duration::from_millis(500),
+        go_away_drain: Duration::from_millis(500),
     }
 }
 
@@ -220,7 +280,7 @@ impl Server {
         let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
         let tokens = PoolTokens::new();
         let config = QuicTunnelConfig {
-            connect_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(1),
             request_timeout: Duration::from_secs(5),
             direct_quic_connections: 1,
             tls_cert_pem: None,
@@ -373,8 +433,15 @@ fn serve_requests(connection: Connection, replica_id: String) {
             let replica_id = replica_id.clone();
             tokio::spawn(async move {
                 let mut recv = RecvStream::new(recv);
-                if recv.recv_header().await.is_err() {
+                let Ok(request) = recv.recv_header().await else {
                     return;
+                };
+                if request
+                    .get("x-path")
+                    .is_some_and(|path| path.as_bytes() == b"/slow")
+                {
+                    // Keeps the request in flight until the peer goes away.
+                    std::future::pending::<()>().await;
                 }
                 let mut send = SendStream::new(send);
                 let mut headers = HeaderMap::new();
@@ -1021,17 +1088,6 @@ async fn cross_pool_binding_is_refused() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let ack = a
-        .send(ControlFrame::TokenRefresh(TokenRefresh {
-            token: format!("pool:{POOL_B}"),
-        }))
-        .await;
-    assert!(
-        ack.rejected_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("same pool")),
-        "{ack:?}"
-    );
     let mut hello = a.hello_frame(&[MODEL]);
     hello.routing_key = Some("tenant-b".to_string());
     assert!(
@@ -1083,7 +1139,33 @@ async fn cross_pool_binding_is_refused() {
         refused.err()
     );
     server.state.end_registration(grpc).await;
-    assert_eq!(server.cluster(MODEL).await.map(|_| ()), Some(()));
+
+    // A refresh with another pool's credential revokes this stream's credential: refused,
+    // routes gone, tunnel closed. Pool B is untouched.
+    let ack = a
+        .send(ControlFrame::TokenRefresh(TokenRefresh {
+            token: format!("pool:{POOL_B}"),
+        }))
+        .await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another pool")),
+        "{ack:?}"
+    );
+    tokio::time::timeout(WAIT, a.connection.closed())
+        .await
+        .expect("the revoked tunnel closes once idle");
+    let started = Instant::now();
+    loop {
+        let clusters = server.clusters(MODEL).await;
+        if clusters.len() == 1 {
+            assert_eq!(clusters[0].cluster_id, POOL_B);
+            break;
+        }
+        assert!(started.elapsed() < WAIT, "pool A's routes go: {clusters:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     server.shutdown();
 }
 
@@ -1237,5 +1319,545 @@ async fn announced_drain_reaches_placement_and_ends_at_its_deadline() {
             cluster.is_none()
         })
         .await;
+    server.shutdown();
+}
+
+fn drain_hello(replica: &mut Replica, deadline_unix_ms: Option<u64>) -> ControlFrame {
+    let mut hello = replica.hello_frame(&[MODEL]);
+    hello.desired_state = Some(DesiredState::Draining);
+    hello.drain_deadline_unix_ms = deadline_unix_ms;
+    ControlFrame::PoolHello(hello)
+}
+
+async fn backends(
+    server: &Server,
+    model: &str,
+) -> Vec<crate::routing_state::RoutedInferenceServerSnapshot> {
+    server
+        .state
+        .candidates_for_target(&RoutingTargetKey::new(None, model))
+        .await
+}
+
+// D-SEC-05 (SRD PSA-08, PSA-09): a projected principal's cluster is always its own pool ID. The
+// registry refuses any other, and the gRPC registration path forces it: pool A registering with
+// pool B's ID as its cluster (same routing key) neither blocks B's hello nor receives B's
+// traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projected_registration_cannot_occupy_another_pools_cluster() {
+    let server = Server::start().await;
+    let claim = RegistrationIdentity {
+        inference_server_id: "a-0".to_string(),
+        cluster_id: POOL_B.to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: Some(POOL_A.to_string()),
+    };
+    let status = server
+        .state
+        .begin_registration(&claim)
+        .err()
+        .expect("the registry refuses another pool's cluster");
+    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+    // Pool A's real registration stream claims pool B's ID as its cluster.
+    let principal = server.tokens.principal(
+        POOL_A,
+        Duration::from_secs(3600),
+        [PoolRight::Serve, PoolRight::Publish].into(),
+        None,
+    );
+    let update = InferenceServerRegistration {
+        inference_server_id: "a-0".to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        models: HashMap::from([(
+            MODEL.to_string(),
+            InferenceServerModelRegistration {
+                stats: Some(Default::default()),
+                status: InferenceServerStatus::Active as i32,
+            },
+        )]),
+        reverse_tunnel: true,
+        cluster_id: POOL_B.to_string(),
+    };
+    let stop = CancellationToken::new();
+    let (acks, acked) = flume::bounded(4);
+    let registration = tokio::spawn(process_registration_stream_for_test(
+        futures::stream::iter([Ok(update)]).chain(futures::stream::pending()),
+        server.state.clone(),
+        RegistrationConnectionConfig {
+            quic_proxy: server.proxy.clone(),
+            reverse_tunnel: Some(ReverseTunnelRegistrationConfig {
+                target: "stargate:1".to_string(),
+                pylon_dial_addr: "stargate:1".to_string(),
+                connect_timeout: Duration::from_millis(50),
+            }),
+        },
+        acks,
+        AuthResult {
+            routing_key: None,
+            pool: Some(Arc::new(principal)),
+        },
+        None,
+        stop.clone(),
+    ));
+    acked
+        .recv_async()
+        .await
+        .expect("registration answered")
+        .expect("pool A registers under its own pool ID");
+    let registered = server
+        .state
+        .reverse_tunnel_registration(Some(POOL_A), "a-0")
+        .expect("pool A's registration");
+    assert_eq!(registered.cluster_id(), POOL_A);
+
+    let mut b = Replica::join(server.addr, POOL_B, "r1", 1).await;
+    b.update(vec![share(MODEL, 4, 4, 100.0)]).await;
+    server
+        .wait_for(MODEL, "pool B routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.cluster_id == POOL_B)
+        })
+        .await;
+    let routed = backends(&server, MODEL).await;
+    assert_eq!(routed.len(), 1, "{routed:?}");
+    assert_eq!(routed[0].cluster_id, POOL_B);
+    assert_eq!(routed[0].inference_server_id, "r1");
+    stop.cancel();
+    registration.await.unwrap();
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-05 (SRD PSA-10), D-SEC-06 (SRD PSA-12): a refresh never keeps
+// rights the identity lost. The publish right is revoked and a refresh arrives before any
+// revalidation tick: the member stops publishing. A refresh that authenticates with fewer
+// rights (an authenticator without separate rights) revokes the credential too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refresh_after_publish_is_revoked_ends_the_member() {
+    let server = Server::start().await;
+    *server.tokens.revalidation.lock() = None;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+
+    server.tokens.set_rights(&[PoolRight::Serve]);
+    let ack = replica
+        .send(ControlFrame::TokenRefresh(TokenRefresh {
+            token: format!("pool:{POOL_A}"),
+        }))
+        .await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("missing_right")),
+        "{ack:?}"
+    );
+    server
+        .wait_for(MODEL, "the member stops publishing", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    tokio::time::timeout(WAIT, replica.connection.closed())
+        .await
+        .expect("the revoked tunnel closes once idle");
+
+    // Without purpose checks in the authenticator, the session's own rights check revokes.
+    server
+        .tokens
+        .set_rights(&[PoolRight::Serve, PoolRight::Publish]);
+    let mut replica = Replica::join(server.addr, POOL_A, "r2", 100).await;
+    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable again", |cluster| cluster.is_some())
+        .await;
+    server.tokens.ignore_purpose.store(true, Ordering::SeqCst);
+    server.tokens.set_rights(&[PoolRight::Serve]);
+    let ack = replica
+        .send(ControlFrame::TokenRefresh(TokenRefresh {
+            token: format!("pool:{POOL_A}"),
+        }))
+        .await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("fewer rights")),
+        "{ack:?}"
+    );
+    server
+        .wait_for(MODEL, "the member stops publishing", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    tokio::time::timeout(WAIT, replica.connection.closed())
+        .await
+        .expect("the revoked tunnel closes once idle");
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07): two connections of one replica with the same incarnation
+// (a reconnect of the same process): both hellos are accepted, the later one wins, and the older tunnel
+// closes; concurrent hellos never refuse each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_incarnation_reconnect_supersedes_in_hello_order() {
+    let server = Server::start().await;
+    let mut old = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    old.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    let mut new = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    new.update(vec![share(MODEL, 6, 6, 100.0)]).await;
+    server
+        .wait_for(MODEL, "the newer share replaces the older", |cluster| {
+            cluster.is_some_and(|cluster| {
+                cluster.active_backend_count == 1 && cluster.stats.queue_size == 6
+            })
+        })
+        .await;
+    tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the older tunnel closes");
+
+    for round in 0..30_u64 {
+        let token = format!("pool:{POOL_A}");
+        let mut replicas = Vec::new();
+        for _ in 0..3 {
+            replicas.push(
+                Replica::connect(server.addr, &token, "r2", 200 + round)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let acks =
+            futures::future::join_all(replicas.iter_mut().map(|replica| replica.hello(&[MODEL])))
+                .await;
+        for ack in &acks {
+            assert_eq!(ack.rejected_reason, None, "round {round}: {acks:?}");
+        }
+        assert_eq!(server.state.pools().member_count(POOL_A), Some(2));
+        wait_until("all but one of the tunnels superseded", || {
+            replicas
+                .iter()
+                .filter(|replica| replica.connection.close_reason().is_none())
+                .count()
+                == 1
+        })
+        .await;
+    }
+    server.shutdown();
+}
+
+// D-PRL-03 (SRD PRL-03): each entry replaces that model's state and an unlisted model keeps
+// its state; a later poolHello that no longer lists a model removes its share at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replace_per_model_and_a_hello_that_drops_a_model() {
+    let server = Server::start().await;
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .unwrap();
+    assert_eq!(replica.hello(&[MODEL, "n"]).await.rejected_reason, None);
+    replica
+        .update(vec![share(MODEL, 2, 2, 100.0), share("n", 3, 3, 100.0)])
+        .await;
+    server
+        .wait_for("n", "second model routable", |cluster| cluster.is_some())
+        .await;
+    replica.update(vec![share(MODEL, 7, 7, 100.0)]).await;
+    server
+        .wait_for(MODEL, "the listed model replaced", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 7)
+        })
+        .await;
+    assert_eq!(
+        server
+            .cluster("n")
+            .await
+            .map(|cluster| cluster.stats.queue_size),
+        Some(3),
+        "the unlisted model keeps its state"
+    );
+
+    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    assert!(server.cluster("n").await.is_none(), "dropped at once");
+    assert!(backends(&server, "n").await.is_empty());
+    assert_eq!(
+        server
+            .cluster(MODEL)
+            .await
+            .map(|cluster| cluster.stats.queue_size),
+        Some(7)
+    );
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, UC-3): with two members draining, the pool's deadline is the earliest;
+// a drain announced without a deadline ends the default after the pool's first drain
+// announcement, the same for every member and every re-announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_drain_takes_the_earliest_deadline_and_a_pool_wide_default() {
+    let server = Server::start().await;
+    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
+    r1.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    r2.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        })
+        .await;
+
+    let first_drain = Instant::now();
+    let frame = drain_hello(&mut r1, Some(now_unix_ms() + 60_000));
+    assert_eq!(r1.send(frame).await.rejected_reason, None);
+    let frame = drain_hello(&mut r2, Some(now_unix_ms() + 30_000));
+    assert_eq!(r2.send(frame).await.rejected_reason, None);
+    let drain = server.cluster(MODEL).await.unwrap().drain_deadline.unwrap();
+    let earliest = first_drain + Duration::from_secs(30);
+    assert!(
+        drain >= earliest - Duration::from_millis(500)
+            && drain <= earliest + Duration::from_millis(500),
+        "the earliest deadline wins"
+    );
+
+    // Without deadlines: test_config's default (60 s) from the pool's first drain.
+    for replica in [&mut r2, &mut r1] {
+        let frame = drain_hello(replica, None);
+        assert_eq!(replica.send(frame).await.rejected_reason, None);
+    }
+    let defaulted = server.cluster(MODEL).await.unwrap().drain_deadline.unwrap();
+    let expected = first_drain + Duration::from_secs(60);
+    assert!(
+        defaulted >= expected - Duration::from_millis(500)
+            && defaulted <= expected + Duration::from_millis(500),
+        "the default counts from the pool's first drain announcement"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frame = drain_hello(&mut r1, None);
+    r1.send(frame).await;
+    assert_eq!(
+        server.cluster(MODEL).await.unwrap().drain_deadline,
+        Some(defaulted),
+        "re-announcing does not restart the default"
+    );
+    server.shutdown();
+}
+
+// D-SG-21 (SRD RES-08, SVC-03): with a request in flight at shutdown, the tunnel closes with
+// StreamStopCode::GoAway at the goAway drain deadline, inside the process shutdown budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_away_closes_a_busy_tunnel_at_its_drain_deadline() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+    let backend = backends(&server, MODEL).await.remove(0);
+    let in_flight = backend
+        .registration
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .in_flight()
+        .clone();
+    let proxy = server.proxy.clone();
+    let request = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req-slow"));
+        headers.insert("x-model", HeaderValue::from_static(MODEL));
+        headers.insert("x-input-tokens", HeaderValue::from_static("1"));
+        let _ = proxy
+            .proxy_request_streaming(
+                &backend.registration,
+                Method::POST,
+                "/slow",
+                headers,
+                Body::empty(),
+            )
+            .await;
+    });
+    wait_until("request in flight", || {
+        in_flight.load(Ordering::Acquire) == 1
+    })
+    .await;
+
+    let shutdown_at = Instant::now();
+    server.shutdown();
+    assert!(matches!(replica.recv().await, ControlFrame::GoAway(_)));
+    let error = tokio::time::timeout(WAIT, replica.connection.closed())
+        .await
+        .expect("the busy tunnel closes at the drain deadline");
+    assert!(
+        shutdown_at.elapsed() >= Duration::from_millis(450),
+        "the in-flight request kept the tunnel open until the deadline"
+    );
+    match error {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(3));
+        }
+        other => panic!("expected an application close, got {other:?}"),
+    }
+    tokio::time::timeout(WAIT, server.tasks.wait())
+        .await
+        .expect("shutdown completes");
+    request.abort();
+}
+
+fn over_long_state_update() -> Vec<u8> {
+    let mut message = capnp::message::Builder::new_default();
+    let root =
+        message.init_root::<stargate_protocol::pool_link_capnp::control_frame::Builder<'_>>();
+    let mut update = root.init_state_update();
+    update.set_revision(1_000);
+    update.init_models(stargate_protocol::control::MAX_MODELS_PER_FRAME as u32 + 1);
+    capnp::serialize::write_message_to_words(&message)
+}
+
+// D-API-05 (SRD PRL-03), D-SG-17 (SRD SEC-L2-08): an over-size frame or a frame with an
+// over-long list ends the control stream; the member's routes go and the tunnel closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_frames_end_the_control_stream() {
+    let server = Server::start().await;
+    // A segment table that claims about 320 KiB, over the 256 KiB cap.
+    let oversize = vec![0, 0, 0, 0, 0x40, 0x9c, 0, 0];
+    for (replica_id, bytes) in [("r1", oversize), ("r2", over_long_state_update())] {
+        let mut replica = Replica::join(server.addr, POOL_A, replica_id, 100).await;
+        replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+        server
+            .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+            .await;
+        let (send, _) = replica.control.as_mut().unwrap();
+        send.write_all(&bytes).await.unwrap();
+        tokio::time::timeout(WAIT, replica.connection.closed())
+            .await
+            .expect("the stream ends and the tunnel closes");
+        server
+            .wait_for(MODEL, "routes gone", |cluster| cluster.is_none())
+            .await;
+    }
+    assert_eq!(
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "undecodable"), ("result", "error")]
+        ),
+        2.0
+    );
+    server.shutdown();
+}
+
+// D-SG-30 (SRD PSA-13, MDL-06): a pool in its lease still uses the control stream, so the
+// registration stream is refused for it; a v1 tunnel never attaches to a control-stream
+// member's registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_membership_path_holds_during_the_lease_and_for_tunnels() {
+    let server = Server::start_with(PoolControlConfig {
+        lease: Duration::from_secs(30),
+        ..test_config()
+    })
+    .await;
+    let replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let (_endpoint, _connection, ack) = handshake(
+        server.addr,
+        &HandshakeRequest {
+            inference_server_id: "r1".to_string(),
+            auth_token: Some(format!("pool:{POOL_A}")),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!ack.accepted, "a v1 tunnel cannot attach to a member");
+    assert!(ack.reason.contains("unauthorized"), "{}", ack.reason);
+
+    replica.close();
+    wait_until("lease running", || {
+        server.state.pools().member_count(POOL_A) == Some(0)
+    })
+    .await;
+    let status = server
+        .state
+        .begin_registration(&RegistrationIdentity {
+            inference_server_id: "grpc-1".to_string(),
+            cluster_id: POOL_A.to_string(),
+            inference_server_url: "http://127.0.0.1:1".to_string(),
+            routing_key: None,
+            reverse_tunnel: true,
+            pool_id: Some(POOL_A.to_string()),
+        })
+        .err()
+        .expect("refused during the lease");
+    assert!(status.message().contains("control stream"), "{status:?}");
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07): replicas of one pool must use the routing key its members use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replica_with_another_routing_key_is_refused() {
+    let server = Server::start().await;
+    let mut first = Replica::connect(server.addr, &format!("pool:{POOL_A}#k1"), "r1", 1)
+        .await
+        .unwrap();
+    let mut hello = first.hello_frame(&[MODEL]);
+    hello.routing_key = Some("k1".to_string());
+    assert_eq!(
+        first
+            .send(ControlFrame::PoolHello(hello))
+            .await
+            .rejected_reason,
+        None
+    );
+    let mut second = Replica::connect(server.addr, &format!("pool:{POOL_A}#k2"), "r2", 1)
+        .await
+        .unwrap();
+    let mut hello = second.hello_frame(&[MODEL]);
+    hello.routing_key = Some("k2".to_string());
+    let ack = second.send(ControlFrame::PoolHello(hello)).await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("another routing key")),
+        "{ack:?}"
+    );
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07): a lower incarnation stays refused after a withdraw, for a lease.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_incarnation_stays_refused_after_withdraw() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let ack = replica
+        .send(ControlFrame::Withdraw(Withdraw {
+            reason: "declaration deleted".to_string(),
+        }))
+        .await;
+    assert_eq!(ack.rejected_reason, None);
+    let zombie = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 50).await;
+    assert!(
+        zombie
+            .as_ref()
+            .err()
+            .is_some_and(|reason| reason.contains("stale incarnation")),
+        "{:?}",
+        zombie.err()
+    );
+    server.shutdown();
+}
+
+// D-API-05 (SRD PRL-01): a session that sends no accepted poolHello within the connect timeout
+// is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_without_a_hello_is_closed() {
+    let server = Server::start().await;
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 1)
+        .await
+        .unwrap();
+    let ack = replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    assert!(ack.rejected_reason.is_some());
+    let opened = Instant::now();
+    tokio::time::timeout(WAIT, replica.connection.closed())
+        .await
+        .expect("closed without a hello");
+    assert!(opened.elapsed() >= Duration::from_millis(500));
     server.shutdown();
 }

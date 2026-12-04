@@ -1,0 +1,1087 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Request inspection before placement: the conversation key and turn flag,
+//! the session-key fallback, and stateful detection.
+//!
+//! [`inspect_request_body`] runs once per request, after the request headers
+//! are checked and before the load balancer runs. It implements:
+//!
+//! - SDD 3.4, D-SG-11 (SRD SEL-15, UC-1): the conversation key `ck1` of chat
+//!   completions, Responses and completions requests, from pool-link's
+//!   `conversation_key::scan` over the request body bytes, which fills
+//!   `ProxyRequestInputs::conversation_key`, the input of
+//!   `LoadBalancerRequest::conversation_key`.
+//! - SDD 3.4, D-SG-12 (SRD SEL-15): the turn flag from the same scan:
+//!   `continuing_turn` is true for `Turn::Continuing` and false for `First`
+//!   and `Unknown`, as the placement docs (`first_turn_rendezvous`) define.
+//! - SDD 3.4, D-SG-31 (SRD SEL-06, SVC-04): the key goes to the pool as
+//!   `x-stargate-conversation-key: ck1:<16 hex>` (pool-link
+//!   `ConversationKey::to_header_value`).
+//! - SDD 3.4, D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17, UC-1): affinity
+//!   precedence between the hint, `ck1` and the caller's session key (below).
+//! - SDD 3.2, D-SG-06 (SRD ING-12): stateful Responses requests are detected
+//!   first, refused or passed through without a key (see `stateful`), for
+//!   models set to `stateful_requests: refuse` and for `first-turn-rendezvous`.
+//! - SDD 4.3, D-PERF-01 (SRD PER-01): the body is read and scanned only when
+//!   the result is used, within the 256 KiB window, and never buffered twice.
+//! - SDD 4.6, D-OBS-01 (SRD OBS-01, UC-6) and D-OBS-02 (SRD OBS-02): the
+//!   outcome is recorded on the request span and counted with bounded labels
+//!   (never a key, a session ID or a caller account).
+//!
+//! The span field `routing.conversation_key.value` carries the request's
+//! `ck1` key (`ck1:<16 hex>`), the same value the pool receives as a header,
+//! so a trace can follow one conversation across turns, replicas and pools.
+//! It is a fingerprint of the first turn, not its content, and safe to log as
+//! a correlation ID, but it is not a secret: the salt (`x-caller-account`) is
+//! not secret either, so anyone who can read traces can confirm a guessed
+//! short first turn (a known system prompt plus "Hi") offline. It never
+//! appears in metrics.
+//!
+//! # When the body is read (D-PERF-01)
+//!
+//! | Algorithm, model setting and endpoint | Read before placement | Scans |
+//! |---|---|---|
+//! | `first-turn-rendezvous`; chat completions, Responses, completions | up to 256 KiB + 1 byte | `ck1` (and stateful for Responses) |
+//! | `first-turn-rendezvous`; other endpoints | nothing | none; the session key comes from headers |
+//! | another algorithm, `stateful_requests: refuse`; Responses | up to 256 KiB + 1 byte | stateful only |
+//! | another algorithm, `stateful_requests: pass` (the default); any endpoint | nothing | none |
+//!
+//! The algorithm is the resolved one: the model's configuration, an
+//! `x-routing-method` override or a routing expression. The stateful setting
+//! is the model's own (`LoadBalancerRouter::stateful_requests`); overrides do
+//! not change it. In the last row [`inspect_request_body`] returns before it
+//! touches the request: the body stays the unread `Body`, the first attempt
+//! streams it as it arrives, and nothing is scanned, recorded or added, so
+//! those requests are handled exactly as before this slice.
+//!
+//! The bytes come from the replay buffer: `ReplayableRequestBody::prefetch`
+//! reads the start of the body once, and the same bytes are scanned, sent to
+//! the first pool and kept for retries. The scans read only the first
+//! `PARSE_WINDOW_BYTES` (256 KiB); the one extra byte tells a body that ends
+//! at the window from one that goes on (`NoKey::WindowExceeded`). The body is
+//! never rewritten (D-API-01). The request is placed once that much of the
+//! body, or all of it, has arrived; for typical requests the body arrives
+//! with the headers. The scan time, without the wait for the bytes, is the
+//! `stargate_request_body_scan_seconds` histogram and the
+//! `routing.body_scan_us` span field.
+//!
+//! # Prefetch deadlines and failures (D-PERF-01)
+//!
+//! - The prefetch waits at most `ProxyAppState::prefetch_timeout`
+//!   ([`DEFAULT_PREFETCH_TIMEOUT`], Proposed 10 s) from the request's arrival.
+//!   Then the request is placed without inspection (`body_unavailable`,
+//!   unkeyed; the stateful scan is undetermined) and the rest of the body
+//!   streams in the first attempt as without a prefetch.
+//! - It never waits past the request's first-byte deadline: arrival plus the
+//!   response-head timeout (`--quic-request-timeout-ms`), which today also
+//!   ends an upload that stalls during an attempt. Reaching it answers
+//!   `504 upstream_timeout`, as that stalled attempt does, without placing
+//!   the request.
+//! - A body that fails to read (the client aborts, the framing breaks) is
+//!   answered with `502 upstream_unreachable`, what Stargate answers today
+//!   when the body fails during the attempt, and is never placed: Stargate
+//!   knows before placement that the request cannot succeed.
+//! - The routing wait budget (`x-max-wait-ms`) starts when the prefetch ends
+//!   (`PreparedProxyRequest::wait_budget_start`), so a slow upload is not
+//!   charged to the wait for capacity; before this slice the upload ran after
+//!   placement and was not charged either. The retry budget
+//!   (`x-stargate-max-wait-ms`) still counts from arrival; it always included
+//!   the first attempt's upload.
+//!
+//! The span field `request.body_prefetch` records `complete`, `failed`,
+//! `prefetch_deadline` or `request_deadline`.
+//!
+//! # Added time to first byte (D-PERF-01)
+//!
+//! Reading the body first means Stargate opens the pool stream once the
+//! first 256 KiB (or the whole body) have arrived, instead of while they
+//! arrive. Measured with the ignored test `prefetch_time_to_first_byte`
+//! (`body_inspection_tests`; release build, loopback, one warm HTTP/1
+//! connection from the client and one warm QUIC tunnel to a mock pool,
+//! medians of 500 requests, December 2026). "Added" is against the same body
+//! on `power-of-n` with `stateful_requests: pass`, which reads nothing:
+//!
+//! | Body | Pool reads the whole body first | Pool answers on the request head |
+//! |---|---|---|
+//! | 2.2 KB | +2 to +6 us (of 0.22 ms) | +7 to +8 us |
+//! | 66 KB | +20 to +50 us (of 1.1 ms) | +0.13 ms (of 0.95 ms) |
+//! | 205 KB | within noise (of 3.1 ms) | +2.6 ms (of 1.0 ms) |
+//!
+//! The first column is the real case and the same for `first-turn-rendezvous`
+//! chat requests and for Responses with `refuse`: Pylon buffers the whole
+//! body before it calls the engine, and an LLM engine reads the whole prompt
+//! before its first token, so the body has to reach the pool before the
+//! first byte anyway; the prefetch only stops overlapping the upload to
+//! Stargate with the send to the pool. The second column is the bound for a
+//! pool that answers before it has the body: the prefetch then adds the time
+//! the body takes to reach Stargate. Over a real network the first column
+//! grows by at most the time to send the prefetched bytes from Stargate to
+//! the pool, which the prefetch no longer overlaps with the upload. Requests
+//! outside the table's first three rows are not affected at all.
+//!
+//! # Key inputs
+//!
+//! The `ck1` spec (pool-link `conversation_key`) takes the endpoint, the
+//! caller account, the model and the body:
+//!
+//! - Endpoint: the route's path (`Endpoint::from_path`).
+//! - Caller account (the salt): the `x-caller-account` value as the spec
+//!   defines it, empty when absent. It is a trusted header from the
+//!   authenticated upstream (D-API-02) and the only source Stargate uses.
+//!   The routing key (`x-routing-key`) was not chosen: it scopes pools, not
+//!   callers, many accounts share one, and it already enters the rendezvous
+//!   ranking of `first-turn-rendezvous`; as the salt it would also make
+//!   Stargate's keys differ from every other implementation of the spec
+//!   (D-SG-31: the gateway can compute the same key from the golden
+//!   vectors). The authenticated upstream caller of D-SEC-01
+//!   (`auth::upstream::UpstreamCaller`) was not chosen either: it is the
+//!   gateway's service account, one value for every request, and it is
+//!   absent when ingress authentication is off. A value that is not UTF-8
+//!   gives no key (`invalid_caller_account`), since the spec's salt is UTF-8.
+//! - Model: the `x-model` value (`RoutingTargetKey::model_id`); the body's
+//!   `model` member is not read.
+//! - Body: the prefetched bytes, exactly as received.
+//!
+//! Design note (D-SG-11): until the gateway sends `x-caller-account`, every
+//! key has the empty salt, so callers with identical first turns of one
+//! model share a home pool. The bounded load of D-SG-12 limits the hot key;
+//! placement stays correct.
+//!
+//! # Affinity precedence (D-SG-32)
+//!
+//! Stargate chooses the pool and the pool proxy chooses the replica, from the
+//! same inputs in different orders:
+//!
+//! | Layer | Order |
+//! |---|---|
+//! | Stargate (pool) | last-pool hint, then `ck1`, then the caller's session key, then the load policy |
+//! | Pool proxy (replica) | the caller's session key, then `ck1` (D-PXY-08, pool-link `headers::engine_session_id`) |
+//!
+//! A caller session key therefore takes priority over `ck1` for the replica
+//! only. D-SG-32: "When a caller sends a session key and the request also has
+//! a ck1, ck1 places the pool (sub-agents that share one session id would
+//! otherwise pile onto one pool) and the session key steers the replica."
+//! Stargate forwards the session headers unchanged (they are not internal)
+//! and adds `x-stargate-conversation-key` whenever it has a `ck1`, so the
+//! pool proxy applies its own order; Stargate never writes
+//! `x-dynamo-session-id`. The hint is step 1 of `first_turn_rendezvous`.
+//!
+//! Without a `ck1`, the session key places the pool (D-SG-11: such requests
+//! "use the session key if present, else plain load-based selection"). It is
+//! read with pool-link's `caller_session_key` (Dynamo's precedence over
+//! `x-dynamo-session-id`, the agent session headers and `x-session-id`) from
+//! the headers Stargate forwards, so Stargate and the pool proxy agree on
+//! which value is the session key. It reaches placement as the same
+//! `LoadBalancerRequest::conversation_key` that `ck1` would fill, as a 64-bit
+//! [`session_placement_key`], so `first-turn-rendezvous` ranks pools by the
+//! same capacity-weighted rendezvous and every replica sends a session to the
+//! same pool (SRD SEL-06). Its turn is unknown (`continuing_turn` false), so
+//! it is placed like a new conversation. No `x-stargate-conversation-key` is
+//! sent for it: the value is not a `ck1` key, and the pool proxy reads the
+//! session headers itself.
+//!
+//! # Internal header
+//!
+//! `x-stargate-conversation-key` is internal (prefix `x-stargate-`, pool-link
+//! `headers::is_internal_header`): `prepare_forwarded_headers` drops a
+//! caller-supplied value on entry with every other `x-stargate-*` header
+//! (D-API-02), and the pool proxy removes it before the engine (pool-link
+//! `engine_request_headers`; Pylon `should_forward_header`). Stargate inserts
+//! its own value only when it has a `ck1`.
+//!
+//! # Compatibility
+//!
+//! Deviation (D-SG-06), for compatibility: the SDD refuses stateful requests
+//! for every model. Stargate also serves deployments that are not L2, whose
+//! callers may send `previous_response_id` or `conversation` to an engine
+//! that keeps state. So the refusal is a per-model setting,
+//! `stateful_requests` (`load_balancer::StatefulRequests`), whose default
+//! `pass` is today's behaviour with no scan; L2 model configurations set
+//! `refuse`. This follows SRD PRC-03 (features outside a deployment's scope
+//! are optional and off) and the spirit of D-PXY-13 (L2 additions are inert
+//! outside L2). Requests on algorithms other than `first-turn-rendezvous`
+//! with the default setting are unchanged.
+//!
+//! Under `first-turn-rendezvous` with `pass`, Responses bodies are still
+//! scanned: a stateful request carries only its new turn, so keying it would
+//! place it by the wrong key (D-SG-11). It passes through without a key, not
+//! even the session key (its first turn was placed by `ck1`, so a session
+//! placement would point elsewhere), and as a continuing turn, so a last-pool
+//! hint may name a draining pool, the one that may hold its state, until the
+//! drain deadline (D-SG-23). Until pools declare features (seam
+//! `stateful::PoolFeatures`), every stateful request of a `refuse` model is
+//! refused.
+//!
+//! # Undetermined stateful scans (D-SG-06, D-SG-11)
+//!
+//! When the stateful scan cannot decide (`stateful::StatefulScan::Undetermined`:
+//! a stateful member past the 256 KiB window, invalid JSON or nesting deeper
+//! than 127 levels before it, or a body the prefetch could not cover), the
+//! request is treated as stateless: it is not refused, and under
+//! `first-turn-rendezvous` it stays keyed by `ck1`. D-SG-06 says stateful
+//! requests never use the key, so a stateful request whose
+//! `previous_response_id` follows 256 KiB of other members (for example
+//! `{"input":"Hi","tools":[...300 KiB...],"previous_response_id":"r"}`) is
+//! placed by the key of its new turn and sent with that key.
+//!
+//! Design note (D-SG-06, D-SG-11): the alternative, not keying undetermined
+//! requests, is worse. Every stateless Responses history longer than the
+//! window scans as undetermined (its top-level object ends past the
+//! window), so it would lose its key, and its home pool, once the
+//! conversation grows past 256 KiB: exactly the long agent sessions the key
+//! exists for. A mis-keyed stateful request only lands on one pool instead of
+//! another, and the pool rejects state it does not hold. The case is
+//! visible: `request.stateful.member="undetermined"` and
+//! `request.stateful.undetermined=<reason>` on the span next to
+//! `routing.conversation_key.result="keyed"`, and
+//! `stargate_stateful_requests_total{member="undetermined"}`, which also
+//! counts every long stateless history of a `refuse` model.
+//!
+//! Design note (D-API-01): Stargate had no `/v1/completions` route. This
+//! slice adds it (`OpenAiProxyEndpoint::COMPLETIONS`) so completions are
+//! keyed as the `ck1` spec covers them.
+
+use std::time::Instant;
+
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
+use dynamo_pool_link::conversation_key::{
+    ConversationKey, Endpoint, NoKey, PARSE_WINDOW_BYTES, Turn, scan,
+};
+use dynamo_pool_link::headers::{
+    HEADER_CALLER_ACCOUNT, HEADER_STARGATE_CONVERSATION_KEY, caller_session_key,
+};
+use dynamo_pool_link::names::Feature;
+use tracing::{Span, debug};
+use xxhash_rust::xxh3::Xxh3;
+
+use super::retry::PrefetchOutcome;
+use super::run::PreparedProxyRequest;
+use super::stateful::{self, StatefulScan, Undetermined};
+use super::{OpenAiProxyEndpoint, ProxyAppState, ProxyRequestError};
+use crate::load_balancer::{LoadBalancerAlgorithm, StatefulRequests};
+use crate::routing_state::RoutingTargetKey;
+
+/// Bytes read before placement: the parse window and one more byte, so a
+/// scan can tell a body that ends at the window from one that goes on.
+pub(super) const PREFETCH_BYTES: usize = PARSE_WINDOW_BYTES + 1;
+
+/// Default `ProxyAppState::prefetch_timeout` (Proposed): how long the
+/// prefetch waits for the start of a body, counted from the request's
+/// arrival, before the request is placed without inspection. A body from the
+/// gateway in the same region arrives in milliseconds; 256 KiB at 1 Mbit/s
+/// takes about 2 s.
+pub(crate) const DEFAULT_PREFETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Seed of [`session_placement_key`]: keeps session placement keys apart
+/// from `ck1` keys of the same bytes (`ck1` uses seed 0). ASCII `session1`.
+pub(super) const SESSION_PLACEMENT_SEED: u64 = 0x7365_7373_696f_6e31;
+
+/// Where the key placement ranks on came from (D-SG-32).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum KeySource {
+    /// The request's `ck1` conversation key.
+    Ck1,
+    /// No `ck1`; the caller's session key.
+    Session,
+    /// Neither: the hint, else the load policy, places the request.
+    None,
+}
+
+impl KeySource {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 3] = [Self::Ck1, Self::Session, Self::None];
+
+    /// The `source` metric label and `routing.conversation_key.source` span
+    /// value.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ck1 => "ck1",
+            Self::Session => "session",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The outcome of computing the `ck1` key: keyed, or why there is no key.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum KeyResult {
+    /// The request has a `ck1` key.
+    Keyed,
+    /// The `ck1` spec gives no key, for this reason (pool-link `NoKey`).
+    NoKey(NoKey),
+    /// The endpoint has no `ck1` key (for example `/v1/messages`).
+    UnsupportedEndpoint,
+    /// The prefetch deadline passed before the body covered the window, so
+    /// the request is placed without inspection.
+    BodyUnavailable,
+    /// `x-caller-account` is not UTF-8.
+    InvalidCallerAccount,
+    /// A stateful Responses request that passes through (D-SG-06): never keyed.
+    Stateful,
+}
+
+impl KeyResult {
+    /// Every value, for label tests.
+    #[cfg(test)]
+    pub(super) const ALL: [Self; 13] = [
+        Self::Keyed,
+        Self::NoKey(NoKey::NotAnObject),
+        Self::NoKey(NoKey::InvalidJson),
+        Self::NoKey(NoKey::WindowExceeded),
+        Self::NoKey(NoKey::NoUserMessage),
+        Self::NoKey(NoKey::EmptyText),
+        Self::NoKey(NoKey::ToolCallBeforeUser),
+        Self::NoKey(NoKey::TooManyEntries),
+        Self::NoKey(NoKey::UnsupportedContent),
+        Self::UnsupportedEndpoint,
+        Self::BodyUnavailable,
+        Self::InvalidCallerAccount,
+        Self::Stateful,
+    ];
+
+    /// The `result` metric label and `routing.conversation_key.result` span
+    /// value: `keyed`, a pool-link `NoKey` label, or one of Stargate's own.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keyed => "keyed",
+            Self::NoKey(reason) => reason.as_str(),
+            Self::UnsupportedEndpoint => "unsupported_endpoint",
+            Self::BodyUnavailable => "body_unavailable",
+            Self::InvalidCallerAccount => "invalid_caller_account",
+            Self::Stateful => "stateful",
+        }
+    }
+}
+
+/// What placement gets from one request (D-SG-11, D-SG-32).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PlacementKey {
+    pub(super) source: KeySource,
+    pub(super) result: KeyResult,
+    /// The `ck1` turn flag; `Unknown` without a `ck1` key.
+    pub(super) turn: Turn,
+    /// The 64-bit value placement ranks on; `None` when `source` is `None`.
+    pub(super) value: Option<u64>,
+    /// The `ck1` key, sent as `x-stargate-conversation-key`; only when
+    /// `source` is `Ck1`.
+    pub(super) ck1: Option<ConversationKey>,
+}
+
+impl PlacementKey {
+    /// No key at all, for `result`.
+    fn none(result: KeyResult) -> Self {
+        Self {
+            source: KeySource::None,
+            result,
+            turn: Turn::Unknown,
+            value: None,
+            ck1: None,
+        }
+    }
+
+    // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request continues a conversation.
+    /// A passed-through stateful request: no key (D-SG-06), not even the
+    /// session key, and a continuing turn, so a last-pool hint may name a
+    /// draining pool until its deadline (D-SG-23), the pool that may hold
+    /// its state. The session key is not used: the conversation's first turn
+    /// was placed by its `ck1` key, so a session placement would point
+    /// elsewhere.
+    fn stateful() -> Self {
+        Self {
+            turn: Turn::Continuing,
+            ..Self::none(KeyResult::Stateful)
+        }
+    }
+
+    // D-SG-12 (SRD SEL-15): Continuing => true; First and Unknown => false.
+    /// The `continuing_turn` input of placement.
+    pub(super) fn continuing_turn(&self) -> bool {
+        self.turn == Turn::Continuing
+    }
+}
+
+// D-SG-11 (SRD SEL-15, UC-1), D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17): ck1, else the
+// caller's session key, else nothing.
+/// Decides the key placement ranks on. Pure.
+///
+/// `ck1_endpoint` is the route's `ck1` endpoint (`None` for routes without
+/// a key); `body` is the prefetched body (`None` when it could not be read);
+/// `headers` are the headers forwarded to the pool; `model` is the `x-model`
+/// value. See the module docs for the inputs and the precedence.
+pub(super) fn placement_key(
+    ck1_endpoint: Option<Endpoint>,
+    body: Option<&[u8]>,
+    headers: &HeaderMap,
+    model: &str,
+) -> PlacementKey {
+    let caller_account = headers
+        .get(HEADER_CALLER_ACCOUNT)
+        .map_or(&b""[..], |value| value.as_bytes());
+    let mut turn = Turn::Unknown;
+    let result = match (ck1_endpoint, body, std::str::from_utf8(caller_account)) {
+        (None, _, _) => KeyResult::UnsupportedEndpoint,
+        (Some(_), None, _) => KeyResult::BodyUnavailable,
+        (Some(_), Some(_), Err(_)) => KeyResult::InvalidCallerAccount,
+        (Some(endpoint), Some(body), Ok(caller_account)) => {
+            let scanned = scan(endpoint, body, caller_account, model);
+            match scanned.key {
+                Ok(key) => {
+                    return PlacementKey {
+                        source: KeySource::Ck1,
+                        result: KeyResult::Keyed,
+                        turn: scanned.turn,
+                        value: Some(key.value()),
+                        ck1: Some(key),
+                    };
+                }
+                Err(reason) => {
+                    turn = scanned.turn;
+                    KeyResult::NoKey(reason)
+                }
+            }
+        }
+    };
+    match caller_session_key(headers) {
+        Some(session_key) => PlacementKey {
+            source: KeySource::Session,
+            result,
+            turn,
+            value: Some(session_placement_key(caller_account, model, session_key)),
+            ck1: None,
+        },
+        None => PlacementKey {
+            turn,
+            ..PlacementKey::none(result)
+        },
+    }
+}
+
+// D-SG-32 (SRD SEL-06, PXY-14): a session's placement key, the same on every replica.
+/// The 64-bit placement key of a caller session key: XXH3-64 with seed
+/// [`SESSION_PLACEMENT_SEED`] over `FIELD(caller_account) FIELD(model)
+/// FIELD(session_key)`, where `FIELD(x)` is the bytes of `x` then one zero
+/// byte, as in `ck1`.
+///
+/// Stargate-internal: it never leaves Stargate and is not a versioned spec.
+/// Every replica of one Stargate version computes the same value; changing
+/// the derivation re-homes session-placed conversations once, as a new `ck1`
+/// version would. The caller account salts it so that two accounts that
+/// happen to use the same session ID do not share a home pool.
+pub(super) fn session_placement_key(caller_account: &[u8], model: &str, session_key: &str) -> u64 {
+    let mut hasher = Xxh3::with_seed(SESSION_PLACEMENT_SEED);
+    for field in [caller_account, model.as_bytes(), session_key.as_bytes()] {
+        hasher.update(field);
+        hasher.update(&[0]);
+    }
+    hasher.digest()
+}
+
+// D-SG-06, D-SG-11, D-SG-12, D-SG-31, D-SG-32, D-PERF-01 (SRD ING-12, SEL-15, SEL-06, PER-01):
+// request inspection before placement.
+/// Inspects the request before placement and fills what placement reads.
+///
+/// Returns at once, without touching the request, unless the resolved
+/// algorithm is `first-turn-rendezvous` or the endpoint is Responses and the
+/// model's setting is `stateful_requests: refuse`. Otherwise, in order:
+///
+/// 1. Reads the start of the body when a scan needs it (module table), until
+///    [`prefetch_deadline`]. A body that fails to read is answered with
+///    `502 upstream_unreachable`, as Stargate answers a body read failure
+///    during an attempt, and is never placed. When the request's first-byte
+///    deadline passes first, the answer is `504 upstream_timeout`, as for an
+///    upload that stalls during an attempt. When only the prefetch's own
+///    deadline passes, nothing is inspected and the request goes on unkeyed.
+///    The routing wait budget (`x-max-wait-ms`) starts after the read.
+/// 2. For Responses, detects stateful requests (D-SG-06) and returns the
+///    `400 stateful_request_unsupported` response to send when the model
+///    refuses them.
+/// 3. For `first-turn-rendezvous`, decides the placement key
+///    ([`placement_key`]), fills `conversation_key` and `continuing_turn` on
+///    the request inputs, and adds `x-stargate-conversation-key` for a `ck1`
+///    key.
+///
+/// Records the outcome on the current (request) span and in the metrics. An
+/// unscannable body only means no key.
+pub(super) async fn inspect_request_body(
+    app: &ProxyAppState,
+    request: &mut PreparedProxyRequest,
+    endpoint: OpenAiProxyEndpoint,
+) -> Result<(), Response<Body>> {
+    let keyed_algorithm =
+        request.lb_resolution.config().algorithm() == LoadBalancerAlgorithm::FirstTurnRendezvous;
+    // D-SG-06 (SRD ING-12): the model's setting, never a per-request override.
+    let refuse_stateful = app
+        .lb_router
+        .stateful_requests(&request.request_inputs.target.model_id)
+        == StatefulRequests::Refuse;
+    // D-SG-06 (SRD ING-12): first-turn-rendezvous also scans, so that it never keys a
+    // stateful request.
+    let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path
+        && (refuse_stateful || keyed_algorithm);
+    // D-PERF-01 (SRD PER-01): everything else pays nothing and is handled exactly as
+    // before: no read before placement, no scan.
+    if !keyed_algorithm && !stateful_check {
+        return Ok(());
+    }
+    let ck1_endpoint = keyed_algorithm
+        .then(|| Endpoint::from_path(endpoint.path))
+        .flatten();
+    let reads_body = stateful_check || ck1_endpoint.is_some();
+    let span = Span::current();
+    if reads_body {
+        let (deadline, request_deadline) = prefetch_deadline(app, request.request_start);
+        let outcome = request.replay_body.prefetch(PREFETCH_BYTES, deadline).await;
+        // D-PERF-01 (SRD PER-01): the upload is not charged to the wait for capacity.
+        request.wait_budget_start = Instant::now();
+        let status = match outcome {
+            PrefetchOutcome::Complete => None,
+            // D-SG-06 (SRD ING-12): a body that cannot be read is never placed.
+            PrefetchOutcome::Failed => Some(StatusCode::BAD_GATEWAY),
+            PrefetchOutcome::Incomplete if deadline >= request_deadline => {
+                Some(StatusCode::GATEWAY_TIMEOUT)
+            }
+            PrefetchOutcome::Incomplete => None,
+        };
+        span.record("request.body_prefetch", prefetch_label(outcome, status));
+        if let Some(status) = status {
+            let target = &request.request_inputs.target;
+            app.metrics
+                .requests_total(
+                    target.routing_key.as_deref(),
+                    &target.model_id,
+                    "",
+                    status.as_str(),
+                )
+                .inc();
+            debug!(
+                request_id = %request.request_inputs.request_id,
+                routing_key = ?target.routing_key,
+                model_id = %target.model_id,
+                status = status.as_u16(),
+                "request body could not be read before placement"
+            );
+            return Err(ProxyRequestError::Status(status).into_response());
+        }
+    }
+    let scan_started = Instant::now();
+
+    let mut passed_through = false;
+    if stateful_check {
+        let scan = request.replay_body.prefetched().map_or(
+            StatefulScan::Undetermined(Undetermined::BodyUnavailable),
+            stateful::scan_stateful_members,
+        );
+        span.record("request.stateful.member", scan.as_str());
+        if let StatefulScan::Undetermined(reason) = scan {
+            span.record("request.stateful.undetermined", reason.as_str());
+        }
+        let target = &request.request_inputs.target;
+        match scan {
+            StatefulScan::Stateless => {}
+            // D-SG-06, D-SG-11 (SRD ING-12, SEL-15): undetermined is treated as stateless
+            // for keying (module docs, "Undetermined stateful scans").
+            StatefulScan::Undetermined(_) => {
+                record_stateful(app, target, scan.as_str(), "passed_through");
+            }
+            // D-SG-06 (SRD ING-12): pass through when the model's setting is `pass`
+            // or its pools keep state.
+            StatefulScan::Stateful(member)
+                if !refuse_stateful
+                    || app.pool_features.declares(
+                        &app.state,
+                        target,
+                        Feature::StatefulResponses,
+                    ) =>
+            {
+                record_stateful(app, target, member.as_str(), "passed_through");
+                passed_through = true;
+            }
+            // D-SG-06 (SRD ING-12): refuse before placement.
+            StatefulScan::Stateful(member) => {
+                record_stateful(app, target, member.as_str(), "refused");
+                observe_scan_time(app, target, scan_started, &span);
+                app.metrics
+                    .requests_total(target.routing_key.as_deref(), &target.model_id, "", "400")
+                    .inc();
+                // Counted above; debug only, so a client that retries in a loop
+                // does not flood the log.
+                debug!(
+                    request_id = %request.request_inputs.request_id,
+                    routing_key = ?target.routing_key,
+                    model_id = %target.model_id,
+                    member = member.as_str(),
+                    "refusing stateful request: no pool keeps state for this model"
+                );
+                return Err(stateful::stateful_request_unsupported(
+                    &request.request_inputs.request_id,
+                    &target.model_id,
+                    member,
+                ));
+            }
+        }
+    }
+
+    if keyed_algorithm {
+        let key = if passed_through {
+            // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request is never placed
+            // by a key, and it always continues a conversation.
+            PlacementKey::stateful()
+        } else {
+            placement_key(
+                ck1_endpoint,
+                request.replay_body.prefetched(),
+                &request.forwarded_headers,
+                &request.request_inputs.target.model_id,
+            )
+        };
+        apply_placement_key(request, &key);
+        record_placement_key(app, &request.request_inputs.target, &key, &span);
+    }
+    if reads_body {
+        observe_scan_time(app, &request.request_inputs.target, scan_started, &span);
+    }
+    Ok(())
+}
+
+// D-PERF-01 (SRD PER-01): the prefetch's own deadline, capped at the request's.
+/// When the prefetch stops waiting for the body, and the request's
+/// first-byte deadline.
+///
+/// The prefetch waits at most `ProxyAppState::prefetch_timeout` from the
+/// request's arrival, and never past `request_start` plus the response-head
+/// timeout (`--quic-request-timeout-ms`): today a request whose upload
+/// stalls during an attempt gets `504` at that point, and so does one whose
+/// upload stalls in the prefetch.
+pub(super) fn prefetch_deadline(app: &ProxyAppState, request_start: Instant) -> (Instant, Instant) {
+    let request_deadline = request_start + app.quic_proxy.request_timeout();
+    let own = request_start + app.prefetch_timeout;
+    (own.min(request_deadline), request_deadline)
+}
+
+/// The `request.body_prefetch` span value.
+fn prefetch_label(outcome: PrefetchOutcome, status: Option<StatusCode>) -> &'static str {
+    match (outcome, status) {
+        (PrefetchOutcome::Complete, _) => "complete",
+        (PrefetchOutcome::Failed, _) => "failed",
+        (PrefetchOutcome::Incomplete, Some(_)) => "request_deadline",
+        (PrefetchOutcome::Incomplete, None) => "prefetch_deadline",
+    }
+}
+
+/// Fills the load balancer inputs and the pool header from `key`.
+fn apply_placement_key(request: &mut PreparedProxyRequest, key: &PlacementKey) {
+    request.request_inputs.conversation_key = key.value;
+    request.request_inputs.continuing_turn = key.continuing_turn();
+    // D-SG-31 (SRD SEL-06), D-SG-32 (SRD PXY-14, ING-17): the key travels to the pool as
+    // ck1:<16 hex>, for the pool proxy's replica affinity.
+    if let Some(ck1) = key.ck1 {
+        request.forwarded_headers.insert(
+            HeaderName::from_static(HEADER_STARGATE_CONVERSATION_KEY),
+            ck1.to_header_value(),
+        );
+    }
+}
+
+// D-OBS-01 (SRD OBS-01, UC-6), D-OBS-02 (SRD OBS-02): the key decision on the span and in metrics.
+fn record_placement_key(
+    app: &ProxyAppState,
+    target: &RoutingTargetKey,
+    key: &PlacementKey,
+    span: &Span,
+) {
+    span.record("routing.conversation_key.source", key.source.as_str());
+    span.record("routing.conversation_key.result", key.result.as_str());
+    span.record("routing.conversation_key.turn", key.turn.as_str());
+    if let Some(ck1) = key.ck1 {
+        span.record("routing.conversation_key.value", ck1.to_string().as_str());
+    }
+    app.metrics
+        .conversation_keys_total(
+            target.routing_key.as_deref(),
+            &target.model_id,
+            key.source.as_str(),
+            key.result.as_str(),
+            key.turn.as_str(),
+        )
+        .inc();
+}
+
+fn record_stateful(app: &ProxyAppState, target: &RoutingTargetKey, member: &str, action: &str) {
+    Span::current().record("request.stateful.action", action);
+    app.metrics
+        .stateful_requests_total(
+            target.routing_key.as_deref(),
+            &target.model_id,
+            member,
+            action,
+        )
+        .inc();
+}
+
+// D-PERF-01 (SRD PER-01): scan time, without the wait for the bytes.
+fn observe_scan_time(
+    app: &ProxyAppState,
+    target: &RoutingTargetKey,
+    scan_started: Instant,
+    span: &Span,
+) {
+    let elapsed = scan_started.elapsed();
+    span.record("routing.body_scan_us", elapsed.as_micros() as u64);
+    app.metrics
+        .request_body_scan_seconds(&target.model_id)
+        .observe(elapsed.as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use axum::http::HeaderValue;
+    use dynamo_pool_link::conversation_key::ck1;
+    use dynamo_pool_link::headers::{
+        HEADER_CLAUDE_CODE_AGENT_ID, HEADER_CLAUDE_CODE_SESSION_ID, HEADER_DYNAMO_SESSION_ID,
+        HEADER_SESSION_ID,
+    };
+
+    use super::*;
+
+    const MODEL: &str = "model-a";
+    const FIRST_TURN: &str =
+        r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"}]}"#;
+    const CONTINUING_TURN: &str = r#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"},{"role":"user","content":"Bye"}]}"#;
+    const TOOL_CALL_FIRST: &str = r#"{"messages":[{"role":"tool","tool_call_id":"c1","content":"42"},{"role":"user","content":"Hi"}]}"#;
+
+    fn headers(entries: &[(&'static str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in entries {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn chat_key(body: &str, headers: &HeaderMap) -> PlacementKey {
+        placement_key(
+            Some(Endpoint::ChatCompletions),
+            Some(body.as_bytes()),
+            headers,
+            MODEL,
+        )
+    }
+
+    // D-SG-11, D-SG-12 (SRD SEL-15): the key is pool-link's ck1 of the body, salted with
+    // x-caller-account, and the turn flag maps to continuing_turn.
+    #[test]
+    fn ck1_key_and_turn_come_from_the_body_and_caller_account() {
+        let caller = headers(&[(HEADER_CALLER_ACCOUNT, "acct-1")]);
+        let first = chat_key(FIRST_TURN, &caller);
+        let expected = ck1(
+            Endpoint::ChatCompletions,
+            FIRST_TURN.as_bytes(),
+            "acct-1",
+            MODEL,
+        )
+        .unwrap();
+        assert_eq!(first.source, KeySource::Ck1);
+        assert_eq!(first.result, KeyResult::Keyed);
+        assert_eq!(first.ck1, Some(expected));
+        assert_eq!(first.value, Some(expected.value()));
+        assert_eq!(first.turn, Turn::First);
+        assert!(!first.continuing_turn());
+
+        let continuing = chat_key(CONTINUING_TURN, &caller);
+        assert_eq!(continuing.ck1, Some(expected));
+        assert_eq!(continuing.turn, Turn::Continuing);
+        assert!(continuing.continuing_turn());
+
+        // The salt is the header, empty when absent.
+        let unsalted = chat_key(FIRST_TURN, &HeaderMap::new());
+        assert_eq!(
+            unsalted.ck1,
+            ck1(Endpoint::ChatCompletions, FIRST_TURN.as_bytes(), "", MODEL).ok()
+        );
+        assert_ne!(unsalted.ck1, first.ck1);
+    }
+
+    // D-SG-12 (SRD SEL-15): Unknown maps to false, like First.
+    #[test]
+    fn unknown_turn_is_not_continuing() {
+        let body =
+            r#"{"messages":[{"role":"user","content":"Hi"},{"role":"critic","content":"?"}]}"#;
+        let key = chat_key(body, &HeaderMap::new());
+        assert_eq!(key.source, KeySource::Ck1);
+        assert_eq!(key.turn, Turn::Unknown);
+        assert!(!key.continuing_turn());
+    }
+
+    // D-SG-32 (SRD SEL-05, SEL-06, PXY-14): ck1 places the pool even with a session key.
+    #[test]
+    fn ck1_wins_over_the_session_key_for_placement() {
+        let without = chat_key(FIRST_TURN, &HeaderMap::new());
+        for name in [
+            HEADER_DYNAMO_SESSION_ID,
+            HEADER_SESSION_ID,
+            HEADER_CLAUDE_CODE_SESSION_ID,
+        ] {
+            let with = chat_key(FIRST_TURN, &headers(&[(name, "sess-1")]));
+            assert_eq!(with, without, "{name}");
+        }
+    }
+
+    // D-SG-11, D-SG-32 (SRD UC-1, SEL-06): without ck1 the caller's session key places the
+    // request, with Dynamo's header precedence.
+    #[test]
+    fn session_key_places_requests_without_ck1() {
+        let session = headers(&[
+            (HEADER_CALLER_ACCOUNT, "acct-1"),
+            (HEADER_SESSION_ID, "generic"),
+            (HEADER_DYNAMO_SESSION_ID, "dynamo"),
+        ]);
+        let key = chat_key(TOOL_CALL_FIRST, &session);
+        assert_eq!(key.source, KeySource::Session);
+        assert_eq!(key.result, KeyResult::NoKey(NoKey::ToolCallBeforeUser));
+        assert_eq!(key.turn, Turn::Unknown);
+        assert!(!key.continuing_turn());
+        assert_eq!(key.ck1, None);
+        assert_eq!(
+            key.value,
+            Some(session_placement_key(b"acct-1", MODEL, "dynamo")),
+            "x-dynamo-session-id comes first"
+        );
+
+        // Claude Code: the agent header refines the session, as in Dynamo.
+        let agent = headers(&[
+            (HEADER_CLAUDE_CODE_SESSION_ID, "root"),
+            (HEADER_CLAUDE_CODE_AGENT_ID, "agent-2"),
+        ]);
+        assert_eq!(
+            placement_key(None, None, &agent, MODEL).value,
+            Some(session_placement_key(b"", MODEL, "agent-2"))
+        );
+
+        // Endpoints without ck1 use the session key without reading the body.
+        let messages = placement_key(None, None, &session, MODEL);
+        assert_eq!(messages.source, KeySource::Session);
+        assert_eq!(messages.result, KeyResult::UnsupportedEndpoint);
+        assert_eq!(messages.value, key.value);
+    }
+
+    #[test]
+    fn requests_without_ck1_or_session_key_have_no_key() {
+        for (key, result) in [
+            (
+                chat_key(TOOL_CALL_FIRST, &HeaderMap::new()),
+                KeyResult::NoKey(NoKey::ToolCallBeforeUser),
+            ),
+            (
+                placement_key(None, None, &HeaderMap::new(), MODEL),
+                KeyResult::UnsupportedEndpoint,
+            ),
+            (
+                placement_key(Some(Endpoint::Responses), None, &HeaderMap::new(), MODEL),
+                KeyResult::BodyUnavailable,
+            ),
+            (
+                // A blank session header counts as absent (pool-link `caller_session_key`).
+                chat_key(TOOL_CALL_FIRST, &headers(&[(HEADER_SESSION_ID, "  ")])),
+                KeyResult::NoKey(NoKey::ToolCallBeforeUser),
+            ),
+        ] {
+            assert_eq!(key, PlacementKey::none(result));
+        }
+    }
+
+    // D-SG-31 (SRD SVC-04): the spec's salt is UTF-8; any other value gives no ck1, while the
+    // session key, which is Stargate-internal, still hashes the raw bytes.
+    #[test]
+    fn non_utf8_caller_account_gives_no_ck1() {
+        let mut invalid = HeaderMap::new();
+        invalid.insert(
+            HeaderName::from_static(HEADER_CALLER_ACCOUNT),
+            HeaderValue::from_bytes(b"acct-\xff").unwrap(),
+        );
+        assert_eq!(
+            chat_key(FIRST_TURN, &invalid),
+            PlacementKey::none(KeyResult::InvalidCallerAccount)
+        );
+        invalid.insert(
+            HeaderName::from_static(HEADER_SESSION_ID),
+            HeaderValue::from_static("sess-1"),
+        );
+        let key = chat_key(FIRST_TURN, &invalid);
+        assert_eq!(key.source, KeySource::Session);
+        assert_eq!(
+            key.value,
+            Some(session_placement_key(b"acct-\xff", MODEL, "sess-1"))
+        );
+    }
+
+    // D-SG-32 (SRD SEL-06): the session placement key is salted, fixed and apart from ck1.
+    #[test]
+    fn session_placement_key_is_salted_and_stable() {
+        let key = session_placement_key(b"acct-1", MODEL, "sess-1");
+        assert_eq!(key, session_placement_key(b"acct-1", MODEL, "sess-1"));
+        assert_ne!(key, session_placement_key(b"acct-2", MODEL, "sess-1"));
+        assert_ne!(key, session_placement_key(b"acct-1", "model-b", "sess-1"));
+        assert_ne!(key, session_placement_key(b"acct-1", MODEL, "sess-2"));
+        // Fields are separated: moving bytes between fields changes the key.
+        assert_ne!(
+            session_placement_key(b"ab", "c", "d"),
+            session_placement_key(b"a", "bc", "d")
+        );
+        let layout = b"acct-1\0model-a\0sess-1\0";
+        assert_eq!(
+            key,
+            xxhash_rust::xxh3::xxh3_64_with_seed(layout, SESSION_PLACEMENT_SEED)
+        );
+        assert_ne!(key, xxhash_rust::xxh3::xxh3_64(layout));
+    }
+
+    // D-OBS-02 (SRD OBS-02): metric label values are a fixed, small set.
+    #[test]
+    fn label_values_are_bounded_and_distinct() {
+        let results: HashSet<_> = KeyResult::ALL
+            .iter()
+            .map(|result| result.as_str())
+            .collect();
+        assert_eq!(results.len(), KeyResult::ALL.len());
+        let sources: HashSet<_> = KeySource::ALL
+            .iter()
+            .map(|source| source.as_str())
+            .collect();
+        assert_eq!(sources.len(), KeySource::ALL.len());
+        for label in results.iter().chain(&sources) {
+            assert!(
+                label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_' || byte.is_ascii_digit()),
+                "{label}"
+            );
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const SPAN_FIELDS: [&str; 9] = [
+        "request.body_prefetch",
+        "routing.conversation_key.value",
+        "routing.conversation_key.source",
+        "routing.conversation_key.result",
+        "routing.conversation_key.turn",
+        "routing.body_scan_us",
+        "request.stateful.member",
+        "request.stateful.undetermined",
+        "request.stateful.action",
+    ];
+
+    // D-OBS-01 (SRD OBS-01): the request span declares every field inspection records.
+    #[test]
+    fn request_span_declares_the_inspection_fields() {
+        let span = super::super::trace::proxy_openai_request_span(&HeaderMap::new());
+        let fields = span
+            .metadata()
+            .expect("proxy span should have static metadata")
+            .fields();
+        for name in SPAN_FIELDS {
+            assert!(fields.field(name).is_some(), "{name}");
+        }
+    }
+
+    // D-OBS-01, D-OBS-02 (SRD OBS-01, OBS-02): the key decision and the stateful outcome
+    // are recorded on the span and counted. A test-local span with the same fields keeps
+    // the check independent of other tests that use the request span's callsite.
+    // A runtime only because the test app's QUIC proxy needs one to start.
+    #[tokio::test]
+    async fn the_key_decision_is_recorded_on_the_span_and_counted() {
+        let app = super::super::test_support::test_proxy_app_state();
+        let target = RoutingTargetKey::new(None, MODEL);
+        let key = chat_key(CONTINUING_TURN, &HeaderMap::new());
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let span = tracing::info_span!(
+                "inspection_test",
+                routing.conversation_key.value = tracing::field::Empty,
+                routing.conversation_key.source = tracing::field::Empty,
+                routing.conversation_key.result = tracing::field::Empty,
+                routing.conversation_key.turn = tracing::field::Empty,
+                routing.body_scan_us = tracing::field::Empty,
+                request.stateful.member = tracing::field::Empty,
+                request.stateful.undetermined = tracing::field::Empty,
+                request.stateful.action = tracing::field::Empty,
+            );
+            let entered = span.enter();
+            span.record("request.stateful.member", "conversation");
+            record_stateful(&app, &target, "conversation", "refused");
+            record_placement_key(&app, &target, &key, &span);
+            observe_scan_time(&app, &target, Instant::now(), &span);
+            drop(entered);
+        });
+
+        let output = String::from_utf8(logs.0.lock().clone()).unwrap();
+        let value = key.ck1.unwrap().to_string();
+        for field in [
+            "routing.conversation_key.source=\"ck1\"".to_owned(),
+            "routing.conversation_key.result=\"keyed\"".to_owned(),
+            "routing.conversation_key.turn=\"continuing\"".to_owned(),
+            format!("routing.conversation_key.value=\"{value}\""),
+            "routing.body_scan_us=".to_owned(),
+            "request.stateful.member=\"conversation\"".to_owned(),
+            "request.stateful.action=\"refused\"".to_owned(),
+        ] {
+            assert!(output.contains(&field), "missing {field} in {output}");
+        }
+        let metrics = &app.metrics;
+        assert_eq!(
+            metrics
+                .conversation_keys_total(None, MODEL, "ck1", "keyed", "continuing")
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics
+                .stateful_requests_total(None, MODEL, "conversation", "refused")
+                .get(),
+            1
+        );
+        assert_eq!(
+            metrics.request_body_scan_seconds(MODEL).get_sample_count(),
+            1
+        );
+    }
+}

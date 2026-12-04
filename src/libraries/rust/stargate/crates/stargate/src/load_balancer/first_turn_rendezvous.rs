@@ -32,7 +32,9 @@
 //!    that is not draining.
 //! 2. Conversation key (D-SG-12 step 2): rank pools by capacity-weighted
 //!    rendezvous hashing on `LoadBalancerRequest::conversation_key`, with the
-//!    same scorer and hash layout as `pulsar`.
+//!    same scorer and hash layout as `pulsar`. The proxy fills the key and
+//!    `continuing_turn` before placement (`http_proxy::body_inspection`):
+//!    the request's `ck1` key, else its caller session key (D-SG-32).
 //!    - A continuing turn takes the first pool in that order that is not
 //!      hard-full and not past its drain deadline. Draining pools stay
 //!      eligible until the deadline (D-SG-23).

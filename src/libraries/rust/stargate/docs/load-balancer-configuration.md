@@ -84,6 +84,7 @@ Detailed objects support these common fields:
 | `require_cache_affinity_key` | boolean | `false` | Reject the request with HTTP `400` when `x-cache-affinity-key` is absent or blank. |
 | `require_input_tokens` | boolean | `false` | Declares that the algorithm needs input tokens. The HTTP proxy already requires `x-input-tokens` for every inference request. |
 | `max_input_work_seconds` | number | unset | Reject with HTTP `503` when `(request input tokens + queued input tokens) / aggregate last mean input TPS` across algorithm-eligible candidates exceeds this value or valid capacity is unavailable. |
+| `stateful_requests` | `pass` or `refuse` | `pass` | Model setting for `/v1/responses` requests that need stored state. See [Stateful requests](#stateful-requests). Only on entries in `models`; a `request_algorithms` entry that sets `refuse` is rejected at startup. |
 
 Stargate does not range-check `max_input_work_seconds`. Use a positive value
 for a useful upper bound. A nonpositive value can reject every request with
@@ -108,6 +109,27 @@ example, the key `pulsar` can map to `"pulsar"` or to a detailed object whose
 
 Unknown top-level and detailed fields are rejected. Algorithm-specific fields
 are rejected when used with another algorithm.
+
+### Stateful requests
+
+Stargate keeps no conversation state (Single Provider Gateway SDD, D-SG-06).
+A `/v1/responses` request is stateful when its body has a top-level
+`previous_response_id` or `conversation` whose value is not `null` or `""`.
+A create with `"store": true` alone is not stateful.
+
+| `stateful_requests` | Behaviour |
+| --- | --- |
+| `pass` (default) | Stargate does not read the body for it and forwards every request as before. |
+| `refuse` | Stargate reads the start of each `/v1/responses` body (at most 256 KiB) before placement and refuses a stateful request with `400` and `x-stargate-error-code: stateful_request_unsupported`, unless the model's pools declare the `stateful_responses` feature. |
+
+The setting belongs to the model: an `x-routing-method` override or a routing
+expression does not change it. Models routed by `first-turn-rendezvous` read
+`/v1/responses` bodies in either case, and place a stateful request that
+passes without its conversation key. L2 model configurations set `refuse`;
+the default keeps deployments that are not L2 unchanged.
+
+Stargate routes no read of a stored response: `GET /v1/responses/{id}` gets
+`404` and never reaches a backend.
 
 ## Selection guidance
 
@@ -442,9 +464,47 @@ soon as its rank-1 cluster has no free engine slot. Before upgrading, review
 ## `first-turn-rendezvous`
 
 Experimental: part of the L2 proof of concept (Single Provider Gateway SDD
-section 3.4, D-SG-12). Stargate does not compute the conversation key yet, so
-until it does, every request takes the fallback algorithm unless it carries
-`x-stargate-last-cluster-id`.
+section 3.4, D-SG-11, D-SG-12, D-SG-32).
+
+### Placement key
+
+Before placement, Stargate reads the start of the request body (at most the
+first 256 KiB, plus one byte to tell where the body ends) and computes the
+conversation key `ck1`, a hash of the conversation's first turn, with the
+shared reference implementation (`dynamo-pool-link`,
+`conversation_key::scan`). Only models whose resolved algorithm is
+`first-turn-rendezvous` pay for this; every other algorithm streams the body
+as before.
+
+| Input | Source |
+| --- | --- |
+| Endpoint | `/v1/chat/completions`, `/v1/responses` or `/v1/completions`; other routes have no `ck1` key |
+| Salt | `x-caller-account`, empty when absent |
+| Model | `x-model` (the body's `model` is not read) |
+| Body | The request bytes, exactly as received; never rewritten |
+
+The same scan tells a first turn from a continuing one: a request is a
+continuing turn when the element after the first user message is an
+assistant or tool message, or a Responses item that is not a message.
+
+The key placement ranks on is, in order (D-SG-32):
+
+1. `ck1`, when the request has one. A caller session key does not change
+   the pool, only the replica the pool proxy picks.
+2. Otherwise, the caller's session key: `x-dynamo-session-id`, else
+   `x-claude-code-session-id` (refined by `x-claude-code-agent-id`), else
+   `thread-id`, else `x-session-id`, as Dynamo reads them. The session is
+   placed like a new conversation.
+3. Otherwise, no key: the hint, else the `fallback` algorithm.
+
+Stargate sends a `ck1` key to the pool as
+`x-stargate-conversation-key: ck1:<16 hex digits>` and forwards the session
+headers unchanged. It removes any `x-stargate-conversation-key` a caller sends.
+Stateful Responses requests are detected before any key is computed: they are
+refused when the model sets `"stateful_requests": "refuse"`, and otherwise
+placed without a key; see [Stateful requests](#stateful-requests).
+
+### Decision
 
 Each candidate cluster is one pool. For each request, in order:
 
@@ -454,9 +514,9 @@ Each candidate cluster is one pool. For each request, in order:
    cluster that is not draining.
 2. Conversation key. Rank the clusters by capacity-weighted rendezvous on the
    request's conversation key (the Pulsar ranking with an empty seed).
-   - A continuing turn (the request already holds an assistant message) takes
-     the first ranked cluster that is not hard-full and not past a drain
-     deadline. A draining cluster keeps continuing turns until its deadline.
+   - A continuing turn takes the first ranked cluster that is not hard-full
+     and not past a drain deadline. A draining cluster keeps continuing turns
+     until its deadline.
    - A new conversation takes the first ranked cluster that is not draining,
      has a free engine slot (or reports no `max_engine_concurrency`), and has
      `num_running_queries + 1` at most
@@ -486,7 +546,17 @@ Retries skip clusters already tried.
 
 The step that chose the cluster (`hint`, `home` for rank 1, `walk` for a later
 rank, `spill`, or `fallback`) is recorded in the `routing.placement` span field
-and as the `selection` label of `stargate_routing_selections_total`.
+and as the `selection` label of `stargate_routing_selections_total`. The key
+decision is recorded in the `routing.conversation_key.source`, `.result` and
+`.turn` span fields and counted in `stargate_conversation_keys_total`.
+
+The span field `routing.conversation_key.value` holds the key itself
+(`ck1:<16 hex digits>`), as the pool receives it, so a trace can follow one
+conversation across turns and replicas. It is a fingerprint of the first turn,
+not its content, and safe to log as a correlation ID. It is not a secret:
+the salt `x-caller-account` is not secret, so anyone who can read traces can
+confirm a guessed short first turn, such as a known system prompt and "Hi". It
+never appears in metrics.
 
 | Field | Type | Default | Constraint and effect |
 | --- | --- | --- | --- |
@@ -504,11 +574,15 @@ Minimal configuration:
       "algorithm": "first-turn-rendezvous",
       "load_bound_factor": 1.25,
       "top_d": 3,
-      "fallback": "power-of-n"
+      "fallback": "power-of-n",
+      "stateful_requests": "refuse"
     }
   }
 }
 ```
+
+L2 models set `"stateful_requests": "refuse"`; see
+[Stateful requests](#stateful-requests).
 
 ## Session-aware routing
 

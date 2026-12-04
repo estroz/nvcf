@@ -54,6 +54,11 @@ pub(super) struct PreparedProxyRequest {
     pub(super) forwarded_headers: HeaderMap,
     pub(super) retry_deadline: Option<Instant>,
     pub(super) request_start: Instant,
+    /// D-PERF-01 (SRD PER-01): when the `x-max-wait-ms` routing budget starts:
+    /// `request_start`, or the end of the body prefetch for requests that
+    /// `body_inspection` reads before placement, so a slow upload is not
+    /// charged to the wait for capacity.
+    pub(super) wait_budget_start: Instant,
     pub(super) replay_body: ReplayableRequestBody,
 }
 
@@ -76,10 +81,14 @@ pub(super) struct ProxyRequestRun<'a> {
 
 impl<'a> ProxyRequestRun<'a> {
     pub(super) fn new(app: &'a ProxyAppState, request: PreparedProxyRequest) -> Self {
-        let routing_retry_deadline =
-            routing_retry_deadline(request.request_start, request.request_inputs.max_wait_ms);
-        let routing_wait_deadline =
-            routing_wait_deadline(request.request_start, request.request_inputs.max_wait_ms);
+        let routing_retry_deadline = routing_retry_deadline(
+            request.wait_budget_start,
+            request.request_inputs.max_wait_ms,
+        );
+        let routing_wait_deadline = routing_wait_deadline(
+            request.wait_budget_start,
+            request.request_inputs.max_wait_ms,
+        );
         Self {
             app,
             request,
@@ -498,6 +507,7 @@ mod tests {
             forwarded_headers: HeaderMap::new(),
             retry_deadline: None,
             request_start: Instant::now(),
+            wait_budget_start: Instant::now(),
             replay_body: ReplayableRequestBody::new(
                 &headers,
                 Body::empty(),
@@ -680,6 +690,25 @@ mod tests {
             expected_queue_ms.to_string()
         );
         app.state.end_registration(registration).await;
+    }
+
+    // D-PERF-01 (SRD PER-01): the `x-max-wait-ms` routing budget counts from
+    // `wait_budget_start` (the end of a body prefetch), not from arrival.
+    #[tokio::test]
+    async fn routing_wait_budget_counts_from_wait_budget_start() {
+        let app = super::super::test_support::test_proxy_app_state();
+        let mut inputs = request_inputs();
+        inputs.max_wait_ms = Some(1_000);
+        let mut prepared = prepared_request(&app, inputs);
+        prepared.request_start = Instant::now()
+            .checked_sub(Duration::from_secs(2))
+            .expect("the clock is past two seconds");
+        prepared.wait_budget_start = Instant::now();
+
+        let run = ProxyRequestRun::new(&app, prepared);
+
+        assert!(should_retry_routing(run.routing_retry_deadline));
+        assert!(run.routing_wait_deadline > Instant::now() + Duration::from_millis(500));
     }
 
     #[tokio::test]

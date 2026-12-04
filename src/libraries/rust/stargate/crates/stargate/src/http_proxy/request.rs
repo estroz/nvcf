@@ -44,11 +44,13 @@ pub(super) struct ProxyRequestInputs {
     pub(super) routing_expression: Option<String>,
     /// Consumed here; `x-stargate-*` headers are never forwarded upstream.
     pub(super) last_cluster: LastClusterHint,
-    /// Carrier only for the D-SG-11 conversation key (computed elsewhere, not
-    /// here): always `None` until the `ck1` computation fills it.
+    /// D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): the key placement ranks on:
+    /// the request's `ck1` key, else its caller session key, else `None`.
+    /// `None` when parsed here; `body_inspection` fills it before placement,
+    /// for `first-turn-rendezvous` only.
     pub(super) conversation_key: Option<u64>,
-    /// Carrier only: the request continues a conversation. Always `false`
-    /// until the `ck1` computation fills it with `conversation_key`.
+    /// D-SG-12 (SRD SEL-15): the `ck1` turn flag is `Continuing`. `false`
+    /// when parsed here; `body_inspection` fills it with `conversation_key`.
     pub(super) continuing_turn: bool,
 }
 

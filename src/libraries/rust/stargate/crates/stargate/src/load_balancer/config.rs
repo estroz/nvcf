@@ -195,6 +195,44 @@ impl fmt::Display for LoadBalancerSeedError {
 
 impl std::error::Error for LoadBalancerSeedError {}
 
+// D-SG-06 (SRD ING-12): the per-model switch for stateful Responses requests.
+/// What Stargate does with a Responses request that needs stored state
+/// (`previous_response_id` or `conversation`, SDD 3.2 D-SG-06), per model.
+///
+/// Set with `"stateful_requests"` on a model's configuration in `models`;
+/// models without one, and `request_algorithms` entries, use [`Self::Pass`].
+/// It is a model setting: `x-routing-method` overrides and routing
+/// expressions do not change it.
+///
+/// Design note (D-SG-06), a deviation for compatibility: the SDD refuses
+/// stateful requests for every model. The default here is `pass` so
+/// deployments that are not L2 keep today's behaviour exactly (no read of the
+/// body before placement, no scan, no refusal), in the spirit of SRD PRC-03
+/// and D-PXY-13 (L2 additions are off outside L2). L2 model configurations
+/// set `refuse`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StatefulRequests {
+    /// Forward stateful requests as any other request. Stargate does not read
+    /// the body for them, except under `first-turn-rendezvous`, which reads it
+    /// anyway and then places a stateful request without its key. The default.
+    #[default]
+    Pass,
+    /// Refuse stateful requests with `400 stateful_request_unsupported` before
+    /// placement, unless the model's pools declare `stateful_responses`.
+    Refuse,
+}
+
+impl StatefulRequests {
+    /// The configuration value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Refuse => "refuse",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadBalancerRequestPolicy {
     pub require_cache_affinity_key: bool,
@@ -412,6 +450,10 @@ pub struct LoadBalancerAlgorithmConfig {
     pub request_algorithms: HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
     pub settings: LoadBalancerAlgorithmSettings,
     pub(crate) rendezvous_weight: PulsarRendezvousWeight,
+    /// D-SG-06 (SRD ING-12): the model's stateful request setting.
+    /// Read only from the model's configured algorithm, never from a
+    /// per-request override (`LoadBalancerRouter::stateful_requests`).
+    pub stateful_requests: StatefulRequests,
 }
 
 impl LoadBalancerAlgorithmConfig {
@@ -575,6 +617,7 @@ struct RawCommonAlgorithmConfig {
     require_cache_affinity_key: Option<bool>,
     require_input_tokens: Option<bool>,
     max_input_work_seconds: Option<f64>,
+    stateful_requests: Option<StatefulRequests>,
     #[serde(default)]
     request_algorithms: HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
     #[serde(flatten)]
@@ -610,6 +653,7 @@ impl RawCommonAlgorithmConfig {
             request_algorithms: self.request_algorithms,
             settings,
             rendezvous_weight,
+            stateful_requests: self.stateful_requests.unwrap_or_default(),
         })
     }
 }

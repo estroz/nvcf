@@ -741,6 +741,7 @@ mod tests {
             forwarded_headers: HeaderMap::new(),
             retry_deadline: None,
             request_start: Instant::now(),
+            wait_budget_start: Instant::now(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -831,6 +832,7 @@ mod tests {
             forwarded_headers: HeaderMap::new(),
             retry_deadline: None,
             request_start: Instant::now(),
+            wait_budget_start: Instant::now(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -890,6 +892,7 @@ mod tests {
             forwarded_headers: HeaderMap::new(),
             retry_deadline: None,
             request_start: Instant::now(),
+            wait_budget_start: Instant::now(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };

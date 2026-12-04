@@ -64,6 +64,11 @@ impl QuicHttpProxy {
         &self.authenticator
     }
 
+    /// The longest wait for a pool's response head (`--quic-request-timeout-ms`).
+    pub(crate) fn request_timeout(&self) -> Duration {
+        self.config.request_timeout
+    }
+
     pub fn new(
         config: QuicTunnelConfig,
         authenticator: Arc<dyn WorkerAuthenticator>,

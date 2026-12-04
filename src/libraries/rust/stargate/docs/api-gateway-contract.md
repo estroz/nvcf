@@ -131,6 +131,7 @@ Supported:
 
 ```text
 POST /v1/chat/completions
+POST /v1/completions
 POST /v1/responses
 POST /v1/embeddings
 POST /v1/decisions
@@ -154,9 +155,11 @@ Optional trusted headers:
 | `x-cache-affinity-key` | Opaque cache/prefix identity. Required by some LB configs. |
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |
 | `x-request-slo-ms` | Per-request LB latency hint. |
-| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. |
+| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. For a request whose body Stargate reads before placement (see Body rules), the budget starts once that read ends, so upload time is not charged to it. |
 | `x-stargate-max-wait-ms` | Stargate internal retry budget. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
+| `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by; empty when absent. Must be UTF-8. Forwarded unchanged. |
+| `x-dynamo-session-id`, `x-claude-code-session-id` (with `x-claude-code-agent-id`), `thread-id`, `x-session-id` | Caller session key, in that order of precedence. `first-turn-rendezvous` places a request by it only when the request has no conversation key. Forwarded unchanged, so the pool keeps the session on one replica. |
 
 The gateway must synthesize or validate these headers. Do not pass public
 caller-supplied routing headers through blindly.
@@ -185,6 +188,10 @@ Internal headers:
 
 - `x-stargate-expected-queue-ms`: Stargate-to-pylon only. Stargate strips
   caller values; pylon strips it before upstream forwarding.
+- `x-stargate-conversation-key`: Stargate-to-pool only. The conversation key,
+  `ck1:` and 16 hex digits, sent when the model uses `first-turn-rendezvous`
+  and the request has a key. Stargate strips caller values; the pool proxy
+  strips it before the engine.
 - `x-dynamo-request-priority` and `x-dynamo-request-strict-priority`:
   pylon-to-engine only. Pylon strips inbound values in every backend mode, so
   pylon is the only writer of these two headers. When pylon runs with
@@ -205,7 +212,23 @@ Internal headers:
 
 Body rules:
 
-- Stargate treats bodies as opaque bytes.
+- Stargate never rewrites a body. It reads the first 256 KiB of a body before
+  placement only for models routed by `first-turn-rendezvous` (chat
+  completions, completions and Responses, to compute the conversation key) and
+  for `/v1/responses` on models set to `"stateful_requests": "refuse"`. Every
+  other body is opaque bytes, streamed as it arrives. Stargate waits at most
+  10 s from the request's arrival for that read; a body that has not covered
+  the 256 KiB (or ended) by then is placed without inspection and streams as
+  it arrives.
+- Stargate keeps no conversation state. For a model set to
+  `"stateful_requests": "refuse"` (L2 models), a `/v1/responses` body with a
+  top-level `previous_response_id` or `conversation` (other than `null` or
+  `""`) is refused with `400 stateful_request_unsupported` before any pool
+  sees it, unless the model's pools declare the `stateful_responses` feature.
+  `"store": true` alone is not stateful. Only the first 256 KiB are read: a
+  stateful member after them is not detected. With the default `pass`, such
+  requests are forwarded as before. Stargate routes no read of a stored
+  response (`GET /v1/responses/{id}` gets `404`).
 - Pylon validates tunneled bodies.
 - Use `content-type: application/json` for JSON bodies.
 - `/v1/chat/completions` and `/v1/responses` must be valid JSON with
@@ -235,16 +258,17 @@ Common errors:
 | --- | --- | --- | --- |
 | `400` | `invalid_request` | Missing/invalid contract input, or a body Pylon rejects. | Do not retry unchanged. |
 | `400` | routing expression class | Invalid `x-routing-method`. | Do not retry unchanged. |
+| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id` or `conversation`) for a model set to `"stateful_requests": "refuse"` whose pools keep none. The body is an OpenAI error object with `origin`, `request_id` and `model`. | Do not retry unchanged. |
 | `404` | `no_eligible_candidates` | Unknown or unregistered local target. | Retry only when a recent discovery response may have raced a local route change. |
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |
-| `502` | `upstream_unreachable` | Tunnel or transport failure. | Treat as serving failure. |
+| `502` | `upstream_unreachable` | Tunnel or transport failure, or the request body failed to read (for example the client aborted the upload). A body that fails while Stargate reads it before placement is answered without reaching a backend. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
 | `503` | `local_connect_failure` | Pylon could not connect to its model server. | Treat as serving failure. |
 | `503` | `model_generation_unavailable` | Pylon has not admitted the model generation. | Treat as serving failure. |
-| `504` | `upstream_timeout` | The request was sent, but Pylon sent no response headers before `--quic-request-timeout-ms`. A timeout while opening the tunnel stream returns `502`. | Treat as serving failure. |
+| `504` | `upstream_timeout` | The request was sent, but Pylon sent no response headers before `--quic-request-timeout-ms`. A timeout while opening the tunnel stream returns `502`. A body that Stargate reads before placement and that does not arrive within `--quic-request-timeout-ms` of the request gets the same `504` without reaching a backend. | Treat as serving failure. |
 
 Stargate strips pylon retry metadata before returning downstream:
 `x-stargate-retryable`, `x-stargate-retry-reason`,

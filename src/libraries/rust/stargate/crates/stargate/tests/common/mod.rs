@@ -902,6 +902,20 @@ pub fn make_stargate_runtime_with_reverse_and_auth(
     build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
 }
 
+/// Creates a self-only stargate runtime with a reverse tunnel listener on `reverse_socket`,
+/// after `configure` adjusts its configuration.
+pub fn make_stargate_runtime_with_reverse_configured(
+    id: &str,
+    reverse_addr: SocketAddr,
+    reverse_socket: std::net::UdpSocket,
+    configure: impl FnOnce(&mut StargateRuntimeConfig),
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    configure(&mut config);
+    let reverse_tunnel = reverse_tunnel_config(reverse_addr, Some(reverse_socket));
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
 /// Creates a self-only stargate runtime after `configure` adjusts its configuration.
 pub fn make_stargate_runtime_configured(
     id: &str,

@@ -23,6 +23,7 @@ mod load_balancing;
 mod model_routing;
 mod multi_model;
 mod proxy_contract;
+mod pylon_pool_path;
 mod quic_forwarding;
 mod registration;
 mod reverse_tunnel;

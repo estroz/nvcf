@@ -228,7 +228,7 @@ impl LoadBalancerRouter {
         self.algorithm_config_set(model_id).configured.config()
     }
 
-    // D-SG-06 (SRD ING-12, PRC-03): the model's setting, whatever the request's algorithm.
+    // D-SG-06 (SRD ING-12): the model's setting, whatever the request's algorithm.
     /// The model's stateful request setting, from its configured algorithm
     /// (`pass` for models without a configuration). Per-request algorithm
     /// overrides and routing expressions do not change it.

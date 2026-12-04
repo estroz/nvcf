@@ -67,7 +67,11 @@
 //!
 //! When the scan cannot decide (the body is not a JSON object, the JSON is
 //! invalid before the stop point, or the window ends inside the top-level
-//! object), the request is [`StatefulScan::Undetermined`]: it is not refused.
+//! object), the request is [`StatefulScan::Undetermined`]: it is not refused,
+//! and it is treated as stateless for keying, so under
+//! `first-turn-rendezvous` it keeps its `ck1` key. Not keying it would
+//! re-home every stateless history longer than the window; see
+//! `body_inspection`, "Undetermined stateful scans", for the trade-off.
 //!
 //! Design note (D-SG-06): pool-link's `conversation_key` docs say Stargate
 //! detects stateful requests "over the whole body". This scan stops at the
@@ -163,7 +167,8 @@ pub(crate) enum Undetermined {
     InvalidJson,
     /// The window ended inside the top-level object.
     WindowExceeded,
-    /// The body could not be read before placement.
+    /// The prefetch deadline passed before the body covered the window, so
+    /// the request is placed without inspection.
     BodyUnavailable,
 }
 

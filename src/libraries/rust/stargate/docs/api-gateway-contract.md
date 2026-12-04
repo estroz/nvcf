@@ -155,7 +155,7 @@ Optional trusted headers:
 | `x-cache-affinity-key` | Opaque cache/prefix identity. Required by some LB configs. |
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |
 | `x-request-slo-ms` | Per-request LB latency hint. |
-| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. |
+| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. For a request whose body Stargate reads before placement (see Body rules), the budget starts once that read ends, so upload time is not charged to it. |
 | `x-stargate-max-wait-ms` | Stargate internal retry budget. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
 | `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by; empty when absent. Must be UTF-8. Forwarded unchanged. |
@@ -216,7 +216,10 @@ Body rules:
   placement only for models routed by `first-turn-rendezvous` (chat
   completions, completions and Responses, to compute the conversation key) and
   for `/v1/responses` on models set to `"stateful_requests": "refuse"`. Every
-  other body is opaque bytes, streamed as it arrives.
+  other body is opaque bytes, streamed as it arrives. Stargate waits at most
+  10 s from the request's arrival for that read; a body that has not covered
+  the 256 KiB (or ended) by then is placed without inspection and streams as
+  it arrives.
 - Stargate keeps no conversation state. For a model set to
   `"stateful_requests": "refuse"` (L2 models), a `/v1/responses` body with a
   top-level `previous_response_id` or `conversation` (other than `null` or
@@ -259,13 +262,13 @@ Common errors:
 | `404` | `no_eligible_candidates` | Unknown or unregistered local target. | Retry only when a recent discovery response may have raced a local route change. |
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |
-| `502` | `upstream_unreachable` | Tunnel or transport failure. | Treat as serving failure. |
+| `502` | `upstream_unreachable` | Tunnel or transport failure, or the request body failed to read (for example the client aborted the upload). A body that fails while Stargate reads it before placement is answered without reaching a backend. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
 | `503` | `local_connect_failure` | Pylon could not connect to its model server. | Treat as serving failure. |
 | `503` | `model_generation_unavailable` | Pylon has not admitted the model generation. | Treat as serving failure. |
-| `504` | `upstream_timeout` | The request was sent, but Pylon sent no response headers before `--quic-request-timeout-ms`. A timeout while opening the tunnel stream returns `502`. | Treat as serving failure. |
+| `504` | `upstream_timeout` | The request was sent, but Pylon sent no response headers before `--quic-request-timeout-ms`. A timeout while opening the tunnel stream returns `502`. A body that Stargate reads before placement and that does not arrive within `--quic-request-timeout-ms` of the request gets the same `504` without reaching a backend. | Treat as serving failure. |
 
 Stargate strips pylon retry metadata before returning downstream:
 `x-stargate-retryable`, `x-stargate-retry-reason`,

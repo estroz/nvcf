@@ -25,7 +25,7 @@ use stargate_protocol::tunnel_contract::{
 
 mod replay;
 
-pub(super) use replay::{ReplayReadiness, ReplayableRequestBody};
+pub(super) use replay::{PrefetchOutcome, ReplayReadiness, ReplayableRequestBody};
 
 const RETRY_REASON_RETRYABLE_PROXY_ERROR: &str = "retryable_proxy_error";
 const DEFAULT_RETRY_BUDGET_MS_HEADER: &str = "x-stargate-max-wait-ms";

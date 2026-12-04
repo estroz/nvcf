@@ -49,6 +49,7 @@ mod stateful;
 mod trace;
 mod unread_body;
 mod upstream;
+pub(crate) use body_inspection::DEFAULT_PREFETCH_TIMEOUT;
 use body_inspection::inspect_request_body;
 pub(crate) use diagnostics::DebugConfig;
 use diagnostics::{debug_state, http_list_models};
@@ -193,9 +194,14 @@ pub struct ProxyAppState {
     pub lb_router: Arc<LoadBalancerRouter>,
     pub(crate) dynamic_config: Arc<DynamicConfigCache>,
     pub metrics: Arc<StargateMetrics>,
-    /// D-SG-24 seam: optimization features the model's pools declare.
-    /// Default (production): none, until pools announce features.
+    // D-SG-24 (SRD BKD-05, BKD-07): the feature seam, see `stateful::PoolFeatures`.
+    /// Optimization features the model's pools declare. Default
+    /// (production): none, until pools announce features.
     pub(crate) pool_features: stateful::PoolFeatures,
+    /// D-PERF-01 (SRD PER-01): longest wait for the start of a body that is
+    /// read before placement (`body_inspection`); then the request is placed
+    /// without inspecting it. Default `body_inspection::DEFAULT_PREFETCH_TIMEOUT`.
+    pub(crate) prefetch_timeout: std::time::Duration,
     pub routing_reservation_ttl_min: std::time::Duration,
     pub routing_reservation_ttl_max: std::time::Duration,
     pub retry: ProxyRetryConfig,
@@ -363,6 +369,7 @@ fn prepare_proxy_request(
         forwarded_headers: prepare_forwarded_headers(&parts.headers),
         retry_deadline,
         request_start,
+        wait_budget_start: request_start,
         replay_body,
     })
 }
@@ -446,6 +453,7 @@ mod test_support {
             ),
             metrics,
             pool_features: Default::default(),
+            prefetch_timeout: super::body_inspection::DEFAULT_PREFETCH_TIMEOUT,
             routing_reservation_ttl_min: std::time::Duration::from_millis(1),
             routing_reservation_ttl_max: std::time::Duration::from_millis(1000),
             retry: ProxyRetryConfig::default(),

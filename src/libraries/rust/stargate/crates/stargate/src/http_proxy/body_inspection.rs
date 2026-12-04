@@ -41,6 +41,15 @@
 //!   outcome is recorded on the request span and counted with bounded labels
 //!   (never a key, a session ID or a caller account).
 //!
+//! The span field `routing.conversation_key.value` carries the request's
+//! `ck1` key (`ck1:<16 hex>`), the same value the pool receives as a header,
+//! so a trace can follow one conversation across turns, replicas and pools.
+//! It is a fingerprint of the first turn, not its content, and safe to log as
+//! a correlation ID, but it is not a secret: the salt (`x-caller-account`) is
+//! not secret either, so anyone who can read traces can confirm a guessed
+//! short first turn (a known system prompt plus "Hi") offline. It never
+//! appears in metrics.
+//!
 //! # When the body is read (D-PERF-01)
 //!
 //! | Algorithm, model setting and endpoint | Read before placement | Scans |
@@ -68,6 +77,32 @@
 //! with the headers. The scan time, without the wait for the bytes, is the
 //! `stargate_request_body_scan_seconds` histogram and the
 //! `routing.body_scan_us` span field.
+//!
+//! # Prefetch deadlines and failures (D-PERF-01)
+//!
+//! - The prefetch waits at most `ProxyAppState::prefetch_timeout`
+//!   ([`DEFAULT_PREFETCH_TIMEOUT`], Proposed 10 s) from the request's arrival.
+//!   Then the request is placed without inspection (`body_unavailable`,
+//!   unkeyed; the stateful scan is undetermined) and the rest of the body
+//!   streams in the first attempt as without a prefetch.
+//! - It never waits past the request's first-byte deadline: arrival plus the
+//!   response-head timeout (`--quic-request-timeout-ms`), which today also
+//!   ends an upload that stalls during an attempt. Reaching it answers
+//!   `504 upstream_timeout`, as that stalled attempt does, without placing
+//!   the request.
+//! - A body that fails to read (the client aborts, the framing breaks) is
+//!   answered with `502 upstream_unreachable`, what Stargate answers today
+//!   when the body fails during the attempt, and is never placed: Stargate
+//!   knows before placement that the request cannot succeed.
+//! - The routing wait budget (`x-max-wait-ms`) starts when the prefetch ends
+//!   (`PreparedProxyRequest::wait_budget_start`), so a slow upload is not
+//!   charged to the wait for capacity; before this slice the upload ran after
+//!   placement and was not charged either. The retry budget
+//!   (`x-stargate-max-wait-ms`) still counts from arrival; it always included
+//!   the first attempt's upload.
+//!
+//! The span field `request.body_prefetch` records `complete`, `failed`,
+//! `prefetch_deadline` or `request_deadline`.
 //!
 //! # Added time to first byte (D-PERF-01)
 //!
@@ -169,22 +204,51 @@
 //!
 //! # Compatibility
 //!
-//! Deviation (D-SG-06, SRD PRC-03): the SDD refuses stateful requests for
-//! every model. Stargate also serves deployments that are not L2, whose
+//! Deviation (D-SG-06), for compatibility: the SDD refuses stateful requests
+//! for every model. Stargate also serves deployments that are not L2, whose
 //! callers may send `previous_response_id` or `conversation` to an engine
 //! that keeps state. So the refusal is a per-model setting,
 //! `stateful_requests` (`load_balancer::StatefulRequests`), whose default
 //! `pass` is today's behaviour with no scan; L2 model configurations set
-//! `refuse`. This follows PRC-03 (features outside a deployment's scope are
-//! optional and off) and the spirit of D-PXY-13 (L2 additions are inert
+//! `refuse`. This follows SRD PRC-03 (features outside a deployment's scope
+//! are optional and off) and the spirit of D-PXY-13 (L2 additions are inert
 //! outside L2). Requests on algorithms other than `first-turn-rendezvous`
 //! with the default setting are unchanged.
 //!
 //! Under `first-turn-rendezvous` with `pass`, Responses bodies are still
 //! scanned: a stateful request carries only its new turn, so keying it would
-//! place it by the wrong key (D-SG-11). It passes through without a key.
-//! Until pools declare features (seam `stateful::PoolFeatures`), every
-//! stateful request of a `refuse` model is refused.
+//! place it by the wrong key (D-SG-11). It passes through without a key, not
+//! even the session key (its first turn was placed by `ck1`, so a session
+//! placement would point elsewhere), and as a continuing turn, so a last-pool
+//! hint may name a draining pool, the one that may hold its state, until the
+//! drain deadline (D-SG-23). Until pools declare features (seam
+//! `stateful::PoolFeatures`), every stateful request of a `refuse` model is
+//! refused.
+//!
+//! # Undetermined stateful scans (D-SG-06, D-SG-11)
+//!
+//! When the stateful scan cannot decide (`stateful::StatefulScan::Undetermined`:
+//! a stateful member past the 256 KiB window, invalid JSON or nesting deeper
+//! than 127 levels before it, or a body the prefetch could not cover), the
+//! request is treated as stateless: it is not refused, and under
+//! `first-turn-rendezvous` it stays keyed by `ck1`. D-SG-06 says stateful
+//! requests never use the key, so a stateful request whose
+//! `previous_response_id` follows 256 KiB of other members (for example
+//! `{"input":"Hi","tools":[...300 KiB...],"previous_response_id":"r"}`) is
+//! placed by the key of its new turn and sent with that key.
+//!
+//! Design note (D-SG-06, D-SG-11): the alternative, not keying undetermined
+//! requests, is worse. Every stateless Responses history longer than the
+//! window scans as undetermined (its top-level object ends past the
+//! window), so it would lose its key, and its home pool, once the
+//! conversation grows past 256 KiB: exactly the long agent sessions the key
+//! exists for. A mis-keyed stateful request only lands on one pool instead of
+//! another, and the pool rejects state it does not hold. The case is
+//! visible: `request.stateful.member="undetermined"` and
+//! `request.stateful.undetermined=<reason>` on the span next to
+//! `routing.conversation_key.result="keyed"`, and
+//! `stargate_stateful_requests_total{member="undetermined"}`, which also
+//! counts every long stateless history of a `refuse` model.
 //!
 //! Design note (D-API-01): Stargate had no `/v1/completions` route. This
 //! slice adds it (`OpenAiProxyEndpoint::COMPLETIONS`) so completions are
@@ -193,8 +257,8 @@
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderName, StatusCode};
+use axum::response::{IntoResponse, Response};
 use dynamo_pool_link::conversation_key::{
     ConversationKey, Endpoint, NoKey, PARSE_WINDOW_BYTES, Turn, scan,
 };
@@ -202,18 +266,26 @@ use dynamo_pool_link::headers::{
     HEADER_CALLER_ACCOUNT, HEADER_STARGATE_CONVERSATION_KEY, caller_session_key,
 };
 use dynamo_pool_link::names::Feature;
-use tracing::{Span, info};
+use tracing::{Span, debug};
 use xxhash_rust::xxh3::Xxh3;
 
+use super::retry::PrefetchOutcome;
 use super::run::PreparedProxyRequest;
 use super::stateful::{self, StatefulScan, Undetermined};
-use super::{OpenAiProxyEndpoint, ProxyAppState};
+use super::{OpenAiProxyEndpoint, ProxyAppState, ProxyRequestError};
 use crate::load_balancer::{LoadBalancerAlgorithm, StatefulRequests};
 use crate::routing_state::RoutingTargetKey;
 
 /// Bytes read before placement: the parse window and one more byte, so a
 /// scan can tell a body that ends at the window from one that goes on.
 pub(super) const PREFETCH_BYTES: usize = PARSE_WINDOW_BYTES + 1;
+
+/// Default `ProxyAppState::prefetch_timeout` (Proposed): how long the
+/// prefetch waits for the start of a body, counted from the request's
+/// arrival, before the request is placed without inspection. A body from the
+/// gateway in the same region arrives in milliseconds; 256 KiB at 1 Mbit/s
+/// takes about 2 s.
+pub(crate) const DEFAULT_PREFETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Seed of [`session_placement_key`]: keeps session placement keys apart
 /// from `ck1` keys of the same bytes (`ck1` uses seed 0). ASCII `session1`.
@@ -254,7 +326,8 @@ pub(super) enum KeyResult {
     NoKey(NoKey),
     /// The endpoint has no `ck1` key (for example `/v1/messages`).
     UnsupportedEndpoint,
-    /// The body could not be read before placement.
+    /// The prefetch deadline passed before the body covered the window, so
+    /// the request is placed without inspection.
     BodyUnavailable,
     /// `x-caller-account` is not UTF-8.
     InvalidCallerAccount,
@@ -318,6 +391,20 @@ impl PlacementKey {
             turn: Turn::Unknown,
             value: None,
             ck1: None,
+        }
+    }
+
+    // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request continues a conversation.
+    /// A passed-through stateful request: no key (D-SG-06), not even the
+    /// session key, and a continuing turn, so a last-pool hint may name a
+    /// draining pool until its deadline (D-SG-23), the pool that may hold
+    /// its state. The session key is not used: the conversation's first turn
+    /// was placed by its `ck1` key, so a session placement would point
+    /// elsewhere.
+    fn stateful() -> Self {
+        Self {
+            turn: Turn::Continuing,
+            ..Self::none(KeyResult::Stateful)
         }
     }
 
@@ -411,15 +498,24 @@ pub(super) fn session_placement_key(caller_account: &[u8], model: &str, session_
 /// Returns at once, without touching the request, unless the resolved
 /// algorithm is `first-turn-rendezvous` or the endpoint is Responses and the
 /// model's setting is `stateful_requests: refuse`. Otherwise, in order:
-/// reads the start of the body when a scan needs it (module table); for
-/// Responses, detects stateful requests (D-SG-06) and returns the
-/// `400 stateful_request_unsupported` response to send when the model
-/// refuses them; for `first-turn-rendezvous`, decides the placement key
-/// ([`placement_key`]), fills `conversation_key` and `continuing_turn` on the
-/// request inputs, and adds `x-stargate-conversation-key` for a `ck1` key.
-/// Records the outcome on the current (request) span and in the metrics.
 ///
-/// Never fails a request for a reason other than D-SG-06: an unreadable or
+/// 1. Reads the start of the body when a scan needs it (module table), until
+///    [`prefetch_deadline`]. A body that fails to read is answered with
+///    `502 upstream_unreachable`, as Stargate answers a body read failure
+///    during an attempt, and is never placed. When the request's first-byte
+///    deadline passes first, the answer is `504 upstream_timeout`, as for an
+///    upload that stalls during an attempt. When only the prefetch's own
+///    deadline passes, nothing is inspected and the request goes on unkeyed.
+///    The routing wait budget (`x-max-wait-ms`) starts after the read.
+/// 2. For Responses, detects stateful requests (D-SG-06) and returns the
+///    `400 stateful_request_unsupported` response to send when the model
+///    refuses them.
+/// 3. For `first-turn-rendezvous`, decides the placement key
+///    ([`placement_key`]), fills `conversation_key` and `continuing_turn` on
+///    the request inputs, and adds `x-stargate-conversation-key` for a `ck1`
+///    key.
+///
+/// Records the outcome on the current (request) span and in the metrics. An
 /// unscannable body only means no key.
 pub(super) async fn inspect_request_body(
     app: &ProxyAppState,
@@ -428,7 +524,7 @@ pub(super) async fn inspect_request_body(
 ) -> Result<(), Response<Body>> {
     let keyed_algorithm =
         request.lb_resolution.config().algorithm() == LoadBalancerAlgorithm::FirstTurnRendezvous;
-    // D-SG-06 (SRD ING-12, PRC-03): the model's setting, never a per-request override.
+    // D-SG-06 (SRD ING-12): the model's setting, never a per-request override.
     let refuse_stateful = app
         .lb_router
         .stateful_requests(&request.request_inputs.target.model_id)
@@ -437,8 +533,8 @@ pub(super) async fn inspect_request_body(
     // stateful request.
     let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path
         && (refuse_stateful || keyed_algorithm);
-    // D-PERF-01, D-SG-06 (SRD PER-01, PRC-03): everything else pays nothing and is
-    // handled exactly as before: no read before placement, no scan.
+    // D-PERF-01 (SRD PER-01): everything else pays nothing and is handled exactly as
+    // before: no read before placement, no scan.
     if !keyed_algorithm && !stateful_check {
         return Ok(());
     }
@@ -446,11 +542,43 @@ pub(super) async fn inspect_request_body(
         .then(|| Endpoint::from_path(endpoint.path))
         .flatten();
     let reads_body = stateful_check || ck1_endpoint.is_some();
+    let span = Span::current();
     if reads_body {
-        request.replay_body.prefetch(PREFETCH_BYTES).await;
+        let (deadline, request_deadline) = prefetch_deadline(app, request.request_start);
+        let outcome = request.replay_body.prefetch(PREFETCH_BYTES, deadline).await;
+        // D-PERF-01 (SRD PER-01): the upload is not charged to the wait for capacity.
+        request.wait_budget_start = Instant::now();
+        let status = match outcome {
+            PrefetchOutcome::Complete => None,
+            // D-SG-06 (SRD ING-12): a body that cannot be read is never placed.
+            PrefetchOutcome::Failed => Some(StatusCode::BAD_GATEWAY),
+            PrefetchOutcome::Incomplete if deadline >= request_deadline => {
+                Some(StatusCode::GATEWAY_TIMEOUT)
+            }
+            PrefetchOutcome::Incomplete => None,
+        };
+        span.record("request.body_prefetch", prefetch_label(outcome, status));
+        if let Some(status) = status {
+            let target = &request.request_inputs.target;
+            app.metrics
+                .requests_total(
+                    target.routing_key.as_deref(),
+                    &target.model_id,
+                    "",
+                    status.as_str(),
+                )
+                .inc();
+            debug!(
+                request_id = %request.request_inputs.request_id,
+                routing_key = ?target.routing_key,
+                model_id = %target.model_id,
+                status = status.as_u16(),
+                "request body could not be read before placement"
+            );
+            return Err(ProxyRequestError::Status(status).into_response());
+        }
     }
     let scan_started = Instant::now();
-    let span = Span::current();
 
     let mut passed_through = false;
     if stateful_check {
@@ -465,6 +593,8 @@ pub(super) async fn inspect_request_body(
         let target = &request.request_inputs.target;
         match scan {
             StatefulScan::Stateless => {}
+            // D-SG-06, D-SG-11 (SRD ING-12, SEL-15): undetermined is treated as stateless
+            // for keying (module docs, "Undetermined stateful scans").
             StatefulScan::Undetermined(_) => {
                 record_stateful(app, target, scan.as_str(), "passed_through");
             }
@@ -488,7 +618,10 @@ pub(super) async fn inspect_request_body(
                 app.metrics
                     .requests_total(target.routing_key.as_deref(), &target.model_id, "", "400")
                     .inc();
-                info!(
+                // Counted above; debug only, so a client that retries in a loop
+                // does not flood the log.
+                debug!(
+                    request_id = %request.request_inputs.request_id,
                     routing_key = ?target.routing_key,
                     model_id = %target.model_id,
                     member = member.as_str(),
@@ -505,8 +638,9 @@ pub(super) async fn inspect_request_body(
 
     if keyed_algorithm {
         let key = if passed_through {
-            // D-SG-06 (SRD ING-12): a stateful request is never placed by a key.
-            PlacementKey::none(KeyResult::Stateful)
+            // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request is never placed
+            // by a key, and it always continues a conversation.
+            PlacementKey::stateful()
         } else {
             placement_key(
                 ck1_endpoint,
@@ -524,11 +658,37 @@ pub(super) async fn inspect_request_body(
     Ok(())
 }
 
+// D-PERF-01 (SRD PER-01): the prefetch's own deadline, capped at the request's.
+/// When the prefetch stops waiting for the body, and the request's
+/// first-byte deadline.
+///
+/// The prefetch waits at most `ProxyAppState::prefetch_timeout` from the
+/// request's arrival, and never past `request_start` plus the response-head
+/// timeout (`--quic-request-timeout-ms`): today a request whose upload
+/// stalls during an attempt gets `504` at that point, and so does one whose
+/// upload stalls in the prefetch.
+pub(super) fn prefetch_deadline(app: &ProxyAppState, request_start: Instant) -> (Instant, Instant) {
+    let request_deadline = request_start + app.quic_proxy.request_timeout();
+    let own = request_start + app.prefetch_timeout;
+    (own.min(request_deadline), request_deadline)
+}
+
+/// The `request.body_prefetch` span value.
+fn prefetch_label(outcome: PrefetchOutcome, status: Option<StatusCode>) -> &'static str {
+    match (outcome, status) {
+        (PrefetchOutcome::Complete, _) => "complete",
+        (PrefetchOutcome::Failed, _) => "failed",
+        (PrefetchOutcome::Incomplete, Some(_)) => "request_deadline",
+        (PrefetchOutcome::Incomplete, None) => "prefetch_deadline",
+    }
+}
+
 /// Fills the load balancer inputs and the pool header from `key`.
 fn apply_placement_key(request: &mut PreparedProxyRequest, key: &PlacementKey) {
     request.request_inputs.conversation_key = key.value;
     request.request_inputs.continuing_turn = key.continuing_turn();
-    // D-SG-31 (SRD SEL-06, ING-17): the key travels to the pool as ck1:<16 hex>.
+    // D-SG-31 (SRD SEL-06), D-SG-32 (SRD PXY-14, ING-17): the key travels to the pool as
+    // ck1:<16 hex>, for the pool proxy's replica affinity.
     if let Some(ck1) = key.ck1 {
         request.forwarded_headers.insert(
             HeaderName::from_static(HEADER_STARGATE_CONVERSATION_KEY),
@@ -831,7 +991,8 @@ mod tests {
         }
     }
 
-    const SPAN_FIELDS: [&str; 8] = [
+    const SPAN_FIELDS: [&str; 9] = [
+        "request.body_prefetch",
         "routing.conversation_key.value",
         "routing.conversation_key.source",
         "routing.conversation_key.result",

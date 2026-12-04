@@ -550,6 +550,14 @@ and as the `selection` label of `stargate_routing_selections_total`. The key
 decision is recorded in the `routing.conversation_key.source`, `.result` and
 `.turn` span fields and counted in `stargate_conversation_keys_total`.
 
+The span field `routing.conversation_key.value` holds the key itself
+(`ck1:<16 hex digits>`), as the pool receives it, so a trace can follow one
+conversation across turns and replicas. It is a fingerprint of the first turn,
+not its content, and safe to log as a correlation ID. It is not a secret:
+the salt `x-caller-account` is not secret, so anyone who can read traces can
+confirm a guessed short first turn, such as a known system prompt and "Hi". It
+never appears in metrics.
+
 | Field | Type | Default | Constraint and effect |
 | --- | --- | --- | --- |
 | `load_bound_factor` | number | `1.25` | Multiple of a cluster's capacity-weighted share of running queries that a new conversation may fill. At least `1.0`. |

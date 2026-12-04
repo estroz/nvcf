@@ -28,6 +28,9 @@
 //! that the first attempt and the replay buffer share. Joining the chunks of
 //! a multi-chunk head is the one copy the replay buffer always made; a head
 //! that arrives as one chunk is not copied at all (D-PERF-01, SRD PER-01).
+//! Such a head is a slice of the connection's read buffer and keeps it
+//! allocated for the life of the request, usually a few KiB; this is
+//! accepted.
 //!
 //! Design note (D-SG-11): the SDD assumes the body is "already buffered for
 //! replay" when placement runs. In Stargate the replay buffer is filled while
@@ -37,6 +40,7 @@
 //! inspected; every other request streams exactly as before.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::body::{Body, BodyDataStream, Bytes};
 use axum::http::{HeaderMap, StatusCode};
@@ -54,7 +58,11 @@ enum FirstBody {
     Unread(Body),
     /// Its start was read before placement ([`ReplayableRequestBody::prefetch`]).
     /// `head` is already the head of the replay buffer.
-    Prefetched { head: Bytes, rest: PrefetchRest },
+    Prefetched {
+        head: Bytes,
+        rest: PrefetchRest,
+        outcome: PrefetchOutcome,
+    },
 }
 
 /// What follows a prefetched head.
@@ -63,9 +71,26 @@ enum PrefetchRest {
     Ended,
     /// The rest of the body, not read yet.
     Stream(BodyDataStream),
-    /// Reading failed after the head. The first attempt sends the head and
-    /// then fails with this error, as it would have without the prefetch.
+    /// Reading failed after the head. The proxy answers without placing the
+    /// request ([`PrefetchOutcome::Failed`]); if an attempt ran anyway, it
+    /// would send the head and then fail with this error.
     Failed(String),
+}
+
+/// How [`ReplayableRequestBody::prefetch`] ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::http_proxy) enum PrefetchOutcome {
+    /// The head holds `min_bytes` or the whole body:
+    /// [`ReplayableRequestBody::prefetched`] returns it.
+    Complete,
+    /// The head does not cover `min_bytes`: the deadline passed first, or the
+    /// first attempt already took the body. There is nothing to inspect; the
+    /// bytes read so far and the rest of the body stream in the first attempt
+    /// as without a prefetch.
+    Incomplete,
+    /// Reading the body failed (the client aborted, or the body is
+    /// malformed). The request cannot succeed and must not be placed.
+    Failed,
 }
 
 struct ReplayBuffer {
@@ -133,56 +158,85 @@ impl ReplayableRequestBody {
     /// Reads the start of the body before the first attempt, so it can be
     /// inspected before placement.
     ///
-    /// Reads chunks until at least `min_bytes` are held or the body ends. The
-    /// last chunk read is kept whole, so the head can exceed `min_bytes` by up
-    /// to one chunk. A head that arrives as one chunk is kept without copying;
-    /// otherwise the chunks are joined once. The head becomes the start of the
-    /// replay buffer (or makes it `PayloadTooLarge` when it alone is over the
-    /// limit) and the start of the first attempt's body, sharing the same
-    /// bytes. A read error ends the prefetch: the first attempt then sends the
-    /// head and fails with that error, as it would have without a prefetch.
+    /// Reads chunks until at least `min_bytes` are held, the body ends, or
+    /// `deadline` passes, and reports which ([`PrefetchOutcome`]). The last
+    /// chunk read is kept whole, so the head can exceed `min_bytes` by up to
+    /// one chunk. A head that arrives as one chunk is kept without copying
+    /// (it keeps the connection's read buffer that the chunk slices alive
+    /// for the life of the request, usually a few KiB); otherwise the chunks
+    /// are joined once. The head becomes the start of the replay buffer (or
+    /// makes it `PayloadTooLarge` when it alone is over the limit) and the
+    /// start of the first attempt's body, sharing the same bytes.
     ///
-    /// Does nothing when the first attempt already took the body or the body
-    /// was already prefetched. Waits for the caller to send the bytes; the
-    /// time counts against the request's wait budget like any other routing
-    /// time.
-    pub(in crate::http_proxy) async fn prefetch(&mut self, min_bytes: usize) {
+    /// A read error ends the prefetch with [`PrefetchOutcome::Failed`]: the
+    /// caller answers without placing the request. When the deadline passes,
+    /// the bytes read so far stay the head and the rest streams in the first
+    /// attempt ([`PrefetchOutcome::Incomplete`]); waiting for the next chunk
+    /// is cancelled without losing data.
+    ///
+    /// Reads nothing when the first attempt already took the body
+    /// ([`PrefetchOutcome::Incomplete`]), and repeats the first outcome when
+    /// the body was already prefetched.
+    pub(in crate::http_proxy) async fn prefetch(
+        &mut self,
+        min_bytes: usize,
+        deadline: Instant,
+    ) -> PrefetchOutcome {
         let body = match self.first_body.take() {
             Some(FirstBody::Unread(body)) => body,
             other => {
+                let outcome = match &other {
+                    Some(FirstBody::Prefetched { outcome, .. }) => *outcome,
+                    _ => PrefetchOutcome::Incomplete,
+                };
                 self.first_body = other;
-                return;
+                return outcome;
             }
         };
         let mut stream = body.into_data_stream();
         let mut head = HeadBuilder::default();
-        let rest = loop {
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let (rest, outcome) = loop {
             if head.len() >= min_bytes {
-                break PrefetchRest::Stream(stream);
+                break (PrefetchRest::Stream(stream), PrefetchOutcome::Complete);
             }
-            match stream.next().await {
-                Some(Ok(chunk)) => head.push(chunk),
-                Some(Err(error)) => break PrefetchRest::Failed(error.to_string()),
-                None => break PrefetchRest::Ended,
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(Ok(chunk))) => head.push(chunk),
+                Ok(Some(Err(error))) => {
+                    break (
+                        PrefetchRest::Failed(error.to_string()),
+                        PrefetchOutcome::Failed,
+                    );
+                }
+                Ok(None) => break (PrefetchRest::Ended, PrefetchOutcome::Complete),
+                Err(_elapsed) => {
+                    break (PrefetchRest::Stream(stream), PrefetchOutcome::Incomplete);
+                }
             }
         };
         let head = head.finish();
         self.buffer.start_with(head.clone(), &rest);
-        self.first_body = Some(FirstBody::Prefetched { head, rest });
+        self.first_body = Some(FirstBody::Prefetched {
+            head,
+            rest,
+            outcome,
+        });
+        outcome
     }
 
     /// The prefetched start of the body, for inspection before placement.
     ///
-    /// `None` without a prefetch, or when reading the body failed during the
-    /// prefetch. When the body ended within the prefetch, this is the whole
-    /// body; otherwise it holds at least the `min_bytes` the prefetch asked
-    /// for, so a reader that needs to know whether the body goes on past
-    /// `min_bytes - 1` bytes can tell from its length.
+    /// `Some` only after a [`PrefetchOutcome::Complete`] prefetch. When the
+    /// body ended within the prefetch, this is the whole body; otherwise it
+    /// holds at least the `min_bytes` the prefetch asked for, so a reader that
+    /// needs to know whether the body goes on past `min_bytes - 1` bytes can
+    /// tell from its length.
     pub(in crate::http_proxy) fn prefetched(&self) -> Option<&[u8]> {
         match &self.first_body {
             Some(FirstBody::Prefetched {
                 head,
-                rest: PrefetchRest::Ended | PrefetchRest::Stream(_),
+                outcome: PrefetchOutcome::Complete,
+                ..
             }) => Some(head),
             _ => None,
         }
@@ -193,7 +247,7 @@ impl ReplayableRequestBody {
             Some(FirstBody::Unread(body)) => {
                 Ok(self.buffering_body(Bytes::new(), body.into_data_stream()))
             }
-            Some(FirstBody::Prefetched { head, rest }) => Ok(match rest {
+            Some(FirstBody::Prefetched { head, rest, .. }) => Ok(match rest {
                 PrefetchRest::Ended => Body::from(head),
                 PrefetchRest::Stream(stream) => self.buffering_body(head, stream),
                 PrefetchRest::Failed(error) => Body::from_stream(futures::stream::iter([
@@ -542,6 +596,10 @@ mod tests {
         axum::body::to_bytes(body, usize::MAX).await.unwrap()
     }
 
+    fn far() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
     // D-SG-11, D-PERF-01 (SRD SEL-15, PER-01): a one-chunk body is inspected,
     // sent and replayed from the same bytes.
     #[tokio::test]
@@ -549,7 +607,10 @@ mod tests {
         let body = Body::from(r#"{"messages":[]}"#);
         let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
 
-        replay_body.prefetch(1000).await;
+        assert_eq!(
+            replay_body.prefetch(1000, far()).await,
+            PrefetchOutcome::Complete
+        );
 
         assert_eq!(replay_body.prefetched(), Some(&br#"{"messages":[]}"#[..]));
         assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
@@ -569,7 +630,10 @@ mod tests {
         let body = chunked_body(&[b"abc", b"def", b"ghi", b"jkl"]);
         let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
 
-        replay_body.prefetch(5).await;
+        assert_eq!(
+            replay_body.prefetch(5, far()).await,
+            PrefetchOutcome::Complete
+        );
 
         // Whole chunks: two chunks reach five bytes.
         assert_eq!(replay_body.prefetched(), Some(&b"abcdef"[..]));
@@ -586,29 +650,39 @@ mod tests {
     async fn prefetch_after_the_first_attempt_or_twice_changes_nothing() {
         let mut replay_body =
             ReplayableRequestBody::new(&HeaderMap::new(), Body::from("abc"), 1024).unwrap();
-        replay_body.prefetch(1).await;
-        replay_body.prefetch(1000).await;
+        replay_body.prefetch(1, far()).await;
+        assert_eq!(
+            replay_body.prefetch(1000, far()).await,
+            PrefetchOutcome::Complete
+        );
         assert_eq!(replay_body.prefetched(), Some(&b"abc"[..]));
 
         let mut streamed =
             ReplayableRequestBody::new(&HeaderMap::new(), Body::from("xyz"), 1024).unwrap();
         let first = streamed.body_for_attempt().unwrap();
-        streamed.prefetch(1000).await;
+        assert_eq!(
+            streamed.prefetch(1000, far()).await,
+            PrefetchOutcome::Incomplete
+        );
         assert_eq!(streamed.prefetched(), None);
         assert_eq!(read_all(first).await, "xyz");
     }
 
-    // A read error during the prefetch surfaces in the first attempt, as it
-    // would have without the prefetch, and leaves nothing to replay.
+    // A read error during the prefetch is reported, so the proxy can answer
+    // without placing the request; an attempt would still fail after the
+    // head, and nothing is left to replay.
     #[tokio::test]
-    async fn prefetch_read_error_fails_the_first_attempt_after_the_head() {
+    async fn prefetch_read_error_is_reported_and_never_replayable() {
         let body = Body::from_stream(async_stream::stream! {
             yield Ok::<_, std::io::Error>(Bytes::from_static(b"partial"));
             yield Err::<Bytes, _>(std::io::Error::other("body failed"));
         });
         let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
 
-        replay_body.prefetch(1000).await;
+        assert_eq!(
+            replay_body.prefetch(1000, far()).await,
+            PrefetchOutcome::Failed
+        );
 
         assert_eq!(replay_body.prefetched(), None);
         let mut stream = replay_body.body_for_attempt().unwrap().into_data_stream();
@@ -621,13 +695,46 @@ mod tests {
         );
     }
 
+    // D-PERF-01 (SRD PER-01): at the deadline the prefetch stops without
+    // losing bytes; nothing is inspected and the rest streams as without a
+    // prefetch.
+    #[tokio::test]
+    async fn prefetch_deadline_keeps_the_bytes_and_streams_the_rest() {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<&'static [u8]>();
+        let body = Body::from_stream(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(receiver)
+                .map(|chunk| Ok::<_, std::io::Error>(Bytes::from_static(chunk))),
+        );
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+        sender.send(b"abc").unwrap();
+
+        let started = Instant::now();
+        assert_eq!(
+            replay_body
+                .prefetch(1000, Instant::now() + Duration::from_millis(50))
+                .await,
+            PrefetchOutcome::Incomplete
+        );
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(replay_body.prefetched(), None);
+        assert_eq!(replay_body.buffered_len(), 3);
+        assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
+
+        let first = replay_body.body_for_attempt().unwrap();
+        sender.send(b"def").unwrap();
+        drop(sender);
+        assert_eq!(read_all(first).await, "abcdef");
+        let replayed = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(replayed, "abcdef");
+    }
+
     // A head over the replay limit is still sent once; only the replay is lost.
     #[tokio::test]
     async fn prefetched_head_over_the_replay_limit_is_sent_but_not_replayable() {
         let body = chunked_body(&[b"abcd", b"efgh", b"ij"]);
         let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 6).unwrap();
 
-        replay_body.prefetch(7).await;
+        replay_body.prefetch(7, far()).await;
 
         assert_eq!(replay_body.prefetched(), Some(&b"abcdefgh"[..]));
         let first = read_all(replay_body.body_for_attempt().unwrap()).await;

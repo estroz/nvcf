@@ -1934,3 +1934,108 @@ async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
     stop_backends(&mut backends);
     stargate.shutdown().await;
 }
+
+// D-SG-12, D-SG-31 (SRD SEL-06): placement needs no store and no replica-local state.
+// Two Stargate replicas, each registered with the same Pylon pools, send a conversation
+// to the same pool: turn 1 through one replica and turn 2 through the other.
+#[tokio::test]
+async fn first_turn_rendezvous_places_a_conversation_alike_on_two_replicas() {
+    let model = "first-turn-two-replicas";
+    let config = format!(
+        r#"{{
+            "default": "power-of-n",
+            "models": {{
+                "{model}": {{"algorithm": "first-turn-rendezvous", "load_bound_factor": 100.0}}
+            }}
+        }}"#
+    );
+    let replicas = [
+        RunningStargate::start("test-sg-two-replicas-a", Some(&config)).await,
+        RunningStargate::start("test-sg-two-replicas-b", Some(&config)).await,
+    ];
+    let cluster_ids: Vec<String> = (0..4).map(|pool| format!("{model}-pool-{pool}")).collect();
+    let mut backends = Vec::new();
+    for cluster_id in &cluster_ids {
+        let second_replica = replicas[1].grpc_addr.to_string();
+        // One Pylon per pool, registered with both replicas.
+        let backend =
+            RegisteredBackend::start(replicas[0].grpc_addr, model, cluster_id, |config| {
+                config.cluster_id = cluster_id.clone();
+                config.min_update_interval = Duration::from_millis(50);
+                config.seeds.push(second_replica);
+            })
+            .await;
+        backend.set_stats(engine_stats(0, 100));
+        backends.push(backend);
+    }
+    for replica in &replicas {
+        wait_for_engine_capacity(&replica.handle.state(), model, &cluster_ids, 100).await;
+        wait_for_routing(replica.http_addr, model, Duration::from_secs(5)).await;
+    }
+
+    let client = reqwest::Client::new();
+    let mut homes = HashSet::new();
+    for conversation in 0..8 {
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "You are a coding agent."}),
+            serde_json::json!({"role": "user", "content": format!("Port module {conversation}.")}),
+        ];
+        let mut pools = Vec::new();
+        for (turn, replica) in [&replicas[0], &replicas[1]].into_iter().enumerate() {
+            pools.push(
+                send_conversation_turn(
+                    &client,
+                    replica.http_addr,
+                    model,
+                    &format!("two-replicas-first-{conversation}-{turn}"),
+                    &messages,
+                )
+                .await,
+            );
+        }
+        messages.push(serde_json::json!({"role": "assistant", "content": "Done."}));
+        messages.push(serde_json::json!({"role": "user", "content": "Add a test."}));
+        for (turn, replica) in [&replicas[1], &replicas[0]].into_iter().enumerate() {
+            pools.push(
+                send_conversation_turn(
+                    &client,
+                    replica.http_addr,
+                    model,
+                    &format!("two-replicas-next-{conversation}-{turn}"),
+                    &messages,
+                )
+                .await,
+            );
+        }
+        assert!(
+            pools.iter().all(|pool| *pool == pools[0]),
+            "conversation {conversation} split across pools: {pools:?}"
+        );
+        homes.insert(pools[0].clone());
+    }
+    assert!(
+        homes.len() > 1,
+        "eight conversations all homed on {homes:?}"
+    );
+    for replica in &replicas {
+        let metrics = replica.handle.metrics();
+        assert_eq!(
+            metrics
+                .routing_selections_total(None, model, "first-turn-rendezvous", "fallback")
+                .get(),
+            0,
+            "every turn was placed by its conversation key"
+        );
+        assert_eq!(
+            metrics
+                .conversation_keys_total(None, model, "ck1", "keyed", "continuing")
+                .get(),
+            8
+        );
+    }
+
+    stop_backends(&mut backends);
+    for replica in replicas {
+        replica.shutdown().await;
+    }
+}

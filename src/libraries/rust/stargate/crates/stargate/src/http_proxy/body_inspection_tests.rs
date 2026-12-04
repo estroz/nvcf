@@ -27,8 +27,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -45,11 +45,14 @@ use stargate_proto::pb::{
     InferenceServerModelRegistration, InferenceServerRegistration, InferenceServerStatus,
     ModelStats,
 };
-use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_REQUEST_ID};
+use stargate_protocol::tunnel_contract::{
+    HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_REQUEST_ID, HEADER_STARGATE_RETRY_REASON,
+    HEADER_STARGATE_RETRYABLE,
+};
 use stargate_protocol::{RecvStream, SendStream, TunnelTransportProtocol};
 
-use super::body_inspection::{PREFETCH_BYTES, placement_key};
-use super::retry::ReplayableRequestBody;
+use super::body_inspection::{PREFETCH_BYTES, inspect_request_body, placement_key};
+use super::retry::{PrefetchOutcome, ReplayableRequestBody};
 use super::stateful::{PoolFeatures, StatefulScan, scan_stateful_members};
 use super::test_support::test_proxy_app_state_with_lb_config;
 use super::{OpenAiProxyEndpoint, ProxyAppState, make_router, proxy_openai_request};
@@ -129,6 +132,9 @@ impl Received {
 struct MockPool {
     endpoint: quinn::Endpoint,
     received: Arc<Mutex<Vec<Received>>>,
+    /// When set, the pool reads the body and then refuses with a retryable
+    /// `503`, as Pylon's admission does, before any response byte.
+    refuse: Arc<AtomicBool>,
 }
 
 impl MockPool {
@@ -142,22 +148,36 @@ impl MockPool {
         let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
             .expect("mock pool endpoint should bind");
         let received = Arc::new(Mutex::new(Vec::new()));
+        let refuse = Arc::new(AtomicBool::new(false));
         let accept_endpoint = endpoint.clone();
         let accept_received = Arc::clone(&received);
+        let accept_refuse = Arc::clone(&refuse);
         tokio::spawn(async move {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let received = Arc::clone(&accept_received);
+                let refuse = Arc::clone(&accept_refuse);
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
                     };
                     while let Ok((send, recv)) = connection.accept_bi().await {
-                        tokio::spawn(serve_stream(send, recv, reply, Arc::clone(&received)));
+                        let refuse = refuse.load(Ordering::SeqCst);
+                        tokio::spawn(serve_stream(
+                            send,
+                            recv,
+                            reply,
+                            refuse,
+                            Arc::clone(&received),
+                        ));
                     }
                 });
             }
         });
-        Self { endpoint, received }
+        Self {
+            endpoint,
+            received,
+            refuse,
+        }
     }
 
     fn url(&self) -> String {
@@ -179,6 +199,7 @@ async fn serve_stream(
     quinn_send: quinn::SendStream,
     quinn_recv: quinn::RecvStream,
     reply: Reply,
+    refuse: bool,
     received: Arc<Mutex<Vec<Received>>>,
 ) {
     let mut recv = RecvStream::new(quinn_recv);
@@ -186,7 +207,7 @@ async fn serve_stream(
         return;
     };
     let mut body = Vec::new();
-    if reply == Reply::AfterBody {
+    if reply == Reply::AfterBody || refuse {
         while let Ok(frame) = recv.recv_body().await {
             match frame.into_body() {
                 Some(chunk) => body.extend_from_slice(&chunk),
@@ -201,8 +222,18 @@ async fn serve_stream(
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         HeaderName::from_static("x-status"),
-        HeaderValue::from(200u16),
+        HeaderValue::from(if refuse { 503u16 } else { 200 }),
     );
+    if refuse {
+        response_headers.insert(
+            HeaderName::from_static(HEADER_STARGATE_RETRYABLE),
+            HeaderValue::from_static("true"),
+        );
+        response_headers.insert(
+            HeaderName::from_static(HEADER_STARGATE_RETRY_REASON),
+            HeaderValue::from_static("upstream_admission_rejected"),
+        );
+    }
     let mut send = SendStream::new(quinn_send);
     if send.send_header(response_headers).await.is_ok()
         && send.send_body(Bytes::from_static(b"{}")).await.is_ok()
@@ -261,6 +292,16 @@ fn new_full_stats() -> ModelStats {
 
 impl Fleet {
     async fn start(pools: usize, reply: Reply) -> Self {
+        Self::start_with_request_timeout(pools, reply, Duration::from_secs(5)).await
+    }
+
+    /// `request_timeout` is the response-head timeout
+    /// (`--quic-request-timeout-ms`), which also caps the prefetch.
+    async fn start_with_request_timeout(
+        pools: usize,
+        reply: Reply,
+        request_timeout: Duration,
+    ) -> Self {
         let mut app = test_proxy_app_state_with_lb_config(lb_config());
         // The shared fixture uses 10 ms tunnel timeouts because it never
         // dials a backend; these tests complete real QUIC requests.
@@ -268,7 +309,7 @@ impl Fleet {
             QuicHttpProxy::new(
                 QuicTunnelConfig {
                     connect_timeout: Duration::from_secs(5),
-                    request_timeout: Duration::from_secs(5),
+                    request_timeout,
                     direct_quic_connections: 1,
                     tls_cert_pem: None,
                     server_tls_identity: stargate_tls::ServerTlsIdentity::SelfSigned,
@@ -387,6 +428,24 @@ impl Fleet {
         assert_eq!(sent.status, StatusCode::OK, "{body}");
         let pool = sent.pool();
         (pool.clone(), self.last_received(&pool))
+    }
+
+    fn set_refusing(&self, pool: &str, refuse: bool) {
+        self.pools
+            .iter()
+            .find(|(cluster_id, _, _)| cluster_id == pool)
+            .expect("known pool")
+            .1
+            .refuse
+            .store(refuse, Ordering::SeqCst);
+    }
+
+    fn other_pool(&self, pool: &str) -> String {
+        self.pools
+            .iter()
+            .map(|(cluster_id, _, _)| cluster_id.clone())
+            .find(|cluster_id| cluster_id != pool)
+            .expect("a second pool")
     }
 
     fn last_received(&self, pool: &str) -> Received {
@@ -600,7 +659,12 @@ async fn golden_vectors_reach_the_scan_as_the_exact_request_body() {
         let (endpoint, _) = vector.endpoint();
         let mut replay_body =
             ReplayableRequestBody::new(&HeaderMap::new(), chunked(&bytes), 64 << 20).unwrap();
-        replay_body.prefetch(PREFETCH_BYTES).await;
+        assert_eq!(
+            replay_body
+                .prefetch(PREFETCH_BYTES, Instant::now() + Duration::from_secs(60))
+                .await,
+            PrefetchOutcome::Complete
+        );
         let prefetched = replay_body.prefetched().expect("prefetch should succeed");
         assert!(
             prefetched.len() == bytes.len() || prefetched.len() > PARSE_WINDOW_BYTES,
@@ -962,7 +1026,7 @@ async fn stateful_responses_are_refused_before_placement() {
     fleet.shutdown().await;
 }
 
-// D-SG-06 (SRD ING-12, PRC-03): with the default `stateful_requests: pass` and an
+// D-SG-06 (SRD ING-12): with the default `stateful_requests: pass` and an
 // algorithm other than first-turn-rendezvous, nothing changes: a stateful request is
 // placed before its body is read, reaches the pool byte for byte, and nothing is
 // scanned or recorded.
@@ -1033,7 +1097,7 @@ async fn stateful_responses_pass_through_unkeyed_when_pools_keep_state() {
             .get(),
         1
     );
-    assert_eq!(fleet.keys(KEYED, "none", "stateful", "unknown"), 1);
+    assert_eq!(fleet.keys(KEYED, "none", "stateful", "continuing"), 1);
     assert_eq!(fleet.selections(KEYED, "fallback"), 1);
     fleet.shutdown().await;
 }
@@ -1060,7 +1124,7 @@ async fn first_turn_rendezvous_with_pass_never_keys_stateful_requests() {
             .get(),
         1
     );
-    assert_eq!(fleet.keys(KEYED_PASS, "none", "stateful", "unknown"), 1);
+    assert_eq!(fleet.keys(KEYED_PASS, "none", "stateful", "continuing"), 1);
 
     // A stateless Responses request on the same model is keyed.
     let (_, keyed) = {
@@ -1229,7 +1293,7 @@ fn vector_models_and_test_models_are_configured_for_their_algorithms() {
     assert_eq!(router.stateful_requests("unlisted-model").as_str(), "pass");
 }
 
-// D-SG-06 (SRD ING-12, PRC-03): `stateful_requests` is a model setting with the values
+// D-SG-06 (SRD ING-12): `stateful_requests` is a model setting with the values
 // `pass` and `refuse`; a request_algorithms entry cannot set it, so a per-request
 // algorithm override never drops a model's refusal.
 #[test]
@@ -1275,6 +1339,228 @@ fn stateful_requests_is_a_validated_model_setting() {
         .unwrap();
     assert_eq!(resolved.config().algorithm().to_string(), "pulsar");
     assert_eq!(router.stateful_requests("m").as_str(), "refuse");
+}
+
+// ---------------------------------------------------------------------------
+// Prefetch failures and deadlines
+
+/// A body whose first chunk arrives and whose read then fails.
+fn failing_body(first_chunk: &'static [u8]) -> Body {
+    Body::from_stream(async_stream::stream! {
+        yield Ok::<_, std::io::Error>(Bytes::from_static(first_chunk));
+        yield Err::<Bytes, _>(std::io::Error::other("client went away"));
+    })
+}
+
+// D-SG-06, D-PERF-01 (SRD ING-12, PER-01): a body that fails to read during the prefetch
+// gets the answer Stargate gives today for a body read failure (shown by the model that
+// is not read before placement), and is never placed on a pool.
+#[tokio::test]
+async fn body_read_failure_during_the_prefetch_is_never_placed() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let head = br#"{"messages":[{"role":"user","content":"Hi"}"#;
+    for (endpoint, model) in [(CHAT, PLAIN), (CHAT, KEYED), (RESPONSES, REFUSING)] {
+        let request = fleet.request(endpoint, model, &[], failing_body(head));
+        let response = proxy_openai_request(fleet.app.clone(), request, endpoint).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{model}");
+        assert_eq!(
+            response.headers()["x-stargate-error-code"],
+            "upstream_unreachable",
+            "{model}"
+        );
+        assert_eq!(response.headers()["connection"], "close", "{model}");
+    }
+    // Today's path places the request and the attempt fails; the prefetch
+    // path answers first.
+    assert!(fleet.series("stargate_proxy_attempts_total", PLAIN) > 0);
+    for model in [KEYED, REFUSING] {
+        assert_eq!(
+            fleet.series("stargate_proxy_attempts_total", model),
+            0,
+            "{model} reached a pool"
+        );
+        assert_eq!(fleet.series("stargate_routing_selections_total", model), 0);
+        assert_eq!(fleet.key_series(model), 0);
+    }
+    fleet.shutdown().await;
+}
+
+// D-PERF-01 (SRD PER-01): the prefetch has its own deadline. A body that has not
+// covered the window when it passes is placed without inspection and streams the rest,
+// as without a prefetch.
+#[tokio::test]
+async fn prefetch_waits_at_most_its_own_deadline_then_places_unkeyed() {
+    let mut fleet = Fleet::start(1, Reply::AfterHeaders).await;
+    fleet.app.prefetch_timeout = Duration::from_millis(100);
+    let first = first_turn(6);
+    let partial = Bytes::copy_from_slice(&first.as_bytes()[..first.len() / 2]);
+
+    let started = Instant::now();
+    let request = fleet.request(CHAT, KEYED, &[], never_ending_body(partial));
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy_openai_request(fleet.app.clone(), request, CHAT),
+    )
+    .await
+    .expect("the request must be placed once the prefetch deadline passes");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    drop(response);
+    assert!(fleet.last_received("pool-0").conversation_keys().is_empty());
+    assert_eq!(fleet.keys(KEYED, "none", "body_unavailable", "unknown"), 1);
+    fleet.shutdown().await;
+}
+
+// D-PERF-01 (SRD PER-01): the prefetch never outlives the request's first-byte deadline:
+// a stalled upload gets the 504 a stalled upload gets during an attempt today, without
+// being placed.
+#[tokio::test]
+async fn prefetch_stops_at_the_request_deadline() {
+    let fleet =
+        Fleet::start_with_request_timeout(1, Reply::AfterBody, Duration::from_millis(150)).await;
+    let first = first_turn(7);
+    let partial = Bytes::copy_from_slice(&first.as_bytes()[..first.len() / 2]);
+
+    let started = Instant::now();
+    let request = fleet.request(CHAT, KEYED, &[], never_ending_body(partial));
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy_openai_request(fleet.app.clone(), request, CHAT),
+    )
+    .await
+    .expect("the request deadline must end the prefetch");
+
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        response.headers()["x-stargate-error-code"],
+        "upstream_timeout"
+    );
+    assert_eq!(response.headers()["connection"], "close");
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    assert_eq!(fleet.series("stargate_proxy_attempts_total", KEYED), 0);
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
+}
+
+// D-PERF-01 (SRD PER-01): the `x-max-wait-ms` routing budget starts when the prefetch
+// ends, so a slow upload is not charged to the wait for capacity; requests that are not
+// read before placement keep their arrival time.
+#[tokio::test]
+async fn routing_wait_budget_starts_after_the_prefetch() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let body = first_turn(8);
+    let (first_half, second_half) = body.split_at(body.len() / 2);
+    let (first_half, second_half) = (
+        Bytes::copy_from_slice(first_half.as_bytes()),
+        Bytes::copy_from_slice(second_half.as_bytes()),
+    );
+    let slow_body = || {
+        let (first_half, second_half) = (first_half.clone(), second_half.clone());
+        Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::io::Error>(first_half);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            yield Ok::<_, std::io::Error>(second_half);
+        })
+    };
+
+    for (model, prefetched) in [(KEYED, true), (PLAIN, false)] {
+        let request = fleet.request(CHAT, model, &[("x-max-wait-ms", "100")], slow_body());
+        let (parts, body) = request.into_parts();
+        let mut prepared =
+            super::prepare_proxy_request(&fleet.app, parts, body, CHAT, Instant::now()).unwrap();
+        inspect_request_body(&fleet.app, &mut prepared, CHAT)
+            .await
+            .unwrap();
+        let shift = prepared
+            .wait_budget_start
+            .duration_since(prepared.request_start);
+        if prefetched {
+            assert!(shift >= Duration::from_millis(200), "{model}: {shift:?}");
+        } else {
+            assert_eq!(shift, Duration::ZERO, "{model}");
+        }
+    }
+    fleet.shutdown().await;
+}
+
+// D-SG-06, D-SG-11 (SRD ING-12, SEL-15): an undetermined stateful scan is treated as
+// stateless for keying. Here `previous_response_id` follows 300 KiB of tools, past the
+// window: the request is not refused and stays keyed by ck1 under first-turn-rendezvous
+// (module docs, "Undetermined stateful scans").
+#[tokio::test]
+async fn undetermined_stateful_scan_keeps_the_ck1_key() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let tool = serde_json::json!({
+        "type": "function",
+        "name": "read_file",
+        "description": "x".repeat(1000),
+        "parameters": {"type": "object"}
+    });
+    // Written by hand: `serde_json` would sort the members.
+    let body = format!(
+        r#"{{"input":"Hi","tools":{},"previous_response_id":"resp_1","stream":true}}"#,
+        serde_json::to_string(&vec![tool; 300]).unwrap()
+    );
+    assert!(body.len() > 300 * 1024);
+
+    let sent = fleet.send(RESPONSES, KEYED, &[], body.clone()).await;
+
+    assert_eq!(sent.status, StatusCode::OK);
+    let received = fleet.last_received(&sent.pool());
+    assert_eq!(received.body, body.as_bytes());
+    let key = ck1(Endpoint::Responses, body.as_bytes(), "", KEYED).unwrap();
+    assert_eq!(received.conversation_keys(), [&key.to_header_value()]);
+    assert_eq!(
+        fleet
+            .app
+            .metrics
+            .stateful_requests_total(None, KEYED, "undetermined", "passed_through")
+            .get(),
+        1
+    );
+    assert_eq!(fleet.keys(KEYED, "ck1", "keyed", "first"), 1);
+    fleet.shutdown().await;
+}
+
+// D-SG-04, D-SG-12, D-SG-31 (SRD SEL-08, SEL-06): a retry after the prefetch sends the
+// identical bytes (head, and tail past the window) and the same conversation key to the
+// next pool in the key's order, after the home pool refuses before any byte.
+#[tokio::test]
+async fn retry_after_the_prefetch_sends_identical_bytes_and_key() {
+    let fleet = Fleet::start(2, Reply::AfterBody).await;
+    let history = continuing_turn(9);
+    let mut long: serde_json::Value = serde_json::from_str(&history).unwrap();
+    let filler = "The change compiles and the tests pass. ".repeat(100);
+    for _ in 0..80 {
+        long["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"role": "assistant", "content": filler}));
+    }
+    let long = long.to_string();
+    assert!(long.len() > PARSE_WINDOW_BYTES);
+
+    for body in [first_turn(9), long] {
+        let (home, _) = fleet.chat(KEYED, &[], &body).await;
+        let other = fleet.other_pool(&home);
+        fleet.set_refusing(&home, true);
+        let walks = fleet.selections(KEYED, "walk");
+
+        let (served, retried) = fleet.chat(KEYED, &[], &body).await;
+
+        fleet.set_refusing(&home, false);
+        assert_eq!(served, other);
+        assert_eq!(fleet.selections(KEYED, "walk"), walks + 1);
+        let refused = fleet.last_received(&home);
+        let key = expected_key(&body).to_header_value();
+        for received in [&refused, &retried] {
+            assert_eq!(received.body, body.as_bytes(), "{} bytes", body.len());
+            assert_eq!(received.conversation_keys(), [&key]);
+        }
+    }
+    fleet.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

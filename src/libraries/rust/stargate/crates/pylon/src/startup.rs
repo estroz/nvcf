@@ -1794,7 +1794,8 @@ mod tests {
     }
 
     // D-SEC-08 (SRD PSA-13): the pool path starts no gRPC registration (and no listener), stays
-    // unready while no Stargate counts it a member (D-PXY-05), and shuts down within its budget.
+    // unready before a Stargate first counts it a member (D-PXY-05), and shuts down within its
+    // budget.
     #[tokio::test]
     async fn pool_path_runtime_never_registers_over_grpc() {
         let upstream = TestUpstream::spawn(false).await;

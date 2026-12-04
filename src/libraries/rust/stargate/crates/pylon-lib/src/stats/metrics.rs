@@ -129,6 +129,8 @@ metrics! {
         plain_gauge target_info("target_info", "Target metadata", ["service_version", "service_name", "commit"]);
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
+        gauge l2_stargate_member("l2_stargate_member", "Binary gauge, L2 pool path: 1 when the Stargate replica counts this pool proxy replica a member", ["stargate"]);
+        gauge l2_joined("l2_joined", "Binary gauge, L2 pool path: 1 once this pool proxy replica was a member of a Stargate replica; from then readiness follows Pylon's own state", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -497,6 +499,23 @@ impl PylonMetrics {
     metric_observer!(bool_gauge observe_reverse_tunnel_connected(
         router_addr: &str, connected: bool
     ) => reverse_tunnel_connected[router_addr], connected);
+    // D-PXY-05 (SRD PXY-08, MDL-02): membership stays visible per Stargate replica although
+    // readiness stops following it after the first join.
+    metric_observer!(bool_gauge observe_l2_stargate_member(
+        stargate: &str, member: bool
+    ) => l2_stargate_member[stargate], member);
+
+    /// Drops the membership series of a Stargate replica the relay role no longer lists.
+    pub(crate) fn forget_l2_stargate(&self, stargate: &str) {
+        let _ = self.l2_stargate_member.remove_label_values(&[stargate]);
+    }
+
+    pub(crate) fn observe_l2_joined(&self, joined: bool) {
+        let no_labels: [&str; 0] = [];
+        self.l2_joined
+            .with_label_values(&no_labels)
+            .set(i64::from(joined));
+    }
 
     #[inline]
     pub fn retryable_responses_total(
@@ -755,10 +774,11 @@ owned_task_handle!(MetricsServerHandle);
 /// of the process. Canaries handle later upstream failures, so readiness never
 /// turns back.
 ///
-/// On the projected-token pool path (`crate::l2`) readiness follows
-/// membership instead (SDD 3.5, D-PXY-05): ready while at least one Stargate
-/// replica counts this replica a member and the replica is not draining or
-/// withdrawn ([`Self::set_ready`]).
+/// On the projected-token pool path (`crate::l2`, SDD 3.5, D-PXY-05) readiness
+/// waits for the first membership: 503 until a Stargate replica first counts
+/// this replica a member. From then on it follows Pylon's own state (the
+/// engine serves a model, the replica is not draining or withdrawn), whatever
+/// the Stargate replicas or the replica list do ([`Self::set_ready`]).
 #[derive(Clone, Debug, Default)]
 pub struct StartupReadiness(Arc<AtomicBool>);
 

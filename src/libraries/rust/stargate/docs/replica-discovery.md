@@ -108,6 +108,14 @@ sets `--region` and `--stargate-id=<region>/<pod name>` from
 `llmRequestRouter.discovery.region`. Without a region, IDs stay bare, as
 before; v1 lists always keep the bare discovery IDs.
 
+Rollout order: setting the region changes every replica's v2 ID from `<id>`
+to `<region>/<id>`. While old and new pods coexist, answers alternate between
+the two forms and readers drop and re-add the same replicas under both IDs,
+churning tunnels. Set the region on every replica of every region in one
+rollout, before v2 readers depend on IDs (today, before any release); pools
+reconnect to the new IDs once. Each replica logs the change once at startup
+("WatchStargates v2 lists this replica under its region-qualified ID").
+
 Entries are merged by (region, ID). An ID listed for more than one region (two
 regions without `--region`, or a misconfiguration) is kept in every region,
 logged at `warn`, and counted in `watch_stargates_duplicate_replica_ids`; it
@@ -141,23 +149,34 @@ last pool left goes back to `WARMING`. `DRAINING` is never undone.
   (`<peer>.<discovery DNS name>:<port>`), never at its advertised name, which
   may resolve to the router. At most 64 peers are followed.
 - Other regions (`--follow-remote-regions`, default on): this replica reads
-  each `--remote-stargate-url` (and each `--remote-region REGION=URL`) with a
-  `REGION`-scope watch. A configured region attributes the source before it was
-  ever read and wins over the region the source reports. A region that answers
-  version 0 (a released Stargate) contributes its `stargates` with no v2
-  fields, taking the configured region; its `watch_stargate_urls` are ignored.
-  A seed that turns out to answer for this replica's own region (configured or
-  reported) is ignored with a warning. At most 1024 replicas are taken from one
-  source; frames over 4 MiB are refused before decoding.
+  each `--remote-region REGION=URL` seed with a `REGION`-scope watch. Following
+  requires this replica's `--region`: Stargate refuses to start (and the chart
+  refuses to render) with `--remote-region` but no `--region`, because
+  region-qualified IDs and the reader rule rest on regions on every side. A
+  `--remote-stargate-url` without a region is handed to v1 readers (released
+  Pylons) only and never followed. The configured region attributes the source
+  before it was ever read and wins over the region the source reports. A region
+  that answers version 0 (a released Stargate, an older router) contributes its
+  `stargates` with no v2 fields, taking the configured region; its
+  `watch_stargate_urls` are ignored. A seed configured for this replica's own
+  region is refused at startup; one that reports it is ignored with a warning.
+  At most 1024 replicas are taken from one source; frames over 4 MiB are
+  refused before decoding.
 - Merging: entries are keyed by (region, ID). A local entry always wins over a
-  remote echo of it. For each other region, only its live sources count when it
-  has one, so a stale seed cannot keep a replica a readable seed dropped; with
-  no live source, its stale sets stay. The list is sorted by region, then ID.
+  remote echo of it. For each other region: with a live v2 source, only its
+  live v2 sources count, so a stale seed cannot keep a replica a readable seed
+  dropped; otherwise, with any v2 source, every source counts, so a v1 answer
+  can add entries but never remove those the region's v2 sources listed; with
+  only v1 sources, its live sources count when it has one, else its stale
+  sets. The list is sorted by region, then ID.
 - Startup (`--remote-regions-startup-wait-ms`, default 10000): a fresh replica
   sends no `ENVIRONMENT` list until every other region was read once, or the
   bound passed; then a region still unread is listed as `PENDING` with its
   configured region and no entry. A reader following the rule above therefore
-  never drops another region's replicas because a replica restarted.
+  never drops another region's replicas because a replica restarted. The bound
+  must be at most two `--watch-heartbeat-ms` (Stargate refuses to start
+  otherwise), so the held stream sends its first list at least one heartbeat
+  before a reader's idle timeout (three heartbeats) would give up on it.
 
 Outbound watches retry with jittered exponential backoff from 1 s to 30 s,
 reset only once a stream stayed up for a heartbeat (so a source that answers
@@ -172,8 +191,16 @@ Removal and outages (D-DSC-04, server side; SRD DSC-09):
   it (this region) or when a live remote source of its region returns a list
   without it.
 - A remote source that cannot be read keeps its last set and is listed as
-  `STALE`; a region whose own DNS is stale is stale here too. The
+  `STALE`. A region whose own DNS is stale is stale here too, and its frames
+  only add to the region's set (a fresh remote pod whose first lookup failed
+  answers with itself alone), as a reader applies them. The
   `watch_stargates_stale_remote_sources` gauge counts stale sources.
+- Mixed versions: a v1 source is `LIVE` only while its stream is up. A region
+  served only by v1 sources is best effort: a released Stargate whose lookup
+  fails answers with itself alone, and an older router with no ready pod
+  answers an empty list, which removes the region's replicas until it answers
+  fully again. Upgrade every region's Stargates and routers before readers rely
+  on the reader rule for it.
 - A peer that cannot be read keeps its last reported state while DNS lists it.
 
 ### Streams
@@ -191,7 +218,9 @@ A version 2 request is forwarded, metadata included, to one ready Stargate pod
 authenticated list. Forwarding reuses one connection per pod, waits at most
 `--connect-timeout-ms` for the pod's response headers (then `UNAVAILABLE`), and
 caps concurrent forwarded streams at `--max-forwarded-watches` (default 1024,
-then `RESOURCE_EXHAUSTED`). When that pod shuts down or dies the stream ends
+then `RESOURCE_EXHAUSTED`). The cap is per router replica: size it above
+(pool proxy replicas x seeds per proxy) / router replicas, with headroom for
+reconnects; refused readers back off and retry. When that pod shuts down or dies the stream ends
 and the reader reconnects through the router to another ready pod.
 
 ## One Seed per Environment (D-DSC-02)
@@ -205,20 +234,20 @@ Discovery needs one setting per L2 environment, never per pool:
 - Stargate: each region's replicas name their region (`--region`,
   `llmRequestRouter.discovery.region`) and list the other regions' seeds with
   their regions (`--remote-region REGION=URL`,
-  `llmRequestRouter.discovery.remoteRegions`; `--remote-stargate-url` without a
-  region still works).
+  `llmRequestRouter.discovery.remoteRegions`). A `--remote-stargate-url`
+  without a region is only handed to v1 readers.
 
 Adding a Stargate replica changes nothing anywhere; DNS finds it. Adding a
-region adds its seed to the other regions' `--remote-stargate-url` lists and
-changes no pool.
+region adds its seed to the other regions' `--remote-region` lists (and to
+`--remote-stargate-url` for released Pylons) and changes no pool.
 
 ## Authentication and Limits (D-DSC-01, D-SG-17)
 
 | Configuration | WatchStargates |
 | --- | --- |
-| No issuer registry (legacy worker tokens, `--allow-unauthenticated-pools`, or the fail-closed default) | Unauthenticated, as before, under the global cap. The fail-closed default still refuses registrations and tunnels, not watches. |
+| No issuer registry (legacy worker tokens, `--allow-unauthenticated-pools`, or the fail-closed default) | Unauthenticated and uncapped, as before, unless `--max-unauthenticated-watches` is set. The fail-closed default still refuses registrations and tunnels, not watches. |
 | `--issuer-registry-path` | A pool token (`authorization: Bearer`) whose identity holds any right (`AuthPurpose::Discover`). Legacy worker tokens are accepted through the legacy path. |
-| `--issuer-registry-path` with `--allow-unauthenticated-v1-watch` | As above, but a version 0 request without a token gets the v1 list, under the global cap. For released Pylons seeded directly at Stargate during the PSA-13 window (Pylons seeded at stargate-k8s-router get its own v1 answer and are unaffected). v2 always needs a token. |
+| `--issuer-registry-path` with `--allow-unauthenticated-v1-watch` | As above, but a version 0 request without a token gets the v1 list, under the global cap (default 1024). For released Pylons seeded directly at Stargate during the PSA-13 window (Pylons seeded at stargate-k8s-router get its own v1 answer and are unaffected). v2 always needs a token. |
 
 Discovery does not bind a routing key, so a discovery-only identity, one whose
 namespace declares no routing key and no model, can read the list but can
@@ -235,17 +264,17 @@ Refusals:
 | Identity with no right | `PERMISSION_DENIED` | `permission_denied` |
 | Issuer keys or the legacy auth service unavailable | `UNAVAILABLE` | `auth_unavailable` |
 | More than `--max-watches-per-principal` streams | `RESOURCE_EXHAUSTED` | `principal_limit` |
-| More than `--max-unauthenticated-watches` unauthenticated streams | `RESOURCE_EXHAUSTED` | `unauthenticated_limit` |
+| More unauthenticated streams than the global cap | `RESOURCE_EXHAUSTED` | `unauthenticated_limit` |
 | Unknown scope, or a scope with version 0 | `INVALID_ARGUMENT` | `invalid_request` |
 
 The per-principal cap counts open streams per authenticated principal: a pool
 ID for projected tokens, a routing key for legacy tokens (or the token itself,
 hashed and never logged, when it has no routing key). A pool's proxy replicas
 share the principal, so the cap must exceed the largest pool's replica count
-times its seeds. Unauthenticated streams (no registry, or the v1 migration
-mode) share one global cap, `--max-unauthenticated-watches` (default 1024);
-deployments where more released Pylons watch one replica directly must raise
-it.
+times its seeds. Unauthenticated streams share one global cap: none by
+default without the registry (the released behaviour: released Pylons that
+watch Stargate directly and are refused would never register), 1024 by default
+in the v1 migration mode, and `--max-unauthenticated-watches` in either mode.
 
 The control-plane gRPC server (and stargate-k8s-router) send HTTP/2 keepalive
 pings every 20 s and close a connection that does not answer within 10 s, so a
@@ -302,6 +331,11 @@ list or drains, or when the pool has no member left (its series is removed).
 The grace counts from when this replica first saw the gap. Coverage runs every
 second.
 
+A member's report holds at most 256 IDs (pool-link `MAX_CONNECTED_STARGATES`).
+A report at that limit may have been cut short, so its pool is listed as
+`truncated: true` with no gap and a gauge of 0, instead of every unreported
+replica being reported missing.
+
 `/debug/state` also shows the list (`replica_discovery.list`: every replica
 with its source, this region's and each remote source's state, whether the
 environment view is served yet, and duplicate IDs).
@@ -327,15 +361,16 @@ already labels them. SDD D-API-06 moves it to a restricted listener.
 | `--follow-peer-replica-state` | `STARGATE_FOLLOW_PEER_REPLICA_STATE` | `true` | Read local peers' own entries |
 | `--follow-remote-regions` | `STARGATE_FOLLOW_REMOTE_REGIONS` | `true` | Read the other regions' lists |
 | `--pool-coverage-grace-ms` | `STARGATE_POOL_COVERAGE_GRACE_MS` | `30000` | Coverage grace |
-| `--remote-region` | `STARGATE_REMOTE_REGIONS` | none | `REGION=URL`: a remote seed and its region (repeatable) |
-| `--remote-regions-startup-wait-ms` | `STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS` | `10000` | Longest hold of the environment list for unread regions after startup |
-| `--max-unauthenticated-watches` | `STARGATE_MAX_UNAUTHENTICATED_WATCHES` | `1024` | Concurrent unauthenticated streams, all callers |
+| `--remote-region` | `STARGATE_REMOTE_REGIONS` | none | `REGION=URL`: another region's seed, followed for the v2 environment list; requires `--region` (repeatable) |
+| `--remote-regions-startup-wait-ms` | `STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS` | `10000` | Longest hold of the environment list for unread regions after startup; at most two `--watch-heartbeat-ms` |
+| `--max-unauthenticated-watches` | `STARGATE_MAX_UNAUTHENTICATED_WATCHES` | unset: uncapped without the registry, 1024 in the v1 migration mode | Concurrent unauthenticated streams, all callers |
 
 stargate-k8s-router: `--max-forwarded-watches` (`STARGATE_ROUTER_MAX_FORWARDED_WATCHES`,
 default `1024`) caps forwarded v2 streams.
 
-`--remote-stargate-url`, `--dns-poll-ms` and `--watch-heartbeat-ms` keep their
-meaning.
+`--dns-poll-ms` and `--watch-heartbeat-ms` keep their meaning.
+`--remote-stargate-url` keeps its meaning for v1 readers; it is no longer
+followed for v2 without a `--remote-region` for it.
 
 ## Metrics
 
@@ -399,7 +434,8 @@ For a pool proxy or relay (the pool-side follower, D-DSC-03 and D-DSC-04):
   replica reports every other listed replica as missing after the grace:
   correct, but noisy.
 - A pool reports at most 256 Stargate replica IDs (`MAX_CONNECTED_STARGATES` in
-  pool-link); a larger environment's coverage is incomplete.
+  pool-link); a report at that limit makes its pool's coverage unknown
+  (`truncated`), not missing.
 - The `remote_sources[].stale` flag of the first review round became `state`
   (field 4, field 2 reserved) before any release.
 

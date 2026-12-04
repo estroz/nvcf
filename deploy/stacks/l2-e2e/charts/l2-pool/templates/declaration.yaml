@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if eq .Values.path "l2" }}
+# D-PXY-04 (SRD PXY-04): the pool declaration every replica of the pool mounts
+# (docs/pylon-pool-path.md). Pylon re-reads it every second; deleting the file
+# withdraws the pool. The routing key must be the namespace's single key in the
+# issuer registry (omit it for an unscoped namespace).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-declaration
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+data:
+  pool.json: {{ .Values.declaration | toJson | quote }}
+{{- end }}

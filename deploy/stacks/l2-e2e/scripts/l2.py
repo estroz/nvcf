@@ -92,8 +92,14 @@ NAMESPACE = "l2-e2e"
 POOL_SERVICE_ACCOUNT = "pool-proxy"
 POOL_TOKEN_AUDIENCE = "stargate"
 AUTH_MODES = ("legacy", "projected")
+# How pools reach Stargate. grpc: Pylon's legacy gRPC registration (worker tokens, or
+# projected tokens with `--pool-path grpc`). l2: Pylon as an L2 pool proxy (handshake
+# v2, control stream, pool declaration); the default for `--auth projected`.
+POOL_PATHS = ("grpc", "l2")
+STARGATE_SA = "llm-request-router"
 MODEL = "l2-model"
 ROUTING_KEY = "l2-e2e"
+LB_MODEL_CONFIG = {"models": {MODEL: {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"}}}
 IMAGE_TAG = "l2e2e"
 DOMAIN = "l2-e2e.test"
 
@@ -647,7 +653,7 @@ def build_images() -> dict:
 
 # The cargo `target` cache mount id in docker/Dockerfile. Matching the id, not the RUN command,
 # keeps the shared cargo registry and git cache mounts of the same RUN out of the prune.
-BUILD_MARK = 'with id "l2e2e-target"'
+BUILD_MARK = 'with id "/l2e2e-target"'
 
 
 def prune_build_cache() -> None:
@@ -754,6 +760,13 @@ def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None 
                 "upstreamCaPath": "/var/run/stargate/tls/ca.crt", "quicInsecure": False},
         "metrics": {"enabled": True},
     }}
+    if l2_path():
+        # D-DSC-01/D-DSC-02 (SRD DSC-01, DSC-02): name the region, follow the other
+        # region's seed for the v2 environment list, and place conversations by their
+        # first turn (D-SG-11, D-SG-12); stateful Responses requests are refused.
+        values["llmRequestRouter"]["discovery"].update(
+            {"region": c.region, "remoteRegions": {peer.region: f"http://{peer_ip}:50071"}})
+        values["llmRequestRouter"]["loadBalancer"] = {"config": json.dumps(LB_MODEL_CONFIG) + "\n"}
     router_values = write_values(f"{c.name}-router", values)
     if registry_path is None:
         # legacy: remove a registry patch left by an earlier projected deploy, then converge
@@ -768,7 +781,7 @@ def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None 
                                f"--from-file=registry.json={registry_path}"])
     helm(c.context, "upgrade", "--install", "llm-request-router", ROUTER_CHART, "-n", NAMESPACE,
          "--timeout", "5m", "-f", router_values)
-    patch_registry(c)
+    patch_registry(c, federation=l2_path())
     for deployment in ("llm-request-router", "llm-request-router-backend-router"):
         kubectl(c.context, "-n", NAMESPACE, "rollout", "status", f"deployment/{deployment}",
                 "--timeout=300s", timeout=320)
@@ -792,6 +805,51 @@ def set_auth_mode(mode: str) -> None:
     auth_mode_file().write_text(mode + "\n")
 
 
+def pool_path_file() -> Path:
+    return STATE_DIR / "pool-path"
+
+
+def get_pool_path() -> str:
+    """Pool path recorded by `up`/`deploy`: grpc for legacy auth, else l2 unless
+    `--pool-path grpc` was given."""
+    if get_auth_mode() == "legacy":
+        return "grpc"
+    try:
+        path = pool_path_file().read_text().strip()
+    except OSError:
+        return "l2"
+    return path if path in POOL_PATHS else "l2"
+
+
+def set_pool_path(path: str) -> None:
+    ensure_state_dir()
+    pool_path_file().write_text(path + "\n")
+
+
+def l2_path() -> bool:
+    """True when pools run on the L2 pool path (projected tokens, control stream)."""
+    return get_auth_mode() == "projected" and get_pool_path() == "l2"
+
+
+def stargate_replica_ids() -> list:
+    """The `<region>/<pod>` IDs of the ready Stargate replicas (WatchStargates v2)."""
+    return [f"{c.region}/{pod}" for c in L2_CLUSTERS for pod in stargate_pods(c)]
+
+
+def l2_seeds() -> list:
+    """One `HOST:PORT=SNI` per ready Stargate replica in every region: the
+    regional router's UDP address and the replica's SNI name, which the
+    stargate-k8s-router hostname template builds from the pod name. Static until
+    pool-side discovery (D-DSC-03) lands: after a Stargate Pod changes, run
+    `l2.py deploy` to refresh the seeds."""
+    seeds = []
+    for c in L2_CLUSTERS:
+        ip = node_ip(c)
+        for pod in stargate_pods(c):
+            seeds.append(f"{ip}:50072={pod}.{c.router_hostname}")
+    return seeds
+
+
 def pool_identity(c: Cluster, mode: str | None = None) -> str:
     """The `x-stargate-cluster-id` a pool shows: its cluster id for legacy
     registrations, `<cluster>/<namespace>/<service account>` for projected
@@ -800,9 +858,11 @@ def pool_identity(c: Cluster, mode: str | None = None) -> str:
     return c.name if mode == "legacy" else f"{c.name}/{NAMESPACE}/{POOL_SERVICE_ACCOUNT}"
 
 
-def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None) -> dict:
+def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
+                path: str | None = None, seeds: list | None = None) -> dict:
     mode = mode or get_auth_mode()
-    return {
+    path = path or get_pool_path()
+    values = {
         "clusterId": c.name,
         "modelName": MODEL,
         "routingKey": ROUTING_KEY,
@@ -812,14 +872,25 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None) -
         "workerToken": credentials()["workerToken"],
         "auth": {"mode": mode, "serviceAccount": POOL_SERVICE_ACCOUNT,
                  "tokenAudience": POOL_TOKEN_AUDIENCE},
+        "path": path,
     }
+    if path == "l2":
+        values["l2"] = {"seeds": seeds if seeds is not None else l2_seeds()}
+        # D-PXY-04 (SRD PXY-04): the declaration; routing_key is the namespace's one key
+        # in the issuer registry, models are covered by its `models` allowlist.
+        values["declaration"] = {"backend_kind": "openai_http", "models": [{"name": MODEL}],
+                                 "routing_key": ROUTING_KEY, "desired_state": "active"}
+    return values
 
 
 def deploy_pool(c: Cluster, imgs: dict) -> None:
     seed = next(x for x in L2_CLUSTERS if x.region == c.seed_region)
     seed_ip = node_ip(seed)
-    log(f"{c.name}: Pylon seed {seed.name} at http://{seed_ip}:50071; {c.backends} backend(s), "
-        f"cluster id {c.name}, auth {get_auth_mode()}")
+    if l2_path():
+        log(f"{c.name}: L2 pool path, {c.backends} replica(s), pool {pool_identity(c)}, seeds {l2_seeds()}")
+    else:
+        log(f"{c.name}: Pylon seed {seed.name} at http://{seed_ip}:50071; {c.backends} backend(s), "
+            f"cluster id {c.name}, auth {get_auth_mode()}")
     helm(c.context, "upgrade", "--install", c.name, POOL_CHART, "-n", NAMESPACE,
          "--wait", "--timeout", "5m", "-f", write_values(c.name, pool_values(c, imgs, seed_ip)))
 
@@ -828,7 +899,10 @@ REGISTRY_MOUNT = "/etc/stargate/issuer-registry"
 REGISTRY_CONFIGMAP = "l2-issuer-registry"
 
 
-def stargate_registry_patch(container: str) -> dict:
+WATCH_TOKEN_MOUNT = "/var/run/l2/watch"
+
+
+def stargate_registry_patch(container: str, federation: bool = False) -> dict:
     """Strategic-merge patch that mounts the issuer registry into the Stargate
     Deployment and sets STARGATE_ISSUER_REGISTRY_PATH (D-SEC-04 (SRD PSA-03)).
     `container` is the chart's container name (the chart name, read from the
@@ -839,13 +913,21 @@ def stargate_registry_patch(container: str) -> dict:
     untouched). Stargate also keeps the worker-auth endpoint, so legacy worker
     tokens still work next to projected ones (SRD PSA-13).
     """
+    volumes = [{"name": "issuer-registry", "configMap": {"name": REGISTRY_CONFIGMAP}}]
+    mounts = [{"name": "issuer-registry", "mountPath": REGISTRY_MOUNT, "readOnly": True}]
+    env = [{"name": "STARGATE_ISSUER_REGISTRY_PATH", "value": f"{REGISTRY_MOUNT}/registry.json"}]
+    if federation:
+        # D-DSC-01 (SRD DSC-10): with the registry on, WatchStargates v2 needs a pool
+        # token, so each replica presents its own projected service-account token
+        # (audience stargate) on its outbound watches (other region and local peers).
+        # The registry lists the Stargate identity as a discovery-only identity.
+        volumes.append({"name": "watch-token", "projected": {"sources": [{"serviceAccountToken": {
+            "path": "token", "audience": POOL_TOKEN_AUDIENCE, "expirationSeconds": 600}}]}})
+        mounts.append({"name": "watch-token", "mountPath": WATCH_TOKEN_MOUNT, "readOnly": True})
+        env.append({"name": "STARGATE_WATCH_CLIENT_TOKEN_PATH", "value": f"{WATCH_TOKEN_MOUNT}/token"})
     return {"spec": {"template": {"spec": {
-        "volumes": [{"name": "issuer-registry", "configMap": {"name": REGISTRY_CONFIGMAP}}],
-        "containers": [{
-            "name": container,
-            "volumeMounts": [{"name": "issuer-registry", "mountPath": REGISTRY_MOUNT, "readOnly": True}],
-            "env": [{"name": "STARGATE_ISSUER_REGISTRY_PATH", "value": f"{REGISTRY_MOUNT}/registry.json"}],
-        }]}}}}
+        "volumes": volumes,
+        "containers": [{"name": container, "volumeMounts": mounts, "env": env}]}}}}
 
 
 def chart_name() -> str:
@@ -856,23 +938,26 @@ def chart_name() -> str:
     return m.group(1)
 
 
-def patch_registry(c: Cluster) -> None:
+def patch_registry(c: Cluster, federation: bool = False) -> None:
     kubectl(c.context, "-n", NAMESPACE, "patch", "deployment", "llm-request-router", "--type", "strategic",
-            "-p", json.dumps(stargate_registry_patch(chart_name())))
+            "-p", json.dumps(stargate_registry_patch(chart_name(), federation)))
 
 
 def registry_removal_ops(deployment: dict, container: str) -> list:
-    """JSON-patch operations that undo stargate_registry_patch on a Deployment."""
+    """JSON-patch operations that undo stargate_registry_patch on a Deployment
+    (registry mount and env, and the watch token of the L2 path). Indices are
+    removed highest first per list so earlier removals do not shift later ones."""
     spec = deployment["spec"]["template"]["spec"]
     ops = []
     for i, cont in enumerate(spec["containers"]):
         if cont["name"] != container:
             continue
-        for key, field, value in (("env", "name", "STARGATE_ISSUER_REGISTRY_PATH"),
-                                  ("volumeMounts", "name", "issuer-registry")):
-            for j in reversed([j for j, e in enumerate(cont.get(key, [])) if e.get(field) == value]):
+        for key, names in (("env", {"STARGATE_ISSUER_REGISTRY_PATH", "STARGATE_WATCH_CLIENT_TOKEN_PATH"}),
+                           ("volumeMounts", {"issuer-registry", "watch-token"})):
+            for j in sorted((j for j, e in enumerate(cont.get(key, [])) if e.get("name") in names), reverse=True):
                 ops.append({"op": "remove", "path": f"/spec/template/spec/containers/{i}/{key}/{j}"})
-    for j in reversed([j for j, v in enumerate(spec.get("volumes", [])) if v.get("name") == "issuer-registry"]):
+    for j in sorted((j for j, v in enumerate(spec.get("volumes", []))
+                     if v.get("name") in ("issuer-registry", "watch-token")), reverse=True):
         ops.append({"op": "remove", "path": f"/spec/template/spec/volumes/{j}"})
     return ops
 
@@ -915,7 +1000,7 @@ def deploy_all() -> None:
 # --------------------------------------------------------------------------
 
 
-def build_issuer_registry(entries: list) -> dict:
+def build_issuer_registry(entries: list, discovery_entries: list = ()) -> dict:
     """Build the issuer registry document l2/auth's Stargate parses.
 
     D-SEC-04 (SRD PSA-03, PSA-05): version 1, one entry per trusted cluster
@@ -927,9 +1012,25 @@ def build_issuer_registry(entries: list) -> dict:
     ambiguous). The schema is the one in docs/pool-authentication.md on the
     l2/auth branch (`deny_unknown_fields` everywhere), so add no extra keys.
 
-    `entries` items: {cluster_id, region, issuer, jwks}.
+    `entries` items: {cluster_id, region, issuer, jwks}: the pool clusters.
+    `discovery_entries` (same shape): the Stargate clusters, for the L2 pool path.
+    D-DSC-01 (SRD DSC-10): a Stargate replica reads the other region's
+    WatchStargates v2 list with its own projected token, so each region's registry
+    trusts both L2 clusters and lists the Stargate service account as a
+    discovery-only identity (right `publish`, no routing keys and no models), which
+    docs/replica-discovery.md describes.
     """
-    return {"version": 1, "clusters": [{
+    discovery = [{
+        "cluster_id": e["cluster_id"],
+        "region": e["region"],
+        "issuer": e["issuer"],
+        "jwks": {"pinned": e["jwks"]},
+        "namespaces": [{
+            "name": NAMESPACE,
+            "identities": [{"service_account": STARGATE_SA, "rights": ["publish"]}],
+        }],
+    } for e in discovery_entries]
+    return {"version": 1, "clusters": discovery + [{
         "cluster_id": e["cluster_id"],
         "region": e["region"],
         "issuer": e["issuer"],
@@ -997,17 +1098,23 @@ def check_registry(path: Path, timeout: float = 20.0) -> tuple:
 def write_issuer_registry() -> Path:
     """Read each pool cluster's service-account issuer and JWKS and write
     .state/issuer-registry.json (see build_issuer_registry)."""
-    entries = []
-    for c in POOL_CLUSTERS:
-        disc = json.loads(kubectl(c.context, "get", "--raw", "/.well-known/openid-configuration").stdout)
-        jwks = json.loads(kubectl(c.context, "get", "--raw", "/openid/v1/jwks").stdout)
-        if disc["issuer"] != c.issuer:
-            log(f"WARNING {c.name}: issuer is {disc['issuer']}, expected {c.issuer}")
-        entries.append({"cluster_id": c.name, "region": c.region, "issuer": disc["issuer"], "jwks": jwks})
+    def read(clusters):
+        found = []
+        for c in clusters:
+            disc = json.loads(kubectl(c.context, "get", "--raw", "/.well-known/openid-configuration").stdout)
+            jwks = json.loads(kubectl(c.context, "get", "--raw", "/openid/v1/jwks").stdout)
+            if disc["issuer"] != c.issuer:
+                log(f"WARNING {c.name}: issuer is {disc['issuer']}, expected {c.issuer}")
+            found.append({"cluster_id": c.name, "region": c.region, "issuer": disc["issuer"], "jwks": jwks})
+        return found
+    entries = read(POOL_CLUSTERS)
+    entries_l2 = read(L2_CLUSTERS) if l2_path() else []
+    entries_doc = build_issuer_registry(entries, entries_l2)
     ensure_state_dir()
     path = STATE_DIR / "issuer-registry.json"
-    path.write_text(json.dumps(build_issuer_registry(entries), indent=2) + "\n")  # public keys only
-    log(f"wrote {path} ({len(entries)} issuers: {', '.join(e['issuer'] for e in entries)})")
+    path.write_text(json.dumps(entries_doc, indent=2) + "\n")  # public keys only
+    log(f"wrote {path} ({len(entries) + len(entries_l2)} issuers: "
+        f"{', '.join(e['issuer'] for e in entries + entries_l2)})")
     return path
 
 
@@ -1102,6 +1209,25 @@ def active_servers(metrics_port: int, model=MODEL) -> int:
     return total
 
 
+def metric_series(body: str, name: str) -> dict:
+    """Values of a per-pool gauge `stargate_<name>{pool_id="..."}` in a /metrics body."""
+    out = {}
+    for m in re.finditer(rf"^(?:stargate|llm_request_router)_{name}\{{([^}}]*)\}}\s+([0-9.eE+-]+)", body, re.M):
+        pool = re.search(r'pool_id="([^"]*)"', m.group(1))
+        if pool:
+            out[pool.group(1)] = float(m.group(2))
+    return out
+
+
+def metric_extractor(name: str, pool_id: str):
+    """Extractor for FleetWatcher: the pool's gauge, -1 while the series is absent
+    (a pool that left the view has no series)."""
+    def extract(port: int) -> int:
+        body = http_get(f"http://127.0.0.1:{port}/metrics")
+        return int(metric_series(body, name).get(pool_id, -1))
+    return extract
+
+
 def fleet_active_servers() -> dict:
     """Active inference-server count per Stargate pod (all regions)."""
     result = {}
@@ -1129,7 +1255,7 @@ def wait_fleet(expected: int, timeout: float, expected_pods: int = TOTAL_STARGAT
 
 
 def chat(http_port: int, request_id: str, model=MODEL, affinity=None, stream=True, timeout=30,
-         routing_method=None, max_tokens=16, on_headers=None) -> dict:
+         routing_method=None, max_tokens=16, on_headers=None, messages=None, headers=None) -> dict:
     """One OpenAI chat completion through a Stargate HTTP port.
 
     Sends the headers the gateway contract requires (x-request-id, x-model,
@@ -1142,13 +1268,13 @@ def chat(http_port: int, request_id: str, model=MODEL, affinity=None, stream=Tru
     """
     body = json.dumps({"model": model, "stream": stream, "max_tokens": max_tokens,
                        "stream_options": {"include_usage": True},
-                       "messages": [{"role": "user", "content": "hello"}]}).encode()
+                       "messages": messages or [{"role": "user", "content": "hello"}]}).encode()
     req = urllib.request.Request(
         f"http://127.0.0.1:{http_port}/v1/chat/completions", data=body, method="POST",
         headers={"content-type": "application/json", "x-request-id": request_id,
                  "x-model": model, "x-input-tokens": "8", "x-routing-key": ROUTING_KEY,
                  "x-cache-affinity-key": affinity or request_id,
-                 **({"x-routing-method": routing_method} if routing_method else {})})
+                 **({"x-routing-method": routing_method} if routing_method else {}), **(headers or {})})
     out = {"status": 0, "headers": {}, "events": 0, "done": False, "usage": None, "error": None}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1178,6 +1304,19 @@ def chat(http_port: int, request_id: str, model=MODEL, affinity=None, stream=Tru
     return out
 
 
+def first_turn(text: str) -> list:
+    """The messages of a conversation's first turn. Stargate's conversation key
+    hashes the first user message, so a different text is a different conversation."""
+    return [{"role": "user", "content": text}]
+
+
+def second_turn(text: str, reply: str = "Understood.", follow_up: str = "And then?") -> list:
+    """A continuing turn of the conversation that started with `text`: same first
+    message, then an assistant message, then the next user message."""
+    return [{"role": "user", "content": text}, {"role": "assistant", "content": reply},
+            {"role": "user", "content": follow_up}]
+
+
 def chat_ok(r: dict) -> bool:
     return r["status"] == 200 and r["done"] and r["events"] > 0
 
@@ -1195,7 +1334,11 @@ def cmd_up(args) -> None:
     ensure_state_dir()
     if args.auth:
         set_auth_mode(args.auth)
-    log(f"pool authentication: {get_auth_mode()}")
+    if args.pool_path:
+        if get_auth_mode() == "legacy" and args.pool_path == "l2":
+            raise L2Error("--pool-path l2 needs --auth projected: the pool path uses projected tokens")
+        set_pool_path(args.pool_path)
+    log(f"pool authentication: {get_auth_mode()}, pool path: {get_pool_path()}")
     ensure_network()
     ensure_registry()
     # Images first: the build cache and the clusters together can exceed a small
@@ -1246,6 +1389,8 @@ def cmd_images(_args) -> None:
 def cmd_deploy(args) -> None:
     if args.auth:
         set_auth_mode(args.auth)
+    if args.pool_path:
+        set_pool_path(args.pool_path)
     missing = images_missing()
     if missing:
         raise L2Error(f"the registry has no {', '.join(missing)}; run `l2.py images` first")
@@ -1306,6 +1451,7 @@ def cmd_down(args) -> None:
     if not left:
         images_file().unlink(missing_ok=True)
     auth_mode_file().unlink(missing_ok=True)
+    pool_path_file().unlink(missing_ok=True)
     for what in left:
         log(f"left {what} alone: it was not created by this harness (no {HARNESS_LABEL} label)")
     if args.purge and STATE_DIR.exists():
@@ -1337,6 +1483,29 @@ def cmd_status(_args) -> None:
         print("\nimages:")
         for k, v in load_images().items():
             print(f"  {k}: {v}")
+
+
+def debug_state(c: Cluster, pod: str) -> dict:
+    """Stargate's /debug/state (operator view: replica list, coverage, models)."""
+    with forward(c.context, pod, [8000]) as ports:
+        return json.loads(http_get(f"http://127.0.0.1:{ports[8000]}/debug/state", timeout=10))
+
+
+def listed_replicas(state: dict) -> list:
+    """IDs of the replicas in a replica's WatchStargates v2 list (`replica_discovery.list`)."""
+    lst = (state.get("replica_discovery") or {}).get("list") or {}
+    return sorted(e.get("stargate_id") for e in lst.get("replicas") or [] if isinstance(e, dict))
+
+
+def wait_replica_list(c: Cluster, pod: str, want: list, timeout: float) -> list:
+    deadline = time.time() + timeout
+    got = []
+    while time.time() < deadline:
+        got = listed_replicas(debug_state(c, pod))
+        if got == want:
+            return got
+        time.sleep(3)
+    return got
 
 
 def expect_replicas(c: Cluster) -> list:
@@ -1381,17 +1550,24 @@ def cmd_smoke(args) -> None:
                     if i == 0:
                         print(f"  {c.name}/{pod}: status={r['status']} events={r['events']} "
                               f"done={r['done']} usage={r['usage']} served_by={served} cluster={cluster}")
-    log("check 3/3: both pool clusters are routable from every Stargate replica (x-routing-method: round-robin)")
-    # The default power-of-n policy keeps choosing the larger pool-pylon when the
-    # mocks are idle, so ask for round-robin across clusters to exercise both.
+    if l2_path():
+        log("check 3/3: first-turn placement spreads conversations over both pools from every Stargate replica")
+    else:
+        log("check 3/3: both pool clusters are routable from every Stargate replica (x-routing-method: round-robin)")
+    # The legacy default power-of-n policy keeps choosing the larger pool-pylon when the
+    # mocks are idle, so ask for round-robin across clusters to exercise both. On the
+    # L2 path placement is first-turn-rendezvous: distinct first messages spread.
     want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS]
+    spread = args.spread_requests * (3 if l2_path() else 1)
     for c in L2_CLUSTERS:
         for pod in pods[c.name]:
             with forward(c.context, pod, [8000]) as ports:
                 got = set()
-                for i in range(args.spread_requests):
-                    r = chat(ports[8000], f"smoke-rr-{i}-{uuid.uuid4().hex[:6]}",
-                             affinity=f"rr-{uuid.uuid4().hex}", routing_method="round-robin")
+                for i in range(spread):
+                    rid = f"smoke-rr-{i}-{uuid.uuid4().hex[:6]}"
+                    r = chat(ports[8000], rid, affinity=f"rr-{uuid.uuid4().hex}",
+                             routing_method=None if l2_path() else "round-robin",
+                             messages=first_turn(f"smoke conversation {uuid.uuid4().hex}"))
                     if chat_ok(r):
                         got.add(r["headers"].get("x-stargate-cluster-id"))
                     else:
@@ -1401,7 +1577,16 @@ def cmd_smoke(args) -> None:
                 print(f"  {c.name}/{pod}: clusters served = {sorted(g for g in got if g)}")
                 for want in want_ids:
                     if want not in got:
-                        failures.append(f"{c.name}/{pod}: never served from {want} in {args.spread_requests} round-robin requests")
+                        failures.append(f"{c.name}/{pod}: never served from {want} in {spread} requests")
+    if l2_path():
+        log("check 4: every Stargate replica lists every replica of both regions (WatchStargates v2 federation)")
+        want_replicas = sorted(stargate_replica_ids())
+        for c in L2_CLUSTERS:
+            for pod in pods[c.name]:
+                listed = wait_replica_list(c, pod, want_replicas, 90)
+                print(f"  {c.name}/{pod}: lists {listed}")
+                if listed != want_replicas:
+                    failures.append(f"{c.name}/{pod} lists {listed}, expected {want_replicas}")
     if failures:
         for f in failures:
             print("FAIL", f)
@@ -1423,8 +1608,9 @@ class FleetWatcher:
     sampling period (a sweep of three replicas takes roughly 0.5 s).
     """
 
-    def __init__(self, interval=0.3):
+    def __init__(self, interval=0.3, extract=None):
         self.interval = interval
+        self.extract = extract or active_servers  # callable(metrics_port) -> int
         self.samples = []  # (monotonic time, {pod: count})
         self._stop = threading.Event()
         self._fwds = {}
@@ -1443,7 +1629,7 @@ class FleetWatcher:
             snap = {}
             for name, f in self._fwds.items():
                 try:
-                    snap[name] = active_servers(f.ports[9090])
+                    snap[name] = self.extract(f.ports[9090])
                 except Exception:  # noqa: BLE001 - a missed sample is just a gap
                     snap[name] = None
             self.samples.append((time.monotonic(), snap))
@@ -1479,7 +1665,12 @@ class FleetWatcher:
 class Load:
     """Background request workers through one Stargate pod; records outcomes."""
 
-    def __init__(self, context, pod, interval=0.05, routing_method="round-robin"):
+    def __init__(self, context, pod, interval=0.05, routing_method="default"):
+        # Legacy placement is spread with x-routing-method: round-robin. With
+        # first-turn-rendezvous (L2 pool path) that override is not used: the first
+        # message differs per request, so conversation keys spread over the pools.
+        if routing_method == "default":
+            routing_method = None if l2_path() else "round-robin"
         self.ctx, self.pod, self.interval, self.routing_method = context, pod, interval, routing_method
         self.results = []  # (monotonic time, ok, status, x-inference-server-id, error)
         self._stop = threading.Event()
@@ -1497,8 +1688,9 @@ class Load:
         while not self._stop.is_set():
             t = time.monotonic()
             r = chat(port, f"load-{uuid.uuid4().hex[:8]}", routing_method=self.routing_method,
-                     affinity=f"load-{uuid.uuid4().hex}")
-            self.results.append((t, chat_ok(r), r["status"], r["headers"].get("x-inference-server-id"), r["error"]))
+                     affinity=f"load-{uuid.uuid4().hex}", messages=first_turn(f"load {uuid.uuid4().hex}"))
+            self.results.append((t, chat_ok(r), r["status"], r["headers"].get("x-inference-server-id"), r["error"],
+                                 r["headers"].get("x-stargate-cluster-id")))
             self._stop.wait(self.interval)
 
     def __exit__(self, *exc):
@@ -1631,7 +1823,8 @@ def scenario_drain(args) -> None:
 
         def work():
             r = chat(port, f"long-{uuid.uuid4().hex[:8]}", max_tokens=LONG_STREAM_TOKENS, timeout=90,
-                     routing_method="round-robin", affinity=f"long-{uuid.uuid4().hex}", on_headers=on_headers)
+                     routing_method=None if l2_path() else "round-robin", affinity=f"long-{uuid.uuid4().hex}",
+                     messages=first_turn(f"long {uuid.uuid4().hex}"), on_headers=on_headers)
             r["server"] = holder.get("server")
             r["started"] = started
             with long_lock:
@@ -1742,6 +1935,473 @@ def scenario_drain(args) -> None:
     log("scenario drain PASSED")
 
 
+# --------------------------------------------------------------------------
+# D-TST-03 scenarios on the L2 pool path (first-turn placement, control stream)
+# --------------------------------------------------------------------------
+
+
+def require_l2_path(name: str) -> None:
+    if not l2_path():
+        raise L2Error(f"scenario {name} needs the L2 pool path: run `l2.py up --auth projected` "
+                      "(--pool-path l2) first")
+
+
+def post_json(port: int, path: str, body: dict, request_id: str, timeout=30) -> dict:
+    """POST a JSON body through a Stargate HTTP port with the gateway-contract headers.
+    Returns status, lowercase headers and the response text (errors included)."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(), method="POST",
+        headers={"content-type": "application/json", "x-request-id": request_id, "x-model": MODEL,
+                 "x-input-tokens": "8", "x-routing-key": ROUTING_KEY})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return {"status": r.status, "headers": {k.lower(): v for k, v in r.headers.items()},
+                    "body": r.read().decode(errors="replace")}
+    except urllib.error.HTTPError as e:
+        return {"status": e.code, "headers": {k.lower(): v for k, v in e.headers.items()},
+                "body": e.read().decode(errors="replace")}
+
+
+class Replicas:
+    """Persistent port-forwards to every ready Stargate replica's HTTP port (8000)."""
+
+    def __init__(self):
+        self.entries = []  # (cluster, pod, local port)
+        self._fwds = []
+
+    def __enter__(self):
+        for c in L2_CLUSTERS:
+            for pod in expect_replicas(c):
+                f = Forward(c.context, pod, [8000])
+                self._fwds.append(f)
+                self.entries.append((c, pod, f.ports[8000]))
+        return self
+
+    def __exit__(self, *exc):
+        for f in self._fwds:
+            f.close()
+
+
+class LongStreams:
+    """Long streaming requests (LONG_STREAM_TOKENS tokens, about 12 s), started
+    through a Stargate replica; records the replica each one landed on."""
+
+    def __init__(self, victim_id: str | None = None):
+        self.victim_id = victim_id
+        self.results = []
+        self.on_victim = threading.Event()
+        self._lock = threading.Lock()
+        self._threads = []
+
+    def start(self, port: int) -> str | None:
+        landed = threading.Event()
+        holder = {}
+        started = time.monotonic()
+
+        def on_headers(h):
+            holder["server"] = h.get("x-inference-server-id")
+            holder["pool"] = h.get("x-stargate-cluster-id")
+            if self.victim_id and holder["server"] == self.victim_id:
+                self.on_victim.set()
+            landed.set()
+
+        def work():
+            r = chat(port, f"long-{uuid.uuid4().hex[:8]}", max_tokens=LONG_STREAM_TOKENS, timeout=90,
+                     messages=first_turn(f"long {uuid.uuid4().hex}"), on_headers=on_headers)
+            r.update(server=holder.get("server"), pool=holder.get("pool"), started=started)
+            with self._lock:
+                self.results.append(r)
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self._threads.append(t)
+        landed.wait(10)
+        return holder.get("server")
+
+    def join(self, timeout=60):
+        for t in self._threads:
+            t.join(timeout=timeout)
+
+    def completed(self, r) -> bool:
+        return r["status"] == 200 and r["done"]
+
+
+def scenario_conversation(args) -> None:
+    """D-TST-03 (SRD RES-05, SEL-04): conversation placement.
+
+    N conversations, each sends turn 1 through one Stargate replica and turn 2
+    (the same first message, an assistant message, a follow-up) through a
+    different replica, so turns cross replicas and regions. first-turn-rendezvous
+    places both by the conversation key. Asserts: every request succeeds; both
+    turns of every conversation land on the same pool (`x-stargate-cluster-id`, the
+    pool ID) and on a replica of that pool; some conversation's turns cross
+    regions; the conversations use more than one pool.
+    """
+    require_l2_path("conversation")
+    n = args.conversations
+    t0 = time.monotonic()
+    problems, per_pool, cross_region = [], {}, 0
+    with Replicas() as reps:
+        entries = reps.entries
+        for i in range(n):
+            text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
+            first = entries[i % len(entries)]
+            second = entries[(i + 1 + (i // len(entries))) % len(entries)]
+            if second[1] == first[1]:
+                second = entries[(i + 1) % len(entries)]
+            r1 = chat(first[2], f"conv-{i}-t1-{uuid.uuid4().hex[:6]}", messages=first_turn(text))
+            r2 = chat(second[2], f"conv-{i}-t2-{uuid.uuid4().hex[:6]}", messages=second_turn(text))
+            if not (chat_ok(r1) and chat_ok(r2)):
+                problems.append(f"conversation {i}: turn statuses {r1['status']}/{r2['status']} "
+                                f"{r1['error'] or ''} {r2['error'] or ''}")
+                continue
+            p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
+            s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
+            if p1 != p2:
+                problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
+            per_pool[p1] = per_pool.get(p1, 0) + 1
+            pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
+            if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
+                problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
+            cross_region += first[0].region != second[0].region
+    elapsed = time.monotonic() - t0
+    print(f"  {n} conversations, 2 turns each, in {elapsed:.1f}s; conversations per pool: {per_pool}; "
+          f"{cross_region} with turns in different regions")
+    if len(per_pool) < 2:
+        problems.append(f"all conversations landed on one pool: {per_pool}")
+    if cross_region == 0:
+        problems.append("no conversation had its turns in different regions")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("conversation: " + "; ".join(problems[:3]))
+    log("scenario conversation PASSED")
+
+
+def scenario_replica_shutdown(args) -> None:
+    """D-TST-03 (SRD RES-05, PXY-06): proxy replica shutdown within a pool.
+
+    Deletes one replica of the two-replica pool (pool-pylon-0 of pool-pylon: SIGTERM,
+    default grace) under load through a Stargate replica in each region, with long
+    streams pinned on it. Asserts: at least 50 load requests, 0 failed; every long
+    stream completes, including one that was on the victim at the delete; every
+    Stargate replica's `stargate_pool_members` for the pool dips from 2 to 1 and
+    recovers to 2 when the replacement joins; and from 3 s after the delete until the
+    replacement is back no request is served by the victim (new requests land on
+    the sibling), while the sibling does serve.
+    """
+    require_l2_path("replica-shutdown")
+    pool = BY_NAME["pool-pylon"]
+    pool_id = pool_identity(pool)
+    victim_id, sibling_id = f"{pool.name}-0", f"{pool.name}-1"
+    victim_pod = f"{pool.name}-0-0"
+    wait_fleet(TOTAL_BACKENDS, 60)
+    old_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod,
+                      "-o", "jsonpath={.metadata.uid}").stdout.strip()
+    streams = LongStreams(victim_id)
+    with contextlib.ExitStack() as stack:
+        watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
+        reps = stack.enter_context(Replicas())
+        loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
+        time.sleep(3)
+        if not watcher.samples or not all(v == pool.backends for v in watcher.samples[-1][1].values()):
+            raise L2Error(f"replica-shutdown: stargate_pool_members for {pool_id} is not {pool.backends} "
+                          f"on every replica: {watcher.samples[-1][1] if watcher.samples else None}")
+        attempts = 0
+        while not streams.on_victim.is_set() and attempts < 24:
+            streams.start(reps.entries[0][2])
+            attempts += 1
+        if not streams.on_victim.is_set():
+            raise L2Error(f"replica-shutdown: no long stream landed on {victim_id} in {attempts} tries")
+        t_del = time.monotonic()
+        kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", victim_pod, "--wait=false")
+        dip = recovered = None
+        deadline = time.monotonic() + 150
+        while time.monotonic() < deadline:
+            dip = dip or watcher.first(watcher.all_equal(pool.backends - 1), t_del)
+            if dip is not None:
+                recovered = watcher.first(watcher.all_equal(pool.backends), dip)
+                if recovered is not None:
+                    break
+            time.sleep(1)
+        streams.join()
+        time.sleep(3)
+        settled = [snap for _, snap in watcher.samples[-3:]]
+        new_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod, "-o",
+                          "jsonpath={.metadata.uid}", check=False).stdout.strip()
+    window_end = recovered if recovered is not None else time.monotonic()
+    results = [r for l in loads for r in l.results]
+    failed = [r for r in results if not r[1]]
+    in_window = [r for r in results if t_del + 3 <= r[0] < window_end and r[1] and r[5] == pool_id]
+    on_victim = [r for r in in_window if r[3] == victim_id]
+    on_sibling = [r for r in in_window if r[3] == sibling_id]
+    last_victim = max((r[0] for r in results if r[1] and r[3] == victim_id and r[0] >= t_del), default=None)
+    long_ok = [r for r in streams.results if streams.completed(r)]
+    victim_long = [r for r in streams.results if r["server"] == victim_id]
+    stream_seconds = LONG_STREAM_TOKENS * 0.020
+    print(f"  members of {pool_id}: 2 -> 1 on every replica at "
+          f"{(dip - t_del) if dip else float('nan'):.1f}s, back to 2 at "
+          f"{(recovered - t_del) if recovered else float('nan'):.1f}s after the delete")
+    print(f"  last request served by {victim_id}: "
+          f"{(last_victim - t_del) if last_victim else float('nan'):.1f}s after the delete; in the window "
+          f"{len(on_victim)} on the victim, {len(on_sibling)} on {sibling_id}")
+    print(f"  load requests: {len(results)}, failed: {len(failed)}; long streams: {len(streams.results)}, "
+          f"completed: {len(long_ok)}, on victim: {len(victim_long)}")
+    problems = []
+    if len(results) < DRAIN_MIN_LOAD_REQUESTS:
+        problems.append(f"only {len(results)} load requests ran")
+    if failed:
+        problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
+    if len(long_ok) != len(streams.results) or not victim_long:
+        problems.append(f"{len(streams.results) - len(long_ok)} long stream(s) did not complete")
+    if any(t_del - r["started"] > 0.9 * stream_seconds for r in victim_long):
+        problems.append("the victim's stream was nearly done before the delete")
+    if dip is None:
+        problems.append(f"stargate_pool_members for {pool_id} never dropped to {pool.backends - 1} on every replica")
+    if recovered is None:
+        problems.append("the replacement did not join every Stargate replica within 150 s")
+    if on_victim:
+        problems.append(f"{len(on_victim)} request(s) started after the delete were served by the victim")
+    if not on_sibling:
+        problems.append(f"no request in the window was served by the sibling {sibling_id}")
+    if new_uid == old_uid or not new_uid:
+        problems.append("the victim Pod was not replaced")
+    if not all(v == pool.backends for snap in settled for v in snap.values() if v is not None):
+        problems.append(f"members did not settle at {pool.backends}: {settled}")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("replica-shutdown: " + "; ".join(problems))
+    log("scenario replica-shutdown PASSED")
+
+
+def scenario_pool_withdraw(args) -> None:
+    """D-TST-03 (SRD RES-05, PXY-07): pool withdraw.
+
+    Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
+    Pylon reads the file every second; once it is missing on two reads it sends
+    `withdraw`, which removes the whole pool from every Stargate replica at once.
+    Asserts: the replica's /ready turns 503 (Pylon saw the file go; the kubelet
+    needs up to about a minute to remove it from the volume); then every Stargate
+    replica drops the pool (its `stargate_pool_members` series disappears) within
+    the pool lease (30 s) of that; at least 50 load requests, 0 failed, and after the
+    drop every request is served by the other pool. The pool is restored in a
+    `finally` (declaration back, replica restarted: Pylon rejoins only on restart).
+    """
+    require_l2_path("pool-withdraw")
+    pool = BY_NAME["pool-dyn"]
+    other = BY_NAME["pool-pylon"]
+    pool_id, other_id = pool_identity(pool), pool_identity(other)
+    pod = f"{pool.name}-0-0"
+    cm = f"{pool.name}-declaration"
+    wait_fleet(TOTAL_BACKENDS, 60)
+    imgs = load_images()
+    seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
+    problems = []
+    restored = False
+    with contextlib.ExitStack() as stack:
+        watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
+        loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
+        pylon = stack.enter_context(forward(pool.context, pod, [9089]))
+        try:
+            time.sleep(4)
+            if not any(r[5] == pool_id for l in loads for r in l.results):
+                raise L2Error(f"pool-withdraw: {pool_id} served nothing before the withdraw")
+            t_del = time.monotonic()
+            kubectl(pool.context, "-n", NAMESPACE, "patch", "configmap", cm, "--type", "json",
+                    "-p", json.dumps([{"op": "remove", "path": "/data/pool.json"}]))
+            t_unready = None
+            deadline = time.monotonic() + 240
+            while time.monotonic() < deadline and t_unready is None:
+                try:
+                    http_get(f"http://127.0.0.1:{pylon[9089]}/ready", timeout=3)
+                except urllib.error.HTTPError as e:
+                    if e.code == 503:
+                        t_unready = time.monotonic()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(1)
+            dropped = None
+            while time.monotonic() < deadline and dropped is None:
+                dropped = watcher.first(watcher.all_equal(-1), t_del)
+                time.sleep(1)
+            time.sleep(3)
+        finally:
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
+            kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
+            t_back = time.monotonic()
+            rejoined = None
+            while time.monotonic() < t_back + 90 and rejoined is None:
+                rejoined = watcher.first(watcher.all_equal(pool.backends), t_back)
+                time.sleep(1)
+            restored = rejoined is not None
+    results = [r for l in loads for r in l.results]
+    failed = [r for r in results if not r[1]]
+    after = [r for r in results if dropped is not None and r[0] > dropped + 1 and r[1]]
+    stray = [r for r in after if r[5] != other_id]
+    print(f"  pool.json removed from the ConfigMap at 0s; Pylon /ready -> 503 at "
+          f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
+          f"every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s "
+          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):.1f}s after Pylon withdrew)")
+    print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
+          f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
+    if t_unready is None:
+        problems.append("Pylon never turned unready after the declaration was removed (240 s)")
+    if dropped is None:
+        problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
+    elif t_unready is not None and dropped - t_unready > 30:
+        problems.append(f"the pool stayed {dropped - t_unready:.0f}s after Pylon withdrew (lease 30 s)")
+    if len(results) < DRAIN_MIN_LOAD_REQUESTS:
+        problems.append(f"only {len(results)} load requests ran")
+    if failed:
+        problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
+    if stray or not after:
+        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+    if not restored:
+        problems.append("the pool did not rejoin after the restore")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("pool-withdraw: " + "; ".join(problems))
+    log("scenario pool-withdraw PASSED")
+
+
+def scenario_stateful(args) -> None:
+    """D-TST-03 (SRD RES-05, API-10): stateful Responses requests are refused.
+
+    On every Stargate replica a /v1/responses request with `previous_response_id`
+    (and one with `conversation`) must get 400 `stateful_request_unsupported` with an
+    OpenAI error object (origin, request_id, model), before any pool sees it; the same
+    request with `previous_response_id: null` is an ordinary request and succeeds.
+    """
+    require_l2_path("stateful")
+    problems = []
+    with Replicas() as reps:
+        for c, pod, port in reps.entries:
+            for label, extra in (("previous_response_id", {"previous_response_id": "resp_l2e2e_1"}),
+                                 ("conversation", {"conversation": "conv_l2e2e_1"})):
+                rid = f"stateful-{label}-{uuid.uuid4().hex[:6]}"
+                t = time.monotonic()
+                r = post_json(port, "/v1/responses", {"model": MODEL, "input": "hello", "stream": True, **extra}, rid)
+                ms = (time.monotonic() - t) * 1000
+                code = r["headers"].get("x-stargate-error-code")
+                try:
+                    err = (json.loads(r["body"]) or {}).get("error", {})
+                except ValueError:
+                    err = {}
+                ok = r["status"] == 400 and code == "stateful_request_unsupported" and bool(err)
+                print(f"  {c.name}/{pod}: {label}: {r['status']} {code} in {ms:.0f} ms "
+                      f"origin={err.get('origin')} request_id={err.get('request_id')} model={err.get('model')}")
+                if not ok:
+                    problems.append(f"{c.name}/{pod} {label}: status {r['status']}, code {code}, body {r['body'][:120]}")
+                elif err.get("request_id") != rid or err.get("model") != MODEL or not err.get("origin"):
+                    problems.append(f"{c.name}/{pod} {label}: error object lacks origin/request_id/model: {err}")
+            r = post_json(port, "/v1/responses", {"model": MODEL, "input": "hello", "stream": True,
+                                                  "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
+            print(f"  {c.name}/{pod}: previous_response_id null: {r['status']}")
+            if r["status"] != 200:
+                problems.append(f"{c.name}/{pod}: previous_response_id null gave {r['status']}: {r['body'][:120]}")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("stateful: " + "; ".join(problems[:3]))
+    log("scenario stateful PASSED")
+
+
+def unreachable_seeds(seeds: list, router_hostname: str) -> list:
+    """`seeds` with the address of every seed whose SNI is under `router_hostname`
+    replaced by 192.0.2.1 (TEST-NET-1, never routed), keeping its SNI."""
+    return [("192.0.2.1:50072=" + sd.split("=", 1)[1]) if router_hostname in sd.split("=", 1)[1] else sd
+            for sd in seeds]
+
+
+def scenario_coverage(args) -> None:
+    """D-TST-03 (SRD RES-05, DSC-05, OBS-11): pool coverage of the Stargate replicas.
+
+    Redeploys pool-dyn with its seed for the region-b replica pointed at an unreachable
+    address (192.0.2.1, TEST-NET-1), so the pool never reaches that replica although
+    WatchStargates lists it. Asserts on the region-a replicas (where the pool has a
+    member): `stargate_pool_coverage_missing_stargates` stays 0 inside the coverage
+    grace (checked 10 s after the pool joined), reports 1 within 60 s of the join
+    (about 30 s), and `/debug/state` names the missing replica. Then restores the seeds
+    and expects the gauge back to 0 (or its series gone).
+    """
+    require_l2_path("coverage")
+    pool = BY_NAME["pool-dyn"]
+    pool_id = pool_identity(pool)
+    imgs = load_images()
+    seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
+    wait_fleet(TOTAL_BACKENDS, 60)
+    good = l2_seeds()
+    b_ids = [f"b/{pod}" for pod in stargate_pods(BY_NAME["l2-b"])]
+    broken = unreachable_seeds(good, BY_NAME["l2-b"].router_hostname)
+    a_cluster = BY_NAME["l2-a"]
+    a_pods = expect_replicas(a_cluster)
+    missing_gauge = metric_extractor("pool_coverage_missing_stargates", pool_id)
+    problems = []
+
+    def gauge(pod):
+        with forward(a_cluster.context, pod, [9090]) as ports:
+            return missing_gauge(ports[9090])
+
+    try:
+        base_values = pool_values(pool, imgs, seed_ip, seeds=broken)
+        t0 = time.monotonic()
+        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+             "--timeout", "3m", "-f", write_values(f"{pool.name}-coverage", base_values))
+        with FleetWatcher(extract=metric_extractor("pool_members", pool_id)) as members:
+            joined = None
+            while joined is None and time.monotonic() < t0 + 120:
+                joined = next((t for t, snap in members.samples if t >= t0 and any(
+                    v == pool.backends and k.startswith("l2-a/") for k, v in snap.items() if v is not None)), None)
+                time.sleep(1)
+        if joined is None:
+            raise L2Error("coverage: the pool did not join the region-a replicas")
+        time.sleep(max(0, joined + 10 - time.monotonic()))
+        early = {pod: gauge(pod) for pod in a_pods}
+        reported = None
+        deadline = joined + 75
+        while time.monotonic() < deadline and reported is None:
+            if all(gauge(pod) == 1 for pod in a_pods):
+                reported = time.monotonic()
+            else:
+                time.sleep(2)
+        state = debug_state(a_cluster, a_pods[0])
+        cov = next((p_ for p_ in (state.get("replica_discovery") or {}).get("coverage", {}).get("pools", [])
+                    if p_["pool_id"] == pool_id), {})
+        missing_ids = [m["stargate_id"] for m in cov.get("missing", [])]
+        print(f"  pool joined region a at 0s (seed for {b_ids} unreachable); gauge at 10 s: {early}; "
+              f"gauge == 1 on every region-a replica at "
+              f"{(reported - joined) if reported else float('nan'):.1f}s; /debug/state missing: {missing_ids}, "
+              f"reached {cov.get('reached')} of {cov.get('listed')}")
+        if any(v != 0 for v in early.values()):
+            problems.append(f"the gauge was already nonzero inside the grace: {early}")
+        if reported is None:
+            problems.append("pool_coverage_missing_stargates never reached 1 within 75 s")
+        if sorted(missing_ids) != sorted(b_ids):
+            problems.append(f"/debug/state missing {missing_ids}, expected {b_ids}")
+    finally:
+        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+             "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip, seeds=good)))
+    t1 = time.monotonic()
+    cleared = None
+    while time.monotonic() < t1 + 60 and cleared is None:
+        if all(gauge(pod) in (0, -1) for pod in a_pods):
+            cleared = time.monotonic() - t1
+        else:
+            time.sleep(2)
+    print(f"  seeds restored: gauge back to 0 on every region-a replica {cleared if cleared is not None else float('nan'):.1f}s after the helm upgrade returned")
+    if cleared is None:
+        problems.append("the gauge did not clear after the seeds were restored")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("coverage: " + "; ".join(problems))
+    log("scenario coverage PASSED")
+
+
+
 def not_implemented(name, sdd):
     def run_it(_args):
         raise L2Error(f"scenario {name} is a skeleton: {sdd}")
@@ -1749,6 +2409,11 @@ def not_implemented(name, sdd):
 
 
 SCENARIOS = {
+    "conversation": (scenario_conversation, "turns of a conversation land on one pool across replicas and regions (L2 path)"),
+    "replica-shutdown": (scenario_replica_shutdown, "delete one replica of a two-replica pool under load (L2 path)"),
+    "pool-withdraw": (scenario_pool_withdraw, "remove a pool's declaration; Stargate drops the pool (L2 path)"),
+    "stateful": (scenario_stateful, "Responses with previous_response_id is refused 400 (L2 path)"),
+    "coverage": (scenario_coverage, "an unreachable seed shows in pool_coverage_missing_stargates (L2 path)"),
     "pool-join": (scenario_pool_join, "pool join and routable time"),
     "drain": (scenario_drain, "drain without deadline (graceful SIGTERM)"),
     "drain-deadline": (not_implemented("drain-deadline",
@@ -1783,6 +2448,10 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="command", required=True)
     up = sub.add_parser("up", help="create network, registry, clusters; build+push images; deploy")
     up.add_argument("--skip-images", action="store_true", help="reuse recorded image digests")
+    up.add_argument("--pool-path", choices=POOL_PATHS, default=None,
+                    help="how pools reach Stargate: l2 (default with --auth projected: Pylon as an L2 pool proxy, "
+                         "handshake v2 and the control stream, first-turn placement) or grpc (the older "
+                         "registration with projected tokens)")
     up.add_argument("--prune-build-cache", action="store_true",
                     help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
                          "Docker VM disk; the next changed build recompiles from scratch")
@@ -1794,6 +2463,7 @@ def main(argv=None) -> int:
     sub.add_parser("images", help="build from this worktree and push images to the registry")
     dp = sub.add_parser("deploy", help="helm install auth, Stargate+router, and the pools")
     dp.add_argument("--auth", choices=AUTH_MODES, default=None)
+    dp.add_argument("--pool-path", choices=POOL_PATHS, default=None)
     iss = sub.add_parser("issuers", help="write .state/issuer-registry.json from the pool clusters")
     iss.add_argument("--check", action="store_true",
                      help="also validate it with Stargate's own parser (runs the built Stargate image offline)")
@@ -1804,6 +2474,7 @@ def main(argv=None) -> int:
     sm.add_argument("--spread-requests", type=int, default=12)
     sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
     sc.add_argument("name")
+    sc.add_argument("--conversations", type=int, default=16, help="conversation scenario: number of conversations")
     dn = sub.add_parser("down", help="delete clusters, registry, network")
     dn.add_argument("--purge", action="store_true", help="also delete .state")
     args = p.parse_args(argv)

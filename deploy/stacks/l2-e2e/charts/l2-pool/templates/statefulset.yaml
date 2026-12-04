@@ -4,6 +4,15 @@
 {{- if not (has .Values.auth.mode (list "legacy" "projected")) }}
 {{- fail "auth.mode must be legacy or projected" }}
 {{- end }}
+{{- if not (has .Values.path (list "grpc" "l2")) }}
+{{- fail "path must be grpc or l2" }}
+{{- end }}
+{{- if and (eq .Values.path "l2") (ne .Values.auth.mode "projected") }}
+{{- fail "path l2 needs auth.mode projected: the pool path authenticates with a projected token" }}
+{{- end }}
+{{- if and (eq .Values.path "l2") (not .Values.l2.seeds) }}
+{{- fail "path l2 needs l2.seeds (one HOST:PORT=SNI per Stargate replica)" }}
+{{- end }}
 {{- if ne .Values.proxy.kind "pylon" }}
 {{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
 {{- end }}
@@ -73,14 +82,27 @@ spec:
             - --upstream-http-base-url=http://127.0.0.1:8090
             - --upstream-health-path=/health
             - --model-name={{ $.Values.modelName }}
-            - --stargate-address={{ $.Values.stargate.seedAddress }}
             - --inference-server-id={{ $backendId }}
+            - --tls-cert-path=/var/run/l2/tls/ca.crt
+            {{- if eq $.Values.path "l2" }}
+            # L2 pool path (docs/pylon-pool-path.md): handshake v2 and the control
+            # stream, no gRPC. One seed per Stargate replica until pool-side
+            # discovery lands (D-DSC-03). The pool is the projected service
+            # account; replicas share the declaration.
+            - --l2-pool-config=/etc/l2/pool/pool.json
+            - --l2-token-file=/var/run/l2/auth/token
+            - --l2-replica-id={{ $backendId }}
+            {{- range $seed := $.Values.l2.seeds }}
+            - --l2-seed={{ $seed }}
+            {{- end }}
+            {{- else }}
+            - --stargate-address={{ $.Values.stargate.seedAddress }}
             # Backends of one pool share the cluster id (multi-backend-clusters.md).
             - --cluster-id={{ $.Values.clusterId }}
             - --backend-connectivity=reverse
             - --tunnel-protocol=raw-quic
-            - --tls-cert-path=/var/run/l2/tls/ca.crt
             - --auth-token-file=/var/run/l2/auth/token
+            {{- end }}
             - --kv-cache-stats-path=/kv-cache/stats
             - --active-canary-interval-ms=0
             - --engine-stats-stream=off
@@ -93,7 +115,12 @@ spec:
           ports:
             - {name: metrics, containerPort: 9089, protocol: TCP}
           readinessProbe:
+            {{- if eq $.Values.path "l2" }}
+            # 200 only while a Stargate replica counts this replica a member.
+            httpGet: {path: /ready, port: metrics}
+            {{- else }}
             httpGet: {path: /metrics, port: metrics}
+            {{- end }}
             periodSeconds: 3
           livenessProbe:
             tcpSocket: {port: metrics}
@@ -107,7 +134,15 @@ spec:
           volumeMounts:
             - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
             - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
+            {{- if eq $.Values.path "l2" }}
+            - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
+            {{- end }}
       volumes:
+        {{- if eq $.Values.path "l2" }}
+        - name: pool-declaration
+          configMap:
+            name: {{ $.Release.Name }}-declaration
+        {{- end }}
         - name: worker-auth
           {{- if eq $.Values.auth.mode "projected" }}
           # D-SEC-03 (SRD PSA-02): a short-lived projected service-account token

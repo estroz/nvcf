@@ -131,6 +131,45 @@ remembered in `.state/auth-mode` until `down`):
   is the real `IssuerRegistryConfig::validate`, not an approximation. An image
   without D-SEC-04 is reported as such instead of timing out later.
 
+### The L2 pool path (`--auth projected`, `--pool-path l2`)
+
+`up --auth projected` runs pools on the L2 pool path by default, which is Pylon as
+an L2 pool proxy (`docs/pylon-pool-path.md`, `docs/pool-control-stream.md`,
+`docs/replica-discovery.md` in the Stargate workspace). `--pool-path grpc` keeps the
+older projected-token gRPC registration; legacy auth always uses grpc. The choice is
+recorded in `.state/pool-path` and forgotten by `down`.
+
+What the L2 path changes:
+
+- Pools (`charts/l2-pool`, `path: l2`): Pylon gets `--l2-pool-config`
+  (`/etc/l2/pool/pool.json`, a ConfigMap shared by the pool's replicas, rendered
+  from `declaration`: `backend_kind openai_http`, the model, `routing_key l2-e2e`,
+  `desired_state active`), `--l2-token-file` (the projected token), `--l2-replica-id`
+  (`pool-pylon-0`, ...) and one `--l2-seed=<regional router UDP host:port>=<replica
+  SNI>` per Stargate replica in both regions (the router's node address on udp/50072
+  and `<pod>.router.<region>.l2-e2e.test`). It drops `--stargate-address`,
+  `--cluster-id`, `--backend-connectivity`, `--tunnel-protocol` and
+  `--auth-token-file`, keeps `--tls-cert-path` and never passes `--quic-insecure`.
+  Readiness is `GET /ready` on the metrics port (200 only while a Stargate replica
+  counts the replica a member). The seeds are static until pool-side discovery
+  (D-DSC-03) lands: they come from the Stargate Pods that exist at `deploy` time, so
+  run `l2.py deploy` after a Stargate Pod is replaced.
+- Stargate: `llmRequestRouter.discovery.region` is the region name (`a`, `b`), so
+  replicas are `--stargate-id <region>/<pod>`; `discovery.remoteRegions` makes
+  `l2-a` and `l2-b` follow each other's router (the v2 environment list). The
+  load-balancer config is `{"models": {"l2-model": {"algorithm":
+  "first-turn-rendezvous", "stateful_requests": "refuse"}}}`.
+- Federation under the issuer registry: WatchStargates v2 needs a pool token, so each
+  Stargate presents its own projected service-account token (audience `stargate`)
+  on its outbound watches (patched in with the registry:
+  `STARGATE_WATCH_CLIENT_TOKEN_PATH`), and both regions' registries trust both L2
+  clusters, listing the Stargate service account as a discovery-only identity
+  (right `publish`, no routing keys, no models). The registry now has four issuers.
+- Assertions use the pool ID (`<cluster>/l2-e2e/pool-proxy`) as Stargate's cluster for
+  a pool (`x-stargate-cluster-id`) and the replica IDs (`pool-pylon-0`) as backend
+  IDs (`x-inference-server-id`); `stargate_pool_members{pool_id}` counts a pool's
+  replicas that hold a control stream.
+
 The mode is recorded in `.state/auth-mode`. `down` forgets it, so a plain `up`
 is always legacy. `up --auth legacy` over a projected deployment removes the
 registry volume, mount and env var from the Stargate Deployment and the
@@ -223,6 +262,11 @@ kubectl --context k3d-l2-a -n l2-e2e get pods
    larger `pool-pylon` while the mocks are idle, so round-robin is used to
    exercise both pools.
 
+On the L2 path check 3 uses distinct first messages instead (first-turn placement
+spreads them over both pools) and a fourth check asserts that every replica lists all
+three replicas of both regions in its WatchStargates v2 list (`/debug/state`
+`replica_discovery.list`), i.e. the two regions federate.
+
 The script reaches pods with `kubectl port-forward` (no host ports are
 published for Stargate). Stargate and router logs also show registration:
 `reverse tunnel connection established inference_server_id=pool-dyn-0`.
@@ -248,6 +292,38 @@ so times are measured from the event, not upper bounds.
   replacement registered, the counts settle at exactly 3, and the old Pod UID is
   gone. Pool Pods are StatefulSets so the replacement starts only after the old
   Pod is fully gone and the dip is observable.
+
+L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
+
+- `conversation`: N (default 16, `--conversations`) conversations, each sends turn 1
+  through one Stargate replica and turn 2 (same first message, an assistant message,
+  a follow-up) through a different replica, crossing regions. Asserts every request
+  succeeds, both turns of a conversation land on the same pool (`x-stargate-cluster-id`)
+  and on a replica of it, some conversation crosses regions, and more than one pool is
+  used.
+- `replica-shutdown`: deletes `pool-pylon-0` (one of two replicas) under load with
+  long streams pinned on it. Asserts at least 50 load requests and 0 failed, every
+  long stream completes including the one on the victim, every Stargate replica's
+  `stargate_pool_members` for the pool dips 2 to 1 and recovers to 2, no request
+  started 3 s or more after the delete is served by the victim until the replacement
+  is back, and the sibling serves.
+- `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
+  withdraws once the file is missing on two reads (the kubelet takes up to about a
+  minute to drop it from the volume); asserts `/ready` turns 503, every Stargate
+  replica drops the pool's `stargate_pool_members` series within the 30 s lease of
+  that, at least 50 requests with 0 failed, and every request after the drop goes to
+  the other pool. Restores the pool (declaration back, replica restarted, since Pylon
+  rejoins only on restart) in a `finally`.
+- `stateful`: on every replica a `/v1/responses` request with `previous_response_id`
+  (and one with `conversation`) gets 400 `stateful_request_unsupported` with an OpenAI
+  error object; `previous_response_id: null` succeeds.
+- `coverage`: redeploys pool-dyn with its region-b seed pointed at 192.0.2.1; asserts
+  `stargate_pool_coverage_missing_stargates` stays 0 inside the grace (10 s after the
+  join), becomes 1 on every region-a replica within 75 s (about 30 s), `/debug/state`
+  names the missing replica, and clears after the seeds are restored.
+
+`drain` and `pool-join` run in both modes (the load and the long streams use
+distinct first messages on the L2 path, since placement is by conversation key).
 
 Skeletons that print the intended assertion and exit 1: `drain-deadline`,
 `proxy-kill`, `stargate-restart`, `region-down`. Not listed: seed unreachable,

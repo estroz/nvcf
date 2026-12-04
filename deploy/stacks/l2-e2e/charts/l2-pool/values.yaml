@@ -20,11 +20,11 @@ proxy:
 # handshake v2 and the control stream, projected token required.
 path: grpc
 
-# l2 path only: one `HOST:PORT=SNI` per Stargate replica in every region (the
-# regional router's UDP address and the replica's SNI name), until pool-side
-# discovery lands. l2.py computes them from the live Stargate Pods.
+# l2 path only: the environment's one seed (D-DSC-02), the regional Stargate gRPC
+# ingress `http(s)://HOST[:PORT]` (plaintext http in the harness). Pylon follows the
+# replica list from it and dials every listed replica in every region.
 l2:
-  seeds: []
+  discoverySeed: ""
 
 # l2 path only: the pool declaration (docs/pylon-pool-path.md), rendered to
 # pool.json. Unknown fields are refused by Pylon. routing_key must be the

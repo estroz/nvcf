@@ -546,10 +546,33 @@ class L2PathTest(unittest.TestCase):
         model = l2.LB_MODEL_CONFIG["models"][l2.MODEL]
         self.assertEqual(model, {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"})
 
-    def test_unreachable_seeds_keep_the_sni_and_break_only_one_region(self):
-        seeds = ["172.21.0.4:50072=p1.router.a.l2-e2e.test", "172.21.0.7:50072=p2.router.b.l2-e2e.test"]
-        out = l2.unreachable_seeds(seeds, "router.b.l2-e2e.test")
-        self.assertEqual(out, [seeds[0], "192.0.2.1:50072=p2.router.b.l2-e2e.test"])
+    def test_block_policy_denies_only_the_one_address(self):
+        pol = l2.block_egress_policy("pool-dyn", "172.21.0.7")
+        self.assertEqual(pol["spec"]["policyTypes"], ["Egress"])
+        self.assertEqual(pol["spec"]["podSelector"]["matchLabels"], {"app.kubernetes.io/instance": "pool-dyn"})
+        block = pol["spec"]["egress"][0]["to"][0]["ipBlock"]
+        self.assertEqual((block["cidr"], block["except"]), ("0.0.0.0/0", ["172.21.0.7/32"]))
+
+    def test_patch_sets_the_replica_ingress_and_sni_for_the_replica_list(self):
+        patch = l2.stargate_registry_patch("c", federation=True, ingress="172.21.0.4:50072",
+                                           sni_suffix="router.a.l2-e2e.test")
+        env = {e["name"]: e["value"] for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]}
+        self.assertEqual(env["STARGATE_REPLICA_INGRESS_ADDRESS"], "172.21.0.4:50072")
+        self.assertEqual(env["STARGATE_REPLICA_SNI_NAME"], "$(POD_NAME).router.a.l2-e2e.test")
+        plain = l2.stargate_registry_patch("c")["spec"]["template"]["spec"]["containers"][0]["env"]
+        self.assertNotIn("STARGATE_REPLICA_INGRESS_ADDRESS", [e["name"] for e in plain])
+
+    def test_removal_covers_the_replica_ingress_env(self):
+        d = {"spec": {"template": {"spec": {"volumes": [], "containers": [{"name": "c", "env": [
+            {"name": "STARGATE_REPLICA_INGRESS_ADDRESS"}, {"name": "STARGATE_REPLICA_SNI_NAME"}, {"name": "A"}]}]}}}}
+        self.assertEqual([o["path"] for o in l2.registry_removal_ops(d, "c")],
+                         ["/spec/template/spec/containers/0/env/1", "/spec/template/spec/containers/0/env/0"])
+
+    def test_never_below_flags_a_dip_on_a_named_replica_only(self):
+        samples = [(1.0, {"a": 2, "b": 2, "v": 2}), (2.0, {"a": 2, "b": None, "v": 0}), (3.0, {"a": 1, "b": 2, "v": 2})]
+        self.assertEqual(l2.never_below(samples, ["a", "b"], 2, 0.0), (3.0, "a", 1))
+        self.assertIsNone(l2.never_below(samples, ["b"], 2, 0.0))  # a missed read is not a dip
+        self.assertIsNone(l2.never_below(samples, ["a"], 2, 3.5))  # only samples after the delete count
 
     def test_pool_metric_parsing(self):
         body = ('stargate_pool_members{pool_id="pool-dyn/l2-e2e/pool-proxy"} 1\n'
@@ -576,8 +599,8 @@ class L2PathTest(unittest.TestCase):
         self.assertEqual(second[0], first[0])  # same first message: same conversation key
         self.assertEqual([m["role"] for m in second], ["user", "assistant", "user"])
 
-    def helm_l2(self, count=2, seeds="{1.2.3.4:50072=a.test,5.6.7.8:50072=b.test}"):
-        seed_args = ["--set", f"l2.seeds={seeds}"] if seeds else []
+    def helm_l2(self, count=2, seed="http://1.2.3.4:50071"):
+        seed_args = ["--set", f"l2.discoverySeed={seed}"] if seed else []
         return subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=pool-x",
              "--set", "modelName=m", "--set", "workerToken=t", f"--set=backendCount={count}",
@@ -591,10 +614,10 @@ class L2PathTest(unittest.TestCase):
         out = self.helm_l2()
         for flag in ("--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
                      "--l2-replica-id=pool-x-0", "--l2-replica-id=pool-x-1",
-                     "--l2-seed=1.2.3.4:50072=a.test", "--l2-seed=5.6.7.8:50072=b.test"):
+                     "--l2-discovery-seed=http://1.2.3.4:50071"):
             self.assertIn(flag, out)
         for gone in ("--stargate-address", "--cluster-id", "--backend-connectivity", "--tunnel-protocol",
-                     "--auth-token-file", "--quic-insecure"):
+                     "--auth-token-file", "--quic-insecure", "--l2-seed"):
             self.assertNotIn(f"- {gone}", out)  # as an argument (the comments may name them)
         self.assertIn("--tls-cert-path=/var/run/l2/tls/ca.crt", out)
         self.assertIn("path: /ready", out)
@@ -605,26 +628,26 @@ class L2PathTest(unittest.TestCase):
         self.assertEqual(decl["routing_key"], "l2-e2e")
 
     @unittest.skipUnless(shutil.which("helm"), "helm not installed")
-    def test_chart_refuses_the_pool_path_without_seeds_or_projected_auth(self):
+    def test_chart_refuses_the_pool_path_without_a_seed_models_or_projected_auth(self):
         with self.assertRaises(subprocess.CalledProcessError):
-            self.helm_l2(seeds=None)
+            self.helm_l2(seed=None)
         no_models = subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
-             "--set", "auth.mode=projected", "--set", "l2.seeds={1.2.3.4:50072=a.test}"], capture_output=True, text=True)
+             "--set", "auth.mode=projected", "--set", "l2.discoverySeed=http://1.2.3.4:50071"], capture_output=True, text=True)
         self.assertNotEqual(no_models.returncode, 0)
         self.assertIn("declaration.models", no_models.stderr)
         bad_seed = subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
-             "--set", "auth.mode=projected", "--set", "l2.seeds={nonsense}",
+             "--set", "auth.mode=projected", "--set", "l2.discoverySeed=nonsense",
              "--set", "declaration.models[0].name=m"], capture_output=True, text=True)
         self.assertNotEqual(bad_seed.returncode, 0)
-        self.assertIn("HOST:PORT=SNI", bad_seed.stderr)
+        self.assertIn("l2.discoverySeed", bad_seed.stderr)
         bad = subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b",
-             "--set", "path=l2", "--set", "l2.seeds={a=b}"], capture_output=True, text=True)
+             "--set", "path=l2", "--set", "l2.discoverySeed=http://1.2.3.4:50071"], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("projected", bad.stderr)
 

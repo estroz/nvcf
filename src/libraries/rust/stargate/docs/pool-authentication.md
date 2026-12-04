@@ -116,11 +116,12 @@ Allowlists fail closed (D-SEC-07). For `models` and `routing_keys`, an absent
 key allows nothing, `["*"]` allows everything, and any other list allows
 exactly its entries. In `routing_keys`, `""` stands for unscoped traffic.
 
-Today's registration and handshake carry no announced routing key, so a
+The registration and handshake carry no announced routing key, so a
 connection binds to the namespace's single declared routing key. A namespace
 with several routing keys, or `"*"`, is refused for serving and publishing
-(`ambiguous_routing_key`), and one with none is refused (`no_routing_key`),
-until handshake v2 announces the key (tracked with Q-05).
+(`ambiguous_routing_key`), and one with none is refused (`no_routing_key`)
+(tracked with Q-05). The v2 control stream's `poolHello` must announce that
+bound key ([pool control stream](pool-control-stream.md)).
 
 Validation rejects: an unknown `version`, duplicate cluster IDs or issuers, a
 cluster ID with `/`, namespace or service-account names that are not
@@ -277,9 +278,13 @@ tunnel make-before-break when its projected token file rotates (at 80 percent
 of the lifetime), so expiry never reaches an active tunnel. That belongs to
 the tunnel-client slice, not to Stargate.
 
-Until the control stream carries `tokenRefresh` (handshake v2 slice), a
-connection closes once its token expires plus the leeway and the pool
-reconnects. In-band refresh removes that reconnect.
+Over the v2 control stream ([pool control stream](pool-control-stream.md)), a
+pool sends `tokenRefresh` with its rotated token. Stargate verifies it for the
+`serve` right; when it authenticates the same pool ID and routing key, the
+tunnel's expiry moves to the new token's, so the expiry close does not fire. A
+refused refresh keeps the current token, which is revalidated at once. v1
+tunnels have no control stream: they close once their token expires plus the
+leeway, and the pool reconnects.
 
 ## Legacy Worker Tokens
 
@@ -356,7 +361,6 @@ keys come from JWKS components.
 
 ## Not Covered Yet
 
-- In-band `tokenRefresh` on the control stream (D-SEC-03); see Revalidation.
 - TLS on the gateway hop (D-SEC-01, D-SEC-02).
 - Pool-side token file reading lives in the pool proxy; Pylon's existing
   `AuthTokenProvider::File` re-reads a projected token file on every use.

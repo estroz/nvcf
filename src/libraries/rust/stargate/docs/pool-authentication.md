@@ -376,5 +376,8 @@ keys come from JWKS components.
 ## Not Covered Yet
 
 - TLS on the gateway hop (D-SEC-01, D-SEC-02).
-- Pool-side token file reading lives in the pool proxy; Pylon's existing
-  `AuthTokenProvider::File` re-reads a projected token file on every use.
+- Pool-side token file reading lives in the pool proxy. On its L2 pool path
+  Pylon reads the projected token with pool-link's provider for every
+  handshake and sends `tokenRefresh` before it expires
+  ([Pylon pool path](pylon-pool-path.md)); its legacy path keeps
+  `AuthTokenProvider` for worker tokens.

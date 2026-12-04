@@ -58,52 +58,37 @@ impl FromStr for UpstreamBackend {
     }
 }
 
-/// Default priority band ceiling; see [`dynamo::request_priority`].
-pub const DEFAULT_PRIORITY_CEILING: u32 = 3600;
+/// Default priority band ceiling; see [`dynamo::request_priority`]. The same value as pool-link's
+/// `headers::DEFAULT_PRIORITY_CEILING`.
+pub const DEFAULT_PRIORITY_CEILING: u32 = dynamo_pool_link::headers::DEFAULT_PRIORITY_CEILING;
 
+// D-PXY-07 (SRD PXY-05), D-PXY-12 (SRD PXY-05, PXY-06): the priority mapping lives once, in
+// pool-link's header policy; it is Pylon's former mapping rule for rule. Inbound engine priority
+// headers are stripped by the shared request filter in every backend mode, so Pylon stays their
+// only writer.
 pub(crate) mod dynamo {
-    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-
-    /// Engine priority headers pylon derives; the names stay out of the
-    /// shared tunnel contract because only pylon speaks them.
-    pub(crate) const HEADER_REQUEST_PRIORITY: &str = "x-dynamo-request-priority";
-    pub(crate) const HEADER_REQUEST_STRICT_PRIORITY: &str = "x-dynamo-request-strict-priority";
-
-    /// Denylist of engine headers pylon owns: inbound values are stripped in
-    /// every backend mode so pylon stays their only writer. Scoped to the
-    /// priority headers for now; other engine headers are tracked separately.
-    const STRIPPED_REQUEST_HEADERS: [&str; 2] =
-        [HEADER_REQUEST_PRIORITY, HEADER_REQUEST_STRICT_PRIORITY];
-
-    pub(crate) fn is_stripped_engine_header(name: &HeaderName) -> bool {
-        STRIPPED_REQUEST_HEADERS.contains(&name.as_str())
-    }
+    use reqwest::header::HeaderMap;
 
     /// Map the platform rank (lower wins, absent = unconfigured) to the
     /// engine value (higher wins, read as seconds of queue head start):
     /// `max(0, ceiling - rank)`, with absent as the lowest value. The head
     /// start is bounded so prioritized traffic cannot starve the rest.
+    #[cfg(test)]
     pub(crate) fn request_priority(priority: Option<u32>, ceiling: u32) -> i32 {
-        let ceiling = ceiling.min(i32::MAX as u32);
-        let rank = priority.unwrap_or(ceiling).min(ceiling);
-        (ceiling - rank) as i32
+        dynamo_pool_link::headers::dynamo_request_priority(priority, ceiling)
     }
 
-    /// Emit both priority headers on every inference request.
+    /// Emit both priority headers (`x-dynamo-request-priority` and
+    /// `x-dynamo-request-strict-priority: 0`) on every inference request.
     pub(crate) fn apply_priority_headers(
         priority: Option<u32>,
         ceiling: u32,
         upstream_headers: &mut HeaderMap,
     ) -> i32 {
-        let dynamo_priority = request_priority(priority, ceiling);
-        upstream_headers.insert(
-            HeaderName::from_static(HEADER_REQUEST_PRIORITY),
-            HeaderValue::from(dynamo_priority),
-        );
-        upstream_headers.insert(
-            HeaderName::from_static(HEADER_REQUEST_STRICT_PRIORITY),
-            HeaderValue::from_static("0"),
-        );
-        dynamo_priority
+        dynamo_pool_link::headers::apply_dynamo_priority_headers(
+            priority,
+            ceiling,
+            upstream_headers,
+        )
     }
 }

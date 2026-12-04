@@ -14,6 +14,7 @@ tests. This page is navigation, not a second architecture specification.
 | Configure load-balancing algorithms or request overrides | [Load balancer configuration](load-balancer-configuration.md) | `crates/stargate/src/load_balancer/`, `crates/stargate/src/http_proxy/` | [NVCF request-router metrics](../../../../../docs/observability/metrics/llm-request-router/metrics.md), [API gateway contract](api-gateway-contract.md) |
 | Add or onboard a pylon model | [Pylon onboarding](operations/pylon-onboarding.md) | `crates/pylon-lib/src/`, `crates/pylon/src/` | [Runtime stats interface](runtime-stats-interface.md), [CLI reference](reference/cli.md) |
 | Configure pool or gateway authentication, issuer registry, production checks | [Pool and upstream authentication](pool-authentication.md) | `crates/stargate/src/auth/`, `crates/stargate/src/main/startup.rs` | [API gateway contract](api-gateway-contract.md) |
+| Run Pylon as an L2 pool proxy (projected token, pool declaration, readiness, drain) | [Pylon pool path](pylon-pool-path.md) | `crates/pylon-lib/src/l2.rs`, `crates/pylon/src/startup.rs`, `crates/stargate/tests/suite/pylon_pool_path.rs` | [Pool control stream](pool-control-stream.md), [pool authentication](pool-authentication.md) |
 | Change the handshake v2, the pool control stream, pool membership, leases or freshness | [Pool control stream and pool view](pool-control-stream.md) | `crates/stargate/src/tunnel/reverse/control.rs`, `crates/stargate/src/routing_state/pool_view.rs`, `crates/stargate/src/tunnel/control_tests.rs` | [Pool and upstream authentication](pool-authentication.md), [multi-backend cluster routing](multi-backend-clusters.md) |
 | Change WatchStargates, the replica list, replica states, other regions, or pool coverage | [Stargate replica discovery](replica-discovery.md) | `crates/stargate/src/control_plane/replica_list.rs`, `crates/stargate/src/control_plane/watch_stargates.rs`, `crates/stargate/tests/suite/watch_stargates_v2.rs` | [Pool and upstream authentication](pool-authentication.md), [pool control stream](pool-control-stream.md) |
 | Change QUIC, HTTP/3, WebTransport, or backend connectivity | [Tunnel transport selection](tunnel-transports.md) | `crates/protocol/` (re-export; the wire code is `src/wire/` in dynamo-pool-link), `crates/pylon-lib/src/quic_http_tunnel/`, `crates/stargate-k8s-router/` | [Deployment shape](operations/deployment-shape.md) |
@@ -34,6 +35,7 @@ or automated checks consume their exact behavior:
 - [Tunnel transport selection](tunnel-transports.md)
 - [Pool and upstream authentication](pool-authentication.md)
 - [Pool control stream and pool view](pool-control-stream.md)
+- [Pylon as an L2 pool proxy](pylon-pool-path.md)
 - [Stargate replica discovery](replica-discovery.md)
 - [Multi-backend cluster routing](multi-backend-clusters.md)
 - [Load balancer configuration](load-balancer-configuration.md)

@@ -260,10 +260,11 @@ impl ProxyRequestRun<'_> {
             return finish_attempt(self, chosen, disposition, Ok(upstream));
         }
         let (outcome, retry_reason, message) = match retry {
+            // D-SG-04 (SRD ING-08, SEL-08): queue mismatch and draining stay in the pool first.
             UpstreamRetry::AlternateBackend(reason) => (
                 ProxyAttemptOutcome::RetryAlternateBackend(chosen.registration.registration_key()),
                 reason,
-                "retrying request on a sibling backend after local queue mismatch",
+                "retrying request on a sibling backend of the same cluster",
             ),
             UpstreamRetry::AlternateCluster(reason) => (
                 ProxyAttemptOutcome::RetryAlternateCluster(chosen.cluster_id.clone()),

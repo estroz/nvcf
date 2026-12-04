@@ -177,8 +177,10 @@ Rules:
 1. Transport-local backend failure marks the backend failed.
 2. If the cluster has another active backend, try that sibling first.
 3. Retryable upstream responses after upstream execution fail the cluster.
-4. Pylon `queue_estimate_mismatch` before upstream execution fails only the
-   rejecting backend first.
+4. Pylon `queue_estimate_mismatch` before upstream execution, and an L2 pool
+   proxy's `draining` refusal (SDD D-SG-04), fail only the rejecting backend
+   first: a sibling backend of the cluster (a replica of the same pool) is
+   tried before another cluster.
 5. After cluster failure, rerun load balancing without failed clusters.
 
 ## Validation Rules

@@ -276,6 +276,11 @@ impl<'a> ProxyRequestRun<'a> {
         }
     }
 
+    // D-SG-04 (SRD ING-08, SEL-08): a refusal retried on a sibling (queue mismatch, a draining
+    // replica) tries the cluster's other backends first; when none is left, the cluster is
+    // excluded and the request moves to another cluster (pool) through a new routing attempt.
+    /// The next backend of `selected_cluster` that has not failed this request. With none left,
+    /// marks the cluster failed and returns `None`, so routing picks another cluster.
     fn select_unfailed_backend(
         &mut self,
         selected_cluster: &SelectedClusterRun,

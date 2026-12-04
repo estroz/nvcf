@@ -20,6 +20,7 @@ pub use stargate_tls::ServerTlsIdentity;
 mod bringup;
 mod drain;
 mod generated_request_id;
+pub mod l2;
 mod model_discovery;
 mod model_lifecycle;
 mod output_token_parser;

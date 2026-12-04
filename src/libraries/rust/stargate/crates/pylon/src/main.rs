@@ -184,6 +184,23 @@ struct Args {
     /// Path to file containing the auth token (re-read on each use for rotation)
     #[arg(long, env = "STARGATE_AUTH_TOKEN_FILE", value_name = "PATH")]
     auth_token_file: Option<String>,
+    /// L2 pool path: the pool declaration file (JSON, the Dynamo frontend's format, watched for changes). With --l2-token-file, Pylon joins L2 as a pool proxy (raw QUIC tunnels with handshake v2 and the control stream) instead of registering over gRPC
+    #[arg(long, env = "PYLON_L2_POOL_CONFIG", value_name = "PATH")]
+    l2_pool_config: Option<String>,
+    /// L2 pool path: the projected service-account token file (audience `stargate`), re-read for every handshake and token refresh. Required with --l2-pool-config
+    #[arg(long, env = "PYLON_L2_TOKEN_FILE", value_name = "PATH")]
+    l2_token_file: Option<String>,
+    /// L2 pool path: a Stargate replica to dial, HOST:PORT or HOST:PORT=SERVER_NAME (TLS server name; default the host, or `stargate` for an IP or localhost). Repeat, or separate with commas, for several replicas
+    #[arg(
+        long = "l2-seed",
+        env = "PYLON_L2_SEEDS",
+        value_delimiter = ',',
+        value_name = "ADDR[=NAME]"
+    )]
+    l2_seeds: Vec<String>,
+    /// L2 pool path: this replica's ID, unique within the pool. Defaults to POD_UID, else HOSTNAME, else --inference-server-id
+    #[arg(long, env = "PYLON_L2_REPLICA_ID", value_name = "ID")]
+    l2_replica_id: Option<String>,
     /// Address for Prometheus metrics HTTP server
     #[arg(long, default_value = "0.0.0.0", value_name = "HOST")]
     metrics_host: String,

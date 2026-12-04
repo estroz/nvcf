@@ -95,6 +95,9 @@ struct PoolTokens {
     /// Authenticate without checking the purpose's rights, like an authenticator that has no
     /// separate rights; the session must still never widen or keep rights on a refresh.
     ignore_purpose: AtomicBool,
+    /// When set, the next revalidation blocks this long: it holds the session inside a
+    /// revalidation tick, so a test can make a tick span a freshness transition.
+    stall_next_revalidation: parking_lot::Mutex<Option<Duration>>,
 }
 
 impl PoolTokens {
@@ -108,6 +111,7 @@ impl PoolTokens {
             revalidation: parking_lot::Mutex::new(Some(Duration::from_millis(20))),
             revoked: AtomicBool::new(false),
             ignore_purpose: AtomicBool::new(false),
+            stall_next_revalidation: parking_lot::Mutex::new(None),
         })
     }
 
@@ -226,6 +230,10 @@ impl WorkerAuthenticator for PoolTokens {
         &self,
         principal: &Arc<PoolPrincipal>,
     ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        let stall = self.stall_next_revalidation.lock().take();
+        if let Some(stall) = stall {
+            std::thread::sleep(stall);
+        }
         if self.revoked.load(Ordering::SeqCst) {
             return Err(AuthRefusal::new(AuthRefusalReason::UnknownIdentity));
         }
@@ -1859,5 +1867,80 @@ async fn a_session_without_a_hello_is_closed() {
         .await
         .expect("closed without a hello");
     assert!(opened.elapsed() >= Duration::from_millis(500));
+    server.shutdown();
+}
+
+// D-SG-07 (SRD SEL-04): regression for the freshness timer. A value goes stale while the session
+// is busy handling a revalidation tick (the authenticator holds the tick across the stale
+// instant). The session must still apply that transition when the tick ends: the share stops
+// being offered. Before the fix the next wake-up was computed from "now", which skipped a
+// transition that had passed during the tick, and the stale share stayed routable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_transition_during_a_revalidation_tick_is_applied() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    server
+        .wait_for(MODEL, "fresh share routable", |cluster| cluster.is_some())
+        .await;
+    let freshness = test_config().freshness;
+    // The next tick (every 20 ms) starts well before the share goes stale and ends after it.
+    let stall = freshness + Duration::from_millis(200);
+    *server.tokens.stall_next_revalidation.lock() = Some(stall);
+    let stalled_at = Instant::now();
+    server
+        .wait_for(MODEL, "the stale share stops being offered", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    assert!(
+        stalled_at.elapsed() >= Duration::from_millis(400),
+        "the transition was applied after the tick, not before it"
+    );
+    assert!(
+        server.tokens.stall_next_revalidation.lock().is_none(),
+        "the stalled tick ran"
+    );
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07): the pool-wide default drain deadline does not restart when the only
+// draining member reconnects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_drain_deadline_survives_a_reconnect_of_the_draining_member() {
+    let server = Server::start().await;
+    let mut first = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    first.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let frame = drain_hello(&mut first, None);
+    assert_eq!(first.send(frame).await.rejected_reason, None);
+    server
+        .wait_for(MODEL, "draining with the default deadline", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        })
+        .await;
+    let deadline = server.cluster(MODEL).await.unwrap().drain_deadline;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut again = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .unwrap();
+    let frame = drain_hello(&mut again, None);
+    assert_eq!(again.send(frame).await.rejected_reason, None);
+    let mut draining = share(MODEL, 1, 1, 100.0);
+    draining.status = Some(ModelStatus::Draining);
+    again.update(vec![draining]).await;
+    tokio::time::timeout(WAIT, first.connection.closed())
+        .await
+        .expect("the older tunnel is superseded");
+    server
+        .wait_for(MODEL, "the reconnected member's share", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    assert_eq!(
+        server.cluster(MODEL).await.unwrap().drain_deadline,
+        deadline,
+        "the default deadline counts from the pool's first drain announcement"
+    );
     server.shutdown();
 }

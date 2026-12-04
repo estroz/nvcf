@@ -276,10 +276,8 @@ pub(super) fn pool_control_config_from_args(args: &Args) -> Result<PoolControlCo
     let go_away_drain = match args.pool_go_away_drain_ms {
         Some(millis) => {
             let drain = Duration::from_millis(millis);
-            ensure!(
-                drain < shutdown_budget,
-                "--pool-go-away-drain-ms must be less than --shutdown-drain-timeout-ms"
-            );
+            PoolControlConfig::check_go_away_drain(drain, shutdown_budget)
+                .map_err(anyhow::Error::msg)?;
             drain
         }
         None => PoolControlConfig::go_away_drain_for(shutdown_budget),

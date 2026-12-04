@@ -165,10 +165,42 @@ impl PoolControlConfig {
     /// Default goAway drain: 25 s, under Stargate's default 30 s `--shutdown-drain-timeout-ms`.
     pub const DEFAULT_GO_AWAY_DRAIN: Duration = Duration::from_secs(25);
 
+    /// Extra time the reverse listener gives control sessions, beyond the goAway drain, before
+    /// it closes every remaining tunnel on shutdown: enough for a session's last idle poll and
+    /// its GoAway close. The goAway drain must leave at least this much of the process shutdown
+    /// budget.
+    pub const LISTENER_SHUTDOWN_SLACK: Duration = Duration::from_millis(250);
+
     /// The goAway drain for a process shutdown budget when none is configured: five sixths of
-    /// it (25 s of the default 30 s), leaving the rest for the GoAway close and the exit.
+    /// it (25 s of the default 30 s), and at most the budget less
+    /// [`Self::LISTENER_SHUTDOWN_SLACK`]. A budget too small for the slack gets half of it.
     pub fn go_away_drain_for(shutdown_budget: Duration) -> Duration {
-        shutdown_budget.saturating_mul(5) / 6
+        let drain = (shutdown_budget.saturating_mul(5) / 6)
+            .min(shutdown_budget.saturating_sub(Self::LISTENER_SHUTDOWN_SLACK));
+        if drain.is_zero() {
+            shutdown_budget / 2
+        } else {
+            drain
+        }
+    }
+
+    /// Checks an explicitly configured goAway drain against the process shutdown budget: the
+    /// listener's slack must still fit after it.
+    pub fn check_go_away_drain(
+        go_away_drain: Duration,
+        shutdown_budget: Duration,
+    ) -> std::result::Result<(), String> {
+        if go_away_drain + Self::LISTENER_SHUTDOWN_SLACK > shutdown_budget {
+            return Err(format!(
+                "--pool-go-away-drain-ms ({} ms) must be at least {} ms below \
+                 --shutdown-drain-timeout-ms ({} ms): the listener needs that long after the \
+                 goAway drain to close the remaining tunnels before the process exits",
+                go_away_drain.as_millis(),
+                Self::LISTENER_SHUTDOWN_SLACK.as_millis(),
+                shutdown_budget.as_millis()
+            ));
+        }
+        Ok(())
     }
 
     /// Checks the values: each is non-zero, the lease and heartbeat fit the ack's `u32`

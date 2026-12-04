@@ -102,11 +102,6 @@ pub(crate) const REVOKED_TUNNEL_DRAIN: Duration = Duration::from_secs(5 * 60);
 /// How often a closing tunnel checks whether it is idle.
 const CLOSE_IDLE_POLL: Duration = Duration::from_millis(50);
 
-/// Extra time the listener gives control sessions, beyond their goAway drain, before it closes
-/// every tunnel on shutdown: enough for a session's last idle poll and its GoAway close. The
-/// goAway drain leaves room for it under the process shutdown budget.
-const CONTROL_SESSION_SHUTDOWN_SLACK: Duration = Duration::from_millis(250);
-
 /// Closes `connection` as soon as no request is in flight on it, or once `grace` has passed,
 /// with application error `code` and `reason`. Returns early if the peer closes first.
 ///
@@ -358,7 +353,7 @@ impl QuicHttpProxy {
                 // in-flight requests finish before the remaining tunnels close.
                 control_sessions.close();
                 let _ = tokio::time::timeout(
-                    go_away_drain + CONTROL_SESSION_SHUTDOWN_SLACK,
+                    go_away_drain + PoolControlConfig::LISTENER_SHUTDOWN_SLACK,
                     control_sessions.wait(),
                 )
                 .await;

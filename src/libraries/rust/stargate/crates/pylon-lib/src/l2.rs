@@ -16,9 +16,11 @@
 //! Pylon as an L2 pool proxy: the projected-token path.
 //!
 //! When Pylon is given a projected service-account token file and a pool declaration file, it
-//! joins L2 as a pool proxy replica instead of registering over gRPC: it dials each Stargate
-//! replica with pool-link's tunnel client (handshake v2), runs pool-link's relay role on every
-//! tunnel's control stream, and serves the request streams with its own forwarding. The legacy
+//! joins L2 as a pool proxy replica instead of registering over gRPC: it follows the
+//! environment's Stargate replica list from one seed (pool-link's WatchStargates v2 follower),
+//! dials each listed replica with pool-link's tunnel client (handshake v2), runs pool-link's
+//! relay role on every tunnel's control stream, and serves the request streams with its own
+//! forwarding. The legacy
 //! path (worker tokens, gRPC registration, HTTP/3 and WebTransport, D-SEC-08) is unchanged and
 //! stays the default; the two are never active together (the `pylon` binary chooses).
 //!
@@ -27,8 +29,18 @@
 //! - SDD 3.5, D-PXY-01 (PXY-01, RES-07): pool-link's [`TunnelClient`](dynamo_pool_link::client::TunnelClient):
 //!   raw QUIC with the replica's name as SNI, handshake v2 (version, pool token, replica ID,
 //!   incarnation), client-side keep-alive, one stream per request, reconnects with jittered
-//!   backoff from 1 s to 30 s ([`start_pool_proxy`]). A replica's tunnel task that panics is
-//!   logged and started again by the supervisor, after a backoff of its own.
+//!   backoff from 1 s to 30 s ([`start_pool_proxy`]).
+//! - SDD 3.7, D-DSC-02 (DSC-02), D-DSC-03 (PRL-05, RES-07), D-DSC-04 (DSC-09, RES-03): with
+//!   [`StargateReplicas::Discovery`] (`--l2-discovery-seed`), pool-link's
+//!   [`Discovery`](dynamo_pool_link::discovery::Discovery) follows the environment's list from
+//!   one seed (WatchStargates v2, presenting the pool token), and its
+//!   [`TunnelSet`](dynamo_pool_link::discovery::TunnelSet) owns the tunnels: one per listed
+//!   replica that is not `DRAINING`, dialed at the listed ingress address with the listed SNI
+//!   name; a removed or draining replica's tunnel drains; a list outage changes nothing.
+//!   [`StargateReplicas::Static`] (`--l2-seed`) stays for tests and local development.
+//! - SDD 4.7, D-SEC-02 (SEC-L2-02, PSA-01): the seed's TLS is verified against the L2 CA bundle
+//!   (or the platform roots); the `pylon` binary installs aws-lc-rs as the process's rustls
+//!   provider before any connection, so the discovery follower's tonic channel uses it too.
 //! - SDD 3.5, D-PXY-02 (PXY-02, PXY-03, BKD-01, BKD-02, BKD-03): the handler is Pylon's
 //!   `forward_tunnel_request` ([`PylonTunnelHandler`]).
 //! - SDD 3.5, D-PXY-03 (PXY-04, OVL-03), D-PXY-07 (PXY-05), D-PXY-08 (PXY-14), D-PXY-12 (PXY-05,
@@ -51,7 +63,7 @@
 //!   fit one `poolHello`) at startup and by the watcher; a change is announced at once, a
 //!   deletion withdraws the pool.
 //! - SDD 4.7, D-SEC-03 (PSA-02, PSA-06): pool-link's token provider reads the projected token
-//!   file on every handshake and for `tokenRefresh`.
+//!   file on every handshake, for `tokenRefresh` and for every WatchStargates v2 call.
 //! - SDD 2.1, D-DEP-01 (PRC-03, SVC-07): the shared code is pool-link's; engine forwarding,
 //!   queue admission, calibration and stats collection stay in Pylon. HTTP/3 and WebTransport
 //!   stay Pylon-only and legacy-only.
@@ -63,17 +75,30 @@
 //! | `--inference-server-id` | the replica ID (`--l2-replica-id`, else `POD_UID`, else `HOSTNAME`, else `--inference-server-id`) |
 //! | `--tls-cert-path` (trust anchor) | `TlsTrust::from_pem` |
 //! | `--quic-insecure` | `TlsTrust::InsecureSkipVerify` |
-//! | reverse-tunnel target from the registration ack, SNI override | `--l2-seed ADDR[=SERVER_NAME]`, a `ReplicaTarget` |
+//! | `--stargate-address` and the WatchStargates v1 follower | `--l2-discovery-seed URL` (WatchStargates v2), a `DiscoveryConfig` |
+//! | `--grpc-tls-ca-cert-path` | the seed's trust (`SeedTrust::from_pem`), else `--tls-cert-path`'s bundle |
+//! | reverse-tunnel target from the registration ack, SNI override | the listed `ingress_address` and `sni_name`; for tests `--l2-seed ADDR[=SERVER_NAME]`, a `ReplicaTarget` |
 //! | `--auth-token`, `--auth-token-file` (worker token) | `--l2-token-file` (projected token, pool-link `TokenProvider::File`) |
 //! | `--pylon-shutdown-drain-timeout-ms` | the same budget ([`PoolProxyConfig::shutdown_drain_timeout`]) |
 //!
 //! # Deviations and design notes
 //!
-//! - Design note (D-DSC-03): the replicas come from `--l2-seed` (one or more). Pylon's
-//!   WatchStargates v1 follower is not used for this path: v1 entries carry only gRPC addresses
-//!   (the reverse-tunnel address came from the registration ack), and with an issuer registry
-//!   Stargate serves v1 lists only to unauthenticated readers it explicitly allows (D-SEC-08).
-//!   [`StargateReplicas::Watch`] is the seam for pool-link's WatchStargates v2 follower.
+//! - Design note (D-DSC-03): Pylon's own WatchStargates v1 follower is not used on this path:
+//!   v1 entries carry only gRPC addresses (the reverse-tunnel address came from the registration
+//!   ack), and with an issuer registry Stargate serves v1 lists only to unauthenticated readers
+//!   it explicitly allows (D-SEC-08). pool-link's follower asks for v2 and reads a v1 answer
+//!   only as its fallback (D-DSC-06).
+//! - Design note (D-DSC-03, D-PXY-01): on the discovery path `TunnelSet` alone restarts a
+//!   replica tunnel whose task panicked: it counts as stopped and is dialed again at the next
+//!   reconciliation, at once and without a backoff of its own. Pylon does not wrap `TunnelSet`
+//!   with its supervisor, which could only restart the whole set. A panic in Pylon's request
+//!   handler or in the relay role never ends a tunnel (pool-link runs each in its own task), so
+//!   only a pool-link fault can panic a tunnel task; a panic of the whole set ends the pool
+//!   proxy's task, which the `pylon` binary treats as critical (it exits). The supervisor with
+//!   its doubling backoff stays for `--l2-seed`. A restart backoff inside `TunnelSet` is a
+//!   pool-link follow-up.
+//! - Design note (D-DSC-02): a `None` discovery token is filled in with the tunnel client's, so
+//!   the list and the tunnels present the same projected token.
 //! - Design note (D-PXY-06): the legacy accept window (keep accepting for 2 s after the
 //!   registration closes, because routers keep sending until they see the close) becomes the
 //!   wait for Stargate's ack of the draining report: until then the tunnels serve normally;
@@ -100,6 +125,9 @@ pub use dynamo_pool_link::client::{
     TunnelClientConfig,
 };
 pub use dynamo_pool_link::control::{MemberState, PoolDeclaration, RelayTiming, RolePhase};
+pub use dynamo_pool_link::discovery::{
+    DiscoveryConfig, DiscoveryStatus, ReplicaKey, SeedTrust, TunnelState,
+};
 pub use proxy::{
     DEFAULT_DECLARATION_POLL_INTERVAL, DEFAULT_WITHDRAW_TIMEOUT, PoolProxyConfig, PoolProxyError,
     PoolProxyHandle, StargateReplicas, start_pool_proxy,

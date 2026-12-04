@@ -190,7 +190,7 @@ struct Args {
     /// L2 pool path: the projected service-account token file (audience `stargate`), re-read for every handshake and token refresh. Required with --l2-pool-config
     #[arg(long, env = "PYLON_L2_TOKEN_FILE", value_name = "PATH")]
     l2_token_file: Option<String>,
-    /// L2 pool path: a Stargate replica to dial, HOST:PORT or HOST:PORT=SERVER_NAME (TLS server name; default the host, or `stargate` for an IP or localhost). Repeat, or separate with commas, for several replicas
+    /// L2 pool path: a Stargate replica to dial, HOST:PORT or HOST:PORT=SERVER_NAME (TLS server name; default the host, or `stargate` for an IP or localhost). Repeat, or separate with commas, for several replicas. For tests and local development; deployments use --l2-discovery-seed
     #[arg(
         long = "l2-seed",
         env = "PYLON_L2_SEEDS",
@@ -198,6 +198,9 @@ struct Args {
         value_name = "ADDR[=NAME]"
     )]
     l2_seeds: Vec<String>,
+    /// L2 pool path: the environment's seed, http(s)://HOST[:PORT] of the regional Stargate gRPC ingress. Pylon follows the replica list (WatchStargates v2) with the pool token and dials every listed replica. Use it, or --l2-seed, not both
+    #[arg(long, env = "PYLON_L2_DISCOVERY_SEED", value_name = "URL")]
+    l2_discovery_seed: Option<String>,
     /// L2 pool path: this replica's ID, unique within the pool. Defaults to POD_UID, else HOSTNAME, else --inference-server-id
     #[arg(long, env = "PYLON_L2_REPLICA_ID", value_name = "ID")]
     l2_replica_id: Option<String>,

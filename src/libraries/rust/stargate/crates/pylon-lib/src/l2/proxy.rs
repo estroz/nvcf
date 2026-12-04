@@ -17,7 +17,7 @@
 //! Pylon's forwarding as the handler, and the replica's lifecycle (readiness, declaration
 //! changes, withdraw, SIGTERM drain). See the parent module for the SDD items.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -30,6 +30,9 @@ use dynamo_pool_link::client::{
 };
 use dynamo_pool_link::control::{
     MemberState, PoolDeclaration, RelayError, RelayRole, RelayTiming, RolePhase,
+};
+use dynamo_pool_link::discovery::{
+    Discovery, DiscoveryConfig, DiscoveryError, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
 };
 use parking_lot::Mutex;
 use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
@@ -58,40 +61,20 @@ const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
 /// The `withdraw` reason sent when the declaration file is deleted.
 const WITHDRAW_REASON: &str = "pool declaration deleted";
 
-// D-DSC-03 (SRD PRL-05, RES-07): the seam for discovery. A follower publishes the listed
-// replicas; the proxy dials every one and drains the ones that leave the list.
+// D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07): where the replicas to dial come from.
 /// The Stargate replicas the pool proxy dials.
 #[derive(Debug, Clone)]
 pub enum StargateReplicas {
-    /// A fixed list: the configured seeds (`--l2-seed`). This slice's only source.
+    /// A fixed list (`--l2-seed`): for tests, local development and environments without
+    /// WatchStargates v2. Each replica is dialed until shutdown; a tunnel task that fails is
+    /// started again by Pylon's supervisor with a backoff.
     Static(Vec<ReplicaTarget>),
-    /// A live list published by a discovery follower (pool-link's WatchStargates v2 follower,
-    /// D-DSC-03, is built in a parallel slice). Every listed replica is dialed; one that leaves
-    /// the list is drained (its in-flight requests finish, new streams are refused with
-    /// `draining`). When the sender is dropped the last list stays (D-DSC-04).
-    Watch(watch::Receiver<Vec<ReplicaTarget>>),
-}
-
-impl StargateReplicas {
-    fn current(&mut self) -> Vec<ReplicaTarget> {
-        match self {
-            Self::Static(targets) => targets.clone(),
-            Self::Watch(receiver) => receiver.borrow_and_update().clone(),
-        }
-    }
-
-    /// Waits for the next list; never completes for a static list or a closed watch.
-    async fn changed(&mut self) -> Vec<ReplicaTarget> {
-        match self {
-            Self::Static(_) => std::future::pending().await,
-            Self::Watch(receiver) => {
-                if receiver.changed().await.is_err() {
-                    return std::future::pending().await;
-                }
-                receiver.borrow_and_update().clone()
-            }
-        }
-    }
+    /// The environment's replica list, followed from its one seed with pool-link's
+    /// WatchStargates v2 follower (`--l2-discovery-seed`). pool-link's `TunnelSet` keeps one
+    /// tunnel per listed replica that is not draining, dials new ones, drains removed ones and
+    /// keeps everything through a list outage (D-DSC-04). A `None` token is filled in with the
+    /// tunnel client's.
+    Discovery(Box<DiscoveryConfig>),
 }
 
 /// Why the pool proxy could not start.
@@ -104,8 +87,11 @@ pub enum PoolProxyError {
     #[error("invalid L2 relay configuration: {0}")]
     Relay(#[from] RelayError),
     /// No Stargate replica to dial.
-    #[error("no Stargate replica to dial: set --l2-seed")]
+    #[error("no Stargate replica to dial: set --l2-seed or --l2-discovery-seed")]
     NoReplicas,
+    /// The discovery follower refused its configuration.
+    #[error("invalid L2 discovery configuration: {0}")]
+    Discovery(#[from] DiscoveryError),
 }
 
 // D-PXY-01 (SRD PXY-01, RES-07), D-PRL-06 (SRD DSC-11): everything the projected-token path
@@ -201,6 +187,17 @@ impl MembershipReadiness {
 
 type ReplicaStatuses = Arc<Mutex<HashMap<ReplicaTarget, watch::Receiver<ReplicaStatus>>>>;
 
+/// Who owns the replica tunnels.
+enum TunnelOwner {
+    /// Pylon's supervisor, over a static list; its tasks' statuses.
+    Supervisor(ReplicaStatuses),
+    /// pool-link's discovery follower and the tunnel set it drives.
+    Discovery {
+        discovery: Discovery,
+        tunnel_set: TunnelSet<PylonTunnelHandler>,
+    },
+}
+
 /// The running projected-token pool path. Dropping it aborts every task; call
 /// [`Self::shutdown`] for the graceful drain.
 pub struct PoolProxyHandle {
@@ -208,7 +205,7 @@ pub struct PoolProxyHandle {
     readiness: Arc<MembershipReadiness>,
     tunnels: CancellationToken,
     tunnels_stopped: watch::Receiver<bool>,
-    statuses: ReplicaStatuses,
+    owner: TunnelOwner,
     drain: Arc<DrainRecorder>,
     shutdown_drain_timeout: Duration,
     drain_report_timeout: Duration,
@@ -231,8 +228,13 @@ impl std::fmt::Debug for PoolProxyHandle {
 /// serves request streams with Pylon's forwarding (`forwarding`, whose runtime state is also the
 /// relay role's load source). `readiness` backs `GET /ready` and follows membership.
 ///
+/// With [`StargateReplicas::Static`] each listed replica is dialed until shutdown by Pylon's
+/// supervisor. With [`StargateReplicas::Discovery`] pool-link's follower watches the
+/// environment's replica list (WatchStargates v2, presenting the pool token) and its `TunnelSet`
+/// owns the tunnels: one per listed replica that is not draining.
+///
 /// Fails, starting nothing, when the client configuration, a static replica target, the
-/// declaration or the relay timing is invalid.
+/// discovery configuration, the declaration or the relay timing is invalid.
 pub fn start_pool_proxy(
     config: PoolProxyConfig,
     forwarding: TunnelForwardingConfig,
@@ -250,12 +252,21 @@ pub fn start_pool_proxy(
         drain_report_timeout,
         withdraw_timeout,
     } = config;
-    if let StargateReplicas::Static(targets) = &replicas {
-        if targets.is_empty() {
-            return Err(PoolProxyError::NoReplicas);
+    match &mut replicas {
+        StargateReplicas::Static(targets) => {
+            if targets.is_empty() {
+                return Err(PoolProxyError::NoReplicas);
+            }
+            for target in targets.iter() {
+                target.validate()?;
+            }
         }
-        for target in targets {
-            target.validate()?;
+        // D-SEC-03 (SRD PSA-02, PSA-06): the list is read with the pool's own token.
+        StargateReplicas::Discovery(discovery) => {
+            if discovery.token.is_none() {
+                discovery.token = client_config.token.clone();
+            }
+            discovery.validate()?;
         }
     }
     let runtime_state = forwarding.runtime_state.clone();
@@ -289,27 +300,55 @@ pub fn start_pool_proxy(
     readiness.refresh();
     let tunnels = CancellationToken::new();
     let (tunnels_stopped_tx, tunnels_stopped) = watch::channel(false);
-    let statuses = ReplicaStatuses::default();
-    info!(
-        replica_id = %replica_id,
-        incarnation,
-        replicas = ?replicas.current(),
-        declaration = %declaration_path.display(),
-        "starting the L2 pool proxy (projected-token path)"
-    );
+    let (owner, tunnel_tasks) = match replicas {
+        StargateReplicas::Static(targets) => {
+            info!(
+                replica_id = %replica_id,
+                incarnation,
+                replicas = ?targets,
+                declaration = %declaration_path.display(),
+                "starting the L2 pool proxy (projected-token path, static seeds)"
+            );
+            let statuses = ReplicaStatuses::default();
+            let supervisor =
+                ReplicaSupervisor::new(client, backoff, tunnels.clone(), statuses.clone());
+            (
+                TunnelOwner::Supervisor(statuses),
+                TunnelTasks::Supervisor(supervisor, targets),
+            )
+        }
+        StargateReplicas::Discovery(config) => {
+            info!(
+                replica_id = %replica_id,
+                incarnation,
+                seed = %config.seed,
+                trust = ?config.trust,
+                declaration = %declaration_path.display(),
+                "starting the L2 pool proxy (projected-token path, WatchStargates v2 discovery)"
+            );
+            let discovery = Discovery::new(*config)?;
+            let tunnel_set = TunnelSet::new(client, discovery.subscribe());
+            (
+                TunnelOwner::Discovery {
+                    discovery: discovery.clone(),
+                    tunnel_set: tunnel_set.clone(),
+                },
+                TunnelTasks::Discovery(discovery, tunnel_set),
+            )
+        }
+    };
 
     let root = OwnedTask::spawn("L2 pool proxy", {
         let role = role.clone();
         let readiness = readiness.clone();
         let tunnels = tunnels.clone();
-        let statuses = statuses.clone();
         move |stop| async move {
             tokio::join!(
-                supervise_replicas(
-                    ReplicaSupervisor::new(client, backoff, tunnels.clone(), statuses),
-                    replicas,
+                run_tunnels(
+                    tunnel_tasks,
+                    tunnels.clone(),
                     tunnels_stopped_tx,
-                    stop.clone(),
+                    stop.clone()
                 ),
                 forward_load_changes(runtime_state, role.clone(), stop.clone()),
                 follow_membership(readiness.clone(), stop.clone()),
@@ -334,7 +373,7 @@ pub fn start_pool_proxy(
         readiness,
         tunnels,
         tunnels_stopped,
-        statuses,
+        owner,
         drain,
         shutdown_drain_timeout,
         drain_report_timeout,
@@ -354,13 +393,51 @@ impl PoolProxyHandle {
         self.readiness.readiness.is_ready()
     }
 
-    /// The status of the tunnel to each Stargate replica being dialed.
+    /// The status of the tunnel to each Stargate replica being dialed. With discovery, the
+    /// replicas whose tunnel runs, at the address and name the list gives.
     pub fn replica_statuses(&self) -> Vec<(ReplicaTarget, ReplicaStatus)> {
-        self.statuses
-            .lock()
-            .iter()
-            .map(|(target, status)| (target.clone(), status.borrow().clone()))
-            .collect()
+        match &self.owner {
+            TunnelOwner::Supervisor(statuses) => statuses
+                .lock()
+                .iter()
+                .map(|(target, status)| (target.clone(), status.borrow().clone()))
+                .collect(),
+            TunnelOwner::Discovery {
+                discovery,
+                tunnel_set,
+            } => {
+                let list = discovery.list();
+                tunnel_set
+                    .status()
+                    .into_iter()
+                    .filter_map(|(key, state)| {
+                        let TunnelState::Running(status) = state else {
+                            return None;
+                        };
+                        let target = list.get(&key)?.target()?;
+                        Some((target, status))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// With discovery, the follower's status: whether the seed's list is live, unavailable or
+    /// refused. `None` for static seeds.
+    pub fn discovery_status(&self) -> Option<DiscoveryStatus> {
+        match &self.owner {
+            TunnelOwner::Discovery { discovery, .. } => Some(discovery.status()),
+            TunnelOwner::Supervisor(_) => None,
+        }
+    }
+
+    /// With discovery, what the tunnel set does about each listed replica (running, stopping,
+    /// gone away, not dialed). `None` for static seeds.
+    pub fn tunnel_states(&self) -> Option<BTreeMap<ReplicaKey, TunnelState>> {
+        match &self.owner {
+            TunnelOwner::Discovery { tunnel_set, .. } => Some(tunnel_set.status()),
+            TunnelOwner::Supervisor(_) => None,
+        }
     }
 
     /// Completes only if the pool proxy's task ends on its own (a panic): a critical failure.
@@ -437,8 +514,9 @@ impl<H: TunnelHandler> ReplicaRunner for TunnelClient<H> {
         shutdown: CancellationToken,
     ) -> Result<(watch::Receiver<ReplicaStatus>, TunnelRun), TunnelError> {
         let (tunnel, status) = self.replica(target.clone())?;
-        // The supervisor only needs to know that the run ended; pool-link's `ReplicaEnd` (shutdown
-        // or goAway) matters once the discovery follower owns replica lifetimes (D-DSC-03).
+        // The supervisor only needs to know that the run ended. A tunnel built without
+        // `stop_after_go_away` ends only on shutdown: after a goAway it redials the same address
+        // on its own, which is what a fixed seed wants (the replica comes back there).
         Ok((
             status,
             Box::pin(async move {
@@ -448,17 +526,17 @@ impl<H: TunnelHandler> ReplicaRunner for TunnelClient<H> {
     }
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-DSC-03 (SRD PRL-05, RES-07): one long-running tunnel per
-// listed Stargate replica, each reconnecting with pool-link's jittered backoff; a tunnel task
-// that panics is started again with a backoff of its own.
-/// Keeps one tunnel task per listed Stargate replica.
+// D-PXY-01 (SRD PXY-01, RES-07): with fixed seeds, one long-running tunnel per seed, each
+// reconnecting with pool-link's jittered backoff; a tunnel task that panics is started again
+// with a backoff of its own. With discovery, pool-link's `TunnelSet` does this instead.
+/// Keeps one tunnel task per fixed Stargate replica (`--l2-seed`).
 pub(crate) struct ReplicaSupervisor<R> {
     runner: R,
     /// The client's reconnect backoff bounds, reused to space the restarts of a panicked task.
     backoff: BackoffConfig,
     tunnels: CancellationToken,
     statuses: ReplicaStatuses,
-    /// Per listed replica, the token that drains its tunnel.
+    /// Per replica, the token that drains its tunnel.
     running: HashMap<ReplicaTarget, CancellationToken>,
     tasks: JoinSet<()>,
     /// The replica each task runs, and when the task was started.
@@ -486,25 +564,8 @@ impl<R: ReplicaRunner> ReplicaSupervisor<R> {
         }
     }
 
-    /// Starts a tunnel for every listed replica without one and drains the tunnels of replicas
-    /// no longer listed. A malformed target from a live list is logged and skipped.
-    fn reconcile(&mut self, targets: &[ReplicaTarget]) {
-        let statuses = &self.statuses;
-        let failures = &mut self.failures;
-        self.running.retain(|target, token| {
-            let keep = targets.contains(target);
-            if !keep {
-                info!(
-                    server_name = %target.server_name,
-                    dial_addr = %target.dial_addr,
-                    "Stargate replica left the list; draining its tunnel"
-                );
-                token.cancel();
-                statuses.lock().remove(target);
-                failures.remove(target);
-            }
-            keep
-        });
+    /// Starts a tunnel for every replica that has none.
+    fn start_all(&mut self, targets: &[ReplicaTarget]) {
         for target in targets {
             if !self.running.contains_key(target) {
                 self.start(target, Duration::ZERO);
@@ -598,20 +659,56 @@ fn restart_delay(backoff: &BackoffConfig, failures: u32) -> Duration {
         .min(backoff.max)
 }
 
+/// What runs the replica tunnels: Pylon's supervisor over a static list, or pool-link's
+/// discovery follower and tunnel set.
+enum TunnelTasks {
+    Supervisor(
+        ReplicaSupervisor<TunnelClient<PylonTunnelHandler>>,
+        Vec<ReplicaTarget>,
+    ),
+    Discovery(Discovery, TunnelSet<PylonTunnelHandler>),
+}
+
+/// Runs the replica tunnels until `tunnels` is cancelled (shutdown or withdraw), waits for every
+/// tunnel to drain, reports that on `tunnels_stopped`, and returns once `stop` is cancelled.
+async fn run_tunnels(
+    tasks: TunnelTasks,
+    tunnels: CancellationToken,
+    tunnels_stopped: watch::Sender<bool>,
+    stop: CancellationToken,
+) {
+    match tasks {
+        TunnelTasks::Supervisor(supervisor, targets) => {
+            supervise_replicas(supervisor, targets, tunnels_stopped, stop).await;
+        }
+        // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): the follower keeps the
+        // list until the process stops; the tunnel set drains every tunnel once `tunnels` is
+        // cancelled and returns when all ended.
+        TunnelTasks::Discovery(discovery, tunnel_set) => {
+            let follow = discovery.run(stop.clone());
+            let drive = async {
+                tunnel_set.run(tunnels).await;
+                tunnels_stopped.send_replace(true);
+                stop.cancelled().await;
+            };
+            tokio::join!(follow, drive);
+        }
+    }
+}
+
 async fn supervise_replicas<R: ReplicaRunner>(
     mut supervisor: ReplicaSupervisor<R>,
-    mut replicas: StargateReplicas,
+    targets: Vec<ReplicaTarget>,
     tunnels_stopped: watch::Sender<bool>,
     stop: CancellationToken,
 ) {
     let tunnels = supervisor.tunnels.clone();
-    supervisor.reconcile(&replicas.current());
+    supervisor.start_all(&targets);
     loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
             () = tunnels.cancelled() => break,
-            next = replicas.changed() => supervisor.reconcile(&next),
             Some(ended) = supervisor.tasks.join_next_with_id(), if !supervisor.tasks.is_empty() => {
                 supervisor.on_task_end(ended);
             }
@@ -854,7 +951,7 @@ mod tests {
         let stop = CancellationToken::new();
         let supervisor = tokio::spawn(supervise_replicas(
             ReplicaSupervisor::new(runner.clone(), backoff, tunnels.clone(), statuses.clone()),
-            StargateReplicas::Static(vec![flaky.clone(), steady.clone()]),
+            vec![flaky.clone(), steady.clone()],
             stopped_tx,
             stop.clone(),
         ));

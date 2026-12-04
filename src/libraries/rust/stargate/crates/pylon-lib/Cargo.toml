@@ -65,8 +65,10 @@ stargate-telemetry = { workspace = true }
 bytes = { workspace = true }
 # D-DEP-01 (SRD PRC-03, SVC-07), D-PXY-01 (SRD PXY-01): the shared L2 code. The projected-token
 # pool path runs pool-link's tunnel client and relay role; both paths use its header policy. Built
-# without the `dynamo` feature, so Pylon links no Dynamo runtime code (PXY-12).
-dynamo-pool-link = { workspace = true }
+# without the `dynamo` feature, so Pylon links no Dynamo runtime code (PXY-12). `discovery`
+# (D-DSC-03): the WatchStargates v2 follower and tunnel set; its gRPC client is tonic, which this
+# crate already links, and it uses the process's rustls provider (Pylon installs aws-lc-rs).
+dynamo-pool-link = { workspace = true, features = ["discovery"] }
 url = { workspace = true }
 stargate-tls = { workspace = true }
 uuid = { workspace = true }

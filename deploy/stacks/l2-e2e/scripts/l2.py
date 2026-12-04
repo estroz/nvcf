@@ -1768,7 +1768,17 @@ def pylon_proof(c: Cluster, pod: str) -> dict:
                    re.finditer(r"^pylon_request_duration_seconds_count\{[^}]*\}\s+([0-9.]+)", body, re.M))
     streams = sum(float(m.group(1)) for m in
                   re.finditer(r"^pylon_registration_stream_connected\{[^}]*\}\s+([0-9.]+)", body, re.M))
-    return {"requests_completed": int(requests), "registration_streams": int(streams)}
+    proof = {"requests_completed": int(requests), "registration_streams": int(streams)}
+    if l2_path():
+        # The L2 path has no gRPC registration streams: /ready is 200 only while at least one
+        # Stargate replica counts this replica a member (docs/pylon-pool-path.md).
+        try:
+            with forward(c.context, pod, [9089]) as ports:
+                http_get(f"http://127.0.0.1:{ports[9089]}/ready", timeout=5)
+            proof["ready"] = True
+        except Exception:  # noqa: BLE001
+            proof["ready"] = False
+    return proof
 
 
 LONG_STREAM_TOKENS = 600  # mock-dynamo emits up to --num-tokens; 600 x 20 ms is about 12 s
@@ -1850,7 +1860,8 @@ def scenario_drain(args) -> None:
         print(f"  victim {victim_id} served {served} load requests (Stargate view); Pylon's own metrics: "
               f"{proof['requests_completed']} requests completed, {proof['registration_streams']} "
               f"registration stream(s) (one per Stargate replica: {TOTAL_STARGATE_REPLICAS})")
-        if proof["requests_completed"] < 1 or proof["registration_streams"] != TOTAL_STARGATE_REPLICAS:
+        member = proof.get("ready") if l2_path() else proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
+        if proof["requests_completed"] < 1 or not member:
             raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
         # 2. Pin long streams on the victim (round-robin lands on it eventually).
         attempts = 0

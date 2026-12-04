@@ -206,16 +206,22 @@ Binding (PSA-09):
   and legacy registrations (no pool ID) never collide with projected ones.
 - Capacity domains (the cluster a registration's load is summed into) are
   keyed by routing key, cluster ID and principal. Projected registrations
-  always use their pool ID, which contains `/`, as cluster ID; a legacy
-  registration whose cluster ID contains `/` is refused
-  (`invalid_argument`, counted as `reserved_cluster_id`), so a legacy worker
-  can never join a pool's cluster or receive its traffic.
+  always use their pool ID, which contains `/`, as cluster ID: the
+  registration stream replaces any other claim with it, the control stream
+  never takes one, and the registry refuses a projected registration with any
+  other cluster ID (`invalid_argument`). A legacy registration whose cluster ID
+  contains `/` is refused (`invalid_argument`, counted as
+  `reserved_cluster_id`). So no principal can occupy or block another pool's
+  cluster, and a legacy worker can never join a pool's cluster or receive its
+  traffic.
 - Retry exclusion within a request is keyed the same way, so a failed
   replica in one pool does not exclude another pool's replica that uses the
   same `inference_server_id`.
 - A tunnel handshake (raw QUIC, HTTP/3 or WebTransport) attaches only to a
   registration made by the same principal: the same pool ID (and routing key)
-  for projected tokens, a legacy registration for legacy tokens.
+  for projected tokens, a legacy registration for legacy tokens. It never
+  attaches to a control-stream member's registration, which owns its own
+  tunnel ([pool control stream](pool-control-stream.md)).
 - For a projected pool, every registration update is bound to the pool: the
   `cluster_id` field is replaced by the pool ID (a claim for another cluster is
   logged once and ignored), and models outside the namespace's `models`
@@ -270,21 +276,26 @@ Requests are counted per connection, without a shared lock. After removal,
 Stargate waits one 50 ms poll before the first idle check, so a request that
 chose the connection just before removal is counted.
 
-Known limitation: a request still streaming when the expiry grace ends is
-cut at token expiry (plus leeway and grace). LLM streams can run longer than
-30 s, so until pools redial before their token expires, such streams fail at
-expiry. The fix is on the pool side: the tunnel client opens a replacement
-tunnel make-before-break when its projected token file rotates (at 80 percent
-of the lifetime), so expiry never reaches an active tunnel. That belongs to
-the tunnel-client slice, not to Stargate.
+Token rotation without a cut: over the v2 control stream
+([pool control stream](pool-control-stream.md)) a pool sends `tokenRefresh`
+with its rotated token before the current one expires. That is what keeps a
+connection, and the streams on it, alive across token rotation. Stargate
+verifies the new token for the rights the connection uses (`serve`, plus
+`publish` once the replica is a member). When it authenticates the same pool
+ID and routing key with at least those rights, the tunnel's expiry moves to the
+new token's, so the expiry close does not fire. A refresh that authenticates
+another pool, another routing key or fewer rights revokes the connection's
+credential (the replica's routes go at once and the tunnel closes once idle,
+within 5 minutes). A refresh that does not verify is refused, and the current
+token is revalidated at once.
 
-Over the v2 control stream ([pool control stream](pool-control-stream.md)), a
-pool sends `tokenRefresh` with its rotated token. Stargate verifies it for the
-`serve` right; when it authenticates the same pool ID and routing key, the
-tunnel's expiry moves to the new token's, so the expiry close does not fire. A
-refused refresh keeps the current token, which is revalidated at once. v1
-tunnels have no control stream: they close once their token expires plus the
-leeway, and the pool reconnects.
+Known limitation: pools that cannot send `tokenRefresh` (v1 tunnels, or v2
+tunnels without a control stream) still get the expiry close. A request still
+streaming when the expiry grace ends is cut at token expiry (plus leeway and
+grace), and the pool reconnects with its refreshed token. Opening a second
+tunnel for the same replica before expiry is not an alternative: a v1
+handshake for a replica that already has a healthy tunnel is refused as a
+duplicate.
 
 ## Legacy Worker Tokens
 

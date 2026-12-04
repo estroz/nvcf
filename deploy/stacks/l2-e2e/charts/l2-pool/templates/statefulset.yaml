@@ -121,8 +121,10 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           ports:
             - {name: http, containerPort: 8000, protocol: TCP}
-          # 200 only once the worker has registered and a Stargate replica counts this
-          # replica a member (the 503 body names waiting_for: l2_membership).
+          # 503 until the worker has registered and a Stargate replica counts this replica a
+          # member (the body names waiting_for: l2_membership). Whether it goes back to 503
+          # when Stargate is lost depends on the frontend build: older ones do, a later one
+          # follows Pylon's rule (503 only until the first join). Nothing here relies on either.
           readinessProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 3
@@ -234,7 +236,10 @@ spec:
             - {name: metrics, containerPort: 9089, protocol: TCP}
           readinessProbe:
             {{- if eq $.Values.path "l2" }}
-            # 200 only while a Stargate replica counts this replica a member.
+            # 503 only until the replica's first join; afterwards Pylon's own state: 200 while
+            # the engine serves a model, 503 on SIGTERM and after a withdraw. A Stargate or
+            # replica-list outage does not make it unready (docs/pylon-pool-path.md, Readiness).
+            # Per-Stargate membership is the metric pylon_l2_stargate_member{stargate}.
             httpGet: {path: /ready, port: metrics}
             {{- else }}
             httpGet: {path: /metrics, port: metrics}

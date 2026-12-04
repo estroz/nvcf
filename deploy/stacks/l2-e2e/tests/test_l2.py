@@ -481,6 +481,81 @@ class ScenarioWindowTest(unittest.TestCase):
         self.assertEqual(l2.pylon_request_count(body), 7)
 
 
+class PylonMembershipTest(unittest.TestCase):
+    """D-TST-03 (SRD RES-05): the readiness and membership readings of l2/pylon-3 (offline)."""
+
+    BODY = (
+        "# TYPE pylon_l2_joined gauge\n"
+        "pylon_l2_joined 1\n"
+        'pylon_l2_stargate_member{stargate="a/stargate-0"} 1\n'
+        'pylon_l2_stargate_member{stargate="a/stargate-1"} 0\n'
+        'pylon_l2_stargate_member{stargate="b/stargate-0"} 1\n'
+        "pylon_request_duration_seconds_count{status=\"ok\"} 4\n"
+    )
+
+    def test_parses_joined_and_per_stargate_members(self):
+        joined, members = l2.pylon_membership(self.BODY)
+        self.assertTrue(joined)
+        self.assertEqual(members, {"a/stargate-0": 1.0, "a/stargate-1": 0.0, "b/stargate-0": 1.0})
+
+    def test_absent_metrics_read_as_unknown_not_member(self):
+        joined, members = l2.pylon_membership("pylon_request_duration_seconds_count 1\n")
+        self.assertIsNone(joined)
+        self.assertEqual(members, {})
+
+    def test_not_yet_joined(self):
+        self.assertFalse(l2.pylon_membership("pylon_l2_joined 0\n")[0])
+
+    def test_series_of_other_metrics_are_not_members(self):
+        _, members = l2.pylon_membership('pylon_l2_stargate_member_total{stargate="x"} 3\npylon_l2_joined_x 1\n')
+        self.assertEqual(members, {})
+
+    def test_withdraw_needs_a_pylon_503_but_tolerates_a_ready_frontend(self):
+        self.assertIsNotNone(l2.withdraw_unready_problem("pylon", None))
+        self.assertIsNone(l2.withdraw_unready_problem("pylon", 100.0))
+        self.assertIsNone(l2.withdraw_unready_problem("dynamo", None))
+        self.assertIsNone(l2.withdraw_unready_problem("dynamo", 100.0))
+
+    def test_proof_reads_the_pylon_side_membership_on_the_l2_path(self):
+        pool = l2.BY_NAME["pool-pylon"]
+
+        class Fwd:
+            def __enter__(self_):
+                return {9089: 1}
+
+            def __exit__(self_, *a):
+                return False
+
+        def fake_get(url, timeout=5):
+            return self.BODY if url.endswith("/metrics") else "ok"
+
+        with mock.patch.object(l2, "l2_path", return_value=True), \
+                mock.patch.object(l2, "forward", return_value=Fwd()), \
+                mock.patch.object(l2, "http_get", side_effect=fake_get):
+            proof = l2.pylon_proof(pool, "pool-pylon-0-0")
+        self.assertTrue(proof["ready"])
+        self.assertTrue(proof["joined"])
+        self.assertEqual(proof["stargate_members"]["b/stargate-0"], 1.0)
+        self.assertEqual(proof["requests_completed"], 4)
+
+    def test_members_of_reads_every_pylon_pod(self):
+        pool = l2.BY_NAME["pool-pylon"]
+
+        class Fwd:
+            def __enter__(self_):
+                return {9089: 1}
+
+            def __exit__(self_, *a):
+                return False
+
+        with mock.patch.object(l2, "forward", return_value=Fwd()), \
+                mock.patch.object(l2, "http_get", return_value=self.BODY):
+            got = l2.pylon_members_of([(pool, "pool-pylon-0-0"), (pool, "pool-pylon-1-0")], "a/stargate-1")
+            absent = l2.pylon_members_of([(pool, "pool-pylon-0-0")], "a/gone")
+        self.assertEqual(got, {"pool-pylon-0-0": 0.0, "pool-pylon-1-0": 0.0})
+        self.assertEqual(absent, {"pool-pylon-0-0": None})
+
+
 class DynamoPoolTest(unittest.TestCase):
     """The Dynamo-frontend pool (proxy.kind dynamo): option, values, staging and chart (D-PXY-01, BKD-04)."""
 

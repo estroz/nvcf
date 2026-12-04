@@ -152,8 +152,11 @@ What the L2 path changes:
   refreshing when a Stargate Pod is replaced. It drops `--stargate-address`,
   `--cluster-id`, `--backend-connectivity`, `--tunnel-protocol` and
   `--auth-token-file`, keeps `--tls-cert-path` and never passes `--quic-insecure`.
-  Readiness is `GET /ready` on the metrics port (200 only while a Stargate replica
-  counts the replica a member). The chart can instead take fixed `l2.seeds`
+  Readiness is `GET /ready` on the metrics port: 503 only until the replica's first
+  join, then Pylon's own state (a Stargate or list outage does not make it unready;
+  SIGTERM and a withdraw do). Membership is the metric
+  `pylon_l2_stargate_member{stargate="<region>/<pod>"}` (1 while that Stargate replica
+  counts the replica a member) with `pylon_l2_joined`. The chart can instead take fixed `l2.seeds`
   (`--l2-seed HOST:PORT=SNI`); only the coverage scenario uses that.
 - Stargate: `llmRequestRouter.discovery.region` is the region name (`a`, `b`), so
   replicas are `--stargate-id <region>/<pod>`; `discovery.remoteRegions` makes
@@ -312,7 +315,9 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   10 requests in that window.
 - `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
   withdraws once the file is missing on two reads (the kubelet takes up to about a
-  minute to drop it from the volume); asserts `/ready` turns 503, every Stargate
+  minute to drop it from the volume); asserts Pylon's `/ready` turns 503 (a Dynamo
+  frontend's `/health` may turn 503 or stay 200: it does today, and a follow-up gives it
+  Pylon's rule, so the scenario accepts both), every Stargate
   replica drops the pool's `stargate_pool_members` series within 10 s of that (a
   withdraw is immediate, so a 30 s lease expiry fails the scenario), at least 50
   requests with 0 failed, and every request after the drop goes to
@@ -341,9 +346,11 @@ distinct first messages on the L2 path, since placement is by conversation key).
   the other replicas. Nothing is redeployed: pools follow the replica list. Asserts at
   least 50 requests with 0 failed, `stargate_pool_members` on the surviving replicas
   never below target, the replacement Pod counts every pool's replicas (pool-dyn 1,
-  pool-pylon 2), the survivors list the replacement and no longer the old replica, and
-  no pool Pod was restarted or replaced (same UIDs). Reports the time to Ready and to
-  full membership. The list carries what pools dial without any harness patch: the
+  pool-pylon 2), every Pylon replica reads `pylon_l2_stargate_member` 1 for the
+  replacement and no longer 1 for the old replica (the Dynamo frontend, with no such
+  metric, is checked on the Stargate side only), the survivors list the replacement
+  and no longer the old replica, and no pool Pod was restarted or replaced (same UIDs).
+  Reports the time to Ready and to full membership. The list carries what pools dial without any harness patch: the
   chart passes `--replica-ingress-address` (the regional router's udp/50072, from
   `backendRouter.pylonReverseTunnelDialAddress`) when `discovery.region` is set, and
   Stargate defaults each replica's SNI to the advertised-hostname template.
@@ -382,8 +389,9 @@ dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
   `mock-llama-3.1-8b-instruct` sample model). The frontend gets `--l2-discovery-seed`,
   `--l2-pool-config` (the same declaration ConfigMap as Pylon with `backend_kind: dynamo`),
   `--l2-token-file`, `--l2-replica-id` and `--l2-tls-ca-path`, never `--l2-tls-insecure`;
-  readiness is `GET /health` (200 once the worker registered and a Stargate replica counts the
-  replica a member), liveness and startup `GET /live`. The chart refuses a dynamo pool without the
+  readiness is `GET /health` (503 until the worker registered and a Stargate replica counts the
+  replica a member; whether it returns to 503 when Stargate is lost depends on the build, and
+  the harness relies on neither), liveness and startup `GET /live`. The chart refuses a dynamo pool without the
   image or model ConfigMap, a declared model that is not the served one, a `backend_kind`
   mismatch, `l2.seeds` (the frontend's `--l2-seed` names one replica), and the grpc path.
 

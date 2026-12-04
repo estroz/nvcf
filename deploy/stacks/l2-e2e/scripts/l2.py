@@ -1924,8 +1924,13 @@ def frontend_request_count(metrics_body: str) -> int:
 
 def readiness_endpoint(c: Cluster) -> tuple:
     """(container port, path) whose HTTP status is the pool Pod's readiness: Pylon's /ready on
-    its metrics port, the Dynamo frontend's /health (200 only while a Stargate replica counts
-    the replica a member)."""
+    its metrics port, the Dynamo frontend's /health.
+
+    Pylon: 503 only until the replica's first join; afterwards its own state (a Stargate or
+    list outage never makes it unready; SIGTERM and a withdraw do). The frontend: 503 until a
+    Stargate replica counts it a member, and (until its follow-up lands) back to 503 when it
+    loses every replica; after the follow-up it follows the same rule as Pylon, so a scenario
+    must not depend on the frontend turning unready (see `withdraw_unready_problem`)."""
     return (8000, "/health") if pool_kind(c) == "dynamo" else (9089, "/ready")
 
 
@@ -2034,9 +2039,48 @@ def settled_at(snapshots: list, expected: int, replicas: int) -> bool:
     return len(seen) == replicas
 
 
+PYLON_MEMBER_RE = re.compile(r'^pylon_l2_stargate_member\{([^}]*)\}\s+([0-9.eE+-]+)', re.M)
+PYLON_JOINED_RE = re.compile(r'^pylon_l2_joined\s+([0-9.eE+-]+)', re.M)
+
+
+def pylon_membership(body: str) -> tuple:
+    """(joined, members) from a Pylon /metrics body: `pylon_l2_joined` (None while the metric is
+    absent) and `pylon_l2_stargate_member{stargate="<region>/<pod>"}` as {stargate: value}.
+    The value is 1 while that Stargate replica counts the Pylon replica a member and 0 after;
+    the series goes once Pylon forgets the replica."""
+    j = PYLON_JOINED_RE.search(body)
+    members = {}
+    for m in PYLON_MEMBER_RE.finditer(body):
+        sg = re.search(r'stargate="([^"]*)"', m.group(1))
+        if sg:
+            members[sg.group(1)] = float(m.group(2))
+    return (float(j.group(1)) == 1 if j else None), members
+
+
+def pylon_members_of(pods: list, stargate_id: str) -> dict:
+    """{pod: value of pylon_l2_stargate_member for `stargate_id` (None if no series)} for the
+    Pylon pool Pods in `pods`, a list of (cluster, pod)."""
+    out = {}
+    for c, pod in pods:
+        with forward(c.context, pod, [9089]) as ports:
+            out[pod] = pylon_membership(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))[1].get(stargate_id)
+    return out
+
+
+def withdraw_unready_problem(kind: str, t_unready: float | None) -> str | None:
+    """Pylon must turn unready after a withdraw (it closes its tunnels). The Dynamo frontend
+    may or may not: it turns unready today, but the SDD keeps a withdrawn frontend ready (it
+    still serves direct clients), and the follow-up gives it Pylon's readiness rule. For the
+    frontend the withdraw is shown by every Stargate replica dropping the pool."""
+    if t_unready is None and kind != "dynamo":
+        return "Pylon never turned unready after the declaration was removed (240 s)"
+    return None
+
+
 def pylon_proof(c: Cluster, pod: str) -> dict:
-    """Pylon's own view of itself: requests it completed and Stargate
-    registration streams it holds (one per Stargate replica)."""
+    """Pylon's own view of itself: requests it completed and, on the gRPC path, the Stargate
+    registration streams it holds (one per Stargate replica). On the L2 path: `ready`,
+    `joined` (`pylon_l2_joined`) and `stargate_members` (`pylon_l2_stargate_member`)."""
     with forward(c.context, pod, [9089]) as ports:
         body = http_get(f"http://127.0.0.1:{ports[9089]}/metrics")
     requests = pylon_request_count(body)
@@ -2044,8 +2088,12 @@ def pylon_proof(c: Cluster, pod: str) -> dict:
                   re.finditer(r"^pylon_registration_stream_connected\{[^}]*\}\s+([0-9.]+)", body, re.M))
     proof = {"requests_completed": int(requests), "registration_streams": int(streams)}
     if l2_path():
-        # The L2 path has no gRPC registration streams: /ready is 200 only while at least one
-        # Stargate replica counts this replica a member (docs/pylon-pool-path.md).
+        # The L2 path has no gRPC registration streams. /ready is 503 only until the replica's
+        # first join; after that it is Pylon's own state (200 while the engine serves and the
+        # Pod is not shutting down or withdrawn), so a Stargate or list outage does not turn it
+        # unready (docs/pylon-pool-path.md). `ready` therefore no longer proves that a Stargate
+        # counts the replica a member: that is `pylon_l2_stargate_member{stargate}` per replica.
+        proof["joined"], proof["stargate_members"] = pylon_membership(body)
         try:
             with forward(c.context, pod, [9089]) as ports:
                 http_get(f"http://127.0.0.1:{ports[9089]}/ready", timeout=5)
@@ -2134,7 +2182,13 @@ def scenario_drain(args) -> None:
         print(f"  victim {victim_id} served {served} load requests (Stargate view); Pylon's own metrics: "
               f"{proof['requests_completed']} requests completed, {proof['registration_streams']} "
               f"registration stream(s) (one per Stargate replica: {TOTAL_STARGATE_REPLICAS})")
-        member = proof.get("ready") if l2_path() else proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
+        if l2_path():
+            counted = sorted(k for k, v in proof["stargate_members"].items() if v == 1)
+            print(f"  Pylon's pylon_l2_joined: {proof['joined']}, ready: {proof['ready']}, counted a member by "
+                  f"{len(counted)} Stargate replica(s): {counted}")
+            member = bool(proof["ready"] and proof["joined"] and len(counted) == TOTAL_STARGATE_REPLICAS)
+        else:
+            member = proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
         if proof["requests_completed"] < 1 or not member:
             raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
         if l2_path():
@@ -2527,8 +2581,9 @@ def scenario_pool_withdraw(args) -> None:
     Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
     Pylon reads the file every second; once it is missing on two reads it sends
     `withdraw`, which removes the whole pool from every Stargate replica at once.
-    Asserts: the replica's readiness turns 503 (Pylon's /ready or the frontend's /health; the kubelet
-    needs up to about a minute to remove it from the volume); then every Stargate
+    Asserts: Pylon's /ready turns 503 (the kubelet needs up to about a minute to remove the file
+    from the volume; the Dynamo frontend's /health may turn 503 or stay 200, both are accepted);
+    then every Stargate
     replica drops the pool (its `stargate_pool_members` series disappears) within
     WITHDRAW_BOUND_S (10 s) of that, well inside the 30 s lease, so a lease expiry
     cannot pass for a withdraw; at least 50 load requests, 0 failed, and after the
@@ -2564,20 +2619,25 @@ def scenario_pool_withdraw(args) -> None:
             t_del = time.monotonic()
             kubectl(pool.context, "-n", NAMESPACE, "patch", "configmap", cm, "--type", "json",
                     "-p", json.dumps([{"op": "remove", "path": "/data/pool.json"}]))
-            t_unready = None
+            # Poll the readiness and the pool's drop together: a Pylon replica turns unready, a
+            # Dynamo frontend may not (see withdraw_unready_problem), so the drop must not wait
+            # for the 503. A frontend that has not turned unready within 15 s of the drop stays ready.
+            t_unready = dropped = None
+            frontend = pool_kind(pool) == "dynamo"
             deadline = time.monotonic() + 240
-            while time.monotonic() < deadline and t_unready is None:
-                try:
-                    http_get(f"http://127.0.0.1:{pylon[ready_port]}{ready_path}", timeout=3)
-                except urllib.error.HTTPError as e:
-                    if e.code == 503:
-                        t_unready = time.monotonic()
-                except Exception:  # noqa: BLE001
-                    pass
-                time.sleep(1)
-            dropped = None
-            while time.monotonic() < deadline and dropped is None:
-                dropped = watcher.first(watcher.all_equal(-1), t_del)
+            while time.monotonic() < deadline:
+                if t_unready is None:
+                    try:
+                        http_get(f"http://127.0.0.1:{pylon[ready_port]}{ready_path}", timeout=3)
+                    except urllib.error.HTTPError as e:
+                        if e.code == 503:
+                            t_unready = time.monotonic()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if dropped is None:
+                    dropped = watcher.first(watcher.all_equal(-1), t_del)
+                if dropped is not None and (t_unready is not None or (frontend and time.monotonic() > dropped + 15)):
+                    break
                 time.sleep(1)
             time.sleep(10)  # keep the load running with the pool gone
         finally:
@@ -2598,14 +2658,16 @@ def scenario_pool_withdraw(args) -> None:
     after = requests_after_drop(results, dropped, t_restore)
     stray = [r for r in after if r[5] != other_id]
     print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 at "
-          f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
+          f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads"
+          f"{'' if t_unready else '; the frontend stayed ready, as it still serves direct clients'}); "
           f"every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s "
           f"({(dropped - t_unready) if dropped and t_unready else float('nan'):+.1f}s relative to the readiness turning 503, "
           "sampling resolution about 1 s)")
     print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
           f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
-    if t_unready is None:
-        problems.append("Pylon never turned unready after the declaration was removed (240 s)")
+    unready = withdraw_unready_problem(pool_kind(pool), t_unready)
+    if unready:
+        problems.append(unready)
     if dropped is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
     lag = withdraw_lag_problem(t_unready, dropped)
@@ -2740,8 +2802,12 @@ def scenario_stargate_restart(args) -> None:
     surviving replicas); the pools' `stargate_pool_members` on the surviving replicas never
     dips; the replacement Pod counts every pool's replicas (pool-dyn 1, pool-pylon 2);
     the surviving replicas list the replacement and no longer list the old replica; no
-    pool Pod was replaced and no container in one restarted (same UIDs and restart counts). Reports the time from the delete to
-    the replacement being Ready and to full membership.
+    pool Pod was replaced and no container in one restarted (same UIDs and restart counts).
+    Membership is read on both sides: Stargate's `stargate_pool_members` on the replacement,
+    and on every Pylon pool replica `pylon_l2_stargate_member{stargate="a/<pod>"}` is 1 for the
+    replacement and no longer 1 for the old replica (the Dynamo frontend, which has no such
+    metric, is covered by the Stargate side only). Reports the time from the delete to the
+    replacement being Ready, counted by Stargate and seen as a member by the Pylon replicas.
     """
     require_l2_path("stargate-restart")
     a, b = BY_NAME["l2-a"], BY_NAME["l2-b"]
@@ -2752,6 +2818,8 @@ def scenario_stargate_restart(args) -> None:
     want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}
     uids = pool_pod_state()
     survivors = [f"{a.name}/{survivor}", f"{b.name}/{b_pod}"]
+    pylon_pods = [(c, f"{c.name}-{i}-0") for c in POOL_CLUSTERS if pool_kind(c) != "dynamo" for i in range(c.backends)]
+    old_id = f"{a.region}/{victim}"
     problems = []
     with contextlib.ExitStack() as stack:
         watchers = {pid: stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pid)))
@@ -2760,7 +2828,7 @@ def scenario_stargate_restart(args) -> None:
         time.sleep(3)
         t_del = time.monotonic()
         kubectl(a.context, "-n", NAMESPACE, "delete", "pod", victim, "--wait=false")
-        new_pod, t_ready, t_full, members = None, None, None, {}
+        new_pod, t_ready, t_full, t_pylon, members, pylon_seen = None, None, None, None, {}, {}
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline and (t_full is None or t_ready is None):
             if new_pod is None:
@@ -2773,11 +2841,26 @@ def scenario_stargate_restart(args) -> None:
             if new_pod is not None and t_full is None:
                 try:
                     members = fleet_metric_pod(a, new_pod, want)
+                    pylon_seen = pylon_members_of(pylon_pods, f"{a.region}/{new_pod}")
                 except Exception:  # noqa: BLE001 - the Pod is still starting
-                    members = {}
-                if members == want:
+                    members, pylon_seen = {}, {}
+                pylon_ok = bool(pylon_seen) and all(v == 1 for v in pylon_seen.values())
+                if pylon_ok and t_pylon is None:
+                    t_pylon = time.monotonic()
+                if members == want and pylon_ok:
                     t_full = time.monotonic()
             time.sleep(1)
+        # the old replica must stop counting the pool's replicas members once Pylon forgets it
+        old_seen = {}
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                old_seen = pylon_members_of(pylon_pods, old_id)
+            except Exception:  # noqa: BLE001
+                old_seen = {}
+            if old_seen and all(v != 1 for v in old_seen.values()):
+                break
+            time.sleep(2)
         listed_new = listed_old = None
         if new_pod:
             end = time.monotonic() + 90
@@ -2796,7 +2879,9 @@ def scenario_stargate_restart(args) -> None:
     after_uids = pool_pod_state()
     print(f"  deleted {victim}; replacement {new_pod}: Ready at "
           f"{(t_ready - t_del) if t_ready else float('nan'):.1f}s, counted as a member of every pool "
-          f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members})")
+          f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members}); every Pylon replica saw it "
+          f"as a member (pylon_l2_stargate_member) at {(t_pylon - t_del) if t_pylon else float('nan'):.1f}s "
+          f"({pylon_seen}); the old replica {old_id} on the Pylon replicas: {old_seen}")
     print(f"  load through the surviving replicas: {len(results)} requests, {len(failed)} failed; "
           f"pool members on the survivors never below target: {all(v is None for v in dips.values())}; "
           f"survivors list the replacement: {listed_new}, still list the old replica: {listed_old}; "
@@ -2808,7 +2893,10 @@ def scenario_stargate_restart(args) -> None:
     if new_pod is None:
         problems.append("no replacement Stargate Pod became Ready within 150 s")
     elif t_full is None:
-        problems.append(f"the replacement did not count every pool's replicas ({want}) within 150 s: {members}")
+        problems.append(f"the replacement was not counted a member of every pool replica within 150 s: "
+                        f"Stargate side {members} (want {want}), Pylon side {pylon_seen} (want 1 each)")
+    if not old_seen or any(v == 1 for v in old_seen.values()):
+        problems.append(f"the Pylon replicas still count the old replica {old_id} a member (or could not be read): {old_seen}")
     for pid, dip in dips.items():
         if dip and dip[1].startswith("blind:"):
             problems.append(f"{pid}: the metrics probe of {dip[1][6:]} was blind: {dip[2]} valid reads "

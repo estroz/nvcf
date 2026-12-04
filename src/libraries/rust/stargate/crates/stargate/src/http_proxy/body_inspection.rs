@@ -33,7 +33,8 @@
 //! - SDD 3.4, D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17, UC-1): affinity
 //!   precedence between the hint, `ck1` and the caller's session key (below).
 //! - SDD 3.2, D-SG-06 (SRD ING-12): stateful Responses requests are detected
-//!   first, refused or passed through without a key (see `stateful`).
+//!   first, refused or passed through without a key (see `stateful`), for
+//!   models set to `stateful_requests: refuse` and for `first-turn-rendezvous`.
 //! - SDD 4.3, D-PERF-01 (SRD PER-01): the body is read and scanned only when
 //!   the result is used, within the 256 KiB window, and never buffered twice.
 //! - SDD 4.6, D-OBS-01 (SRD OBS-01, UC-6) and D-OBS-02 (SRD OBS-02): the
@@ -42,18 +43,20 @@
 //!
 //! # When the body is read (D-PERF-01)
 //!
-//! | Algorithm and endpoint | Read before placement | Scans |
+//! | Algorithm, model setting and endpoint | Read before placement | Scans |
 //! |---|---|---|
 //! | `first-turn-rendezvous`; chat completions, Responses, completions | up to 256 KiB + 1 byte | `ck1` (and stateful for Responses) |
 //! | `first-turn-rendezvous`; other endpoints | nothing | none; the session key comes from headers |
-//! | any other algorithm; Responses | up to 256 KiB + 1 byte | stateful only |
-//! | any other algorithm; other endpoints | nothing | none |
+//! | another algorithm, `stateful_requests: refuse`; Responses | up to 256 KiB + 1 byte | stateful only |
+//! | another algorithm, `stateful_requests: pass` (the default); any endpoint | nothing | none |
 //!
 //! The algorithm is the resolved one: the model's configuration, an
-//! `x-routing-method` override or a routing expression. Only
-//! `first-turn-rendezvous` reads the key, so chat completions and
-//! completions on every other algorithm pay nothing: no read before
-//! placement, no scan, no header and no metric.
+//! `x-routing-method` override or a routing expression. The stateful setting
+//! is the model's own (`LoadBalancerRouter::stateful_requests`); overrides do
+//! not change it. In the last row [`inspect_request_body`] returns before it
+//! touches the request: the body stays the unread `Body`, the first attempt
+//! streams it as it arrives, and nothing is scanned, recorded or added, so
+//! those requests are handled exactly as before this slice.
 //!
 //! The bytes come from the replay buffer: `ReplayableRequestBody::prefetch`
 //! reads the start of the body once, and the same bytes are scanned, sent to
@@ -138,17 +141,22 @@
 //!
 //! # Compatibility
 //!
-//! Requests on algorithms other than `first-turn-rendezvous` are unchanged,
-//! except that Responses requests are read up to the window before placement
-//! for D-SG-06.
+//! Deviation (D-SG-06, SRD PRC-03): the SDD refuses stateful requests for
+//! every model. Stargate also serves deployments that are not L2, whose
+//! callers may send `previous_response_id` or `conversation` to an engine
+//! that keeps state. So the refusal is a per-model setting,
+//! `stateful_requests` (`load_balancer::StatefulRequests`), whose default
+//! `pass` is today's behaviour with no scan; L2 model configurations set
+//! `refuse`. This follows PRC-03 (features outside a deployment's scope are
+//! optional and off) and the spirit of D-PXY-13 (L2 additions are inert
+//! outside L2). Requests on algorithms other than `first-turn-rendezvous`
+//! with the default setting are unchanged.
 //!
-//! Design note (D-SG-06): stateful detection runs for every Responses
-//! request whatever the algorithm, because ING-12 holds for every model.
+//! Under `first-turn-rendezvous` with `pass`, Responses bodies are still
+//! scanned: a stateful request carries only its new turn, so keying it would
+//! place it by the wrong key (D-SG-11). It passes through without a key.
 //! Until pools declare features (seam `stateful::PoolFeatures`), every
-//! stateful Responses request is refused. Callers who today send
-//! `previous_response_id`, `conversation` or `"store": true` through
-//! Stargate to an engine that keeps state get `400
-//! stateful_request_unsupported` instead.
+//! stateful request of a `refuse` model is refused.
 //!
 //! Design note (D-API-01): Stargate had no `/v1/completions` route. This
 //! slice adds it (`OpenAiProxyEndpoint::COMPLETIONS`) so completions are
@@ -172,7 +180,7 @@ use xxhash_rust::xxh3::Xxh3;
 use super::run::PreparedProxyRequest;
 use super::stateful::{self, StatefulScan, Undetermined};
 use super::{OpenAiProxyEndpoint, ProxyAppState};
-use crate::load_balancer::LoadBalancerAlgorithm;
+use crate::load_balancer::{LoadBalancerAlgorithm, StatefulRequests};
 use crate::routing_state::RoutingTargetKey;
 
 /// Bytes read before placement: the parse window and one more byte, so a
@@ -368,13 +376,17 @@ pub(super) fn session_placement_key(caller_account: &[u8], model: &str, session_
     hasher.digest()
 }
 
-// D-SG-06, D-SG-11, D-SG-12, D-SG-31, D-SG-32, D-PERF-01: request inspection before placement.
+// D-SG-06, D-SG-11, D-SG-12, D-SG-31, D-SG-32, D-PERF-01 (SRD ING-12, SEL-15, SEL-06, PER-01):
+// request inspection before placement.
 /// Inspects the request before placement and fills what placement reads.
 ///
-/// In order: reads the start of the body when a scan needs it (module
-/// table); for Responses, detects stateful requests (D-SG-06) and returns
-/// the `400 stateful_request_unsupported` response to send when one must be
-/// refused; for `first-turn-rendezvous`, decides the placement key
+/// Returns at once, without touching the request, unless the resolved
+/// algorithm is `first-turn-rendezvous` or the endpoint is Responses and the
+/// model's setting is `stateful_requests: refuse`. Otherwise, in order:
+/// reads the start of the body when a scan needs it (module table); for
+/// Responses, detects stateful requests (D-SG-06) and returns the
+/// `400 stateful_request_unsupported` response to send when the model
+/// refuses them; for `first-turn-rendezvous`, decides the placement key
 /// ([`placement_key`]), fills `conversation_key` and `continuing_turn` on the
 /// request inputs, and adds `x-stargate-conversation-key` for a `ck1` key.
 /// Records the outcome on the current (request) span and in the metrics.
@@ -388,8 +400,17 @@ pub(super) async fn inspect_request_body(
 ) -> Result<(), Response<Body>> {
     let keyed_algorithm =
         request.lb_resolution.config().algorithm() == LoadBalancerAlgorithm::FirstTurnRendezvous;
-    let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path;
-    // D-PERF-01 (SRD PER-01): other algorithms pay nothing outside Responses.
+    // D-SG-06 (SRD ING-12, PRC-03): the model's setting, never a per-request override.
+    let refuse_stateful = app
+        .lb_router
+        .stateful_requests(&request.request_inputs.target.model_id)
+        == StatefulRequests::Refuse;
+    // D-SG-06 (SRD ING-12): first-turn-rendezvous also scans, so that it never keys a
+    // stateful request.
+    let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path
+        && (refuse_stateful || keyed_algorithm);
+    // D-PERF-01, D-SG-06 (SRD PER-01, PRC-03): everything else pays nothing and is
+    // handled exactly as before: no read before placement, no scan.
     if !keyed_algorithm && !stateful_check {
         return Ok(());
     }
@@ -419,11 +440,15 @@ pub(super) async fn inspect_request_body(
             StatefulScan::Undetermined(_) => {
                 record_stateful(app, target, scan.as_str(), "passed_through");
             }
-            // D-SG-06 (SRD ING-12): pass through only to pools that keep state.
+            // D-SG-06 (SRD ING-12): pass through when the model's setting is `pass`
+            // or its pools keep state.
             StatefulScan::Stateful(member)
-                if app
-                    .pool_features
-                    .declares(&app.state, target, Feature::StatefulResponses) =>
+                if !refuse_stateful
+                    || app.pool_features.declares(
+                        &app.state,
+                        target,
+                        Feature::StatefulResponses,
+                    ) =>
             {
                 record_stateful(app, target, member.as_str(), "passed_through");
                 passed_through = true;

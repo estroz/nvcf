@@ -84,6 +84,7 @@ Detailed objects support these common fields:
 | `require_cache_affinity_key` | boolean | `false` | Reject the request with HTTP `400` when `x-cache-affinity-key` is absent or blank. |
 | `require_input_tokens` | boolean | `false` | Declares that the algorithm needs input tokens. The HTTP proxy already requires `x-input-tokens` for every inference request. |
 | `max_input_work_seconds` | number | unset | Reject with HTTP `503` when `(request input tokens + queued input tokens) / aggregate last mean input TPS` across algorithm-eligible candidates exceeds this value or valid capacity is unavailable. |
+| `stateful_requests` | `pass` or `refuse` | `pass` | Model setting for `/v1/responses` requests that need stored state. See [Stateful requests](#stateful-requests). Only on entries in `models`; a `request_algorithms` entry that sets `refuse` is rejected at startup. |
 
 Stargate does not range-check `max_input_work_seconds`. Use a positive value
 for a useful upper bound. A nonpositive value can reject every request with
@@ -108,6 +109,27 @@ example, the key `pulsar` can map to `"pulsar"` or to a detailed object whose
 
 Unknown top-level and detailed fields are rejected. Algorithm-specific fields
 are rejected when used with another algorithm.
+
+### Stateful requests
+
+Stargate keeps no conversation state (Single Provider Gateway SDD, D-SG-06).
+A `/v1/responses` request is stateful when its body has a top-level
+`previous_response_id` or `conversation` whose value is not `null` or `""`.
+A create with `"store": true` alone is not stateful.
+
+| `stateful_requests` | Behaviour |
+| --- | --- |
+| `pass` (default) | Stargate does not read the body for it and forwards every request as before. |
+| `refuse` | Stargate reads the start of each `/v1/responses` body (at most 256 KiB) before placement and refuses a stateful request with `400` and `x-stargate-error-code: stateful_request_unsupported`, unless the model's pools declare the `stateful_responses` feature. |
+
+The setting belongs to the model: an `x-routing-method` override or a routing
+expression does not change it. Models routed by `first-turn-rendezvous` read
+`/v1/responses` bodies in either case, and place a stateful request that
+passes without its conversation key. L2 model configurations set `refuse`;
+the default keeps deployments that are not L2 unchanged.
+
+Stargate routes no read of a stored response: `GET /v1/responses/{id}` gets
+`404` and never reaches a backend.
 
 ## Selection guidance
 
@@ -478,8 +500,9 @@ The key placement ranks on is, in order (D-SG-32):
 Stargate sends a `ck1` key to the pool as
 `x-stargate-conversation-key: ck1:<16 hex digits>` and forwards the session
 headers unchanged. It removes any `x-stargate-conversation-key` a caller sends.
-Stateful Responses requests are refused or passed through before any key is
-computed; see the [API gateway contract](api-gateway-contract.md).
+Stateful Responses requests are detected before any key is computed: they are
+refused when the model sets `"stateful_requests": "refuse"`, and otherwise
+placed without a key; see [Stateful requests](#stateful-requests).
 
 ### Decision
 
@@ -543,11 +566,15 @@ Minimal configuration:
       "algorithm": "first-turn-rendezvous",
       "load_bound_factor": 1.25,
       "top_d": 3,
-      "fallback": "power-of-n"
+      "fallback": "power-of-n",
+      "stateful_requests": "refuse"
     }
   }
 }
 ```
+
+L2 models set `"stateful_requests": "refuse"`; see
+[Stateful requests](#stateful-requests).
 
 ## Session-aware routing
 

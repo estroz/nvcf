@@ -15,15 +15,20 @@
 
 //! Stateful request detection: SDD 3.2, D-SG-06 (SRD ING-12).
 //!
-//! Stargate keeps no conversation state. A Responses request that needs
-//! stored state is refused with `400 stateful_request_unsupported` before
-//! placement, unless the model's pools declare the feature
-//! `stateful_responses` (SDD 3.4, D-SG-24; the name comes from
-//! `dynamo_pool_link::names`). Then it passes through unchanged and is never
-//! placed by the conversation key (the hint and the load policy place it).
-//! The refusal uses the L2 error catalog in pool-link (SDD 3.1, D-API-03,
-//! D-API-10): an OpenAI error object with `x-stargate-error-code`,
-//! `x-request-id`, origin `l2` and the model.
+//! Stargate keeps no conversation state. For a model whose configuration sets
+//! `stateful_requests: refuse` (`load_balancer::StatefulRequests`), a
+//! Responses request that needs stored state is refused with
+//! `400 stateful_request_unsupported` before placement, unless the model's
+//! pools declare the feature `stateful_responses` (SDD 3.4, D-SG-24; the
+//! name comes from `dynamo_pool_link::names`). Otherwise it passes through
+//! unchanged and is never placed by the conversation key (the hint and the
+//! load policy place it). The refusal uses the L2 error catalog in pool-link
+//! (SDD 3.1, D-API-03, D-API-10): an OpenAI error object with
+//! `x-stargate-error-code`, `x-request-id`, origin `l2` and the model.
+//!
+//! When the scan runs at all is decided by `body_inspection`: only for
+//! models set to `refuse` and for `first-turn-rendezvous`. With the default
+//! `pass`, Stargate reads nothing and behaves as before this slice.
 //!
 //! # What counts as stateful
 //!
@@ -32,26 +37,20 @@
 //!
 //! - `previous_response_id` with any value other than `null` or `""`;
 //! - `conversation` with any value other than `null` or `""` (an ID string
-//!   or an object such as `{"id": "conv_..."}`);
-//! - `store` with the value `true`.
+//!   or an object such as `{"id": "conv_..."}`).
+//!
+//! A create with `store: true` alone is not stateful and passes (SDD D-SG-06).
 //!
 //! Member names match exactly (case-sensitive, after JSON unescaping), as
 //! OpenAI-compatible servers read them. When a member occurs more than once,
 //! any stateful occurrence counts: a server may honour either occurrence, so
 //! the scan takes the side that keeps state out of L2.
 //!
-//! Design note (D-SG-06): the SDD lists "`store: true` reads" without
-//! defining them further. Stargate routes no read endpoint for stored
-//! objects (`GET /v1/responses/{id}` and friends are not proxied at all), so
-//! the only request that can ask for stored state through Stargate is a
-//! create request. This slice reads the item as "requests that create state
-//! for a later read" and refuses an explicit `"store": true`: it asks the
-//! serving pool to retain the response so a later request can name it, and
-//! ING-12 traces to L1's zero data retention requirement (R-CMP-02), so a
-//! pool that retains state must say so by declaring `stateful_responses`. An
-//! absent `store` is not refused, although OpenAI's default for it is
-//! `true`: refusing it would refuse nearly every Responses request, and
-//! engines behind L2 pools do not retain responses unless configured to.
+//! The SDD also counts reads of stored responses, such as
+//! `GET /v1/responses/{id}`, as stateful. Stargate routes no such read: it
+//! serves only `POST /v1/responses`, so `GET /v1/responses/{id}` gets axum's
+//! empty `404` and `GET /v1/responses` a `405`, and neither reaches a pool.
+//! There is nothing to refuse there until such a route exists.
 //!
 //! # Scan
 //!
@@ -99,7 +98,9 @@
 //! its cost grows with the body up to the window: a stateless client that
 //! resends a long history (for example a coding agent with `store: false`)
 //! pays up to about 0.2 ms per request, and a crafted body up to about
-//! 0.4 ms, on top of the `ck1` scan. Both fit in the 3.6 ms reserve of the
+//! 0.4 ms, on top of the `ck1` scan. Only Responses requests of models set
+//! to `refuse` or routed by `first-turn-rendezvous` pay it; with the default
+//! `pass` nothing is scanned. Both fit in the 3.6 ms reserve of the
 //! D-PERF-01 table but not in the 0.1 ms parse line. A way to remove the
 //! cost, for the SDD to decide: a trusted gateway header that marks stateful
 //! requests (the LLM gateway already decodes Responses bodies and knows
@@ -110,7 +111,8 @@
 //! Pools do not announce optimization features to Stargate yet; they arrive
 //! with the pool control stream (SDD 3.6, D-PRL-01). [`PoolFeatures`] is the
 //! seam: in production it reports every feature as not declared, so every
-//! stateful request is refused until that slice wires it. Design note
+//! stateful request of a model set to `refuse` is refused until that slice
+//! wires it. Design note
 //! (D-SG-06, D-SG-09): when it is wired, a passed-through stateful request
 //! must also be limited to the pools that declare `stateful_responses`
 //! (D-SG-09 eligibility); this slice has no such pools to filter.
@@ -134,19 +136,16 @@ pub(crate) enum StatefulMember {
     PreviousResponseId,
     /// `conversation`: continues a stored conversation.
     Conversation,
-    /// `store: true`: asks the server to retain the response.
-    Store,
 }
 
 impl StatefulMember {
-    pub(crate) const ALL: [Self; 3] = [Self::PreviousResponseId, Self::Conversation, Self::Store];
+    pub(crate) const ALL: [Self; 2] = [Self::PreviousResponseId, Self::Conversation];
 
     /// The member name, also the `member` metric label.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::PreviousResponseId => "previous_response_id",
             Self::Conversation => "conversation",
-            Self::Store => "store",
         }
     }
 
@@ -322,8 +321,8 @@ pub(crate) fn stateful_request_unsupported(
 /// Sentinel error that ends the scan once a stateful member is found.
 const STOP: &str = "stateful scan stopped";
 
-/// The top-level object: reads member names, checks the three stateful
-/// members and skips every other value.
+/// The top-level object: reads member names, checks the stateful members and
+/// skips every other value.
 struct TopLevel<'a> {
     found: &'a Cell<Option<StatefulMember>>,
 }
@@ -384,8 +383,9 @@ impl<'de> Visitor<'de> for MemberName {
     }
 }
 
-/// The value of a stateful member: `true` when it makes the request stateful.
-/// Nested values are skipped with full validation.
+/// The value of a stateful member: `true` when it makes the request stateful,
+/// which every value except `null` and `""` does. Nested values are skipped
+/// with full validation.
 struct MemberValue(StatefulMember);
 
 impl<'de> DeserializeSeed<'de> for MemberValue {
@@ -396,42 +396,31 @@ impl<'de> DeserializeSeed<'de> for MemberValue {
     }
 }
 
-impl MemberValue {
-    /// Whether a present, non-null value of this member is stateful: for
-    /// `store` only `true` is; for the others any value but `""` is.
-    fn present(self, is_true: bool, is_empty_string: bool) -> bool {
-        match self.0 {
-            StatefulMember::Store => is_true,
-            StatefulMember::PreviousResponseId | StatefulMember::Conversation => !is_empty_string,
-        }
-    }
-}
-
 impl<'de> Visitor<'de> for MemberValue {
     type Value = bool;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("any JSON value")
+        write!(formatter, "a value of {}", self.0.as_str())
     }
 
-    fn visit_bool<E: de::Error>(self, value: bool) -> Result<bool, E> {
-        Ok(self.present(value, false))
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<bool, E> {
+        Ok(true)
     }
 
     fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
-        Ok(self.present(false, false))
+        Ok(true)
     }
 
     fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
-        Ok(self.present(false, false))
+        Ok(true)
     }
 
     fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
-        Ok(self.present(false, false))
+        Ok(true)
     }
 
     fn visit_str<E: de::Error>(self, value: &str) -> Result<bool, E> {
-        Ok(self.present(false, value.is_empty()))
+        Ok(!value.is_empty())
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
@@ -444,12 +433,12 @@ impl<'de> Visitor<'de> for MemberValue {
 
     fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
         Skip.visit_seq(seq)?;
-        Ok(self.present(false, false))
+        Ok(true)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
         Skip.visit_map(map)?;
-        Ok(self.present(false, false))
+        Ok(true)
     }
 }
 
@@ -548,28 +537,28 @@ mod tests {
                 r#"{"conversation":{"id":"conv_1"},"input":"Hi"}"#,
                 stateful(StatefulMember::Conversation),
             ),
-            (
-                r#"{"input":"Hi","store":true}"#,
-                stateful(StatefulMember::Store),
-            ),
             // A malformed but present value still names stored state.
             (
                 r#"{"previous_response_id":7}"#,
                 stateful(StatefulMember::PreviousResponseId),
             ),
-            // Absent, null or empty values are not stateful; only `store: true` is.
+            (
+                r#"{"conversation":["conv_1"]}"#,
+                stateful(StatefulMember::Conversation),
+            ),
+            // Absent, null or empty values are not stateful.
             (r#"{"input":"Hi"}"#, StatefulScan::Stateless),
             (
-                r#"{"previous_response_id":null,"conversation":null,"store":null}"#,
+                r#"{"previous_response_id":null,"conversation":null}"#,
                 StatefulScan::Stateless,
             ),
             (
                 r#"{"previous_response_id":"","conversation":""}"#,
                 StatefulScan::Stateless,
             ),
+            // D-SG-06 (SRD ING-12): a create with `store: true` alone is not stateful.
+            (r#"{"input":"Hi","store":true}"#, StatefulScan::Stateless),
             (r#"{"store":false,"input":"Hi"}"#, StatefulScan::Stateless),
-            (r#"{"store":"true"}"#, StatefulScan::Stateless),
-            (r#"{"store":1}"#, StatefulScan::Stateless),
             (r#"{}"#, StatefulScan::Stateless),
         ] {
             assert_eq!(scan(body), expected, "{body}");
@@ -581,11 +570,11 @@ mod tests {
     fn only_top_level_members_with_exact_names_count() {
         for (body, expected) in [
             (
-                r#"{"metadata":{"previous_response_id":"resp_1","store":true},"input":[{"role":"user","content":"previous_response_id"}]}"#,
+                r#"{"metadata":{"previous_response_id":"resp_1","conversation":"c"},"input":[{"role":"user","content":"previous_response_id"}]}"#,
                 StatefulScan::Stateless,
             ),
             (
-                r#"{"Previous_Response_Id":"resp_1","STORE":true}"#,
+                r#"{"Previous_Response_Id":"resp_1","CONVERSATION":"c"}"#,
                 StatefulScan::Stateless,
             ),
             (
@@ -602,16 +591,16 @@ mod tests {
     #[test]
     fn repeated_members_and_order() {
         assert_eq!(
-            scan(r#"{"store":false,"store":true}"#),
-            stateful(StatefulMember::Store)
+            scan(r#"{"previous_response_id":null,"previous_response_id":"resp_1"}"#),
+            stateful(StatefulMember::PreviousResponseId)
         );
         assert_eq!(
-            scan(r#"{"store":true,"store":false}"#),
-            stateful(StatefulMember::Store)
+            scan(r#"{"previous_response_id":"resp_1","previous_response_id":null}"#),
+            stateful(StatefulMember::PreviousResponseId)
         );
         assert_eq!(
-            scan(r#"{"store":true,"previous_response_id":"resp_1"}"#),
-            stateful(StatefulMember::Store)
+            scan(r#"{"conversation":"conv_1","previous_response_id":"resp_1"}"#),
+            stateful(StatefulMember::Conversation)
         );
     }
 
@@ -635,11 +624,14 @@ mod tests {
                 undetermined(Undetermined::InvalidJson),
             ),
             (
-                r#"{"temperature":1e400,"store":true}"#,
+                r#"{"temperature":1e400,"conversation":"conv_1"}"#,
                 undetermined(Undetermined::InvalidJson),
             ),
             // Bytes after the stop point are not read.
-            (r#"{"store":true,"input":"#, stateful(StatefulMember::Store)),
+            (
+                r#"{"conversation":"conv_1","input":"#,
+                stateful(StatefulMember::Conversation),
+            ),
             (r#"{"input":"Hi"} trailing"#, StatefulScan::Stateless),
         ] {
             assert_eq!(scan(body), expected, "{body:?}");

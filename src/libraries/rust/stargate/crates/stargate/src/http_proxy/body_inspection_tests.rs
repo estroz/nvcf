@@ -58,13 +58,20 @@ use crate::load_balancer::LoadBalancerConfig;
 use crate::routing_state::{RegistrationIdentity, RunningRegistration};
 use crate::tunnel::{QuicHttpProxy, QuicTunnelConfig};
 
-/// `first-turn-rendezvous`, with a load bound wide enough that pending
-/// reservations of earlier requests never move a new conversation.
+/// An L2 model: `first-turn-rendezvous`, with a load bound wide enough that
+/// pending reservations of earlier requests never move a new conversation,
+/// and `stateful_requests: refuse`.
 const KEYED: &str = "model-keyed";
-/// `power-of-n`, an algorithm that does not read the conversation key.
+/// `first-turn-rendezvous` with the default `stateful_requests: pass`.
+const KEYED_PASS: &str = "model-keyed-pass";
+/// `power-of-n` with the default `stateful_requests: pass`: a deployment
+/// that is not L2.
 const PLAIN: &str = "model-plain";
-/// The golden vectors' model, also `first-turn-rendezvous`.
+/// `power-of-n` with `stateful_requests: refuse`.
+const REFUSING: &str = "model-refusing";
+/// The golden vectors' model, configured like `KEYED`.
 const VECTOR_MODEL: &str = "llama-3.1-70b";
+const MODELS: [&str; 5] = [KEYED, KEYED_PASS, PLAIN, REFUSING, VECTOR_MODEL];
 const ALGORITHM: &str = "first-turn-rendezvous";
 
 const CHAT: OpenAiProxyEndpoint = OpenAiProxyEndpoint::CHAT_COMPLETIONS;
@@ -75,9 +82,19 @@ fn lb_config() -> LoadBalancerConfig {
         r#"{{
             "default": "power-of-n",
             "models": {{
-                "{KEYED}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
-                "{VECTOR_MODEL}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
-                "{PLAIN}": "power-of-n"
+                "{KEYED}": {{
+                    "algorithm": "{ALGORITHM}",
+                    "load_bound_factor": 100.0,
+                    "stateful_requests": "refuse"
+                }},
+                "{KEYED_PASS}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
+                "{VECTOR_MODEL}": {{
+                    "algorithm": "{ALGORITHM}",
+                    "load_bound_factor": 100.0,
+                    "stateful_requests": "refuse"
+                }},
+                "{PLAIN}": "power-of-n",
+                "{REFUSING}": {{"algorithm": "power-of-n", "stateful_requests": "refuse"}}
             }}
         }}"#
     ))
@@ -287,7 +304,7 @@ impl Fleet {
 
     async fn report(&self, index: usize, stats: ModelStats) {
         let update = InferenceServerRegistration {
-            models: [KEYED, PLAIN, VECTOR_MODEL]
+            models: MODELS
                 .into_iter()
                 .map(|model| {
                     (
@@ -397,12 +414,17 @@ impl Fleet {
 
     /// Every `conversation_keys_total` series for `model`.
     fn key_series(&self, model: &str) -> usize {
+        self.series("stargate_conversation_keys_total", model)
+    }
+
+    /// Every series of the metric `name` for `model`.
+    fn series(&self, name: &str, model: &str) -> usize {
         self.app
             .metrics
             .registry()
             .gather()
             .iter()
-            .filter(|family| family.name() == "stargate_conversation_keys_total")
+            .filter(|family| family.name() == name)
             .flat_map(|family| family.get_metric())
             .filter(|metric| {
                 metric
@@ -868,12 +890,13 @@ async fn caller_conversation_key_is_stripped_and_replaced() {
 // ---------------------------------------------------------------------------
 // Stateful requests
 
-// D-SG-06 (SRD ING-12): stateful Responses requests are refused before placement on
-// every algorithm while no pool declares stateful_responses.
+// D-SG-06 (SRD ING-12): for models set to `stateful_requests: refuse`, stateful Responses
+// requests are refused before placement on every algorithm while no pool declares
+// stateful_responses; `store: true` alone is not stateful.
 #[tokio::test]
 async fn stateful_responses_are_refused_before_placement() {
     let fleet = Fleet::start(2, Reply::AfterBody).await;
-    for model in [PLAIN, KEYED] {
+    for model in [REFUSING, KEYED] {
         for (member, body) in [
             (
                 "previous_response_id",
@@ -883,7 +906,6 @@ async fn stateful_responses_are_refused_before_placement() {
                 "conversation",
                 r#"{"conversation":{"id":"conv_1"},"input":"Hi","stream":true}"#,
             ),
-            ("store", r#"{"input":"Hi","store":true,"stream":true}"#),
         ] {
             let sent = fleet.send(RESPONSES, model, &[], body).await;
             assert_eq!(sent.status, StatusCode::BAD_REQUEST, "{model} {member}");
@@ -915,20 +937,67 @@ async fn stateful_responses_are_refused_before_placement() {
 
     // Not stateful: these reach a pool.
     for body in [
+        r#"{"input":"Hi","store":true,"stream":true}"#,
         r#"{"input":"Hi","store":false,"stream":true}"#,
         r#"{"previous_response_id":null,"input":"Hi","stream":true}"#,
     ] {
         assert_eq!(
-            fleet.send(RESPONSES, PLAIN, &[], body).await.status,
+            fleet.send(RESPONSES, REFUSING, &[], body).await.status,
             StatusCode::OK,
             "{body}"
         );
     }
     // Only Responses is checked.
-    let chat_store = r#"{"messages":[{"role":"user","content":"Hi"}],"store":true,"stream":true}"#;
+    let chat = r#"{"messages":[{"role":"user","content":"Hi"}],"previous_response_id":"resp_1","stream":true}"#;
     assert_eq!(
-        fleet.send(CHAT, PLAIN, &[], chat_store).await.status,
+        fleet.send(CHAT, REFUSING, &[], chat).await.status,
         StatusCode::OK
+    );
+    fleet.shutdown().await;
+}
+
+// D-SG-06 (SRD ING-12, PRC-03): with the default `stateful_requests: pass` and an
+// algorithm other than first-turn-rendezvous, nothing changes: a stateful request is
+// placed before its body is read, reaches the pool byte for byte, and nothing is
+// scanned or recorded.
+#[tokio::test]
+async fn default_config_passes_stateful_requests_untouched_without_prefetch() {
+    let body = r#"{"previous_response_id":"resp_1","input":"And then?","stream":true}"#;
+
+    // Placed before the body ends: no read before placement.
+    let early = Fleet::start(1, Reply::AfterHeaders).await;
+    let request = early.request(
+        RESPONSES,
+        PLAIN,
+        &[],
+        never_ending_body(Bytes::from_static(body.as_bytes())),
+    );
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        proxy_openai_request(early.app.clone(), request, RESPONSES),
+    )
+    .await
+    .expect("the default config must place the request before its body ends");
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response);
+    early.shutdown().await;
+
+    // Forwarded unchanged, with nothing scanned or recorded.
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let sent = fleet.send(RESPONSES, PLAIN, &[], body).await;
+    assert_eq!(sent.status, StatusCode::OK);
+    let received = fleet.last_received(&sent.pool());
+    assert_eq!(received.body, body.as_bytes());
+    assert!(received.conversation_keys().is_empty());
+    assert_eq!(fleet.series("stargate_stateful_requests_total", PLAIN), 0);
+    assert_eq!(fleet.key_series(PLAIN), 0);
+    assert_eq!(
+        fleet
+            .app
+            .metrics
+            .request_body_scan_seconds(PLAIN)
+            .get_sample_count(),
+        0
     );
     fleet.shutdown().await;
 }
@@ -963,6 +1032,74 @@ async fn stateful_responses_pass_through_unkeyed_when_pools_keep_state() {
     fleet.shutdown().await;
 }
 
+// D-SG-06, D-SG-11 (SRD ING-12, SEL-15): first-turn-rendezvous with the default `pass`
+// still scans Responses bodies, so it passes a stateful request through without a key
+// instead of keying its new turn.
+#[tokio::test]
+async fn first_turn_rendezvous_with_pass_never_keys_stateful_requests() {
+    let fleet = Fleet::start(2, Reply::AfterBody).await;
+    let body = r#"{"conversation":"conv_1","input":"And then?","stream":true}"#;
+
+    let sent = fleet.send(RESPONSES, KEYED_PASS, &[], body).await;
+
+    assert_eq!(sent.status, StatusCode::OK);
+    let received = fleet.last_received(&sent.pool());
+    assert_eq!(received.body, body.as_bytes());
+    assert!(received.conversation_keys().is_empty());
+    assert_eq!(
+        fleet
+            .app
+            .metrics
+            .stateful_requests_total(None, KEYED_PASS, "conversation", "passed_through")
+            .get(),
+        1
+    );
+    assert_eq!(fleet.keys(KEYED_PASS, "none", "stateful", "unknown"), 1);
+
+    // A stateless Responses request on the same model is keyed.
+    let (_, keyed) = {
+        let sent = fleet
+            .send(
+                RESPONSES,
+                KEYED_PASS,
+                &[],
+                r#"{"input":"Hi","stream":true}"#,
+            )
+            .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        let pool = sent.pool();
+        (pool.clone(), fleet.last_received(&pool))
+    };
+    assert_eq!(keyed.conversation_keys().len(), 1);
+    fleet.shutdown().await;
+}
+
+// D-SG-06 (SRD ING-12): Stargate routes no read of stored responses, so none reaches a pool.
+#[tokio::test]
+async fn stored_response_reads_are_not_routed() {
+    use tower::ServiceExt;
+
+    for (path, status) in [
+        ("/v1/responses/resp_1", StatusCode::NOT_FOUND),
+        ("/v1/responses/resp_1/input_items", StatusCode::NOT_FOUND),
+        ("/v1/responses", StatusCode::METHOD_NOT_ALLOWED),
+    ] {
+        let router = make_router(super::test_support::test_proxy_app_state());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .header(HEADER_MODEL, KEYED)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "GET {path}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cost
 
@@ -976,7 +1113,8 @@ fn never_ending_body(first_chunk: Bytes) -> Body {
 
 // D-PERF-01 (SRD PER-01, PER-03): an algorithm that does not need the conversation key
 // pays nothing: Stargate places the request without waiting for its body, scans nothing
-// and sends no key. Responses requests on it get the stateful scan only.
+// and sends no key. Responses requests on it get the stateful scan only when the model
+// refuses stateful requests.
 #[tokio::test]
 async fn other_algorithms_do_not_read_or_scan_the_body() {
     let fleet = Fleet::start(1, Reply::AfterHeaders).await;
@@ -1016,20 +1154,24 @@ async fn other_algorithms_do_not_read_or_scan_the_body() {
         "first-turn-rendezvous reads the body before placement"
     );
 
-    // Responses on power-of-n: the stateful scan, no key.
-    let sent = fleet
-        .send(RESPONSES, PLAIN, &[], r#"{"input":"Hi","stream":true}"#)
-        .await;
-    assert_eq!(sent.status, StatusCode::OK);
-    assert_eq!(fleet.key_series(PLAIN), 0);
-    assert_eq!(
-        fleet
-            .app
-            .metrics
-            .request_body_scan_seconds(PLAIN)
-            .get_sample_count(),
-        1
-    );
+    // Responses on power-of-n: no scan with the default setting; the stateful scan
+    // only, no key, when the model refuses stateful requests.
+    for (model, scans) in [(PLAIN, 0), (REFUSING, 1)] {
+        let sent = fleet
+            .send(RESPONSES, model, &[], r#"{"input":"Hi","stream":true}"#)
+            .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        assert_eq!(fleet.key_series(model), 0);
+        assert_eq!(
+            fleet
+                .app
+                .metrics
+                .request_body_scan_seconds(model)
+                .get_sample_count(),
+            scans,
+            "{model}"
+        );
+    }
     fleet.shutdown().await;
 }
 
@@ -1061,11 +1203,70 @@ async fn completions_route_reaches_the_proxy() {
 fn vector_models_and_test_models_are_configured_for_their_algorithms() {
     let config = lb_config();
     let router = crate::load_balancer::LoadBalancerRouter::from_config(&config).unwrap();
-    let algorithms: HashMap<_, _> = [KEYED, VECTOR_MODEL, PLAIN]
+    let algorithms: HashMap<_, _> = MODELS
         .into_iter()
-        .map(|model| (model, router.algorithm_name(model)))
+        .map(|model| {
+            (
+                model,
+                (
+                    router.algorithm_name(model),
+                    router.stateful_requests(model).as_str(),
+                ),
+            )
+        })
         .collect();
-    assert_eq!(algorithms[KEYED], ALGORITHM);
-    assert_eq!(algorithms[VECTOR_MODEL], ALGORITHM);
-    assert_eq!(algorithms[PLAIN], "power-of-n");
+    assert_eq!(algorithms[KEYED], (ALGORITHM.to_owned(), "refuse"));
+    assert_eq!(algorithms[KEYED_PASS], (ALGORITHM.to_owned(), "pass"));
+    assert_eq!(algorithms[VECTOR_MODEL], (ALGORITHM.to_owned(), "refuse"));
+    assert_eq!(algorithms[PLAIN], ("power-of-n".to_owned(), "pass"));
+    assert_eq!(algorithms[REFUSING], ("power-of-n".to_owned(), "refuse"));
+    assert_eq!(router.stateful_requests("unlisted-model").as_str(), "pass");
+}
+
+// D-SG-06 (SRD ING-12, PRC-03): `stateful_requests` is a model setting with the values
+// `pass` and `refuse`; a request_algorithms entry cannot set it, so a per-request
+// algorithm override never drops a model's refusal.
+#[test]
+fn stateful_requests_is_a_validated_model_setting() {
+    for (config, error) in [
+        (
+            r#"{"models":{"m":{"algorithm":"pulsar","stateful_requests":"deny"}}}"#,
+            "unknown variant",
+        ),
+        (
+            r#"{"models":{"m":{"algorithm":"pulsar","stateful_requests":true}}}"#,
+            "invalid type",
+        ),
+    ] {
+        let parsed = serde_json::from_str::<LoadBalancerConfig>(config);
+        assert!(
+            parsed
+                .as_ref()
+                .is_err_and(|parsed| parsed.to_string().contains(error)),
+            "{config}: {:?}",
+            parsed.map(|_| ())
+        );
+    }
+    for config in [
+        r#"{"request_algorithms":{"pulsar":{"algorithm":"pulsar","stateful_requests":"refuse"}}}"#,
+        r#"{"models":{"m":{"algorithm":"power-of-n","stateful_requests":"refuse","request_algorithms":{"pulsar":{"algorithm":"pulsar","stateful_requests":"refuse"}}}}}"#,
+    ] {
+        let config: LoadBalancerConfig = serde_json::from_str(config).unwrap();
+        let error = crate::load_balancer::LoadBalancerRouter::from_config(&config)
+            .err()
+            .expect("request_algorithms cannot set stateful_requests");
+        assert!(error.to_string().contains("model setting"), "{error}");
+    }
+    let config: LoadBalancerConfig = serde_json::from_str(
+        r#"{"models":{"m":{"algorithm":"power-of-n","stateful_requests":"refuse","request_algorithms":{"pulsar":"pulsar"}}}}"#,
+    )
+    .unwrap();
+    let router = crate::load_balancer::LoadBalancerRouter::from_config(&config).unwrap();
+    let override_algorithm =
+        crate::load_balancer::LoadBalancerAlgorithmOverride::parse("pulsar").unwrap();
+    let resolved = router
+        .resolve_algorithm_override("m", Some(&override_algorithm))
+        .unwrap();
+    assert_eq!(resolved.config().algorithm().to_string(), "pulsar");
+    assert_eq!(router.stateful_requests("m").as_str(), "refuse");
 }

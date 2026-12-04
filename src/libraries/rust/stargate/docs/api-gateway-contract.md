@@ -213,15 +213,19 @@ Internal headers:
 Body rules:
 
 - Stargate never rewrites a body. It reads the first 256 KiB of a body before
-  placement only to compute the conversation key (models routed by
-  `first-turn-rendezvous`; chat completions, completions and Responses) and to
-  detect stateful Responses requests; other bodies are opaque bytes.
-- Stargate keeps no conversation state. A `/v1/responses` body with a
+  placement only for models routed by `first-turn-rendezvous` (chat
+  completions, completions and Responses, to compute the conversation key) and
+  for `/v1/responses` on models set to `"stateful_requests": "refuse"`. Every
+  other body is opaque bytes, streamed as it arrives.
+- Stargate keeps no conversation state. For a model set to
+  `"stateful_requests": "refuse"` (L2 models), a `/v1/responses` body with a
   top-level `previous_response_id` or `conversation` (other than `null` or
-  `""`), or `"store": true`, is refused with `400
-  stateful_request_unsupported` before any pool sees it, unless the model's
-  pools declare the `stateful_responses` feature. Only the first 256 KiB are
-  read: a stateful member after them is not detected.
+  `""`) is refused with `400 stateful_request_unsupported` before any pool
+  sees it, unless the model's pools declare the `stateful_responses` feature.
+  `"store": true` alone is not stateful. Only the first 256 KiB are read: a
+  stateful member after them is not detected. With the default `pass`, such
+  requests are forwarded as before. Stargate routes no read of a stored
+  response (`GET /v1/responses/{id}` gets `404`).
 - Pylon validates tunneled bodies.
 - Use `content-type: application/json` for JSON bodies.
 - `/v1/chat/completions` and `/v1/responses` must be valid JSON with
@@ -251,7 +255,7 @@ Common errors:
 | --- | --- | --- | --- |
 | `400` | `invalid_request` | Missing/invalid contract input, or a body Pylon rejects. | Do not retry unchanged. |
 | `400` | routing expression class | Invalid `x-routing-method`. | Do not retry unchanged. |
-| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id`, `conversation`, `"store": true`) for a model whose pools keep none. The body is an OpenAI error object with `origin`, `request_id` and `model`. | Do not retry unchanged. |
+| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id` or `conversation`) for a model set to `"stateful_requests": "refuse"` whose pools keep none. The body is an OpenAI error object with `origin`, `request_id` and `model`. | Do not retry unchanged. |
 | `404` | `no_eligible_candidates` | Unknown or unregistered local target. | Retry only when a recent discovery response may have raced a local route change. |
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |

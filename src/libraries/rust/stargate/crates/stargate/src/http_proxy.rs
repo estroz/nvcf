@@ -218,6 +218,7 @@ pub fn make_router(app: ProxyAppState) -> Router {
             OpenAiProxyEndpoint::RESPONSES.path,
             post(|State(app), req| proxy_openai_request(app, req, OpenAiProxyEndpoint::RESPONSES)),
         )
+        // D-API-01 (SRD ING-01): POST /v1/completions.
         .route(
             OpenAiProxyEndpoint::COMPLETIONS.path,
             post(|State(app), req| {

@@ -1,0 +1,180 @@
+# Pylon as an L2 Pool Proxy
+
+This page describes Pylon's projected-token path: Pylon joins L2 as a pool
+proxy replica with pool-link's tunnel client and relay role, instead of
+registering over gRPC. It covers how the path is chosen, its options, the pool
+declaration file, readiness, drain, withdraw, and what differs from the legacy
+path. The Stargate side is in [pool control stream](pool-control-stream.md)
+and [pool authentication](pool-authentication.md).
+
+Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
+to D-PRL-06 (SDD 3.6); D-SEC-03, D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2);
+D-DEP-01 (SDD 2.1). Requirements: SRD PXY-01 to PXY-09, PXY-14, PRL-01 to
+PRL-07, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
+
+## Source Checked
+
+- `crates/pylon-lib/src/l2.rs` and `l2/`: `start_pool_proxy`,
+  `PoolProxyHandle`, the declaration file (`declaration.rs`), the load source
+  (`load.rs`)
+- `crates/pylon-lib/src/quic_http_tunnel/pool_link.rs`: `PylonTunnelHandler`,
+  pool-link's handler over `forward_tunnel_request`
+- `crates/pylon-lib/src/quic_http_tunnel/core.rs`: `TunnelPath`, the header
+  policy and refusal format of each path
+- `crates/pylon/src/startup.rs`: path selection (`pool_path_from_args`),
+  `StargateLink`
+- `crates/stargate/tests/suite/pylon_pool_path.rs`: real Stargate against real
+  Pylon on this path
+- pool-link (ai-dynamo/dynamo `lib/global/pool-link`): `client`, `control`,
+  `auth`, `headers`, `refusal`, `state`
+
+## Choosing the Path
+
+The legacy path (worker tokens, gRPC registration, raw QUIC, HTTP/3 or
+WebTransport tunnels) stays the default and is unchanged. The pool path runs
+when both `--l2-pool-config` and `--l2-token-file` are set. Pylon never runs
+both. Startup fails when:
+
+- only one of the two files is set, or `--l2-seed` or `--l2-replica-id` is set
+  without them;
+- the pool path is chosen together with `--auth-token` or `--auth-token-file`
+  (worker tokens), or with `--tunnel-protocol http3` or `webtransport`;
+- no `--l2-seed` is set;
+- neither or both of `--tls-cert-path` and `--quic-insecure` are set;
+- the declaration file is missing or invalid.
+
+On the pool path Pylon opens no listener and makes no gRPC call.
+`--backend-connectivity`, `--stargate-address`, `--quic-listen-addr` and the
+gRPC TLS options have no effect.
+
+## Options
+
+| Option | Environment variable | Effect |
+| --- | --- | --- |
+| `--l2-pool-config` | `PYLON_L2_POOL_CONFIG` | Pool declaration file, watched for changes |
+| `--l2-token-file` | `PYLON_L2_TOKEN_FILE` | Projected service-account token (audience `stargate`), read for every handshake and `tokenRefresh` |
+| `--l2-seed` | `PYLON_L2_SEEDS` (comma-separated) | A Stargate replica to dial: `HOST:PORT` or `HOST:PORT=SERVER_NAME`; repeat for several. The server name is the TLS SNI and certificate name; by default the host, or `stargate` for an IP address or `localhost` |
+| `--l2-replica-id` | `PYLON_L2_REPLICA_ID` | Replica ID, unique within the pool; default `POD_UID`, else `HOSTNAME`, else `--inference-server-id` |
+| `--tls-cert-path` | `STARGATE_TLS_CERT_PATH` | PEM bundle of the L2 CA that signs Stargate's certificate |
+| `--quic-insecure` | `STARGATE_QUIC_INSECURE` | Skip certificate verification; local development only |
+| `--pylon-shutdown-drain-timeout-ms` | `PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS` | SIGTERM budget, as on the legacy path |
+
+Every other option (engine, model source, bringup, calibration, stats, retry
+statuses, queue mismatch, priority, timeouts, metrics) keeps its meaning.
+
+Mapping from the legacy configuration: `--inference-server-id` becomes the
+replica ID fallback, `--tls-cert-path` becomes pool-link's trust anchors,
+`--quic-insecure` becomes `InsecureSkipVerify`, and the reverse tunnel target
+with its SNI override (from the registration ack) becomes `--l2-seed`.
+
+## Pool Declaration File
+
+JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`:
+
+```json
+{
+  "backend_kind": "openai_http",
+  "features": [],
+  "routing_key": "team-a",
+  "models": [{"name": "meta/llama-3.1-8b-instruct", "metadata": {"tier": "standard"}}],
+  "desired_state": "active",
+  "weight": 100
+}
+```
+
+- Unknown fields are refused; unknown feature names are dropped with a warning.
+- `models` lists at least one model; names are unique.
+- `routing_key` must be the namespace's single declared routing key in
+  Stargate's issuer registry; omit it for an unscoped namespace (`""`).
+- `desired_state: draining` needs `drain_deadline_unix_ms`, or
+  `drain_started_unix_ms` (deadline = start plus 5 minutes).
+- `weight` is 0 to 100.
+
+Every replica of the pool mounts the same file. Pylon reads it every second:
+a change is announced at once on every control stream (an invalid change is
+logged and the current declaration kept); a file missing on two reads in a row
+withdraws the pool ([Withdraw](#withdraw)).
+
+The declaration controls what is announced. Pylon's own model source
+(`--model-name` or discovery) controls which models have state; a declared
+model without state is published with every value unknown, and Stargate does
+not offer it.
+
+## Tunnels and Requests
+
+For each seed, pool-link's client dials over raw QUIC (no ALPN), sends
+handshake v2 (protocol version, pool token, replica ID, incarnation), runs the
+relay role on the control stream, and serves one request stream per request
+with Pylon's `forward_tunnel_request`. Reconnects back off with jitter from
+1 s to 30 s. The client sets QUIC keep-alive 5 s and idle timeout 15 s.
+
+The handler is Pylon's forwarding: validation, generation gating, queue
+admission, stream timeouts and accounting are unchanged. What differs from the
+legacy path:
+
+| Behavior | Legacy path | Pool path |
+| --- | --- | --- |
+| Responses Pylon generates (invalid request, model generation unavailable, queue mismatch, rewrite capacity, local connect failure) | `application/problem+json` | pool-link's OpenAI error object (`origin: l2`), `x-request-id`, and for refusals `x-stargate-refusal-scope` |
+| Relayed engine refusal (`529`, `503`, Dynamo's empty `404`) | `x-stargate-retryable`, `x-stargate-retry-reason`, `x-stargate-retry-after-ms` | the same, plus `x-stargate-refusal-scope` (`evict` for `upstream_model_unregistered`, else `transient`) and `x-request-id` |
+| `x-dynamo-session-id` to a Dynamo-dialect engine | forwarded as sent | the caller's session key wins; without one, the conversation key from `x-stargate-conversation-key` |
+
+Both paths use pool-link's header policy (internal-header stripping, route
+rules, priority mapping, required headers), which reproduces Pylon's rules
+exactly.
+
+## Load and State
+
+The relay role reads this replica's share of each model from Pylon's runtime
+state, the same values the legacy registration publishes: queue size, queued
+input, requests running, in prefill and in generation, token rates, queue-time
+estimates, and engine concurrency and KV values when known. Unknown values
+stay unknown. The admission state is `open` while the model is active, else
+`hard_full`. A change in Pylon's accounting is published within the 10 ms
+coalescing window; a heartbeat follows the ack's `heartbeatMs`.
+
+## Readiness
+
+`GET /ready` on the metrics port answers 200 only while at least one Stargate
+replica counts this replica a member and the replica is neither shutting down
+nor withdrawn. It turns back to 503 when that stops. A `poolHello` that
+Stargate refuses permanently (routing key, identity, declaration, stale
+incarnation) keeps the replica unready until the declaration changes.
+
+## Shutdown
+
+On SIGTERM, within `--pylon-shutdown-drain-timeout-ms` counted from the
+signal:
+
+1. readiness turns to 503;
+2. every control stream reports every model `draining`; Pylon waits up to
+   2 s for Stargate's acks, serving requests that Stargate sent before it saw
+   the report (the legacy accept window);
+3. the tunnels drain: new streams get a retryable `draining` refusal (`503`),
+   in-flight requests finish, the control streams finish, the connections
+   close after 1 s;
+4. requests still running at the deadline are cut off.
+
+The `pylon drain finished` line reports the drain as on the legacy path. A
+replica's shutdown never sends `withdraw` and never changes the pool's desired
+state: the pool's other replicas keep serving. Stargate retries a `draining`
+refusal on another replica of the same pool first, and on another pool only
+when none is left (D-SG-04, [API gateway contract](api-gateway-contract.md#retry-rules)).
+
+## Withdraw
+
+When the declaration file is deleted, every replica sends `withdraw`, which
+removes the whole pool from each Stargate replica at once. Pylon then closes
+its tunnels and stays up, unready, announcing nothing, until it is stopped.
+Rejoining needs a restart with a declaration file present.
+
+## Not Covered Yet
+
+- Following Stargate's replica list (WatchStargates v2, D-DSC-03): pool-link's
+  follower is a separate slice. Until then, list each replica with `--l2-seed`.
+  Pylon's WatchStargates v1 follower is not used on this path: v1 entries
+  carry no reverse-tunnel address, and with an issuer registry Stargate serves
+  v1 lists only to readers it explicitly allows.
+- Several engine endpoints per Pylon and replica selection by conversation key
+  (D-PXY-08, P1).
+- HTTP/3 and WebTransport, which stay on the legacy path.
+- Bazel: pool-link is a Cargo path dependency in this POC.

@@ -754,12 +754,24 @@ owned_task_handle!(MetricsServerHandle);
 /// reverse mode until a router has the connected tunnel, then 200 for the rest
 /// of the process. Canaries handle later upstream failures, so readiness never
 /// turns back.
+///
+/// On the projected-token pool path (`crate::l2`) readiness follows
+/// membership instead (SDD 3.5, D-PXY-05): ready while at least one Stargate
+/// replica counts this replica a member and the replica is not draining or
+/// withdrawn ([`Self::set_ready`]).
 #[derive(Clone, Debug, Default)]
 pub struct StartupReadiness(Arc<AtomicBool>);
 
 impl StartupReadiness {
     pub fn mark_ready(&self) {
         self.0.store(true, Ordering::Release);
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): the pool path's readiness can turn back.
+    /// Sets readiness either way. Only the projected-token pool path calls
+    /// it; the legacy path only ever marks ready.
+    pub fn set_ready(&self, ready: bool) {
+        self.0.store(ready, Ordering::Release);
     }
 
     pub(crate) fn is_ready(&self) -> bool {

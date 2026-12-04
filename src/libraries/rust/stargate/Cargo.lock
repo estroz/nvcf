@@ -2502,6 +2502,7 @@ dependencies = [
  "axum",
  "bytes",
  "criterion",
+ "dynamo-pool-link",
  "flume",
  "futures",
  "h3",

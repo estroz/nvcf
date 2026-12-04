@@ -13,49 +13,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The required tunnel headers of a forwarded request.
+//!
+//! D-PXY-12 (SRD ING-11, PXY-06): the check is pool-link's `validate_required_headers`, which
+//! keeps Pylon's former semantics exactly: strings trimmed, empty or non-ASCII values missing,
+//! numeric headers trimmed and parsed as decimals (malformed is invalid, not missing), checked in
+//! the order request ID, model, input tokens, priority. The error and its message are pool-link's
+//! (`missing required <name> header`, `invalid <name> header`), the messages Pylon sent.
+
 use std::time::Instant;
 
+use dynamo_pool_link::headers::validate_required_headers;
 use reqwest::header::HeaderMap;
-use stargate_protocol::tunnel_contract::{
-    HEADER_INPUT_TOKENS, HEADER_MODEL, HEADER_PRIORITY, HEADER_REQUEST_ID, HEADER_ROUTING_KEY,
-};
 
-#[derive(Debug)]
-pub(crate) struct MissingRequiredHeaderError {
-    pub header_name: &'static str,
-    pub kind: RequiredHeaderErrorKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RequiredHeaderErrorKind {
-    Missing,
-    Invalid,
-}
-
-impl MissingRequiredHeaderError {
-    fn new(header_name: &'static str) -> Self {
-        Self {
-            header_name,
-            kind: RequiredHeaderErrorKind::Missing,
-        }
-    }
-
-    fn invalid(header_name: &'static str) -> Self {
-        Self {
-            header_name,
-            kind: RequiredHeaderErrorKind::Invalid,
-        }
-    }
-
-    pub(crate) fn message(&self) -> String {
-        match self.kind {
-            RequiredHeaderErrorKind::Missing => {
-                format!("missing required {} header", self.header_name)
-            }
-            RequiredHeaderErrorKind::Invalid => format!("invalid {} header", self.header_name),
-        }
-    }
-}
+pub(crate) use dynamo_pool_link::headers::RequiredHeaderError as MissingRequiredHeaderError;
+#[cfg(test)]
+pub(crate) use dynamo_pool_link::headers::RequiredHeaderErrorKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequiredTunnelHeaders {
@@ -75,55 +48,17 @@ impl RequiredTunnelHeaders {
     }
 }
 
+// D-PXY-12 (SRD ING-11, PXY-06): one required-header check for both pool proxies.
 pub(crate) fn validate_required_tunnel_headers(
     request_headers: &HeaderMap,
 ) -> Result<RequiredTunnelHeaders, MissingRequiredHeaderError> {
-    let request_id = get_optional_header(request_headers, HEADER_REQUEST_ID)
-        .ok_or_else(|| MissingRequiredHeaderError::new(HEADER_REQUEST_ID))?;
-    let routing_key = get_optional_header(request_headers, HEADER_ROUTING_KEY);
-    let model_id = get_optional_header(request_headers, HEADER_MODEL)
-        .ok_or_else(|| MissingRequiredHeaderError::new(HEADER_MODEL))?;
-    let input_tokens = parse_optional_numeric_header(request_headers, HEADER_INPUT_TOKENS)?
-        .ok_or_else(|| MissingRequiredHeaderError::new(HEADER_INPUT_TOKENS))?;
-    let priority = parse_optional_numeric_header(request_headers, HEADER_PRIORITY)?;
+    let required = validate_required_headers(request_headers)?;
     Ok(RequiredTunnelHeaders {
-        request_id,
-        routing_key,
-        model_id,
-        priority,
-        input_tokens,
+        request_id: required.request_id.to_owned(),
+        routing_key: required.routing_key.map(ToOwned::to_owned),
+        model_id: required.model.to_owned(),
+        priority: required.priority,
+        input_tokens: required.input_tokens,
         accepted_at: Instant::now(),
     })
-}
-
-fn parse_optional_numeric_header<T>(
-    headers: &HeaderMap,
-    name: &'static str,
-) -> Result<Option<T>, MissingRequiredHeaderError>
-where
-    T: std::str::FromStr,
-{
-    let Some(value) = headers.get(name) else {
-        return Ok(None);
-    };
-    let value = value
-        .to_str()
-        .map_err(|_| MissingRequiredHeaderError::invalid(name))?
-        .trim();
-    if value.is_empty() {
-        return Err(MissingRequiredHeaderError::invalid(name));
-    }
-    value
-        .parse()
-        .map(Some)
-        .map_err(|_| MissingRequiredHeaderError::invalid(name))
-}
-
-fn get_optional_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
 }

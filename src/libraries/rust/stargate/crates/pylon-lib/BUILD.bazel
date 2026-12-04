@@ -17,6 +17,11 @@ _WORKSPACE_DEPS = [
     "//src/libraries/rust/stargate/crates/stargate-tls:stargate-tls",
 ]
 
+# POC (L2, D-DEP-01): pylon-lib now also depends on `dynamo-pool-link`, a Cargo path dependency
+# on a sibling ai-dynamo/dynamo checkout outside this repository (see
+# crates/protocol/BUILD.bazel). Bazel cannot resolve it, so these targets do not build until it
+# becomes a git or registry dependency and the crate universe is repinned.
+
 rust_library(
     name = "pylon-lib",
     srcs = glob(["src/**/*.rs"]),

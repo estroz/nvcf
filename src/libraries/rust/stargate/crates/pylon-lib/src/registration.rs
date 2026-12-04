@@ -35,7 +35,7 @@ use urls::normalize_addr;
 const REVERSE_TUNNEL_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 // Routers keep sending requests until they see the registration close, so a
 // stopping reverse tunnel keeps accepting streams this long after the close.
-const REVERSE_TUNNEL_ACCEPT_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const REVERSE_TUNNEL_ACCEPT_WINDOW: Duration = Duration::from_secs(2);
 // A relay in front of the router acknowledges response bytes before it passes
 // them on and drops them when the tunnel closes, so a drained tunnel stays open
 // this long after its last request.

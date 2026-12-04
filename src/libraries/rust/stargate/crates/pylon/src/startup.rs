@@ -20,7 +20,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use pylon_lib::l2::{
+    PoolDeclaration, PoolProxyConfig, PoolProxyHandle, ReplicaTarget, StargateReplicas, TlsTrust,
+    TokenProvider, TunnelClientConfig, load_pool_declaration, start_pool_proxy,
+};
 use pylon_lib::{
     AuthTokenProvider, BringupConfig, CalibrationConfig, DrainSummary, EngineStatsStreamConfig,
     EngineStatsStreamHandle, EngineStatsStreamMode, InferenceServerRegistrationClient,
@@ -28,9 +32,9 @@ use pylon_lib::{
     ModelInitialization, ModelLifecycleConfig, ModelLifecycleHandle, ModelSource, PylonMetrics,
     PylonQueueMismatchRetryConfig, PylonRetryConfig, PylonRuntimeState, QuicHttpTunnelConfig,
     QuicHttpTunnelHandle, ReadinessGate, RequestQualityMonitorConfig, StartupReadiness,
-    StatsCollectorConfig, StatsCollectorHandle, TunnelForwardingConfig, UpstreamBackend,
-    UpstreamHealthPaths, start_engine_stats_stream, start_metrics_server, start_model_lifecycle,
-    start_quic_http_tunnel, start_stats_collector_with_engine_stats,
+    StatsCollectorConfig, StatsCollectorHandle, TunnelForwardingConfig, TunnelTransportProtocol,
+    UpstreamBackend, UpstreamHealthPaths, start_engine_stats_stream, start_metrics_server,
+    start_model_lifecycle, start_quic_http_tunnel, start_stats_collector_with_engine_stats,
     stats_aggregator_update_channel,
 };
 use stargate_proto::pb::InferenceServerStatus;
@@ -132,7 +136,19 @@ fn log_startup_complete(
     registration_inference_server_url: &str,
     model_ids: &[String],
 ) {
-    if plan.backend_tunnel.is_reverse() {
+    if let BackendTunnelStartup::Pool(pool) = &plan.backend_tunnel {
+        info!(
+            replica_id = %pool.replica_id,
+            seeds = ?pool.seeds,
+            declaration = %pool.declaration_path,
+            cluster_id = %plan.cluster_id,
+            upstream = %plan.upstream,
+            upstream_backend = %plan.upstream_backend,
+            priority_ceiling = plan.priority_ceiling,
+            model_ids = ?model_ids,
+            "pylon startup complete; L2 pool proxy started (projected-token path)"
+        );
+    } else if plan.backend_tunnel.is_reverse() {
         info!(
             stargate = stargate_address,
             inference_server_id,
@@ -184,13 +200,32 @@ pub(crate) struct PylonStartupPlan {
     tls_reload_interval: Duration,
 }
 
+// D-SEC-08 (SRD PSA-13): the legacy paths (direct or reverse, under a gRPC registration) stay
+// the default; the projected-token pool path replaces them only when configured. Never both.
 enum BackendTunnelStartup {
-    Direct { listen_addr: SocketAddr },
+    Direct {
+        listen_addr: SocketAddr,
+    },
     Reverse,
+    /// The L2 projected-token pool path (`pylon_lib::l2`): no gRPC registration, no listener.
+    Pool(Box<PoolPathStartup>),
+}
+
+/// The projected-token pool path's inputs, checked and with its files read at startup.
+pub(crate) struct PoolPathStartup {
+    pub(crate) declaration_path: String,
+    pub(crate) declaration: PoolDeclaration,
+    pub(crate) token_file: String,
+    pub(crate) seeds: Vec<ReplicaTarget>,
+    pub(crate) replica_id: String,
+    pub(crate) tls: TlsTrust,
 }
 
 impl BackendTunnelStartup {
-    fn from_args(args: &Args) -> Result<Self> {
+    fn from_args(args: &Args, lookup: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        if let Some(pool) = pool_path_from_args(args, lookup)? {
+            return Ok(Self::Pool(Box::new(pool)));
+        }
         match args.backend_connectivity {
             BackendConnectivity::Direct => Ok(Self::Direct {
                 listen_addr: args.quic_listen_addr.parse()?,
@@ -202,7 +237,14 @@ impl BackendTunnelStartup {
     fn direct_listen_addr(&self) -> Option<SocketAddr> {
         match self {
             Self::Direct { listen_addr } => Some(*listen_addr),
-            Self::Reverse => None,
+            Self::Reverse | Self::Pool(_) => None,
+        }
+    }
+
+    pub(crate) fn pool(&self) -> Option<&PoolPathStartup> {
+        match self {
+            Self::Pool(pool) => Some(pool),
+            Self::Direct { .. } | Self::Reverse => None,
         }
     }
 
@@ -213,13 +255,31 @@ impl BackendTunnelStartup {
 
 impl PylonStartupPlan {
     pub(crate) fn from_args(args: &Args) -> Result<Self> {
-        let inference_ready_timeout = std::env::var(INFERENCE_READY_TIMEOUT_ENV).ok();
-        Self::from_args_and_inference_ready_timeout(args, inference_ready_timeout.as_deref())
+        Self::from_args_and_env(args, &|name| std::env::var(name).ok())
     }
 
+    pub(crate) fn from_args_and_env(
+        args: &Args,
+        lookup: &impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
+        let inference_ready_timeout = lookup(INFERENCE_READY_TIMEOUT_ENV);
+        Self::build(args, inference_ready_timeout.as_deref(), lookup)
+    }
+
+    #[cfg(test)]
     fn from_args_and_inference_ready_timeout(
         args: &Args,
         inference_ready_timeout: Option<&str>,
+    ) -> Result<Self> {
+        Self::build(args, inference_ready_timeout, &|name| {
+            std::env::var(name).ok()
+        })
+    }
+
+    fn build(
+        args: &Args,
+        inference_ready_timeout: Option<&str>,
+        lookup: &impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
         let model_initialization = model_initialization_from_args(args)?;
         let model_source = model_source_from_args(args)?;
@@ -253,7 +313,7 @@ impl PylonStartupPlan {
             ignored_inference_ready_timeout,
             metrics_addr: format!("{}:{}", args.metrics_host, args.metrics_port).parse()?,
             auth_token_provider: auth_token_provider_from_args(args),
-            backend_tunnel: BackendTunnelStartup::from_args(args)?,
+            backend_tunnel: BackendTunnelStartup::from_args(args, lookup)?,
             tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
         })
     }
@@ -416,6 +476,111 @@ fn parse_go_duration(value: &str) -> Option<Duration> {
     u64::try_from(total_nanos).ok().map(Duration::from_nanos)
 }
 
+/// Kubernetes pod UID, when the pod spec exposes it through the downward API.
+const POD_UID_ENV: &str = "POD_UID";
+/// Hostname as Kubernetes sets it in every container (the pod name).
+const HOSTNAME_ENV: &str = "HOSTNAME";
+
+// D-SEC-08 (SRD PSA-13), D-SEC-03 (SRD PSA-02, PSA-06): the projected-token path is chosen by
+// configuration, both files or neither, and never together with the legacy credentials or
+// transports.
+/// The projected-token pool path, when `--l2-pool-config` and `--l2-token-file` are both set;
+/// `None` (the legacy path) when neither and no other `--l2-*` option is set. Reads the
+/// declaration and the trust bundle, so a bad file fails startup.
+fn pool_path_from_args(
+    args: &Args,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<PoolPathStartup>> {
+    let pool_config = non_empty(&args.l2_pool_config);
+    let token_file = non_empty(&args.l2_token_file);
+    let seeds: Vec<&str> = args
+        .l2_seeds
+        .iter()
+        .map(|seed| seed.trim())
+        .filter(|seed| !seed.is_empty())
+        .collect();
+    let (pool_config, token_file) = match (pool_config, token_file) {
+        (None, None) => {
+            ensure!(
+                seeds.is_empty() && non_empty(&args.l2_replica_id).is_none(),
+                "--l2-seed and --l2-replica-id need --l2-pool-config and --l2-token-file"
+            );
+            return Ok(None);
+        }
+        (Some(pool_config), Some(token_file)) => (pool_config, token_file),
+        _ => bail!(
+            "--l2-pool-config (PYLON_L2_POOL_CONFIG) and --l2-token-file (PYLON_L2_TOKEN_FILE) \
+             must be set together"
+        ),
+    };
+    ensure!(
+        args.auth_token.is_none() && args.auth_token_file.is_none(),
+        "the L2 pool path authenticates with --l2-token-file; --auth-token and \
+         --auth-token-file (worker tokens) are for the legacy registration path"
+    );
+    ensure!(
+        args.tunnel_protocol == TunnelTransportProtocol::RawQuic,
+        "the L2 pool path uses raw QUIC; --tunnel-protocol {} is for the legacy registration path",
+        args.tunnel_protocol
+    );
+    ensure!(
+        !seeds.is_empty(),
+        "the L2 pool path needs at least one Stargate replica: set --l2-seed"
+    );
+    let seeds = seeds
+        .into_iter()
+        .map(|seed| {
+            // D-PXY-01 (SRD PXY-01): the replica's name is its SNI; an IP or localhost dials
+            // with `stargate`, as Pylon's legacy `derive_sni`.
+            let target = match seed.split_once('=') {
+                Some((addr, name)) => ReplicaTarget::new(addr.trim(), name.trim()),
+                None => ReplicaTarget::from_dial_addr(seed),
+            };
+            target
+                .validate()
+                .with_context(|| format!("invalid --l2-seed {seed:?}"))?;
+            Ok(target)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the trust is explicit, as on the Dynamo frontend.
+    let tls = match (non_empty(&args.tls_cert_path), args.quic_insecure) {
+        (Some(path), false) => {
+            let pem = std::fs::read(path)
+                .with_context(|| format!("load the L2 trust bundle from {path}"))?;
+            TlsTrust::from_pem(&pem)
+                .with_context(|| format!("parse the L2 trust bundle from {path}"))?
+        }
+        (None, true) => TlsTrust::InsecureSkipVerify,
+        (Some(_), true) => bail!(
+            "the L2 pool path takes --tls-cert-path (the L2 CA bundle) or --quic-insecure, not both"
+        ),
+        (None, false) => bail!(
+            "the L2 pool path needs --tls-cert-path (the L2 CA bundle), or --quic-insecure for \
+             local development"
+        ),
+    };
+    let replica_id = non_empty(&args.l2_replica_id)
+        .map(str::to_owned)
+        .or_else(|| nonblank_env(lookup, POD_UID_ENV))
+        .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
+        .unwrap_or_else(|| args.inference_server_id.clone());
+    let declaration = load_pool_declaration(std::path::Path::new(pool_config))?;
+    Ok(Some(PoolPathStartup {
+        declaration_path: pool_config.to_owned(),
+        declaration,
+        token_file: token_file.to_owned(),
+        seeds,
+        replica_id,
+        tls,
+    }))
+}
+
+fn nonblank_env(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    lookup(name)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 fn auth_token_provider_from_args(args: &Args) -> Option<Arc<AuthTokenProvider>> {
     match (&args.auth_token, &args.auth_token_file) {
         (Some(token), _) => Some(Arc::new(AuthTokenProvider::Static(token.clone()))),
@@ -451,9 +616,41 @@ fn model_source_from_args(args: &Args) -> Result<ModelSource> {
     })
 }
 
+/// How this Pylon reaches Stargate: the legacy gRPC registration (with its direct or reverse
+/// tunnels) or the L2 pool proxy. Exactly one runs (D-SEC-08).
+enum StargateLink {
+    Registration(InferenceServerRegistrationClient),
+    Pool(Box<PoolProxyHandle>),
+}
+
+impl StargateLink {
+    async fn wait_for_exit(&mut self) -> TaskExit {
+        match self {
+            Self::Registration(client) => client.wait_for_exit().await,
+            Self::Pool(pool) => pool.wait_for_exit().await,
+        }
+    }
+
+    fn task_name(&self) -> &'static str {
+        match self {
+            Self::Registration(_) => "registration session",
+            Self::Pool(_) => "L2 pool proxy",
+        }
+    }
+
+    /// Drains and stops the link, returning what the drain did. The pool path keeps Pylon's
+    /// drain timing and `DrainCounters` (D-PXY-06).
+    async fn shutdown(self) -> Option<DrainSummary> {
+        match self {
+            Self::Registration(mut client) => client.shutdown().await,
+            Self::Pool(pool) => pool.shutdown().await,
+        }
+    }
+}
+
 struct RunningPylon {
     inference_server_id: String,
-    registration_client: InferenceServerRegistrationClient,
+    stargate_link: StargateLink,
     engine_stats_stream: Option<RunningEngineStatsStream>,
     stats_collector: StatsCollectorHandle,
     model_lifecycle: ModelLifecycleHandle,
@@ -491,7 +688,7 @@ impl RunningPylon {
                     }
                     return result.map(|_| ());
                 }
-                result = self.registration_client.wait_for_exit() => critical_task_exit_error("registration session", result),
+                result = self.stargate_link.wait_for_exit() => critical_task_exit_error(self.stargate_link.task_name(), result),
                 result = async {
                     match self.engine_stats_stream.as_mut() {
                         Some(stream) => stream.handle.wait_for_exit().await,
@@ -549,7 +746,7 @@ impl RunningPylon {
     ) -> Option<anyhow::Error> {
         let Self {
             inference_server_id,
-            mut registration_client,
+            stargate_link,
             engine_stats_stream,
             stats_collector,
             model_lifecycle,
@@ -559,7 +756,7 @@ impl RunningPylon {
         } = self;
         // Requests that arrive during the registration drain need admitted
         // model generations, so the model lifecycle stops only after it.
-        if let Some(summary) = registration_client.shutdown().await {
+        if let Some(summary) = stargate_link.shutdown().await {
             log_drain_summary(&inference_server_id, cause, &summary);
         }
         let (_, stats_collector, ..) = tokio::join!(
@@ -779,12 +976,23 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
         tls_cert_pem,
         grpc_tls_ca_cert_pem,
     );
-    let mut registration_client = InferenceServerRegistrationClient::with_readiness(readiness);
-    registration_client.start(registration_config)?;
+    let stargate_link = match plan.backend_tunnel.pool() {
+        Some(pool) => StargateLink::Pool(Box::new(start_pool_proxy(
+            pool_proxy_config(args, plan, pool),
+            registration_config.forwarding,
+            readiness,
+        )?)),
+        None => {
+            let mut registration_client =
+                InferenceServerRegistrationClient::with_readiness(readiness);
+            registration_client.start(registration_config)?;
+            StargateLink::Registration(registration_client)
+        }
+    };
 
     Ok(RunningPylon {
         inference_server_id: args.inference_server_id.clone(),
-        registration_client,
+        stargate_link,
         engine_stats_stream,
         stats_collector,
         model_lifecycle,
@@ -888,6 +1096,25 @@ fn registration_config_from_plan(
         auth_token_provider: plan.auth_token_provider.clone(),
         shutdown_drain_timeout: Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
     }
+}
+
+// D-PXY-01 (SRD PXY-01, RES-07), D-SEC-03 (SRD PSA-02, PSA-06): pool-link's client with Pylon's
+// identity, projected token and trust, and Pylon's shutdown budget.
+fn pool_proxy_config(
+    args: &Args,
+    plan: &PylonStartupPlan,
+    pool: &PoolPathStartup,
+) -> PoolProxyConfig {
+    let mut client = TunnelClientConfig::new(pool.replica_id.clone(), pool.tls.clone());
+    client.token = Some(TokenProvider::File(pool.token_file.clone().into()));
+    PoolProxyConfig::new(
+        client,
+        plan.upstream.clone(),
+        pool.declaration_path.clone(),
+        pool.declaration.clone(),
+        StargateReplicas::Static(pool.seeds.clone()),
+        Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
+    )
 }
 
 fn load_grpc_tls_ca_cert(args: &Args) -> Result<Option<Vec<u8>>> {
@@ -1120,6 +1347,255 @@ mod tests {
         let plan = PylonStartupPlan::from_args_and_inference_ready_timeout(&args, None)
             .expect("startup plan should build");
         (args, plan)
+    }
+
+    /// A pool declaration and an L2 CA bundle in a temporary directory.
+    struct PoolFiles {
+        dir: tempfile::TempDir,
+    }
+
+    impl PoolFiles {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("temp dir");
+            std::fs::write(
+                dir.path().join("pool.json"),
+                r#"{"models": [{"name": "model-a"}], "routing_key": "team-a"}"#,
+            )
+            .expect("declaration");
+            std::fs::write(dir.path().join("token"), "header.payload.signature").expect("token");
+            let certified = rcgen::generate_simple_self_signed(vec!["stargate".to_owned()])
+                .expect("certificate");
+            std::fs::write(dir.path().join("ca.pem"), certified.cert.pem()).expect("ca");
+            Self { dir }
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.dir.path().join(name).display().to_string()
+        }
+
+        /// `--l2-pool-config`, `--l2-token-file` and `--tls-cert-path` (the trust anchor).
+        fn args(&self) -> Vec<String> {
+            vec![
+                "--l2-pool-config".to_owned(),
+                self.path("pool.json"),
+                "--l2-token-file".to_owned(),
+                self.path("token"),
+                "--tls-cert-path".to_owned(),
+                self.path("ca.pem"),
+            ]
+        }
+    }
+
+    fn try_plan(
+        extra: &[String],
+        env: &[(&str, &str)],
+    ) -> std::result::Result<PylonStartupPlan, String> {
+        let mut args = vec![
+            "pylon".to_owned(),
+            "--upstream-http-base-url".to_owned(),
+            "http://127.0.0.1:8090/".to_owned(),
+            "--initial-input-tps".to_owned(),
+            "100".to_owned(),
+        ];
+        args.extend_from_slice(extra);
+        let args = <Args as Parser>::try_parse_from(args).map_err(|error| error.to_string())?;
+        let env: std::collections::HashMap<String, String> = env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        PylonStartupPlan::from_args_and_env(&args, &|name| env.get(name).cloned())
+            .map_err(|error| format!("{error:#}"))
+    }
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    // D-SEC-08 (SRD PSA-13): without L2 settings Pylon runs the legacy path, as released.
+    #[test]
+    fn legacy_path_is_the_default() {
+        let direct = try_plan(&[], &[]).unwrap();
+        assert!(direct.backend_tunnel.pool().is_none());
+        assert!(direct.direct_tunnel_listen_addr().is_some());
+        let reverse = try_plan(&strings(&["--backend-connectivity", "reverse"]), &[]).unwrap();
+        assert!(reverse.backend_tunnel.pool().is_none());
+        assert!(reverse.backend_tunnel.is_reverse());
+    }
+
+    // D-SEC-08 (SRD PSA-13), D-SEC-03 (SRD PSA-02): the pool path needs both files, and never runs
+    // together with the legacy credentials or transports.
+    #[test]
+    fn pool_path_is_chosen_by_both_files_and_excludes_legacy_settings() {
+        let files = PoolFiles::new();
+        let seed = strings(&["--l2-seed", "127.0.0.1:50072"]);
+        let with = |extra: &[&str]| {
+            let mut args = files.args();
+            args.extend(seed.clone());
+            args.extend(strings(extra));
+            args
+        };
+        assert!(
+            try_plan(&with(&[]), &[])
+                .unwrap()
+                .backend_tunnel
+                .pool()
+                .is_some()
+        );
+
+        for (args, expected) in [
+            (
+                strings(&["--l2-pool-config", &files.path("pool.json")]),
+                "must be set together",
+            ),
+            (
+                strings(&["--l2-token-file", &files.path("token")]),
+                "must be set together",
+            ),
+            (seed.clone(), "need --l2-pool-config"),
+            (
+                strings(&["--l2-replica-id", "pod-1"]),
+                "need --l2-pool-config",
+            ),
+            (with(&["--auth-token", "worker"]), "--auth-token"),
+            (with(&["--tunnel-protocol", "http3"]), "raw QUIC"),
+            (with(&["--tunnel-protocol", "webtransport"]), "raw QUIC"),
+            (with(&["--quic-insecure"]), "not both"),
+            (files.args(), "--l2-seed"),
+            (
+                with(&["--l2-seed", "stargate-without-port"]),
+                "invalid --l2-seed",
+            ),
+        ] {
+            let error = try_plan(&args, &[]).map(|_| ()).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+
+        let mut no_trust = strings(&[
+            "--l2-pool-config",
+            &files.path("pool.json"),
+            "--l2-token-file",
+            &files.path("token"),
+        ]);
+        no_trust.extend(seed.clone());
+        let error = try_plan(&no_trust, &[]).map(|_| ()).unwrap_err();
+        assert!(
+            error.contains("--quic-insecure for local development"),
+            "{error}"
+        );
+
+        std::fs::write(files.path("pool.json"), r#"{"models": []}"#).unwrap();
+        let error = try_plan(&with(&[]), &[]).map(|_| ()).unwrap_err();
+        assert!(error.contains("at least one model"), "{error}");
+    }
+
+    // D-PXY-01 (SRD PXY-01): seeds become replica targets (SNI from the name or the host), the
+    // replica ID falls back to the pod's identity, and the declaration is read at startup.
+    #[test]
+    fn pool_path_resolves_seeds_replica_id_trust_and_declaration() {
+        let files = PoolFiles::new();
+        let mut args = files.args();
+        args.extend(strings(&[
+            "--l2-seed",
+            "router.l2.test:50072=stargate-0.l2.test",
+            "--l2-seed",
+            "127.0.0.1:50073",
+            "--inference-server-id",
+            "pylon-a",
+        ]));
+        let plan = try_plan(&args, &[("POD_UID", "uid-1"), ("HOSTNAME", "pod-a")]).unwrap();
+        let pool = plan.backend_tunnel.pool().unwrap();
+        assert!(plan.direct_tunnel_listen_addr().is_none());
+        assert_eq!(
+            pool.seeds,
+            [
+                ReplicaTarget::new("router.l2.test:50072", "stargate-0.l2.test"),
+                ReplicaTarget::new("127.0.0.1:50073", "stargate"),
+            ]
+        );
+        assert_eq!(pool.replica_id, "uid-1");
+        assert!(matches!(pool.tls, TlsTrust::Roots(ref roots) if roots.len() == 1));
+        assert_eq!(pool.declaration.models[0].name, "model-a");
+        assert_eq!(pool.declaration.routing_key.as_deref(), Some("team-a"));
+        assert_eq!(pool.token_file, files.path("token"));
+
+        let replica_id = |env: &[(&str, &str)], extra: &[&str]| {
+            let mut args = args.clone();
+            args.extend(strings(extra));
+            try_plan(&args, env)
+                .unwrap()
+                .backend_tunnel
+                .pool()
+                .unwrap()
+                .replica_id
+                .clone()
+        };
+        assert_eq!(replica_id(&[("HOSTNAME", "pod-a")], &[]), "pod-a");
+        assert_eq!(replica_id(&[("POD_UID", " ")], &[]), "pylon-a");
+        assert_eq!(
+            replica_id(&[("POD_UID", "uid-1")], &["--l2-replica-id", "explicit"]),
+            "explicit"
+        );
+
+        let mut insecure = strings(&[
+            "--l2-pool-config",
+            &files.path("pool.json"),
+            "--l2-token-file",
+            &files.path("token"),
+            "--quic-insecure",
+            "--l2-seed",
+            "localhost:50072",
+        ]);
+        insecure.extend(strings(&["--inference-server-id", "pylon-b"]));
+        let plan = try_plan(&insecure, &[]).unwrap();
+        assert!(matches!(
+            plan.backend_tunnel.pool().unwrap().tls,
+            TlsTrust::InsecureSkipVerify
+        ));
+    }
+
+    // D-SEC-08 (SRD PSA-13): the pool path starts no gRPC registration (and no listener), stays
+    // unready while no Stargate counts it a member (D-PXY-05), and shuts down within its budget.
+    #[tokio::test]
+    async fn pool_path_runtime_never_registers_over_grpc() {
+        let upstream = TestUpstream::spawn(false).await;
+        let mut control_plane = TestControlPlane::spawn().await;
+        let files = PoolFiles::new();
+        // A UDP socket that never answers: the tunnel keeps retrying.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let mut args = runtime_args(&upstream.base_url, control_plane.addr, &["model-a"], &[]);
+        let mut pool_args = files.args();
+        pool_args.extend(strings(&[
+            "--l2-seed",
+            &silent.local_addr().unwrap().to_string(),
+            "--pylon-shutdown-drain-timeout-ms",
+            "2000",
+        ]));
+        for arg in pool_args.chunks(2) {
+            args.update_from(["pylon", arg[0].as_str(), arg[1].as_str()]);
+        }
+        let plan = PylonStartupPlan::from_args_and_env(&args, &|_| None)
+            .expect("pool startup plan should build");
+        let runtime = start_pylon_runtime(&args, &plan)
+            .await
+            .expect("pylon startup should succeed");
+        assert!(
+            runtime.tunnel.is_none(),
+            "no direct listener on the pool path"
+        );
+        let StargateLink::Pool(pool) = &runtime.stargate_link else {
+            panic!("the pool path must run the pool proxy");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!pool.is_ready());
+        control_plane.assert_no_calls();
+
+        let started = std::time::Instant::now();
+        runtime.shutdown(ShutdownCause::Signal).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        control_plane.assert_no_calls();
+        assert!(control_plane.registrations.try_recv().is_err());
+        upstream.shutdown().await;
+        control_plane.shutdown().await;
     }
 
     #[test]
@@ -1689,7 +2165,7 @@ mod tests {
         .expect("test model lifecycle should start");
         RunningPylon {
             inference_server_id: "test-pylon".to_string(),
-            registration_client: InferenceServerRegistrationClient::default(),
+            stargate_link: StargateLink::Registration(InferenceServerRegistrationClient::default()),
             engine_stats_stream: None,
             stats_collector,
             model_lifecycle,

@@ -17,6 +17,7 @@ mod backend;
 mod core;
 mod endpoint;
 mod http3;
+mod pool_link;
 mod raw_quic;
 mod reverse;
 mod server;
@@ -30,5 +31,6 @@ pub use core::{
     PylonRetryConfig, TunnelForwardingConfig,
 };
 pub use endpoint::TunnelError;
+pub use pool_link::PylonTunnelHandler;
 pub use reverse::{ReverseQuicTunnelConfig, ReverseQuicTunnelHandle, start_reverse_quic_tunnel};
 pub use server::{QuicHttpTunnelConfig, QuicHttpTunnelHandle, start_quic_http_tunnel};

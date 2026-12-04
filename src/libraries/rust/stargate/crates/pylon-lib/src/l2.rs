@@ -48,20 +48,26 @@
 //!   (`quic_http_tunnel/core.rs` lists what the pool path changes).
 //! - SDD 3.5, D-PXY-04 (PXY-07), SDD 3.6, D-PRL-05 (PRL-07, PRL-09): the relay role's load is
 //!   Pylon's own accounting (`load.rs`).
-//! - SDD 3.5, D-PXY-05 (PXY-08, MDL-02): `GET /ready` answers 200 only while at least one
-//!   Stargate replica counts this replica a member, and turns back when none does, on shutdown
-//!   and after a withdraw. A permanent `poolHello` refusal (identity, routing key, declaration)
-//!   therefore leaves the replica unready.
+//! - SDD 3.5, D-PXY-05 (PXY-08, MDL-02): `GET /ready` answers 503 until a Stargate replica
+//!   first counts this replica a member, so a rollout waits for each new replica to join (a
+//!   permanent `poolHello` refusal therefore leaves a new replica unready). From the first join
+//!   on, readiness follows Pylon's own state only: 200 while the engine serves a model (an
+//!   admitted model advertised active, so its health check and canaries pass) and the replica
+//!   is neither shutting down nor withdrawn. A Stargate or discovery outage never makes the pool
+//!   unready (D-DSC-04). Membership per Stargate replica is exported as
+//!   `pylon_l2_stargate_member{stargate}`, and `pylon_l2_joined` shows the first join.
 //! - SDD 3.5, D-PXY-06 (PXY-09, MDL-08), SDD 3.6, D-PRL-02 (PRL-02, DSC-07): SIGTERM reports
 //!   every model `draining`, then drains the tunnels, within Pylon's drain timing; Pylon's
 //!   `DrainCounters` summarize it ([`PoolProxyHandle::shutdown`]).
 //! - SDD 3.6, D-PRL-01 (PRL-01, DSC-04, MDL-09), D-PRL-03 (PRL-03, PRL-06, PRL-10), D-PRL-04
 //!   (PRL-04): pool-link's relay role, one per replica, each reporting only its own share;
 //!   changes are published as Pylon's runtime state signals them.
-//! - SDD 3.6, D-PRL-06 (DSC-11): the declaration file (`declaration.rs`, the Dynamo frontend's
-//!   format) is read by one bounded, strict reader (at most the control-frame cap, UTF-8, must
-//!   fit one `poolHello`) at startup and by the watcher; a change is announced at once, a
-//!   deletion withdraws the pool.
+//! - SDD 3.6, D-PRL-06 (DSC-11), D-DEP-01 (PRC-03): the declaration file is read with
+//!   pool-link's shared reader (`control::read_declaration`, also the Dynamo frontend's), so both
+//!   pool proxies parse it identically: bounded by the control-frame cap, strictly UTF-8,
+//!   `backend_kind` `openai_http` ([`PYLON_BACKEND_KIND`]), and checked to fit one `poolHello`
+//!   ([`read_pool_declaration`]). It is read at startup and by the watcher; a change is
+//!   announced at once, a deletion withdraws the pool.
 //! - SDD 4.7, D-SEC-03 (PSA-02, PSA-06): pool-link's token provider reads the projected token
 //!   file on every handshake, for `tokenRefresh` and for every WatchStargates v2 call.
 //! - SDD 2.1, D-DEP-01 (PRC-03, SVC-07): the shared code is pool-link's; engine forwarding,
@@ -109,27 +115,30 @@
 //!   stays up, unready, until the pod is stopped. Rejoining needs a restart with a declaration
 //!   file present.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets
-//!   it both ways ([`crate::StartupReadiness::set_ready`]).
+//!   it both ways ([`crate::StartupReadiness::set_ready`]), for the engine's state and the
+//!   replica's shutdown.
+//! - Design note (D-PXY-05): the SDD keeps a withdrawn Dynamo frontend ready for its direct
+//!   clients. A withdrawn Pylon closes its tunnels and has no other ingress on this path, so it
+//!   serves nothing and turns unready.
 
-mod declaration;
 mod load;
 mod proxy;
 
 pub use crate::quic_http_tunnel::PylonTunnelHandler;
-pub use declaration::{
-    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationError, MAX_POOL_DECLARATION_BYTES, ReadDeclaration,
-    check_announcement_size, load_pool_declaration, parse_pool_declaration, read_declaration,
-};
 pub use dynamo_pool_link::auth::TokenProvider;
 pub use dynamo_pool_link::client::{
     BackoffConfig, QuicTransportSettings, ReplicaStatus, ReplicaTarget, TlsTrust,
     TunnelClientConfig,
 };
-pub use dynamo_pool_link::control::{MemberState, PoolDeclaration, RelayTiming, RolePhase};
+pub use dynamo_pool_link::control::{
+    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES, MemberState,
+    PoolDeclaration, ReadDeclaration, RelayTiming, RolePhase,
+};
 pub use dynamo_pool_link::discovery::{
     DiscoveryConfig, DiscoveryStatus, ReplicaKey, SeedTrust, TunnelState,
 };
 pub use proxy::{
-    DEFAULT_DECLARATION_POLL_INTERVAL, DEFAULT_WITHDRAW_TIMEOUT, PoolProxyConfig, PoolProxyError,
-    PoolProxyHandle, StargateReplicas, start_pool_proxy,
+    DEFAULT_DECLARATION_POLL_INTERVAL, DEFAULT_WITHDRAW_TIMEOUT, PYLON_BACKEND_KIND,
+    PoolProxyConfig, PoolProxyError, PoolProxyHandle, StargateReplicas, load_pool_declaration,
+    read_pool_declaration, start_pool_proxy,
 };

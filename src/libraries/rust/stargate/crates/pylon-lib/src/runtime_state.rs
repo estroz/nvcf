@@ -525,6 +525,23 @@ impl PylonRuntimeState {
             .collect()
     }
 
+    // D-PXY-05 (SRD PXY-08, MDL-02): the engine-health part of the pool path's readiness.
+    /// Whether the engine serves: some admitted model is advertised `Active` (the server
+    /// status is active and the model is bringup-ready, so not demoted by a canary).
+    pub(crate) fn serves_any_model(&self) -> bool {
+        let advertised = self.advertised.lock();
+        advertised
+            .models
+            .values()
+            .any(|model| match model.publication {
+                ModelPublication::Admitted { bringup_ready } => {
+                    gated_model_status(advertised.base_status, bringup_ready)
+                        == InferenceServerStatus::Active
+                }
+                ModelPublication::Pending => false,
+            })
+    }
+
     pub fn advertised_model_ids(&self) -> Vec<String> {
         let advertised = self.advertised.lock();
         let mut model_ids = advertised

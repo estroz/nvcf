@@ -1833,3 +1833,104 @@ async fn pulsar_wait_and_widen_last_cluster_affinity_prevents_cache_thrash() {
 async fn pulsar_wait_and_widen_without_last_cluster_affinity_returns_to_rank_one() {
     assert_cache_thrash("pulsar-wait-and-widen", false).await;
 }
+
+/// Sends one streaming chat request and returns the pool (cluster) that served it.
+async fn send_conversation_turn(
+    client: &reqwest::Client,
+    http_addr: SocketAddr,
+    model: &str,
+    request_id: &str,
+    messages: &[serde_json::Value],
+) -> String {
+    let response = with_proxy_headers(client.post(chat_url(http_addr)), model, request_id)
+        .header("content-type", "application/json")
+        .json(&serde_json::json!({"model": model, "messages": messages, "stream": true}))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(response.status(), 200, "request {request_id} failed");
+    let cluster_id = response_header(&response, "x-stargate-cluster-id").to_string();
+    let _ = response.bytes().await;
+    cluster_id
+}
+
+// D-SG-11, D-SG-12 (SRD SEL-05, SEL-06, SEL-15, UC-1): end to end through a Stargate
+// runtime, Pylon tunnels and engines, both turns of each conversation reach the pool that
+// its conversation key ranks first, without a last-pool hint, and conversations spread.
+#[tokio::test]
+async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
+    let model = "first-turn-ck1";
+    let config = format!(
+        r#"{{
+            "default": "power-of-n",
+            "models": {{
+                "{model}": {{"algorithm": "first-turn-rendezvous", "load_bound_factor": 100.0}}
+            }}
+        }}"#
+    );
+    let stargate = RunningStargate::start("test-sg-first-turn-ck1", Some(&config)).await;
+    let cluster_ids: Vec<String> = (0..3).map(|pool| format!("{model}-pool-{pool}")).collect();
+    let mut backends = Vec::new();
+    for cluster_id in &cluster_ids {
+        let backend = RegisteredBackend::start(stargate.grpc_addr, model, cluster_id, |config| {
+            config.cluster_id = cluster_id.clone();
+            config.min_update_interval = Duration::from_millis(50);
+        })
+        .await;
+        backend.set_stats(engine_stats(0, 100));
+        backends.push(backend);
+    }
+    let state = stargate.handle.state();
+    wait_for_engine_capacity(&state, model, &cluster_ids, 100).await;
+    wait_for_routing(stargate.http_addr, model, Duration::from_secs(5)).await;
+
+    let client = reqwest::Client::new();
+    let mut homes = HashSet::new();
+    for conversation in 0..6 {
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "You are a coding agent."}),
+            serde_json::json!({"role": "user", "content": format!("Fix bug {conversation}.")}),
+        ];
+        let first = send_conversation_turn(
+            &client,
+            stargate.http_addr,
+            model,
+            &format!("ck1-first-{conversation}"),
+            &messages,
+        )
+        .await;
+        messages.push(serde_json::json!({"role": "assistant", "content": "Done."}));
+        messages.push(serde_json::json!({"role": "user", "content": "Add a test."}));
+        let next = send_conversation_turn(
+            &client,
+            stargate.http_addr,
+            model,
+            &format!("ck1-next-{conversation}"),
+            &messages,
+        )
+        .await;
+        assert_eq!(first, next, "conversation {conversation} changed pools");
+        homes.insert(first);
+    }
+    assert!(homes.len() > 1, "six conversations all homed on {homes:?}");
+
+    let metrics = stargate.handle.metrics();
+    let keys = |turn: &str| {
+        metrics
+            .conversation_keys_total(None, model, "ck1", "keyed", turn)
+            .get()
+    };
+    // The routing probe also sends first turns.
+    assert!(keys("first") >= 6);
+    assert_eq!(keys("continuing"), 6);
+    assert_eq!(
+        metrics
+            .routing_selections_total(None, model, "first-turn-rendezvous", "fallback")
+            .get(),
+        0,
+        "every turn was placed by its conversation key"
+    );
+
+    stop_backends(&mut backends);
+    stargate.shutdown().await;
+}

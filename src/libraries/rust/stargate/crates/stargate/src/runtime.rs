@@ -412,6 +412,7 @@ impl StargateRuntime {
             quic_proxy,
             lb_router,
             metrics: metrics.clone(),
+            pool_features: Default::default(),
             routing_reservation_ttl_min: self.config.routing_reservation_ttl_min,
             routing_reservation_ttl_max: self.config.routing_reservation_ttl_max,
             retry: self.config.proxy_transport.retry.clone(),

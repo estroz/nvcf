@@ -13,16 +13,59 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The request body for the first attempt and the replay buffer for retries.
+//!
+//! The first attempt streams the body to the pool while the same bytes are
+//! appended to a bounded replay buffer (`ProxyRetryConfig`,
+//! `max_replay_body_bytes`), so a retry before the first response byte can
+//! send the body again (SDD 3.2, D-SG-04).
+//!
+//! Requests that Stargate inspects before placement (the conversation key,
+//! SDD 3.4 D-SG-11, and stateful detection, SDD 3.2 D-SG-06) first read the
+//! start of the body with [`ReplayableRequestBody::prefetch`]. Those bytes
+//! become the head of the replay buffer and the start of the first attempt's
+//! body: they are read from the caller once and held once, as one `Bytes`
+//! that the first attempt and the replay buffer share. Joining the chunks of
+//! a multi-chunk head is the one copy the replay buffer always made; a head
+//! that arrives as one chunk is not copied at all (D-PERF-01, SRD PER-01).
+//!
+//! Design note (D-SG-11): the SDD assumes the body is "already buffered for
+//! replay" when placement runs. In Stargate the replay buffer is filled while
+//! the first attempt streams, after placement, so the prefetch is what makes
+//! the first bytes available before placement. It reads only until the parse
+//! window is covered (or the body ends) and only for requests that are
+//! inspected; every other request streams exactly as before.
+
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::http::{HeaderMap, StatusCode};
 use futures::StreamExt;
 use parking_lot::Mutex;
 
 pub(in crate::http_proxy) struct ReplayableRequestBody {
-    first_body: Option<Body>,
+    first_body: Option<FirstBody>,
     buffer: Arc<ReplayBuffer>,
+}
+
+/// The body the first attempt sends.
+enum FirstBody {
+    /// Not read yet: the first attempt streams it and fills the replay buffer.
+    Unread(Body),
+    /// Its start was read before placement ([`ReplayableRequestBody::prefetch`]).
+    /// `head` is already the head of the replay buffer.
+    Prefetched { head: Bytes, rest: PrefetchRest },
+}
+
+/// What follows a prefetched head.
+enum PrefetchRest {
+    /// Nothing: the head is the whole body.
+    Ended,
+    /// The rest of the body, not read yet.
+    Stream(BodyDataStream),
+    /// Reading failed after the head. The first attempt sends the head and
+    /// then fails with this error, as it would have without the prefetch.
+    Failed(String),
 }
 
 struct ReplayBuffer {
@@ -35,8 +78,18 @@ struct ReplayBufferingGuard {
 }
 
 enum ReplayBufferState {
-    Buffering(Vec<u8>),
-    Complete(Bytes),
+    /// `head` is the prefetched start of the body (empty without a
+    /// prefetch); `tail` collects what the first attempt streams after it.
+    Buffering {
+        head: Bytes,
+        tail: Vec<u8>,
+    },
+    /// The whole body, as `head` followed by `tail`. Kept in two parts so a
+    /// prefetched head is never copied into a second buffer.
+    Complete {
+        head: Bytes,
+        tail: Bytes,
+    },
     Unavailable,
     PayloadTooLarge,
 }
@@ -64,25 +117,98 @@ impl ReplayableRequestBody {
         }
 
         Ok(Self {
-            first_body: Some(body),
+            first_body: Some(FirstBody::Unread(body)),
             buffer: Arc::new(ReplayBuffer {
-                state: Mutex::new(ReplayBufferState::Buffering(Vec::new())),
+                state: Mutex::new(ReplayBufferState::Buffering {
+                    head: Bytes::new(),
+                    tail: Vec::new(),
+                }),
                 max_bytes,
             }),
         })
     }
 
-    pub(in crate::http_proxy) fn body_for_attempt(&mut self) -> Result<Body, StatusCode> {
-        if let Some(body) = self.first_body.take() {
-            return Ok(self.buffering_body(body));
+    // D-SG-11, D-SG-06, D-PERF-01 (SRD SEL-15, ING-12, PER-01): read the start of
+    // the body once, before placement, without a second buffer.
+    /// Reads the start of the body before the first attempt, so it can be
+    /// inspected before placement.
+    ///
+    /// Reads chunks until at least `min_bytes` are held or the body ends. The
+    /// last chunk read is kept whole, so the head can exceed `min_bytes` by up
+    /// to one chunk. A head that arrives as one chunk is kept without copying;
+    /// otherwise the chunks are joined once. The head becomes the start of the
+    /// replay buffer (or makes it `PayloadTooLarge` when it alone is over the
+    /// limit) and the start of the first attempt's body, sharing the same
+    /// bytes. A read error ends the prefetch: the first attempt then sends the
+    /// head and fails with that error, as it would have without a prefetch.
+    ///
+    /// Does nothing when the first attempt already took the body or the body
+    /// was already prefetched. Waits for the caller to send the bytes; the
+    /// time counts against the request's wait budget like any other routing
+    /// time.
+    pub(in crate::http_proxy) async fn prefetch(&mut self, min_bytes: usize) {
+        let body = match self.first_body.take() {
+            Some(FirstBody::Unread(body)) => body,
+            other => {
+                self.first_body = other;
+                return;
+            }
+        };
+        let mut stream = body.into_data_stream();
+        let mut head = HeadBuilder::default();
+        let rest = loop {
+            if head.len() >= min_bytes {
+                break PrefetchRest::Stream(stream);
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => head.push(chunk),
+                Some(Err(error)) => break PrefetchRest::Failed(error.to_string()),
+                None => break PrefetchRest::Ended,
+            }
+        };
+        let head = head.finish();
+        self.buffer.start_with(head.clone(), &rest);
+        self.first_body = Some(FirstBody::Prefetched { head, rest });
+    }
+
+    /// The prefetched start of the body, for inspection before placement.
+    ///
+    /// `None` without a prefetch, or when reading the body failed during the
+    /// prefetch. When the body ended within the prefetch, this is the whole
+    /// body; otherwise it holds at least the `min_bytes` the prefetch asked
+    /// for, so a reader that needs to know whether the body goes on past
+    /// `min_bytes - 1` bytes can tell from its length.
+    pub(in crate::http_proxy) fn prefetched(&self) -> Option<&[u8]> {
+        match &self.first_body {
+            Some(FirstBody::Prefetched {
+                head,
+                rest: PrefetchRest::Ended | PrefetchRest::Stream(_),
+            }) => Some(head),
+            _ => None,
         }
-        self.buffer.replay_body()
+    }
+
+    pub(in crate::http_proxy) fn body_for_attempt(&mut self) -> Result<Body, StatusCode> {
+        match self.first_body.take() {
+            Some(FirstBody::Unread(body)) => {
+                Ok(self.buffering_body(Bytes::new(), body.into_data_stream()))
+            }
+            Some(FirstBody::Prefetched { head, rest }) => Ok(match rest {
+                PrefetchRest::Ended => Body::from(head),
+                PrefetchRest::Stream(stream) => self.buffering_body(head, stream),
+                PrefetchRest::Failed(error) => Body::from_stream(futures::stream::iter([
+                    Ok(head),
+                    Err(std::io::Error::other(error)),
+                ])),
+            }),
+            None => self.buffer.replay_body(),
+        }
     }
 
     pub(in crate::http_proxy) fn buffered_len(&self) -> usize {
         match &*self.buffer.state.lock() {
-            ReplayBufferState::Buffering(buffer) => buffer.len(),
-            ReplayBufferState::Complete(bytes) => bytes.len(),
+            ReplayBufferState::Buffering { head, tail } => head.len() + tail.len(),
+            ReplayBufferState::Complete { head, tail } => head.len() + tail.len(),
             ReplayBufferState::Unavailable | ReplayBufferState::PayloadTooLarge => 0,
         }
     }
@@ -92,21 +218,25 @@ impl ReplayableRequestBody {
             ReplayReadiness::Ready
         } else {
             match &*self.buffer.state.lock() {
-                ReplayBufferState::Buffering(_) | ReplayBufferState::Unavailable => {
+                ReplayBufferState::Buffering { .. } | ReplayBufferState::Unavailable => {
                     ReplayReadiness::Incomplete
                 }
-                ReplayBufferState::Complete(_) => ReplayReadiness::Ready,
+                ReplayBufferState::Complete { .. } => ReplayReadiness::Ready,
                 ReplayBufferState::PayloadTooLarge => ReplayReadiness::PayloadTooLarge,
             }
         }
     }
 
-    fn buffering_body(&self, body: Body) -> Body {
+    /// Streams `head` (already in the replay buffer) and then `stream`,
+    /// appending each later chunk to the replay buffer.
+    fn buffering_body(&self, head: Bytes, mut stream: BodyDataStream) -> Body {
         let buffering = ReplayBufferingGuard {
             buffer: Arc::clone(&self.buffer),
         };
         Body::from_stream(async_stream::stream! {
-            let mut stream = body.into_data_stream();
+            if !head.is_empty() {
+                yield Ok::<_, std::io::Error>(head);
+            }
             while let Some(chunk_result) = stream.next().await {
                 match chunk_result {
                     Ok(chunk) => {
@@ -125,7 +255,69 @@ impl ReplayableRequestBody {
     }
 }
 
+/// Collects the prefetched chunks: one chunk is kept as is, more are joined.
+#[derive(Default)]
+struct HeadBuilder {
+    single: Option<Bytes>,
+    joined: Vec<u8>,
+}
+
+impl HeadBuilder {
+    fn len(&self) -> usize {
+        self.single.as_ref().map_or(self.joined.len(), Bytes::len)
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.single.is_none() && self.joined.is_empty() {
+            self.single = Some(chunk);
+            return;
+        }
+        if let Some(single) = self.single.take() {
+            self.joined.reserve(single.len() + chunk.len());
+            self.joined.extend_from_slice(&single);
+        }
+        self.joined.extend_from_slice(&chunk);
+    }
+
+    fn finish(self) -> Bytes {
+        self.single.unwrap_or_else(|| Bytes::from(self.joined))
+    }
+}
+
 impl ReplayBuffer {
+    /// Makes a prefetched `head` the start of the buffer. The buffer is still
+    /// empty: the prefetch runs before the first attempt.
+    fn start_with(&self, head: Bytes, rest: &PrefetchRest) {
+        let mut state = self.state.lock();
+        debug_assert!(
+            matches!(
+                &*state,
+                ReplayBufferState::Buffering { head, tail } if head.is_empty() && tail.is_empty()
+            ),
+            "prefetch must run before the first attempt"
+        );
+        *state = if head.len() > self.max_bytes {
+            ReplayBufferState::PayloadTooLarge
+        } else {
+            ReplayBufferState::Buffering {
+                head,
+                tail: Vec::new(),
+            }
+        };
+        match rest {
+            PrefetchRest::Ended => state.complete(),
+            PrefetchRest::Failed(_) => {
+                if matches!(*state, ReplayBufferState::Buffering { .. }) {
+                    *state = ReplayBufferState::Unavailable;
+                }
+            }
+            PrefetchRest::Stream(_) => {}
+        }
+    }
+
     fn append(&self, chunk: &[u8]) {
         self.state.lock().append(chunk, self.max_bytes);
     }
@@ -135,17 +327,28 @@ impl ReplayBuffer {
 
     fn abandon(&self) {
         let mut state = self.state.lock();
-        if matches!(*state, ReplayBufferState::Buffering(_)) {
+        if matches!(*state, ReplayBufferState::Buffering { .. }) {
             *state = ReplayBufferState::Unavailable;
         }
     }
 
     fn replay_body(&self) -> Result<Body, StatusCode> {
         match &*self.state.lock() {
-            ReplayBufferState::Buffering(_) | ReplayBufferState::Unavailable => {
+            ReplayBufferState::Buffering { .. } | ReplayBufferState::Unavailable => {
                 Err(StatusCode::BAD_GATEWAY)
             }
-            ReplayBufferState::Complete(bytes) => Ok(Body::from(bytes.clone())),
+            ReplayBufferState::Complete { head, tail } if head.is_empty() => {
+                Ok(Body::from(tail.clone()))
+            }
+            ReplayBufferState::Complete { head, tail } if tail.is_empty() => {
+                Ok(Body::from(head.clone()))
+            }
+            ReplayBufferState::Complete { head, tail } => {
+                Ok(Body::from_stream(futures::stream::iter([
+                    Ok::<_, std::io::Error>(head.clone()),
+                    Ok(tail.clone()),
+                ])))
+            }
             ReplayBufferState::PayloadTooLarge => Err(StatusCode::PAYLOAD_TOO_LARGE),
         }
     }
@@ -154,16 +357,15 @@ impl ReplayBuffer {
 impl ReplayBufferState {
     fn append(&mut self, chunk: &[u8], max_bytes: usize) {
         match self {
-            ReplayBufferState::Buffering(buffer)
-                if buffer
-                    .len()
+            ReplayBufferState::Buffering { head, tail }
+                if (head.len() + tail.len())
                     .checked_add(chunk.len())
                     .is_some_and(|next_len| next_len <= max_bytes) =>
             {
-                buffer.extend_from_slice(chunk);
+                tail.extend_from_slice(chunk);
             }
-            ReplayBufferState::Buffering(_) => *self = ReplayBufferState::PayloadTooLarge,
-            ReplayBufferState::Complete(_) => {
+            ReplayBufferState::Buffering { .. } => *self = ReplayBufferState::PayloadTooLarge,
+            ReplayBufferState::Complete { .. } => {
                 panic!("completed replay buffer received another body chunk")
             }
             ReplayBufferState::Unavailable => {
@@ -175,11 +377,14 @@ impl ReplayBufferState {
 
     fn complete(&mut self) {
         match self {
-            ReplayBufferState::Buffering(buffer) => {
-                let bytes = Bytes::from(std::mem::take(buffer));
-                *self = ReplayBufferState::Complete(bytes);
+            ReplayBufferState::Buffering { head, tail } => {
+                let head = std::mem::take(head);
+                let tail = Bytes::from(std::mem::take(tail));
+                *self = ReplayBufferState::Complete { head, tail };
             }
-            ReplayBufferState::Complete(_) => panic!("replay buffer completed more than once"),
+            ReplayBufferState::Complete { .. } => {
+                panic!("replay buffer completed more than once")
+            }
             ReplayBufferState::Unavailable => panic!("unavailable replay buffer completed"),
             ReplayBufferState::PayloadTooLarge => {}
         }
@@ -323,5 +528,132 @@ mod tests {
         let replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
 
         assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
+    }
+
+    fn chunked_body(chunks: &'static [&'static [u8]]) -> Body {
+        Body::from_stream(async_stream::stream! {
+            for chunk in chunks {
+                yield Ok::<_, std::io::Error>(Bytes::from_static(chunk));
+            }
+        })
+    }
+
+    async fn read_all(body: Body) -> Bytes {
+        axum::body::to_bytes(body, usize::MAX).await.unwrap()
+    }
+
+    // D-SG-11, D-PERF-01 (SRD SEL-15, PER-01): a one-chunk body is inspected,
+    // sent and replayed from the same bytes.
+    #[tokio::test]
+    async fn prefetched_single_chunk_body_is_sent_and_replayed_unchanged() {
+        let body = Body::from(r#"{"messages":[]}"#);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+
+        replay_body.prefetch(1000).await;
+
+        assert_eq!(replay_body.prefetched(), Some(&br#"{"messages":[]}"#[..]));
+        assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
+        assert_eq!(replay_body.buffered_len(), 15);
+        let first = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(first, r#"{"messages":[]}"#);
+        assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
+        let replayed = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(replayed, first);
+    }
+
+    // D-SG-11, D-PERF-01 (SRD SEL-15, PER-01): the prefetch stops once it
+    // holds `min_bytes`; the first attempt streams the rest, and a replay
+    // sends head and tail.
+    #[tokio::test]
+    async fn prefetch_stops_at_min_bytes_and_the_rest_streams_after_it() {
+        let body = chunked_body(&[b"abc", b"def", b"ghi", b"jkl"]);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+
+        replay_body.prefetch(5).await;
+
+        // Whole chunks: two chunks reach five bytes.
+        assert_eq!(replay_body.prefetched(), Some(&b"abcdef"[..]));
+        assert_eq!(replay_body.buffered_len(), 6);
+        let first = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(first, "abcdefghijkl");
+        assert_eq!(replay_body.buffered_len(), 12);
+        assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
+        let replayed = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(replayed, "abcdefghijkl");
+    }
+
+    #[tokio::test]
+    async fn prefetch_after_the_first_attempt_or_twice_changes_nothing() {
+        let mut replay_body =
+            ReplayableRequestBody::new(&HeaderMap::new(), Body::from("abc"), 1024).unwrap();
+        replay_body.prefetch(1).await;
+        replay_body.prefetch(1000).await;
+        assert_eq!(replay_body.prefetched(), Some(&b"abc"[..]));
+
+        let mut streamed =
+            ReplayableRequestBody::new(&HeaderMap::new(), Body::from("xyz"), 1024).unwrap();
+        let first = streamed.body_for_attempt().unwrap();
+        streamed.prefetch(1000).await;
+        assert_eq!(streamed.prefetched(), None);
+        assert_eq!(read_all(first).await, "xyz");
+    }
+
+    // A read error during the prefetch surfaces in the first attempt, as it
+    // would have without the prefetch, and leaves nothing to replay.
+    #[tokio::test]
+    async fn prefetch_read_error_fails_the_first_attempt_after_the_head() {
+        let body = Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"partial"));
+            yield Err::<Bytes, _>(std::io::Error::other("body failed"));
+        });
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+
+        replay_body.prefetch(1000).await;
+
+        assert_eq!(replay_body.prefetched(), None);
+        let mut stream = replay_body.body_for_attempt().unwrap().into_data_stream();
+        assert_eq!(stream.next().await.unwrap().unwrap(), "partial");
+        assert!(stream.next().await.unwrap().is_err());
+        assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Incomplete);
+        assert_eq!(
+            replay_body.body_for_attempt().err(),
+            Some(StatusCode::BAD_GATEWAY)
+        );
+    }
+
+    // A head over the replay limit is still sent once; only the replay is lost.
+    #[tokio::test]
+    async fn prefetched_head_over_the_replay_limit_is_sent_but_not_replayable() {
+        let body = chunked_body(&[b"abcd", b"efgh", b"ij"]);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 6).unwrap();
+
+        replay_body.prefetch(7).await;
+
+        assert_eq!(replay_body.prefetched(), Some(&b"abcdefgh"[..]));
+        let first = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(first, "abcdefghij");
+        assert_eq!(
+            replay_body.replay_readiness(),
+            ReplayReadiness::PayloadTooLarge
+        );
+        assert_eq!(replay_body.buffered_len(), 0);
+    }
+
+    #[test]
+    fn head_builder_keeps_one_chunk_and_joins_several() {
+        let one = Bytes::from_static(b"only");
+        let mut builder = HeadBuilder::default();
+        builder.push(Bytes::new());
+        builder.push(one.clone());
+        let head = builder.finish();
+        assert_eq!(head, one);
+        assert_eq!(head.as_ptr(), one.as_ptr(), "one chunk is not copied");
+
+        let mut builder = HeadBuilder::default();
+        for chunk in [&b"a"[..], b"bc", b"", b"def"] {
+            builder.push(Bytes::copy_from_slice(chunk));
+        }
+        assert_eq!(builder.len(), 6);
+        assert_eq!(builder.finish(), "abcdef");
     }
 }

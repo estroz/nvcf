@@ -131,6 +131,7 @@ Supported:
 
 ```text
 POST /v1/chat/completions
+POST /v1/completions
 POST /v1/responses
 POST /v1/embeddings
 POST /v1/decisions
@@ -157,6 +158,8 @@ Optional trusted headers:
 | `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. |
 | `x-stargate-max-wait-ms` | Stargate internal retry budget. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
+| `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by; empty when absent. Must be UTF-8. Forwarded unchanged. |
+| `x-dynamo-session-id`, `x-claude-code-session-id` (with `x-claude-code-agent-id`), `thread-id`, `x-session-id` | Caller session key, in that order of precedence. `first-turn-rendezvous` places a request by it only when the request has no conversation key. Forwarded unchanged, so the pool keeps the session on one replica. |
 
 The gateway must synthesize or validate these headers. Do not pass public
 caller-supplied routing headers through blindly.
@@ -185,6 +188,10 @@ Internal headers:
 
 - `x-stargate-expected-queue-ms`: Stargate-to-pylon only. Stargate strips
   caller values; pylon strips it before upstream forwarding.
+- `x-stargate-conversation-key`: Stargate-to-pool only. The conversation key,
+  `ck1:` and 16 hex digits, sent when the model uses `first-turn-rendezvous`
+  and the request has a key. Stargate strips caller values; the pool proxy
+  strips it before the engine.
 - `x-dynamo-request-priority` and `x-dynamo-request-strict-priority`:
   pylon-to-engine only. Pylon strips inbound values in every backend mode, so
   pylon is the only writer of these two headers. When pylon runs with
@@ -205,7 +212,16 @@ Internal headers:
 
 Body rules:
 
-- Stargate treats bodies as opaque bytes.
+- Stargate never rewrites a body. It reads the first 256 KiB of a body before
+  placement only to compute the conversation key (models routed by
+  `first-turn-rendezvous`; chat completions, completions and Responses) and to
+  detect stateful Responses requests; other bodies are opaque bytes.
+- Stargate keeps no conversation state. A `/v1/responses` body with a
+  top-level `previous_response_id` or `conversation` (other than `null` or
+  `""`), or `"store": true`, is refused with `400
+  stateful_request_unsupported` before any pool sees it, unless the model's
+  pools declare the `stateful_responses` feature. Only the first 256 KiB are
+  read: a stateful member after them is not detected.
 - Pylon validates tunneled bodies.
 - Use `content-type: application/json` for JSON bodies.
 - `/v1/chat/completions` and `/v1/responses` must be valid JSON with
@@ -235,6 +251,7 @@ Common errors:
 | --- | --- | --- | --- |
 | `400` | `invalid_request` | Missing/invalid contract input, or a body Pylon rejects. | Do not retry unchanged. |
 | `400` | routing expression class | Invalid `x-routing-method`. | Do not retry unchanged. |
+| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id`, `conversation`, `"store": true`) for a model whose pools keep none. The body is an OpenAI error object with `origin`, `request_id` and `model`. | Do not retry unchanged. |
 | `404` | `no_eligible_candidates` | Unknown or unregistered local target. | Retry only when a recent discovery response may have raced a local route change. |
 | `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |

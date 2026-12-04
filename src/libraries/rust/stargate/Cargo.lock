@@ -3366,6 +3366,7 @@ dependencies = [
  "built",
  "bytes",
  "clap",
+ "dynamo-pool-link",
  "flume",
  "futures",
  "git2 0.20.4",

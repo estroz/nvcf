@@ -110,12 +110,18 @@ define_stargate_metrics! {
         quic_hot_path_reconnect_total("quic_hot_path_reconnect_total", "Total number of direct QUIC reconnects attempted on the proxy hot path", ["inference_server_id", "result"]);
         tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         routing_expressions_total("routing_expressions_total", "Accepted routing expressions by algorithm and cache result", ["algorithm", "cache"]);
+        // D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): bounded labels only, see body_inspection.
+        conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source, ck1 result and turn", ["routing_key", "model", "source", "result", "turn"]);
+        // D-SG-06 (SRD ING-12): stateful Responses requests by member and action.
+        stateful_requests_total("stateful_requests_total", "Responses requests with a stateful top-level member, or whose stateful scan was undetermined, by member and action", ["routing_key", "model", "member", "action"]);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
         proxy_duration_seconds("proxy_duration_seconds", "Time to first byte from upstream", ["routing_key", "model", "inference_server_id"], [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0]);
         routing_duration_seconds("routing_duration_seconds", "Time spent selecting an inference server", ["routing_key", "model"], [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0]);
         routing_reservation_ttl_seconds("routing_reservation_ttl_seconds", "Soft TTL assigned to each routing reservation at dispatch; once that long has passed after the request is sent, a registration update from its backend ends it", ["routing_key", "model"], [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]);
+        // D-PERF-01 (SRD PER-01): the first-turn parse budget is 0.1 ms at p99.
+        request_body_scan_seconds("request_body_scan_seconds", "Time spent scanning a request body before placement (stateful detection and conversation key), excluding the wait for the body bytes", ["model"], [0.000_005, 0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01]);
     }
     gauges {
         active_inference_servers("active_inference_servers", "Active inference servers available for a routing target", ["routing_key", "model"]);
@@ -217,10 +223,13 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, quic_hot_path_reconnect_total(inference_server_id: &str, result: &str) => [inference_server_id, result];
         GenericCounter<AtomicU64>, tls_reloads_total(outcome: stargate_tls::TlsReloadOutcome) => [stargate_tls::SERVER_IDENTITY_MATERIAL, outcome.as_str()];
         GenericCounter<AtomicU64>, routing_expressions_total(algorithm: &str, cache: &str) => [algorithm, cache];
+        GenericCounter<AtomicU64>, conversation_keys_total(routing_key: Option<&str>, model: &str, source: &str, result: &str, turn: &str) => [routing_key.unwrap_or(""), model, source, result, turn];
+        GenericCounter<AtomicU64>, stateful_requests_total(routing_key: Option<&str>, model: &str, member: &str, action: &str) => [routing_key.unwrap_or(""), model, member, action];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
         Histogram, routing_reservation_ttl_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
+        Histogram, request_body_scan_seconds(model: &str) => [model];
     }
 
     pub(crate) fn inc_routing_reservations_active(&self, routing_key: Option<&str>, model: &str) {

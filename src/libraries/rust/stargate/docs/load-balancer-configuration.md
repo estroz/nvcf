@@ -442,9 +442,46 @@ soon as its rank-1 cluster has no free engine slot. Before upgrading, review
 ## `first-turn-rendezvous`
 
 Experimental: part of the L2 proof of concept (Single Provider Gateway SDD
-section 3.4, D-SG-12). Stargate does not compute the conversation key yet, so
-until it does, every request takes the fallback algorithm unless it carries
-`x-stargate-last-cluster-id`.
+section 3.4, D-SG-11, D-SG-12, D-SG-32).
+
+### Placement key
+
+Before placement, Stargate reads the start of the request body (at most the
+first 256 KiB, plus one byte to tell where the body ends) and computes the
+conversation key `ck1`, a hash of the conversation's first turn, with the
+shared reference implementation (`dynamo-pool-link`,
+`conversation_key::scan`). Only models whose resolved algorithm is
+`first-turn-rendezvous` pay for this; every other algorithm streams the body
+as before.
+
+| Input | Source |
+| --- | --- |
+| Endpoint | `/v1/chat/completions`, `/v1/responses` or `/v1/completions`; other routes have no `ck1` key |
+| Salt | `x-caller-account`, empty when absent |
+| Model | `x-model` (the body's `model` is not read) |
+| Body | The request bytes, exactly as received; never rewritten |
+
+The same scan tells a first turn from a continuing one: a request is a
+continuing turn when the element after the first user message is an
+assistant or tool message, or a Responses item that is not a message.
+
+The key placement ranks on is, in order (D-SG-32):
+
+1. `ck1`, when the request has one. A caller session key does not change
+   the pool, only the replica the pool proxy picks.
+2. Otherwise, the caller's session key: `x-dynamo-session-id`, else
+   `x-claude-code-session-id` (refined by `x-claude-code-agent-id`), else
+   `thread-id`, else `x-session-id`, as Dynamo reads them. The session is
+   placed like a new conversation.
+3. Otherwise, no key: the hint, else the `fallback` algorithm.
+
+Stargate sends a `ck1` key to the pool as
+`x-stargate-conversation-key: ck1:<16 hex digits>` and forwards the session
+headers unchanged. It removes any `x-stargate-conversation-key` a caller sends.
+Stateful Responses requests are refused or passed through before any key is
+computed; see the [API gateway contract](api-gateway-contract.md).
+
+### Decision
 
 Each candidate cluster is one pool. For each request, in order:
 
@@ -454,9 +491,9 @@ Each candidate cluster is one pool. For each request, in order:
    cluster that is not draining.
 2. Conversation key. Rank the clusters by capacity-weighted rendezvous on the
    request's conversation key (the Pulsar ranking with an empty seed).
-   - A continuing turn (the request already holds an assistant message) takes
-     the first ranked cluster that is not hard-full and not past a drain
-     deadline. A draining cluster keeps continuing turns until its deadline.
+   - A continuing turn takes the first ranked cluster that is not hard-full
+     and not past a drain deadline. A draining cluster keeps continuing turns
+     until its deadline.
    - A new conversation takes the first ranked cluster that is not draining,
      has a free engine slot (or reports no `max_engine_concurrency`), and has
      `num_running_queries + 1` at most
@@ -486,7 +523,9 @@ Retries skip clusters already tried.
 
 The step that chose the cluster (`hint`, `home` for rank 1, `walk` for a later
 rank, `spill`, or `fallback`) is recorded in the `routing.placement` span field
-and as the `selection` label of `stargate_routing_selections_total`.
+and as the `selection` label of `stargate_routing_selections_total`. The key
+decision is recorded in the `routing.conversation_key.source`, `.result` and
+`.turn` span fields and counted in `stargate_conversation_keys_total`.
 
 | Field | Type | Default | Constraint and effect |
 | --- | --- | --- | --- |

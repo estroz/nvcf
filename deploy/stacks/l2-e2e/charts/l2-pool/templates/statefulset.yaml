@@ -10,11 +10,8 @@
 {{- if and (eq .Values.path "l2") (ne .Values.auth.mode "projected") }}
 {{- fail "path l2 needs auth.mode projected: the pool path authenticates with a projected token" }}
 {{- end }}
-{{- if and (eq .Values.path "l2") (not .Values.l2.seeds) }}
-{{- fail "path l2 needs l2.seeds (one HOST:PORT=SNI per Stargate replica)" }}
-{{- end }}
-{{- if and (eq .Values.path "l2") (not .Values.declaration.models) }}
-{{- fail "path l2 needs declaration.models: a pool declaration lists at least one model (docs/pylon-pool-path.md)" }}
+{{- if and (eq .Values.path "l2") (not .Values.l2.seeds) (not (regexMatch "^https?://[^/]+$" (toString .Values.l2.discoverySeed))) }}
+{{- fail "path l2 needs l2.discoverySeed, the regional Stargate gRPC ingress as http(s)://HOST[:PORT]" }}
 {{- end }}
 {{- if eq .Values.path "l2" }}
 {{- range $seed := .Values.l2.seeds }}
@@ -22,6 +19,9 @@
 {{- fail (printf "l2.seeds entry %q must be HOST:PORT=SNI" (toString $seed)) }}
 {{- end }}
 {{- end }}
+{{- end }}
+{{- if and (eq .Values.path "l2") (not .Values.declaration.models) }}
+{{- fail "path l2 needs declaration.models: a pool declaration lists at least one model (docs/pylon-pool-path.md)" }}
 {{- end }}
 {{- if ne .Values.proxy.kind "pylon" }}
 {{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
@@ -96,14 +96,21 @@ spec:
             - --tls-cert-path=/var/run/l2/tls/ca.crt
             {{- if eq $.Values.path "l2" }}
             # L2 pool path (docs/pylon-pool-path.md): handshake v2 and the control
-            # stream, no gRPC. One seed per Stargate replica until pool-side
-            # discovery lands (D-DSC-03). The pool is the projected service
-            # account; replicas share the declaration.
+            # stream. Pylon follows the Stargate replica list (WatchStargates v2) from
+            # one seed, the regional gRPC ingress, and dials every listed replica
+            # (D-DSC-02..04). The pool is the projected service account; replicas
+            # share the declaration.
             - --l2-pool-config=/etc/l2/pool/pool.json
             - --l2-token-file=/var/run/l2/auth/token
             - --l2-replica-id={{ $backendId }}
+            {{- if $.Values.l2.seeds }}
+            # Fixed replicas instead of the replica list: only the coverage scenario uses this,
+            # to make a pool miss a Stargate replica that WatchStargates lists.
             {{- range $seed := $.Values.l2.seeds }}
             - --l2-seed={{ $seed }}
+            {{- end }}
+            {{- else }}
+            - --l2-discovery-seed={{ $.Values.l2.discoverySeed }}
             {{- end }}
             {{- else }}
             - --stargate-address={{ $.Values.stargate.seedAddress }}

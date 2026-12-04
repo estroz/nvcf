@@ -39,13 +39,21 @@ backends on loopback, and checks the reverse tunnel QUIC liveness flags
 Before the cases, Stargate must refuse to start with a keep-alive interval
 that is not below the idle timeout.
 
+The protocol `l2-pool` runs the same cases on the L2 projected-token path
+(SDD D-PXY-01, D-PRL-01, D-SEC-03): Stargate authenticates pools with a test
+issuer registry (a pinned RS256 key), and each Pylon is a pool proxy replica of
+its own pool (`--l2-pool-config`, `--l2-token-file`, `--l2-seed`) that dials
+with pool-link's tunnel client, handshake v2 and the control stream. Tunnel
+closes and rejoins are read from Stargate's `stargate_pool_members` gauge.
+
 The script exits non-zero when any expectation fails.
 
 Options:
   --no-build        Reuse the binaries in the release target directory.
 
 Environment:
-  E2E_TUNNEL_PROTOCOLS  Protocols to test, default "raw-quic http3 webtransport".
+  E2E_TUNNEL_PROTOCOLS  Protocols to test, default "raw-quic http3 webtransport
+                        l2-pool".
   E2E_KEEP_ALIVE_MS     --reverse-tunnel-keep-alive-interval-ms, default 200.
   E2E_IDLE_TIMEOUT_MS   --reverse-tunnel-max-idle-timeout-ms, default 1000.
   E2E_PORT_BASE         First loopback port, default 27200. Uses 32 ports.
@@ -53,7 +61,8 @@ Environment:
                         mktemp directory, removed on success.
   CARGO_TARGET_DIR      Cargo target directory, default ./target.
 
-Requires curl and jq. Building also needs cargo.
+Requires curl and jq; l2-pool also needs openssl and xxd. Building also needs
+cargo.
 EOF
 }
 
@@ -66,7 +75,10 @@ for arg in "$@"; do
     esac
 done
 
-for tool in curl jq; do
+protocols="${E2E_TUNNEL_PROTOCOLS:-raw-quic http3 webtransport l2-pool}"
+tools="curl jq"
+[[ " ${protocols} " == *" l2-pool "* ]] && tools="${tools} openssl xxd"
+for tool in ${tools}; do
     command -v "${tool}" >/dev/null || { echo "${tool} is required" >&2; exit 2; }
 done
 
@@ -77,7 +89,6 @@ port_base="${E2E_PORT_BASE:-27200}"
 work_dir="${E2E_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/stargate-e2e-tunnel-liveness.XXXXXX")}"
 mkdir -p "${work_dir}"
 
-protocols="${E2E_TUNNEL_PROTOCOLS:-raw-quic http3 webtransport}"
 keep_alive_ms="${E2E_KEEP_ALIVE_MS:-200}"
 idle_timeout_ms="${E2E_IDLE_TIMEOUT_MS:-1000}"
 # Seconds without client traffic, three idle timeouts and at least 3 s.
@@ -159,8 +170,70 @@ start() {
 # ignore the variable.
 export STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true
 
+# L2 pool path (protocol l2-pool): a test issuer whose RS256 key the registry
+# pins, a projected token per Pylon (each Pylon is its own pool), and one
+# declaration file.
+l2_dir="${work_dir}/l2"
+l2_issuer="https://issuer.e2e.l2.test"
+
+b64url() {
+    openssl base64 -A | tr '+/' '-_' | tr -d '='
+}
+
+mint_l2_token() {
+    local service_account="$1" now header payload signing
+    now=$(date +%s)
+    header=$(printf '{"alg":"RS256","kid":"e2e-1","typ":"JWT"}' | b64url)
+    payload=$(printf '{"iss":"%s","sub":"system:serviceaccount:e2e:%s","aud":["stargate"],"iat":%d,"nbf":%d,"exp":%d}' \
+        "${l2_issuer}" "${service_account}" "${now}" "${now}" "$((now + 3600))" | b64url)
+    signing="${header}.${payload}"
+    printf '%s.%s' "${signing}" \
+        "$(printf '%s' "${signing}" | openssl dgst -sha256 -sign "${l2_dir}/issuer.pem" -binary | b64url)"
+}
+
+setup_l2_pool() {
+    local modulus name
+    mkdir -p "${l2_dir}"
+    openssl genrsa -out "${l2_dir}/issuer.pem" 2048 2>/dev/null
+    modulus=$(openssl rsa -in "${l2_dir}/issuer.pem" -noout -modulus | cut -d= -f2 | xxd -r -p | b64url)
+    {
+        printf 'version: 1\n'
+        printf 'clusters:\n'
+        printf '  - cluster_id: e2e\n'
+        printf '    region: e2e-region\n'
+        printf '    issuer: %s\n' "${l2_issuer}"
+        printf '    jwks:\n'
+        printf '      pinned: {"keys": [{"kty": "RSA", "kid": "e2e-1", "alg": "RS256", "use": "sig", "n": "%s", "e": "AQAB"}]}\n' "${modulus}"
+        printf '    namespaces:\n'
+        printf '      - name: e2e\n'
+        printf '        models: ["%s"]\n' "${model}"
+        printf '        routing_keys: [""]\n'
+        printf '        identities:\n'
+        for name in "${cluster_names[@]}"; do
+            printf '          - service_account: pylon-%s\n' "${name}"
+            printf '            rights: [serve, publish]\n'
+        done
+    } >"${l2_dir}/registry.yaml"
+    for name in "${cluster_names[@]}"; do
+        mint_l2_token "pylon-${name}" >"${l2_dir}/token-${name}"
+    done
+    printf '{"backend_kind": "openai_http", "models": [{"name": "%s"}]}\n' "${model}" \
+        >"${l2_dir}/pool.json"
+}
+
+# Members Stargate counts for pylon-$1's pool (its pool ID is e2e/e2e/pylon-$1).
+pool_members() {
+    curl -sf "http://127.0.0.1:${sg_metrics}/metrics" |
+        awk -v series="stargate_pool_members{pool_id=\"e2e/e2e/pylon-$1\"}" \
+            '$1 == series {print $2; found=1} END {if (!found) print 0}'
+}
+
 stargate_args() {
     local protocol="$1"
+    if [[ "${protocol}" == l2-pool ]]; then
+        protocol=raw-quic
+        printf '%s\n' --issuer-registry-path "${l2_dir}/registry.yaml"
+    fi
     printf '%s\n' \
         --stargate-id e2e-stargate \
         --listen-addr "127.0.0.1:${sg_grpc}" \
@@ -203,12 +276,28 @@ check_rejects_late_keep_alive() {
 }
 
 tunnel_connects() {
-    grep -c "reverse tunnel connected" "${run_dir}/pylon-$1.log" || true
+    if [[ "${current_protocol}" == l2-pool ]]; then
+        grep -c "tunnel to Stargate replica connected" "${run_dir}/pylon-$1.log" || true
+    else
+        grep -c "reverse tunnel connected" "${run_dir}/pylon-$1.log" || true
+    fi
 }
 
 tunnel_closes() {
     grep -E "reverse (tunnel|WebTransport) connection closed" "${run_dir}/stargate.log" |
         grep -c "pylon-$1" || true
+}
+
+# Whether Stargate still holds pylon-$1's tunnel: no close logged since
+# closes_before_$1 on the legacy paths, an accepted control stream (a pool
+# member) on the l2-pool path.
+tunnel_open() {
+    if [[ "${current_protocol}" == l2-pool ]]; then
+        [[ "$(pool_members "$1")" == 1 ]]
+    else
+        local before="closes_before_$1"
+        [[ "$(tunnel_closes "$1")" == "${!before}" ]]
+    fi
 }
 
 # Sends one streaming chat completion to Stargate. Checks the status, that
@@ -285,18 +374,31 @@ start_stack() {
             --token-delay-ms 5
     done
     wait_for "stargate metrics" curl -sf "http://127.0.0.1:${sg_metrics}/metrics"
+    local link_args=()
     for index in 0 1; do
         name="${cluster_names[${index}]}"
         wait_for "mock-dynamo ${name}" curl -sf "http://127.0.0.1:$(mock_port "${index}")/health"
+        if [[ "${protocol}" == l2-pool ]]; then
+            link_args=(
+                --l2-pool-config "${l2_dir}/pool.json"
+                --l2-token-file "${l2_dir}/token-${name}"
+                --l2-seed "127.0.0.1:${sg_reverse}"
+                --l2-replica-id "pylon-${name}"
+            )
+        else
+            link_args=(
+                --stargate-address "127.0.0.1:${sg_grpc}"
+                --cluster-id "cluster-${name}"
+                --backend-connectivity reverse
+                --tunnel-protocol "${protocol}"
+            )
+        fi
         start "${run_dir}/pylon-${name}.log" env RUST_LOG=info NO_COLOR=1 \
             "${release_dir}/pylon" \
             --upstream-http-base-url "http://127.0.0.1:$(mock_port "${index}")" \
             --model-name "${model}" \
-            --stargate-address "127.0.0.1:${sg_grpc}" \
             --inference-server-id "pylon-${name}" \
-            --cluster-id "cluster-${name}" \
-            --backend-connectivity reverse \
-            --tunnel-protocol "${protocol}" \
+            "${link_args[@]}" \
             --quic-insecure \
             --kv-cache-stats-path /kv-cache/stats \
             --min-update-interval-ms 100 \
@@ -307,12 +409,20 @@ start_stack() {
             --metrics-port "$(pylon_metrics_port "${index}")"
         pylon_pids[index]=${last_pid}
     done
-    wait_for "pylon-a reverse tunnel" grep -q "reverse tunnel connected" "${run_dir}/pylon-a.log"
-    wait_for "pylon-b reverse tunnel" grep -q "reverse tunnel connected" "${run_dir}/pylon-b.log"
+    if [[ "${protocol}" == l2-pool ]]; then
+        wait_for "pylon-a pool member" tunnel_open a
+        wait_for "pylon-b pool member" tunnel_open b
+    else
+        wait_for "pylon-a reverse tunnel" grep -q "reverse tunnel connected" "${run_dir}/pylon-a.log"
+        wait_for "pylon-b reverse tunnel" grep -q "reverse tunnel connected" "${run_dir}/pylon-b.log"
+    fi
 }
 
 run_case() {
     local protocol="$1"
+    current_protocol="${protocol}"
+    closes_before_a=0
+    closes_before_b=0
     run_dir="${work_dir}/${protocol}"
     mkdir -p "${run_dir}"
     echo "=== ${protocol}, keep-alive ${keep_alive_ms} ms, idle timeout ${idle_timeout_ms} ms ==="
@@ -331,8 +441,7 @@ run_case() {
     sleep "${quiet_seconds}"
     local name
     for name in a b; do
-        [[ "$(tunnel_closes "${name}")" == 0 ]] ||
-            fail "stargate closed pylon-${name}'s tunnel"
+        tunnel_open "${name}" || fail "stargate closed pylon-${name}'s tunnel"
     done
     [[ "$(tunnel_connects a)" == "${connects_a}" && "$(tunnel_connects b)" == "${connects_b}" ]] ||
         fail "a pylon reconnected during the quiet period"
@@ -341,18 +450,21 @@ run_case() {
 
     # 3. A frozen Pylon's tunnel is closed within the idle timeout.
     # Count from here: a close and reconnect during after-quiet must not count.
-    local started=${SECONDS} elapsed closes_a closes_b
-    closes_a=$(tunnel_closes a)
-    closes_b=$(tunnel_closes b)
+    local started=${SECONDS} elapsed
+    # Read through ${!before} in tunnel_open.
+    # shellcheck disable=SC2034
+    closes_before_a=$(tunnel_closes a)
+    # shellcheck disable=SC2034
+    closes_before_b=$(tunnel_closes b)
     kill -STOP "${pylon_pids[1]}"
-    until [[ "$(tunnel_closes b)" -gt "${closes_b}" ]]; do
+    while tunnel_open b; do
         elapsed=$((SECONDS - started))
         [[ ${elapsed} -le ${detect_limit_seconds} ]] ||
             fail "stargate kept the frozen pylon-b tunnel for more than ${detect_limit_seconds} s"
         sleep 0.1
     done
     elapsed=$((SECONDS - started))
-    [[ "$(tunnel_closes a)" == "${closes_a}" ]] || fail "stargate closed pylon-a's healthy tunnel"
+    tunnel_open a || fail "stargate closed pylon-a's healthy tunnel"
     echo "PASS: stargate closed the frozen pylon-b tunnel after about ${elapsed} s (limit ${detect_limit_seconds} s)"
 
     # The closed tunnel fails fast, and Stargate retries on pylon-a, so every
@@ -380,7 +492,9 @@ run_case() {
 
 wait_for_reconnect() {
     local connects_before="$1" deadline=$((SECONDS + reconnect_limit_seconds))
-    until [[ "$(tunnel_connects b)" -gt "${connects_before}" ]]; do
+    # On the l2-pool path the replica is routable again only once it rejoined.
+    until [[ "$(tunnel_connects b)" -gt "${connects_before}" ]] &&
+        { [[ "${current_protocol}" != l2-pool ]] || tunnel_open b; }; do
         [[ ${SECONDS} -lt ${deadline} ]] ||
             fail "pylon-b did not reconnect within ${reconnect_limit_seconds} s after resuming"
         sleep 0.2
@@ -395,6 +509,10 @@ for binary in stargate pylon mock-dynamo; do
 done
 
 echo '{"default": "round-robin"}' >"${work_dir}/lb-config.json"
+current_protocol=""
+if [[ " ${protocols} " == *" l2-pool "* ]]; then
+    setup_l2_pool
+fi
 check_rejects_late_keep_alive
 for protocol in ${protocols}; do
     run_case "${protocol}"

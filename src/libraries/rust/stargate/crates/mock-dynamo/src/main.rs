@@ -23,6 +23,7 @@ mod stats_stream;
 mod test_control;
 mod timing;
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use axum::routing::{get, post, put};
 use clap::Parser;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore, broadcast};
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(clap::Parser, Debug)]
@@ -65,6 +66,12 @@ struct Args {
     /// HTTP listen address for the mock inference server
     #[arg(long, default_value = "127.0.0.1:8090", value_name = "ADDR")]
     http_listen_addr: String,
+    /// After SIGTERM or SIGINT, keep accepting requests this long, then stop accepting and let in-flight requests finish. A sidecar engine must outlive its proxy's accept window: Pylon accepts for up to 2 s after SIGTERM, and the default leaves 1 s of margin
+    #[arg(long, default_value_t = 3000, value_name = "MS")]
+    shutdown_delay_ms: u64,
+    /// Longest wait for in-flight requests after the shutdown delay; mock-dynamo then exits anyway, ending long-lived streams such as the stats stream
+    #[arg(long, default_value_t = 30_000, value_name = "MS")]
+    shutdown_drain_timeout_ms: u64,
     /// Model name served by this server
     #[arg(long, default_value = "dummy-model", value_name = "MODEL")]
     model_name: String,
@@ -545,6 +552,8 @@ async fn main() -> Result<()> {
     };
     let output_tokens = args.output_tokens()?;
     let http_addr: std::net::SocketAddr = args.http_listen_addr.parse()?;
+    let shutdown_delay = Duration::from_millis(args.shutdown_delay_ms);
+    let shutdown_drain_timeout = Duration::from_millis(args.shutdown_drain_timeout_ms);
 
     let (stats_events, _) = broadcast::channel(1024);
     let state = AppState {
@@ -595,7 +604,81 @@ async fn main() -> Result<()> {
     info!("send POST to http://{actual_http_addr}/v1/decisions");
     info!("send POST to http://{actual_http_addr}/v1/systemone");
 
-    Ok(axum::serve(listener, app).await?)
+    serve_until_terminated(listener, app, shutdown_delay, shutdown_drain_timeout).await
+}
+
+// D-TST-01 (SRD PRC-01), D-TST-03 (SRD RES-05): as the engine sidecar of a pool Pod, end with
+// the Pod: the drain scenario measures when a deleted replica is gone.
+/// Serves until SIGTERM or SIGINT, then keeps accepting for `delay`, stops accepting, and waits
+/// at most `drain_timeout` for in-flight requests before it returns.
+///
+/// In a container mock-dynamo runs as PID 1, which the kernel delivers no signal to unless the
+/// process handles it: without this handler SIGTERM was ignored and every Pod that ran it waited
+/// for its full termination grace period and was SIGKILLed. Handling it lets a Pod end as soon as
+/// its in-flight streams do.
+async fn serve_until_terminated(
+    listener: TcpListener,
+    app: Router,
+    delay: Duration,
+    drain_timeout: Duration,
+) -> Result<()> {
+    let (signalled_tx, mut signalled) = tokio::sync::watch::channel(false);
+    let graceful = async move {
+        let signal = termination_signal().await;
+        info!(
+            signal,
+            delay_ms = delay.as_millis() as u64,
+            "mock-dynamo received a termination signal; still accepting until the shutdown delay ends"
+        );
+        let _ = signalled_tx.send(true);
+        tokio::time::sleep(delay).await;
+        info!("mock-dynamo stopped accepting; in-flight requests finish");
+    };
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(graceful)
+        .into_future();
+    let deadline = async move {
+        if signalled.wait_for(|signalled| *signalled).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(delay + drain_timeout).await;
+    };
+    tokio::select! {
+        result = server => {
+            info!("mock-dynamo stopped");
+            Ok(result?)
+        }
+        () = deadline => {
+            warn!(
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "mock-dynamo stopped with requests or streams still open after the drain timeout"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Waits for SIGTERM or SIGINT and names it.
+async fn termination_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                _ = terminate.recv() => "SIGTERM",
+                _ = ctrl_c() => "SIGINT",
+            };
+        }
+    }
+    ctrl_c().await;
+    "SIGINT"
+}
+
+/// Completes on SIGINT; never if the handler cannot be installed.
+async fn ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Decision requests can carry base64 images, so these routes accept bodies

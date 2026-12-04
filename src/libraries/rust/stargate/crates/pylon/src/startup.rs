@@ -22,8 +22,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use pylon_lib::l2::{
-    PoolDeclaration, PoolProxyConfig, PoolProxyHandle, ReplicaTarget, StargateReplicas, TlsTrust,
-    TokenProvider, TunnelClientConfig, load_pool_declaration, start_pool_proxy,
+    DiscoveryConfig, PoolDeclaration, PoolProxyConfig, PoolProxyHandle, ReplicaTarget, SeedTrust,
+    StargateReplicas, TlsTrust, TokenProvider, TunnelClientConfig, load_pool_declaration,
+    start_pool_proxy,
 };
 use pylon_lib::{
     AuthTokenProvider, BringupConfig, CalibrationConfig, DrainSummary, EngineStatsStreamConfig,
@@ -66,7 +67,22 @@ pub(crate) fn deprecated_options(args: &Args) -> Vec<&'static str> {
     options
 }
 
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): one TLS crypto provider for every connection Pylon makes.
+/// Installs aws-lc-rs as the process's default rustls provider, before any TLS is set up.
+///
+/// Every TLS client in Pylon takes the process default when one is installed: the legacy QUIC
+/// tunnels, the gRPC registration (tonic), pool-link's tunnel client and its discovery follower
+/// (tonic). Without one, each falls back to a provider chosen by its crate features, and with
+/// pool-link's `discovery` feature tonic gains `tls-ring` next to Pylon's `tls-aws-lc`, so its
+/// fallback would become ring. Installing aws-lc-rs first keeps every path on it, as Pylon's
+/// legacy tunnel code already installs it (`ensure_rustls_provider`), and as Stargate does in
+/// its `main`. Idempotent: a provider already installed stays.
+pub(crate) fn install_crypto_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 pub(super) async fn run(args: Args) -> Result<()> {
+    install_crypto_provider();
     let plan = PylonStartupPlan::from_args(&args)?;
     let _telemetry_guard = stargate_telemetry::init_telemetry(
         args.otel_endpoint.as_deref(),
@@ -139,7 +155,7 @@ fn log_startup_complete(
     if let BackendTunnelStartup::Pool(pool) = &plan.backend_tunnel {
         info!(
             replica_id = %pool.replica_id,
-            seeds = ?pool.seeds,
+            replicas = ?pool.replicas,
             declaration = %pool.declaration_path,
             cluster_id = %plan.cluster_id,
             upstream = %plan.upstream,
@@ -216,9 +232,19 @@ pub(crate) struct PoolPathStartup {
     pub(crate) declaration_path: String,
     pub(crate) declaration: PoolDeclaration,
     pub(crate) token_file: String,
-    pub(crate) seeds: Vec<ReplicaTarget>,
+    pub(crate) replicas: PoolReplicas,
     pub(crate) replica_id: String,
     pub(crate) tls: TlsTrust,
+}
+
+// D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07): one environment seed, or fixed replicas.
+/// Where the pool path finds the Stargate replicas to dial.
+#[derive(Debug)]
+pub(crate) enum PoolReplicas {
+    /// `--l2-seed`: fixed replicas, for tests and local development.
+    Seeds(Vec<ReplicaTarget>),
+    /// `--l2-discovery-seed`: the environment's replica list, followed with WatchStargates v2.
+    Discovery(Box<DiscoveryConfig>),
 }
 
 impl BackendTunnelStartup {
@@ -499,11 +525,15 @@ fn pool_path_from_args(
         .map(|seed| seed.trim())
         .filter(|seed| !seed.is_empty())
         .collect();
+    let discovery_seed = non_empty(&args.l2_discovery_seed);
     let (pool_config, token_file) = match (pool_config, token_file) {
         (None, None) => {
             ensure!(
-                seeds.is_empty() && non_empty(&args.l2_replica_id).is_none(),
-                "--l2-seed and --l2-replica-id need --l2-pool-config and --l2-token-file"
+                seeds.is_empty()
+                    && discovery_seed.is_none()
+                    && non_empty(&args.l2_replica_id).is_none(),
+                "--l2-seed, --l2-discovery-seed and --l2-replica-id need --l2-pool-config and \
+                 --l2-token-file"
             );
             return Ok(None);
         }
@@ -524,24 +554,14 @@ fn pool_path_from_args(
         args.tunnel_protocol
     );
     ensure!(
-        !seeds.is_empty(),
-        "the L2 pool path needs at least one Stargate replica: set --l2-seed"
+        seeds.is_empty() || discovery_seed.is_none(),
+        "--l2-discovery-seed follows the environment's replica list; --l2-seed lists replicas \
+         by hand: set one of them, not both"
     );
-    let seeds = seeds
-        .into_iter()
-        .map(|seed| {
-            // D-PXY-01 (SRD PXY-01): the replica's name is its SNI; an IP or localhost dials
-            // with `stargate`, as Pylon's legacy `derive_sni`.
-            let target = match seed.split_once('=') {
-                Some((addr, name)) => ReplicaTarget::new(addr.trim(), name.trim()),
-                None => ReplicaTarget::from_dial_addr(seed),
-            };
-            target
-                .validate()
-                .with_context(|| format!("invalid --l2-seed {seed:?}"))?;
-            Ok(target)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        !seeds.is_empty() || discovery_seed.is_some(),
+        "the L2 pool path needs --l2-discovery-seed (the environment's seed), or --l2-seed"
+    );
     // D-SEC-02 (SRD SEC-L2-02, PSA-01): the trust is explicit, as on the Dynamo frontend.
     let tls = match (non_empty(&args.tls_cert_path), args.quic_insecure) {
         (Some(path), false) => {
@@ -559,6 +579,28 @@ fn pool_path_from_args(
              local development"
         ),
     };
+    let replicas = match discovery_seed {
+        Some(seed) => {
+            PoolReplicas::Discovery(Box::new(discovery_from_args(args, seed, token_file)?))
+        }
+        None => PoolReplicas::Seeds(
+            seeds
+                .into_iter()
+                .map(|seed| {
+                    // D-PXY-01 (SRD PXY-01): the replica's name is its SNI; an IP or localhost
+                    // dials with `stargate`, as Pylon's legacy `derive_sni`.
+                    let target = match seed.split_once('=') {
+                        Some((addr, name)) => ReplicaTarget::new(addr.trim(), name.trim()),
+                        None => ReplicaTarget::from_dial_addr(seed),
+                    };
+                    target
+                        .validate()
+                        .with_context(|| format!("invalid --l2-seed {seed:?}"))?;
+                    Ok(target)
+                })
+                .collect::<Result<Vec<_>>>()?,
+        ),
+    };
     let replica_id = non_empty(&args.l2_replica_id)
         .map(str::to_owned)
         .or_else(|| nonblank_env(lookup, POD_UID_ENV))
@@ -569,10 +611,32 @@ fn pool_path_from_args(
         declaration_path: pool_config.to_owned(),
         declaration,
         token_file: token_file.to_owned(),
-        seeds,
+        replicas,
         replica_id,
         tls,
     }))
+}
+
+// D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02, PSA-01), D-SEC-03 (SRD PSA-02): the one
+// environment seed, read with the pool token over TLS verified against the L2 CA.
+/// The discovery follower for `--l2-discovery-seed`: the pool token from `token_file`, and the
+/// seed's certificate verified against `--grpc-tls-ca-cert-path` (the legacy path's gRPC CA
+/// option), else the L2 CA bundle of `--tls-cert-path` (which signs Stargate's gRPC listener
+/// too, D-SEC-02), else the platform roots. An `http://` seed uses no TLS (development).
+fn discovery_from_args(args: &Args, seed: &str, token_file: &str) -> Result<DiscoveryConfig> {
+    let mut config = DiscoveryConfig::new(seed);
+    config.token = Some(TokenProvider::File(token_file.into()));
+    let ca_path = non_empty(&args.grpc_tls_ca_cert_path).or(non_empty(&args.tls_cert_path));
+    if let Some(path) = ca_path {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("load the L2 discovery trust bundle from {path}"))?;
+        config.trust = SeedTrust::from_pem(&pem)
+            .with_context(|| format!("parse the L2 discovery trust bundle from {path}"))?;
+    }
+    config
+        .validate()
+        .with_context(|| format!("invalid --l2-discovery-seed {seed:?}"))?;
+    Ok(config)
 }
 
 fn nonblank_env(lookup: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
@@ -994,7 +1058,11 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
     };
 
     Ok(RunningPylon {
-        inference_server_id: args.inference_server_id.clone(),
+        // The drain log names the replica as Stargate knows it: the pool path's replica ID.
+        inference_server_id: plan.backend_tunnel.pool().map_or_else(
+            || args.inference_server_id.clone(),
+            |pool| pool.replica_id.clone(),
+        ),
         stargate_link,
         engine_stats_stream,
         stats_collector,
@@ -1132,7 +1200,10 @@ fn pool_proxy_config(
         plan.upstream.clone(),
         pool.declaration_path.clone(),
         pool.declaration.clone(),
-        StargateReplicas::Static(pool.seeds.clone()),
+        match &pool.replicas {
+            PoolReplicas::Seeds(seeds) => StargateReplicas::Static(seeds.clone()),
+            PoolReplicas::Discovery(discovery) => StargateReplicas::Discovery(discovery.clone()),
+        },
         Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
     )
 }
@@ -1525,9 +1596,12 @@ mod tests {
         let plan = try_plan(&args, &[("POD_UID", "uid-1"), ("HOSTNAME", "pod-a")]).unwrap();
         let pool = plan.backend_tunnel.pool().unwrap();
         assert!(plan.direct_tunnel_listen_addr().is_none());
+        let PoolReplicas::Seeds(seeds) = &pool.replicas else {
+            panic!("static seeds expected: {:?}", pool.replicas);
+        };
         assert_eq!(
-            pool.seeds,
-            [
+            seeds,
+            &[
                 ReplicaTarget::new("router.l2.test:50072", "stargate-0.l2.test"),
                 ReplicaTarget::new("127.0.0.1:50073", "stargate"),
             ]
@@ -1571,6 +1645,114 @@ mod tests {
             plan.backend_tunnel.pool().unwrap().tls,
             TlsTrust::InsecureSkipVerify
         ));
+    }
+
+    // D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05): one environment seed replaces the replica
+    // list; it is exclusive with --l2-seed, read with the pool token, and verified against the
+    // gRPC CA, else the L2 CA, else the platform roots.
+    #[test]
+    fn pool_path_follows_one_discovery_seed() {
+        let files = PoolFiles::new();
+        let with = |extra: &[&str]| {
+            let mut args = files.args();
+            args.extend(strings(extra));
+            args
+        };
+        let plan = try_plan(
+            &with(&["--l2-discovery-seed", "https://stargate.l2.test:443"]),
+            &[],
+        )
+        .unwrap();
+        let pool = plan.backend_tunnel.pool().unwrap();
+        let PoolReplicas::Discovery(discovery) = &pool.replicas else {
+            panic!("discovery expected: {:?}", pool.replicas);
+        };
+        assert_eq!(discovery.seed, "https://stargate.l2.test:443");
+        assert!(matches!(&discovery.token, Some(TokenProvider::File(path))
+            if path.display().to_string() == files.path("token")));
+        assert!(
+            matches!(&discovery.trust, SeedTrust::Roots(roots) if roots.len() == 1),
+            "the L2 CA of --tls-cert-path: {:?}",
+            discovery.trust
+        );
+        let args = <Args as Parser>::try_parse_from([
+            "pylon",
+            "--upstream-http-base-url",
+            "http://127.0.0.1:8090",
+        ])
+        .unwrap();
+        let config = pool_proxy_config(&args, &plan, pool);
+        assert!(matches!(config.replicas, StargateReplicas::Discovery(_)));
+
+        let insecure = strings(&[
+            "--l2-pool-config",
+            &files.path("pool.json"),
+            "--l2-token-file",
+            &files.path("token"),
+            "--quic-insecure",
+            "--l2-discovery-seed",
+            "http://127.0.0.1:50071",
+        ]);
+        let plan = try_plan(&insecure, &[]).unwrap();
+        let PoolReplicas::Discovery(discovery) = &plan.backend_tunnel.pool().unwrap().replicas
+        else {
+            panic!("discovery expected");
+        };
+        assert!(matches!(discovery.trust, SeedTrust::Platform));
+        let mut grpc_ca = insecure.clone();
+        grpc_ca.extend(strings(&["--grpc-tls-ca-cert-path", &files.path("ca.pem")]));
+        let plan = try_plan(&grpc_ca, &[]).unwrap();
+        let PoolReplicas::Discovery(discovery) = &plan.backend_tunnel.pool().unwrap().replicas
+        else {
+            panic!("discovery expected");
+        };
+        assert!(matches!(&discovery.trust, SeedTrust::Roots(roots) if roots.len() == 1));
+
+        for (args, expected) in [
+            (
+                with(&[
+                    "--l2-discovery-seed",
+                    "https://stargate.l2.test",
+                    "--l2-seed",
+                    "127.0.0.1:50072",
+                ]),
+                "not both",
+            ),
+            (
+                with(&["--l2-discovery-seed", "stargate.l2.test:443"]),
+                "invalid --l2-discovery-seed",
+            ),
+            (
+                strings(&["--l2-discovery-seed", "https://stargate.l2.test"]),
+                "need --l2-pool-config",
+            ),
+        ] {
+            let error = try_plan(&args, &[]).map(|_| ()).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02): Pylon's TLS clients, tonic's included, use aws-lc-rs, not the
+    // ring fallback that pool-link's discovery feature enables in tonic.
+    #[test]
+    fn the_process_crypto_provider_is_aws_lc_rs() {
+        install_crypto_provider();
+        let provider =
+            rustls::crypto::CryptoProvider::get_default().expect("a default provider is installed");
+        assert_eq!(
+            format!("{:?}", provider.key_provider),
+            format!(
+                "{:?}",
+                rustls::crypto::aws_lc_rs::default_provider().key_provider
+            )
+        );
+        assert_ne!(
+            format!("{:?}", provider.key_provider),
+            format!(
+                "{:?}",
+                rustls::crypto::ring::default_provider().key_provider
+            ),
+        );
     }
 
     // D-SEC-08 (SRD PSA-13): the pool path starts no gRPC registration (and no listener), stays

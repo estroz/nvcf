@@ -684,6 +684,7 @@ dependencies = [
  "capnp-futures",
  "http",
  "httpdate",
+ "prost",
  "quinn",
  "rustls",
  "serde",
@@ -691,6 +692,8 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
+ "tonic",
+ "tonic-prost",
  "tracing",
  "xxhash-rust",
 ]

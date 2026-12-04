@@ -44,3 +44,106 @@ fn invalid_http_listen_addr_exits_nonzero() {
         "mock-dynamo should reject invalid runtime listen addresses"
     );
 }
+
+/// mock-dynamo as a Pod's engine sidecar: on SIGTERM it keeps accepting for the shutdown delay,
+/// lets the stream in flight finish, and exits on its own instead of waiting for SIGKILL (as
+/// PID 1 in a container it received no SIGTERM at all before it handled the signal).
+#[cfg(unix)]
+#[test]
+fn sigterm_finishes_in_flight_streams_then_exits() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mock-dynamo"))
+        .args([
+            "--http-listen-addr",
+            "127.0.0.1:0",
+            "--model-name",
+            "m",
+            "--num-tokens",
+            "12",
+            "--token-delay-ms",
+            "100",
+            "--shutdown-delay-ms",
+            "500",
+        ])
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("mock-dynamo process should start");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let addr = loop {
+        let mut line = String::new();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "mock-dynamo exited"
+        );
+        if let Some((_, rest)) = line.split_once("addr=") {
+            break rest.split_whitespace().next().unwrap().to_owned();
+        }
+    };
+    // Drain the log so the child never blocks on a full pipe.
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        let _ = stdout.read_to_string(&mut sink);
+    });
+
+    let request = |path: &str, body: &str| {
+        let mut stream = TcpStream::connect(&addr)?;
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok::<_, std::io::Error>(stream)
+    };
+    let body = r#"{"model":"m","stream":true,"max_tokens":12,"messages":[{"role":"user","content":"hi"}]}"#;
+    let mut in_flight = request("/v1/chat/completions", body).expect("stream request");
+    let mut first = [0u8; 64];
+    assert!(
+        in_flight.read(&mut first).unwrap() > 0,
+        "the stream started"
+    );
+
+    let signalled_at = Instant::now();
+    let kill = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("kill should run");
+    assert!(kill.success());
+    // Within the shutdown delay a new request is still served.
+    std::thread::sleep(Duration::from_millis(100));
+    let mut late = request("/v1/chat/completions", body).expect("accepted during the delay");
+    let mut late_response = String::new();
+    late.read_to_string(&mut late_response).unwrap();
+    assert!(late_response.starts_with("HTTP/1.1 200"), "{late_response}");
+    assert!(late_response.contains("[DONE]"));
+
+    let mut rest = String::new();
+    in_flight.read_to_string(&mut rest).unwrap();
+    assert!(
+        rest.contains("[DONE]"),
+        "the in-flight stream finished: {rest}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mock-dynamo did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status:?}");
+    assert!(signalled_at.elapsed() < Duration::from_secs(5));
+    assert!(
+        TcpStream::connect(&addr).is_err(),
+        "nothing listens after the exit"
+    );
+}

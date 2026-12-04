@@ -1,16 +1,17 @@
 # Pylon as an L2 Pool Proxy
 
 This page describes Pylon's projected-token path: Pylon joins L2 as a pool
-proxy replica with pool-link's tunnel client and relay role, instead of
-registering over gRPC. It covers how the path is chosen, its options, the pool
-declaration file, readiness, drain, withdraw, and what differs from the legacy
-path. The Stargate side is in [pool control stream](pool-control-stream.md)
+proxy replica with pool-link's discovery follower, tunnel client and relay
+role, instead of registering over gRPC. It covers how the path is chosen, its
+options, the replica list, the pool declaration file, readiness, drain,
+withdraw, and what differs from the legacy path. The Stargate side is in [pool control stream](pool-control-stream.md)
 and [pool authentication](pool-authentication.md).
 
 Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
-to D-PRL-06 (SDD 3.6); D-SEC-03, D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2);
-D-DEP-01 (SDD 2.1). Requirements: SRD PXY-01 to PXY-09, PXY-14, PRL-01 to
-PRL-07, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
+to D-PRL-06 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
+D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2); D-DEP-01 (SDD 2.1). Requirements: SRD
+PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-09, RES-03, RES-07,
+SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
 
 ## Source Checked
 
@@ -21,12 +22,14 @@ PRL-07, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
   pool-link's handler over `forward_tunnel_request`
 - `crates/pylon-lib/src/quic_http_tunnel/core.rs`: `TunnelPath`, the header
   policy and refusal format of each path
-- `crates/pylon/src/startup.rs`: path selection (`pool_path_from_args`),
-  `StargateLink`
+- `crates/pylon/src/startup.rs`: path selection (`pool_path_from_args`,
+  `discovery_from_args`), `StargateLink`, the process TLS provider
+  (`install_crypto_provider`)
 - `crates/stargate/tests/suite/pylon_pool_path.rs`: real Stargate against real
   Pylon on this path
 - pool-link (ai-dynamo/dynamo `lib/global/pool-link`): `client`, `control`,
-  `auth`, `headers`, `refusal`, `state`
+  `auth`, `headers`, `refusal`, `state`, and `discovery` (feature
+  `discovery`: `Discovery`, `DiscoveryConfig`, `SeedTrust`, `TunnelSet`)
 
 ## Choosing the Path
 
@@ -35,17 +38,20 @@ WebTransport tunnels) stays the default and is unchanged. The pool path runs
 when both `--l2-pool-config` and `--l2-token-file` are set. Pylon never runs
 both. Startup fails when:
 
-- only one of the two files is set, or `--l2-seed` or `--l2-replica-id` is set
-  without them;
+- only one of the two files is set, or `--l2-discovery-seed`, `--l2-seed` or
+  `--l2-replica-id` is set without them;
 - the pool path is chosen together with `--auth-token` or `--auth-token-file`
   (worker tokens), or with `--tunnel-protocol http3` or `webtransport`;
-- no `--l2-seed` is set;
+- neither or both of `--l2-discovery-seed` and `--l2-seed` are set;
+- the seed URL is invalid, or its trust bundle cannot be read;
 - neither or both of `--tls-cert-path` and `--quic-insecure` are set;
 - the declaration file is missing or invalid.
 
-On the pool path Pylon opens no listener and makes no gRPC call.
-`--backend-connectivity`, `--stargate-address`, `--quic-listen-addr` and the
-gRPC TLS options have no effect.
+On the pool path Pylon opens no listener and makes no registration call. Its
+only gRPC call is WatchStargates v2 to the discovery seed.
+`--backend-connectivity`, `--stargate-address` and `--quic-listen-addr` have
+no effect; of the gRPC TLS options only `--grpc-tls-ca-cert-path` is used
+(the seed's trust).
 
 ## Options
 
@@ -53,9 +59,11 @@ gRPC TLS options have no effect.
 | --- | --- | --- |
 | `--l2-pool-config` | `PYLON_L2_POOL_CONFIG` | Pool declaration file, watched for changes |
 | `--l2-token-file` | `PYLON_L2_TOKEN_FILE` | Projected service-account token (audience `stargate`), read for every handshake and `tokenRefresh` |
-| `--l2-seed` | `PYLON_L2_SEEDS` (comma-separated) | A Stargate replica to dial: `HOST:PORT` or `HOST:PORT=SERVER_NAME`; repeat for several. The server name is the TLS SNI and certificate name; by default the host, or `stargate` for an IP address or `localhost` |
+| `--l2-discovery-seed` | `PYLON_L2_DISCOVERY_SEED` | The environment's one seed, `https://HOST[:PORT]` (or `http://` for development): the regional Stargate gRPC ingress. Pylon follows its replica list and dials every listed replica ([Replica List](#replica-list)) |
+| `--l2-seed` | `PYLON_L2_SEEDS` (comma-separated) | Instead of `--l2-discovery-seed`, for tests and local development: a fixed Stargate replica to dial, `HOST:PORT` or `HOST:PORT=SERVER_NAME`; repeat for several. The server name is the TLS SNI and certificate name; by default the host, or `stargate` for an IP address or `localhost` |
 | `--l2-replica-id` | `PYLON_L2_REPLICA_ID` | Replica ID, unique within the pool; default `POD_UID`, else `HOSTNAME`, else `--inference-server-id` |
-| `--tls-cert-path` | `STARGATE_TLS_CERT_PATH` | PEM bundle of the L2 CA that signs Stargate's certificate |
+| `--tls-cert-path` | `STARGATE_TLS_CERT_PATH` | PEM bundle of the L2 CA that signs Stargate's certificate; also the seed's trust when `--grpc-tls-ca-cert-path` is not set |
+| `--grpc-tls-ca-cert-path` | `STARGATE_GRPC_TLS_CA_CERT_PATH` | PEM bundle that verifies an `https` seed; without it and without `--tls-cert-path`, the platform roots |
 | `--quic-insecure` | `STARGATE_QUIC_INSECURE` | Skip certificate verification; local development only |
 | `--pylon-shutdown-drain-timeout-ms` | `PYLON_SHUTDOWN_DRAIN_TIMEOUT_MS` | SIGTERM budget, as on the legacy path |
 
@@ -64,8 +72,47 @@ statuses, queue mismatch, priority, timeouts, metrics) keeps its meaning.
 
 Mapping from the legacy configuration: `--inference-server-id` becomes the
 replica ID fallback, `--tls-cert-path` becomes pool-link's trust anchors,
-`--quic-insecure` becomes `InsecureSkipVerify`, and the reverse tunnel target
-with its SNI override (from the registration ack) becomes `--l2-seed`.
+`--quic-insecure` becomes `InsecureSkipVerify`, `--stargate-address` with
+Pylon's WatchStargates v1 follower becomes `--l2-discovery-seed`, and the
+reverse tunnel target with its SNI override (from the registration ack)
+becomes each listed replica's ingress address and SNI name.
+
+## Replica List
+
+With `--l2-discovery-seed`, pool-link's follower watches the environment's
+Stargate replica list (WatchStargates v2, scope environment) at the seed,
+presenting the pool token from `--l2-token-file` (Stargate with an issuer
+registry refuses a v2 watch without one). pool-link's `TunnelSet` owns the
+tunnels:
+
+- every listed replica that is not `DRAINING` (`WARMING` included) is dialed
+  at its listed `ingress_address`, with its listed `sni_name` as TLS server
+  name; a replica added to the list is dialed at once;
+- a replica that leaves the list or turns `DRAINING` has its tunnel drained:
+  in-flight requests finish, the control stream ends;
+- after a `goAway` the replica is not redialed until the list says so;
+- a list outage (the seed unreachable, a region stale or pending) changes
+  nothing: the tunnels stay, and a region the list stops mentioning keeps its
+  replicas until Pylon restarts (D-DSC-04);
+- the follower and each tunnel reconnect with jittered backoff from 1 s to
+  30 s.
+
+The seed is verified against `--grpc-tls-ca-cert-path`, else the
+`--tls-cert-path` bundle (the L2 CA signs Stargate's gRPC listener too,
+D-SEC-02), else the platform roots. `--quic-insecure` does not apply to the
+seed: use an `http://` seed for a plaintext development listener.
+
+A tunnel task that panics counts as stopped, and `TunnelSet` dials the replica
+again at its next reconciliation, without a backoff of its own. Pylon does not
+wrap `TunnelSet` with its own supervisor: Pylon's request handler and the relay
+role run in their own tasks inside pool-link, so a panic there never ends a
+tunnel, and only a pool-link fault can. With `--l2-seed`, Pylon's supervisor
+restarts a panicked tunnel task after a backoff that doubles from 1 s to 30 s.
+
+Every TLS client in Pylon uses aws-lc-rs: the `pylon` binary installs it as
+the process's rustls provider before anything connects. Without that,
+pool-link's `discovery` feature (tonic with `tls-ring`) would make ring the
+fallback for every tonic channel in the process.
 
 ## Pool Declaration File
 
@@ -109,12 +156,11 @@ not offer it.
 
 ## Tunnels and Requests
 
-For each seed, pool-link's client dials over raw QUIC (no ALPN), sends
+For each replica, pool-link's client dials over raw QUIC (no ALPN), sends
 handshake v2 (protocol version, pool token, replica ID, incarnation), runs the
 relay role on the control stream, and serves one request stream per request
 with Pylon's `forward_tunnel_request`. Reconnects back off with jitter from
-1 s to 30 s. If a replica's tunnel task fails (a panic), Pylon logs it and
-starts the tunnel again after a backoff that doubles from 1 s to 30 s. The client sets QUIC keep-alive 5 s and idle timeout 15 s.
+1 s to 30 s. The client sets QUIC keep-alive 5 s and idle timeout 15 s.
 
 The handler is Pylon's forwarding: validation, generation gating, queue
 admission, stream timeouts and accounting are unchanged. What differs from the
@@ -182,11 +228,12 @@ Rejoining needs a restart with a declaration file present.
 
 ## Not Covered Yet
 
-- Following Stargate's replica list (WatchStargates v2, D-DSC-03): pool-link's
-  follower is a separate slice. Until then, list each replica with `--l2-seed`.
-  Pylon's WatchStargates v1 follower is not used on this path: v1 entries
-  carry no reverse-tunnel address, and with an issuer registry Stargate serves
-  v1 lists only to readers it explicitly allows.
+- A v1-only seed: pool-link reads a v1 answer and can dial its replicas at a
+  configured regional ingress (`DiscoveryConfig::v1_ingress_address`), which
+  Pylon does not expose as an option. Released Stargates accept no handshake
+  v2 anyway. Pylon's own WatchStargates v1 follower is not used on this path.
+- A restart backoff for a panicked tunnel task inside pool-link's
+  `TunnelSet` (pool-link follow-up).
 - Several engine endpoints per Pylon and replica selection by conversation key
   (D-PXY-08, P1).
 - HTTP/3 and WebTransport, which stay on the legacy path.

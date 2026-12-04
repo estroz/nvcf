@@ -588,7 +588,7 @@ impl Replica {
             max: Duration::from_millis(500),
             reset_after: Duration::from_secs(60),
         };
-        let declared: PoolDeclaration = load_pool_declaration(declaration).unwrap();
+        let declared: PoolDeclaration = load_pool_declaration(declaration, name).unwrap();
         let mut config = PoolProxyConfig::new(
             client,
             engine.url(),
@@ -1131,6 +1131,130 @@ async fn replica_shutdown_finishes_in_flight_requests_and_the_sibling_takes_new_
     }
 }
 
+// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02):
+// Pylon's own drain window. While its pool drains (desired state, D-SG-23), Stargate keeps offering
+// a replica that reports its own drain, so requests still reach that replica after its tunnels
+// stopped taking new streams: each gets pool-link's `draining` refusal before any response byte,
+// and Stargate retries it on the sibling replica of the same pool. The request already running
+// on the draining replica finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_them() {
+    let fixture = Arc::new(Fixture::start("sg-pool-drain-window", &[""]).await);
+    let deadline_unix_ms = (unix_secs(SystemTime::now()) + 600) * 1000;
+    let declaration = fixture.declaration(
+        "pool.json",
+        pool_declaration(json!({
+            "desired_state": "draining",
+            "drain_deadline_unix_ms": deadline_unix_ms,
+        })),
+    );
+    // replica-a streams slowly (4 tokens of 800 ms), so one request holds its drain open.
+    let mut a = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            token_delay: Duration::from_millis(800),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    let b = Replica::start(
+        &fixture,
+        "replica-b",
+        &declaration,
+        ReplicaOptions::default(),
+    )
+    .await;
+    fixture
+        .wait_offered(
+            "both replicas of the draining pool offered",
+            &["replica-a", "replica-b"],
+        )
+        .await;
+
+    let mut background = Vec::new();
+    for index in 0..10 {
+        let fixture = fixture.clone();
+        background.push(tokio::spawn(async move {
+            fixture.chat(&format!("before-drain-{index}")).await
+        }));
+        if a.engine.in_flight() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eventually("a request in flight on replica-a", || async {
+        if a.engine.in_flight() > 0 {
+            Ok(())
+        } else {
+            Err("none".to_owned())
+        }
+    })
+    .await;
+    let a_hits = a.engine.hits();
+    let role_a = a.handle().relay_role().clone();
+    let shutdown = tokio::spawn(async move {
+        let summary = a.shutdown().await;
+        (a, summary)
+    });
+    eventually("replica-a reported its drain", || async {
+        if role_a.phase() == RolePhase::ReplicaDraining {
+            Ok(())
+        } else {
+            Err(format!("{:?}", role_a.phase()))
+        }
+    })
+    .await;
+    // Stargate acknowledges the report within a round trip; then replica-a's tunnel refuses.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Still offered: its pool drains, so a replica draining on its own is too (D-SG-23).
+    assert!(
+        fixture
+            .offered_ids()
+            .await
+            .contains(&"replica-a".to_owned())
+    );
+
+    let draining_retries = || {
+        fixture.metric(
+            "proxy_retries_total",
+            &[("model", MODEL), ("reason", "draining")],
+        )
+    };
+    let before = draining_retries();
+    for index in 0..20 {
+        let result = fixture.chat(&format!("drain-window-{index}")).await;
+        result.assert_complete();
+        assert_eq!(result.served_by.as_deref(), Some("replica-b"), "{result:?}");
+        if draining_retries() > before {
+            break;
+        }
+    }
+    assert!(
+        draining_retries() > before,
+        "a request reached replica-a's drain window and was retried on replica-b"
+    );
+
+    for request in background {
+        request.await.unwrap().assert_complete();
+    }
+    let (a, summary) = shutdown.await.unwrap();
+    let summary = summary.expect("a drain summary");
+    assert!(summary.in_flight_at_start >= 1, "{summary:?}");
+    assert_eq!(summary.cut_off, 0, "{summary:?}");
+    assert_eq!(
+        a.engine.hits(),
+        a_hits,
+        "replica-a served nothing new while draining"
+    );
+    assert!(b.handle().is_ready());
+    drop((a, b));
+    if let Ok(fixture) = Arc::try_unwrap(fixture) {
+        fixture.shutdown().await;
+    }
+}
+
 // D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02, DSC-07): every replica reads the same declaration;
 // deleting it withdraws the whole pool at once, and the replicas become unready and close their
 // tunnels.
@@ -1330,7 +1454,7 @@ fn start_draining_replica(
     config.token = Some(TokenProvider::File(token.clone()));
     let connected = ConnectedStargates::new();
     let role = RelayRole::builder(
-        load_pool_declaration(declaration).unwrap(),
+        load_pool_declaration(declaration, name).unwrap(),
         Arc::new(ActiveLoad),
         connected.clone(),
     )

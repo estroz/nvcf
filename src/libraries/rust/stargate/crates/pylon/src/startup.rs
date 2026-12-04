@@ -564,7 +564,7 @@ fn pool_path_from_args(
         .or_else(|| nonblank_env(lookup, POD_UID_ENV))
         .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
         .unwrap_or_else(|| args.inference_server_id.clone());
-    let declaration = load_pool_declaration(std::path::Path::new(pool_config))?;
+    let declaration = load_pool_declaration(std::path::Path::new(pool_config), &replica_id)?;
     Ok(Some(PoolPathStartup {
         declaration_path: pool_config.to_owned(),
         declaration,
@@ -967,6 +967,9 @@ async fn start_pylon_runtime(args: &Args, plan: &PylonStartupPlan) -> Result<Run
     .await
     .context("pylon initial model initialization failed")?;
     let initial_model_ids = runtime_state.advertised_model_ids();
+    if let Some(pool) = plan.backend_tunnel.pool() {
+        warn_undeclared_or_unserved_models(pool, &initial_model_ids);
+    }
     let registration_inference_server_url = registration_url(plan, tunnel.as_ref());
     let registration_config = registration_config_from_plan(
         args,
@@ -1095,6 +1098,23 @@ fn registration_config_from_plan(
         forwarding,
         auth_token_provider: plan.auth_token_provider.clone(),
         shutdown_drain_timeout: Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
+    }
+}
+
+// D-PRL-05 (SRD PRL-07, PRL-09): a declared model this Pylon does not serve is announced with
+// no state, so Stargate never offers it; say so at startup instead of leaving a quiet gap.
+/// Warns for each declared model that Pylon's model source did not produce at startup.
+fn warn_undeclared_or_unserved_models(pool: &PoolPathStartup, served: &[String]) {
+    for model in &pool.declaration.models {
+        if !served.contains(&model.name) {
+            warn!(
+                model = %model.name,
+                served = ?served,
+                declaration = %pool.declaration_path,
+                "the L2 pool declaration names a model this Pylon does not serve yet; Stargate \
+                 does not offer it from this replica until it does"
+            );
+        }
     }
 }
 

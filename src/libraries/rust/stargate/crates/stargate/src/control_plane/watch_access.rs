@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Who may open a WatchStargates stream, and how many at once.
+//!
+//! Implements:
+//! - SDD 3.7, D-DSC-01 (SRD DSC-10): with the issuer registry configured, WatchStargates
+//!   requires a pool token whose identity holds any right ([`AuthPurpose::Discover`]). A
+//!   missing or invalid token is refused. Live projected-token streams are revalidated like
+//!   tunnels (SDD 4.7, D-SEC-03, SRD PSA-06) and end when their credential lapses.
+//! - SDD 3.4, D-SG-17 (SRD OVL-06, SEC-L2-08): at most `--max-watches-per-principal`
+//!   concurrent streams per authenticated principal (a pool ID, or a legacy token's routing
+//!   key); more are refused with `RESOURCE_EXHAUSTED`.
+//!
+//! Compatibility: without the issuer registry (legacy worker tokens only, the development
+//! open mode, or the fail-closed default with no authenticator) WatchStargates stays
+//! unauthenticated and uncapped, as it always was; only the registration stream and the
+//! tunnel handshake are refused in the fail-closed default. With the registry, released
+//! Pylons, which send no token on WatchStargates, are refused unless
+//! `--allow-unauthenticated-v1-watch` is set: then a request without a token gets the v1
+//! list only (no v2 field, no remote replica), as before this change. Pylons that send a
+//! legacy worker token are authenticated through the legacy path and capped by routing key.
+//!
+//! Refusals map to gRPC codes a client can act on: `UNAUTHENTICATED` (missing or invalid
+//! token: fix the credential), `PERMISSION_DENIED` (no right), `UNAVAILABLE` (issuer keys or
+//! the legacy auth service unavailable: retry), `RESOURCE_EXHAUSTED` (too many streams:
+//! back off), `INVALID_ARGUMENT` (unknown scope or version).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use stargate_proto::pb::WatchStargatesRequest;
+use tonic::Status;
+use tracing::{debug, warn};
+
+use super::replica_list::ListView;
+use crate::auth::{
+    AuthPurpose, AuthRefusal, AuthRefusalReason, PoolPrincipal, WorkerAuthenticator,
+};
+use crate::metrics::StargateMetrics;
+
+/// Default `--max-watches-per-principal`: a pool's proxy replicas share one principal, and
+/// each holds one stream per seed; Stargate replicas of other regions and local peers share
+/// the replica identity's principal.
+pub const DEFAULT_MAX_WATCHES_PER_PRINCIPAL: usize = 256;
+
+/// How WatchStargates authenticates callers (D-DSC-01).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WatchStargatesAuth {
+    /// No authentication, as before WatchStargates v2: the mode without an issuer registry.
+    #[default]
+    Open,
+    /// A pool token with any right is required (the mode with an issuer registry).
+    PoolToken {
+        /// Lets a request without a token read the v1 list (`--allow-unauthenticated-v1-watch`),
+        /// for released Pylons during the migration window (SRD PSA-13).
+        allow_unauthenticated_v1: bool,
+    },
+}
+
+/// `reason` label values of `watch_stargates_refusals_total`.
+pub(crate) const REFUSAL_REASONS: [&str; 5] = [
+    "invalid_request",
+    "unauthenticated",
+    "permission_denied",
+    "auth_unavailable",
+    "principal_limit",
+];
+
+/// `auth` label values of `watch_stargates_streams_total`.
+pub(crate) const STREAM_AUTH: [&str; 4] = ["open", "pool", "legacy", "unauthenticated_v1"];
+
+/// Concurrent streams per principal (D-SG-17).
+#[derive(Debug)]
+pub(crate) struct PrincipalLimiter {
+    max: usize,
+    active: Mutex<HashMap<String, usize>>,
+}
+
+impl PrincipalLimiter {
+    pub(crate) fn new(max: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max,
+            active: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// A permit for one more stream of `principal`, or `None` at the cap.
+    pub(crate) fn try_acquire(self: &Arc<Self>, principal: String) -> Option<WatchPermit> {
+        let mut active = self.active.lock();
+        let count = active.entry(principal.clone()).or_insert(0);
+        if *count >= self.max {
+            if *count == 0 {
+                active.remove(&principal);
+            }
+            return None;
+        }
+        *count += 1;
+        Some(WatchPermit {
+            limiter: self.clone(),
+            principal,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self, principal: &str) -> usize {
+        self.active.lock().get(principal).copied().unwrap_or(0)
+    }
+}
+
+/// One counted stream; released on drop.
+#[derive(Debug)]
+pub(crate) struct WatchPermit {
+    limiter: Arc<PrincipalLimiter>,
+    principal: String,
+}
+
+impl Drop for WatchPermit {
+    fn drop(&mut self) {
+        let mut active = self.limiter.active.lock();
+        if let Some(count) = active.get_mut(&self.principal) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.principal);
+            }
+        }
+    }
+}
+
+/// Keeps the per-view stream gauge and the principal permit for one stream's life.
+pub(crate) struct StreamGuard {
+    _permit: Option<WatchPermit>,
+    metrics: Option<Arc<StargateMetrics>>,
+    view: ListView,
+}
+
+impl StreamGuard {
+    pub(super) fn new(
+        permit: Option<WatchPermit>,
+        metrics: Option<Arc<StargateMetrics>>,
+        view: ListView,
+    ) -> Self {
+        if let Some(metrics) = &metrics {
+            metrics.watch_stargates_active_streams(view.label()).inc();
+        }
+        Self {
+            _permit: permit,
+            metrics,
+            view,
+        }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .watch_stargates_active_streams(self.view.label())
+                .dec();
+        }
+    }
+}
+
+/// An admitted stream.
+pub(crate) struct AdmittedWatch {
+    pub(crate) view: ListView,
+    /// The projected-token principal to revalidate; `None` for open, legacy and
+    /// unauthenticated v1 streams.
+    pub(crate) principal: Option<Arc<PoolPrincipal>>,
+    pub(crate) guard: StreamGuard,
+}
+
+/// Admission of WatchStargates streams.
+#[derive(Clone)]
+pub(crate) struct WatchAccess {
+    pub(crate) auth: WatchStargatesAuth,
+    pub(crate) authenticator: Arc<dyn WorkerAuthenticator>,
+    pub(crate) limiter: Arc<PrincipalLimiter>,
+    pub(crate) metrics: Option<Arc<StargateMetrics>>,
+}
+
+impl WatchAccess {
+    fn refuse(&self, reason: &'static str, status: Status) -> Status {
+        if let Some(metrics) = &self.metrics {
+            metrics.watch_stargates_refusals_total(reason).inc();
+        }
+        status
+    }
+
+    fn accept(
+        &self,
+        view: ListView,
+        auth: &'static str,
+        principal: Option<Arc<PoolPrincipal>>,
+        permit: Option<WatchPermit>,
+    ) -> AdmittedWatch {
+        if let Some(metrics) = &self.metrics {
+            metrics
+                .watch_stargates_streams_total(view.label(), auth)
+                .inc();
+        }
+        AdmittedWatch {
+            view,
+            principal,
+            guard: StreamGuard::new(permit, self.metrics.clone(), view),
+        }
+    }
+
+    // D-DSC-01 (SRD DSC-10): authenticate the caller; D-SG-17 (SRD OVL-06): cap its streams.
+    /// Checks a WatchStargates request: its version and scope, the caller's token under the
+    /// configured [`WatchStargatesAuth`], and the caller's stream count.
+    pub(crate) async fn admit(
+        &self,
+        token: Option<&str>,
+        request: &WatchStargatesRequest,
+    ) -> Result<AdmittedWatch, Status> {
+        let view = ListView::from_request(request)
+            .map_err(|reason| self.refuse("invalid_request", Status::invalid_argument(reason)))?;
+        let allow_unauthenticated_v1 = match self.auth {
+            WatchStargatesAuth::Open => return Ok(self.accept(view, "open", None, None)),
+            WatchStargatesAuth::PoolToken {
+                allow_unauthenticated_v1,
+            } => allow_unauthenticated_v1,
+        };
+        let token = token.filter(|token| !token.trim().is_empty());
+        if token.is_none() && view == ListView::V1 && allow_unauthenticated_v1 {
+            debug!("unauthenticated v1 WatchStargates stream accepted (migration mode)");
+            return Ok(self.accept(view, "unauthenticated_v1", None, None));
+        }
+        let result = self
+            .authenticator
+            .authenticate_for(token, AuthPurpose::Discover)
+            .await
+            .map_err(|error| {
+                let reason = AuthRefusal::from_error(&error).map(|refusal| refusal.reason);
+                warn!(
+                    reason = reason.map_or("other", AuthRefusalReason::as_str),
+                    view = view.label(),
+                    "WatchStargates authentication failed"
+                );
+                match reason {
+                    Some(AuthRefusalReason::MissingRight) => self.refuse(
+                        "permission_denied",
+                        Status::permission_denied("identity holds no right"),
+                    ),
+                    Some(
+                        AuthRefusalReason::KeysUnavailable | AuthRefusalReason::LegacyUnavailable,
+                    ) => self.refuse(
+                        "auth_unavailable",
+                        Status::unavailable("authentication is unavailable; retry"),
+                    ),
+                    _ => self.refuse(
+                        "unauthenticated",
+                        Status::unauthenticated("authentication failed"),
+                    ),
+                }
+            })?;
+        let (principal_key, auth, principal) = match result.pool {
+            Some(pool) => (format!("pool:{}", pool.pool_id), "pool", Some(pool)),
+            None => (
+                format!("legacy:{}", result.routing_key.as_deref().unwrap_or("")),
+                "legacy",
+                None,
+            ),
+        };
+        let Some(permit) = self.limiter.try_acquire(principal_key.clone()) else {
+            warn!(
+                principal = %principal_key,
+                max = self.limiter.max,
+                "too many concurrent WatchStargates streams for one principal"
+            );
+            return Err(self.refuse(
+                "principal_limit",
+                Status::resource_exhausted(
+                    "too many concurrent WatchStargates streams for this principal",
+                ),
+            ));
+        };
+        Ok(self.accept(view, auth, principal, Some(permit)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D-SG-17 (SRD OVL-06): the cap is per principal, and a finished stream frees its slot.
+    #[test]
+    fn limiter_caps_each_principal_and_releases_on_drop() {
+        let limiter = PrincipalLimiter::new(2);
+        let first = limiter.try_acquire("pool:a".to_owned()).unwrap();
+        let _second = limiter.try_acquire("pool:a".to_owned()).unwrap();
+        assert!(limiter.try_acquire("pool:a".to_owned()).is_none());
+        let _other = limiter.try_acquire("pool:b".to_owned()).unwrap();
+        drop(first);
+        assert_eq!(limiter.active("pool:a"), 1);
+        let _third = limiter.try_acquire("pool:a".to_owned()).unwrap();
+        assert_eq!(limiter.active("pool:a"), 2);
+        let zero = PrincipalLimiter::new(0);
+        assert!(zero.try_acquire("pool:a".to_owned()).is_none());
+        assert!(
+            zero.active.lock().is_empty(),
+            "a refused principal leaves no entry"
+        );
+    }
+}

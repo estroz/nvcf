@@ -206,6 +206,9 @@ pub struct ProxyAppState {
     pub routing_reservation_ttl_max: std::time::Duration,
     pub retry: ProxyRetryConfig,
     pub debug_config: DebugConfig,
+    /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05); `None`
+    /// in tests without a control plane.
+    pub(crate) discovery_debug: Option<crate::control_plane::DiscoveryDebugSource>,
 }
 
 pub fn make_router(app: ProxyAppState) -> Router {
@@ -458,6 +461,7 @@ mod test_support {
             routing_reservation_ttl_max: std::time::Duration::from_millis(1000),
             retry: ProxyRetryConfig::default(),
             debug_config: DebugConfig::default(),
+            discovery_debug: None,
         }
     }
 

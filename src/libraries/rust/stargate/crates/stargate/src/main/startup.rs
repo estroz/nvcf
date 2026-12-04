@@ -33,6 +33,9 @@ use stargate::proxy::{
     PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
     ReverseTunnelLiveness,
 };
+use stargate::replica_discovery::{
+    PeerSniTemplate, ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+};
 use stargate::runtime::{
     BoundStargateListeners, ReverseTunnelConfig, StargateRuntime, StargateRuntimeConfig,
     WarmupConfig,
@@ -103,6 +106,26 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
                 issuer_auth.metrics,
             ));
             runtime_config.upstream_authenticator = issuer_auth.upstream;
+            // D-DSC-01 (SRD DSC-10): with the registry, WatchStargates needs a pool token.
+            runtime_config.watch_stargates.auth = WatchStargatesAuth::PoolToken {
+                allow_unauthenticated_v1: args.allow_unauthenticated_v1_watch,
+            };
+            if args.watch_client_token_path.is_none()
+                && (args.follow_peer_replica_state
+                    || (args.follow_remote_regions && !args.remote_stargate_url.is_empty()))
+            {
+                warn!(
+                    "WatchStargates requires a pool token, but --watch-client-token-path is not \
+                     set: peers and other regions that require one too cannot be read, so their \
+                     states and replicas stay unknown"
+                );
+            }
+            if args.allow_unauthenticated_v1_watch {
+                warn!(
+                    "--allow-unauthenticated-v1-watch is set: WatchStargates serves the v1 list \
+                     to callers without a token"
+                );
+            }
         }
         (None, Some(legacy)) => runtime_config.authenticator = legacy,
         (None, None) => {}
@@ -261,6 +284,49 @@ pub(super) fn runtime_config_from_args(
             stabilization_window: args.readiness_stabilization_window,
         },
         pool_control: pool_control_config_from_args(args)?,
+        watch_stargates: watch_stargates_config_from_args(args)?,
+    })
+}
+
+/// Reads the WatchStargates v2 settings (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05; SDD 3.4,
+/// D-SG-17). Authentication is set by the caller once it knows whether the issuer registry
+/// is configured.
+pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStargatesConfig> {
+    let peer_sni_template = match (&args.pod_name, &args.pod_namespace) {
+        (Some(_), Some(namespace)) if !args.disable_dns_discovery => Some(PeerSniTemplate {
+            template: args
+                .advertised_hostname_template
+                .clone()
+                .unwrap_or_else(|| "{pod_name}.stargate.external".to_string()),
+            namespace: namespace.clone(),
+        }),
+        _ => None,
+    };
+    let client_tls_ca_pem = args
+        .watch_client_ca_cert_path
+        .as_ref()
+        .map(|path| {
+            std::fs::read(path)
+                .with_context(|| format!("failed to read --watch-client-ca-cert-path {path}"))
+        })
+        .transpose()?;
+    Ok(WatchStargatesConfig {
+        list: ReplicaListConfig {
+            region: args.region.trim().to_string(),
+            sni_name: args.replica_sni_name.clone(),
+            ingress_address: args.replica_ingress_address.clone(),
+            peer_sni_template,
+        },
+        auth: WatchStargatesAuth::Open,
+        max_watches_per_principal: args.max_watches_per_principal,
+        client_token: args
+            .watch_client_token_path
+            .as_ref()
+            .map(|path| stargate_auth::AuthTokenProvider::File(path.into())),
+        client_tls_ca_pem,
+        follow_peer_replica_state: args.follow_peer_replica_state,
+        follow_remote_regions: args.follow_remote_regions,
+        pool_coverage_grace: Duration::from_millis(args.pool_coverage_grace_ms),
     })
 }
 

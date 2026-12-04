@@ -31,8 +31,8 @@ use stargate_runtime::CriticalTaskGroup;
 use crate::auth::WorkerAuthenticator;
 use crate::auth::upstream::{UpstreamAuthenticator, with_upstream_auth};
 use crate::control_plane::{
-    RegistrationConnectionConfig, ReverseTunnelRegistrationConfig, StargateService,
-    StargateServiceConfig,
+    RegistrationConnectionConfig, ReplicaListHandle, ReverseTunnelFacts,
+    ReverseTunnelRegistrationConfig, StargateService, StargateServiceConfig, WatchStargatesConfig,
 };
 use crate::discovery::Discovery;
 use crate::http_proxy::{
@@ -99,6 +99,10 @@ pub struct StargateRuntimeConfig {
     /// Pool control stream and pool view: membership lease, value freshness, heartbeat and
     /// shutdown drain (SDD 3.3 D-SG-07, D-SG-08, D-SG-21; SDD 3.6 D-PRL-03).
     pub pool_control: PoolControlConfig,
+    /// WatchStargates v2: v2 fields, authentication, per-principal cap, following other
+    /// regions and local peers, and pool coverage (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05;
+    /// SDD 3.4, D-SG-17).
+    pub watch_stargates: WatchStargatesConfig,
 }
 
 /// Startup readiness warmup and stabilization configuration.
@@ -349,6 +353,15 @@ impl StargateRuntime {
         );
 
         let (tasks, critical_failure_rx) = CriticalTaskGroup::new("stargate");
+        // D-DSC-01 (SRD DSC-03): the reverse tunnel's SNI host and dial address are this
+        // replica's default v2 fields.
+        let reverse_tunnel_facts =
+            self.reverse_tunnel
+                .as_ref()
+                .map(|reverse_tunnel| ReverseTunnelFacts {
+                    advertised_host: reverse_tunnel.advertised_host.clone(),
+                    pylon_dial_addr: reverse_tunnel.registration_config().pylon_dial_addr,
+                });
         let (backend_connectivity, reverse_tunnel) = match self.reverse_tunnel {
             Some(reverse_tunnel) => {
                 let registration_config = reverse_tunnel.registration_config();
@@ -388,7 +401,11 @@ impl StargateRuntime {
             registration_connection_config,
             forwarding: self.config.forwarding,
             authenticator: self.config.authenticator,
+            watch: self.config.watch_stargates.clone(),
+            reverse_tunnel: reverse_tunnel_facts,
+            metrics: Some(metrics.clone()),
         });
+        let replica_list = service.replica_list();
 
         let (readiness, ready_token) = if self.config.warmup.warmup_duration.is_zero() {
             (ReadinessState::already_ready(), None)
@@ -429,6 +446,7 @@ impl StargateRuntime {
             routing_reservation_ttl_min: self.config.routing_reservation_ttl_min,
             routing_reservation_ttl_max: self.config.routing_reservation_ttl_max,
             retry: self.config.proxy_transport.retry.clone(),
+            discovery_debug: Some(service.discovery_debug()),
             debug_config: DebugConfig {
                 stargate_id: self.config.stargate_id.clone(),
                 grpc_listen_addr: grpc_listen_addr.to_string(),
@@ -473,6 +491,7 @@ impl StargateRuntime {
             critical_failure_rx,
             metrics,
             state: shared_state,
+            replica_list: Some(replica_list),
         })
     }
 }
@@ -493,6 +512,8 @@ pub struct StargateHandle {
     critical_failure_rx: flume::Receiver<CriticalTaskFailure>,
     metrics: Arc<StargateMetrics>,
     state: Arc<StargateState>,
+    /// The WatchStargates list, marked draining before shutdown starts (D-SG-21).
+    replica_list: Option<ReplicaListHandle>,
 }
 
 impl StargateHandle {
@@ -504,10 +525,22 @@ impl StargateHandle {
         self.state.clone()
     }
 
+    /// Starts the graceful shutdown. D-SG-21: the replica first marks itself draining in
+    /// WatchStargates, then the shutdown signal makes every control session send `goAway`.
+    /// After a critical task failure the task group has already started the shutdown; the
+    /// list is then marked draining here, late but still before the process exits.
     pub fn begin_shutdown(&self) {
+        self.mark_draining();
         if !self.tasks.is_stopping() {
             info!("Entering draining mode");
             self.tasks.begin_shutdown();
+        }
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): not ready in WatchStargates before goAway.
+    fn mark_draining(&self) {
+        if let Some(replica_list) = &self.replica_list {
+            replica_list.mark_draining();
         }
     }
 
@@ -528,6 +561,7 @@ impl StargateHandle {
 
 impl Drop for StargateHandle {
     fn drop(&mut self) {
+        self.mark_draining();
         self.tasks.begin_shutdown();
     }
 }
@@ -698,6 +732,7 @@ mod tests {
             upstream_authenticator: None,
             warmup: WarmupConfig::default(),
             pool_control: PoolControlConfig::default(),
+            watch_stargates: WatchStargatesConfig::default(),
         }
     }
 
@@ -710,7 +745,69 @@ mod tests {
             critical_failure_rx,
             metrics: StargateMetrics::new().expect("metrics should initialize"),
             state: Arc::new(StargateState::new()),
+            replica_list: None,
         }
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): the replica is already draining in WatchStargates
+    // at the instant the shutdown signal fires, so no control session can send goAway before
+    // the list says so. A waker registered on the shutdown signal reads the list
+    // synchronously when the signal is cancelled.
+    #[tokio::test]
+    async fn shutdown_marks_the_list_draining_before_the_shutdown_signal() {
+        struct Probe {
+            list: ReplicaListHandle,
+            observed: parking_lot::Mutex<Option<stargate_proto::pb::StargateReplicaState>>,
+        }
+        impl futures::task::ArcWake for Probe {
+            fn wake_by_ref(probe: &Arc<Self>) {
+                probe
+                    .observed
+                    .lock()
+                    .get_or_insert(probe.list.current().self_entry().state());
+            }
+        }
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut config = test_runtime_config("test-drain-order");
+        let listeners = BoundStargateListeners::bind(&mut config).unwrap();
+        let discovery = Box::new(crate::discovery::SelfOnlyDiscovery::new(
+            config.advertise_addr,
+            config.stargate_id.clone(),
+            config.http_listen_addr.port(),
+        ));
+        let handle = StargateRuntime::new(config, discovery, listeners, None)
+            .start()
+            .await
+            .expect("runtime starts");
+        let probe = Arc::new(Probe {
+            list: handle
+                .replica_list
+                .clone()
+                .expect("the runtime publishes a list"),
+            observed: parking_lot::Mutex::new(None),
+        });
+        let signal = handle.tasks.shutdown_signal();
+        let mut cancelled = std::pin::pin!(signal.cancelled());
+        let waker = futures::task::waker(probe.clone());
+        assert!(
+            std::future::Future::poll(
+                cancelled.as_mut(),
+                &mut std::task::Context::from_waker(&waker)
+            )
+            .is_pending()
+        );
+        assert_eq!(
+            probe.list.current().self_entry().state(),
+            stargate_proto::pb::StargateReplicaState::Warming
+        );
+
+        handle.begin_shutdown();
+        assert_eq!(
+            *probe.observed.lock(),
+            Some(stargate_proto::pb::StargateReplicaState::Draining)
+        );
+        assert!(handle.wait_for_shutdown(Duration::from_secs(10)).await);
     }
 
     #[test]
@@ -939,6 +1036,7 @@ mod tests {
                     advertise_addr: grpc_addr.to_string(),
                     http_advertise_addr: http_addr.to_string(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 },
             }),
             listeners,

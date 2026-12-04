@@ -143,6 +143,13 @@ impl WorkerAuthenticator for PoolAuthenticator {
         self.projected.revalidate_pool(principal)
     }
 
+    fn revalidate_discovery(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        WorkerAuthenticator::revalidate_discovery(self.projected.as_ref(), principal)
+    }
+
     fn revalidation_interval(&self) -> Option<Duration> {
         self.projected.revalidation_interval()
     }

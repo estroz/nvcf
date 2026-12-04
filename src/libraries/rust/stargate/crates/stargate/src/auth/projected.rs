@@ -600,13 +600,14 @@ impl ProjectedTokenAuthenticator {
             .required_rights()
             .iter()
             .all(|right| rights.contains(right))
+            || (purpose.needs_any_right() && rights.is_empty())
         {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
-        let routing_key = match (bind_routing_key(policy), purpose) {
-            (Ok(key), _) => key,
-            (Err(_), AuthPurpose::Any) => None,
-            (Err(reason), _) => return Err(refuse(reason)),
+        let routing_key = match bind_routing_key(policy) {
+            Ok(key) => key,
+            Err(_) if !purpose.binds_routing_key() => None,
+            Err(reason) => return Err(refuse(reason)),
         };
         let identity = PoolIdentity {
             cluster_id: verified.cluster.config.cluster_id.clone(),
@@ -642,6 +643,25 @@ impl ProjectedTokenAuthenticator {
     // D-SEC-03 (SRD PSA-06): close connections whose credential expired or whose trust lapsed.
     // D-SEC-07 (SRD PSA-11): narrowed model lists apply to live streams.
     pub fn revalidate(&self, principal: &PoolPrincipal) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        self.revalidate_with(principal, true)
+    }
+
+    /// [`Self::revalidate`] for a principal authenticated for
+    /// [`AuthPurpose::Discover`]: the same checks except the routing key
+    /// binding, which a discovery stream never had.
+    // D-DSC-01 (SRD DSC-10), D-SEC-03 (SRD PSA-06): watch streams end when trust lapses.
+    pub fn revalidate_discovery(
+        &self,
+        principal: &PoolPrincipal,
+    ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        self.revalidate_with(principal, false)
+    }
+
+    fn revalidate_with(
+        &self,
+        principal: &PoolPrincipal,
+        check_binding: bool,
+    ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
         let refuse = |reason| AuthRefusal::with_presented(reason, principal.presented());
         if (self.verifier.clock)() > principal.expires_at + self.verifier.leeway {
             return Err(refuse(AuthRefusalReason::Expired));
@@ -661,7 +681,7 @@ impl ProjectedTokenAuthenticator {
         if !principal.rights.iter().all(|right| rights.contains(right)) {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
-        if bind_routing_key(policy).ok() != Some(principal.routing_key.clone()) {
+        if check_binding && bind_routing_key(policy).ok() != Some(principal.routing_key.clone()) {
             return Err(refuse(AuthRefusalReason::RoutingKeyRevoked));
         }
         Ok(Arc::new(PoolPrincipal {
@@ -730,6 +750,16 @@ impl WorkerAuthenticator for ProjectedTokenAuthenticator {
         self.revalidate(principal).inspect_err(|refusal| {
             self.metrics
                 .record(AuthSurface::Pool, refusal, "revalidate");
+        })
+    }
+
+    fn revalidate_discovery(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
+        ProjectedTokenAuthenticator::revalidate_discovery(self, principal).inspect_err(|refusal| {
+            self.metrics
+                .record(AuthSurface::Pool, refusal, "revalidate_discovery");
         })
     }
 

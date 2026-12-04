@@ -84,6 +84,15 @@ pub mod proxy {
     pub use crate::tunnel::{PoolControlConfig, QuicTunnelConfig, ReverseTunnelLiveness};
 }
 
+/// WatchStargates v2 settings: the replica list, its authentication, following other
+/// regions and local peers, and pool coverage (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05).
+pub mod replica_discovery {
+    pub use crate::control_plane::{
+        DEFAULT_MAX_WATCHES_PER_PRINCIPAL, DEFAULT_POOL_COVERAGE_GRACE, PeerSniTemplate,
+        ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+    };
+}
+
 pub mod registration {
     pub use crate::control_plane::{
         DEFAULT_REGISTRATION_UPDATE_IDLE_TIMEOUT, DEFAULT_REGISTRATION_UPDATE_MAX_IDLE_TIMEOUT,

@@ -177,7 +177,7 @@ async fn watch_stargate_endpoint(
             Ok(endpoint) => {
                 let mut client = StargateControlPlaneClient::new(endpoint.connect_lazy());
                 tokio::select! {
-                    response = client.watch_stargates(WatchStargatesRequest {}) => {
+                    response = client.watch_stargates(WatchStargatesRequest::default()) => {
                         match response {
                             Ok(response) => {
                                 Some(response.into_inner())

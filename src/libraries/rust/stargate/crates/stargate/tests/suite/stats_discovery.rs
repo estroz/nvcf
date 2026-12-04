@@ -260,7 +260,7 @@ async fn connect_channel(addr: SocketAddr, label: &str) -> Channel {
 
 async fn watch_stargates(grpc_addr: SocketAddr) -> tonic::Streaming<WatchStargatesResponse> {
     StargateControlPlaneClient::new(connect_channel(grpc_addr, "stargate gRPC").await)
-        .watch_stargates(WatchStargatesRequest {})
+        .watch_stargates(WatchStargatesRequest::default())
         .await
         .expect("WatchStargates RPC failed")
         .into_inner()

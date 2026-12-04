@@ -386,7 +386,7 @@ async fn watch_stargates_forwarded_to_correct_peer() {
     {
         let mut client = sg.forwarded_client();
         let mut stream = client
-            .watch_stargates(WatchStargatesRequest {})
+            .watch_stargates(WatchStargatesRequest::default())
             .await
             .expect("watch_stargates failed")
             .into_inner();

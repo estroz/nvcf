@@ -596,6 +596,27 @@ impl PoolView {
         Some(drain)
     }
 
+    // D-DSC-05 (SRD DSC-05, OBS-11): the Stargate replicas each pool reports reaching.
+    /// Each pool with at least one member, with the union of its members' reported Stargate
+    /// replicas (`connectedStargates`). Pools in their lease have no member and are left out.
+    pub(crate) fn coverage_reports(&self) -> Vec<(String, BTreeSet<String>)> {
+        self.table
+            .lock()
+            .pools
+            .iter()
+            .filter(|(_, pool)| !pool.members.is_empty())
+            .map(|(pool_id, pool)| {
+                (
+                    pool_id.clone(),
+                    pool.members
+                        .values()
+                        .flat_map(|record| record.connected_stargates.iter().cloned())
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     // D-SG-08 (SRD DSC-06, DSC-07): the lease starts when the last member leaves.
     /// Removes `member` if it is still current. When it was the pool's last member, the lease
     /// of `lease` starts and its ticket is returned.

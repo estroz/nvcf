@@ -13,8 +13,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The router's gRPC side: `RegisterInferenceServer` is forwarded to the Stargate pod its
+//! authority names, and `WatchStargates` is answered here (v1) or forwarded (v2).
+//!
+//! SDD 3.7, D-DSC-01, D-DSC-02 (SRD DSC-01, DSC-02, DSC-10): a pool's one seed is the
+//! regional ingress, which is this router. A WatchStargates v2 request (version 2 or more)
+//! is forwarded, with its metadata (the pool token), to one ready Stargate pod (round robin),
+//! so the pool gets Stargate's own authenticated, environment-wide list. A v1 request
+//! (version 0, released Pylons) is still answered here from the EndpointSlices, unchanged.
+//! When the forwarded stream ends (the pod shuts down), the reader reconnects through the
+//! router and reaches another ready pod.
+
 use std::collections::BTreeSet;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use futures::Stream;
@@ -80,6 +93,8 @@ pub struct RouterControlPlane {
     hostname_matcher: Option<HostnameMatcher>,
     targets: watch::Receiver<TargetSnapshot>,
     shutdown: CancellationToken,
+    /// Round-robin position for forwarded WatchStargates v2 streams.
+    next_watch_target: Arc<AtomicUsize>,
 }
 
 impl RouterControlPlane {
@@ -108,6 +123,7 @@ impl RouterControlPlane {
             hostname_matcher,
             targets,
             shutdown,
+            next_watch_target: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -203,6 +219,60 @@ impl RouterControlPlane {
             .ok_or_else(|| Status::unavailable(format!("target stargate {pod_name} is not ready")))
     }
 
+    // D-DSC-01, D-DSC-02 (SRD DSC-01, DSC-02, DSC-10): a v2 list comes from a Stargate pod.
+    /// Forwards a WatchStargates v2 request, metadata included, to the next ready Stargate pod
+    /// and relays its stream until it ends or the router shuts down.
+    async fn forward_watch_stargates(
+        &self,
+        request: Request<WatchStargatesRequest>,
+    ) -> Result<Response<WatchStargatesStream>, Status> {
+        let target = {
+            let snapshot = self.targets.borrow();
+            let offset = self.next_watch_target.fetch_add(1, AtomicOrdering::Relaxed);
+            snapshot.first_ready_ref(offset).map(GrpcTarget::from)
+        }
+        .ok_or_else(|| Status::unavailable("no ready stargate target"))?;
+        info!(
+            target_pod = %target.pod_name,
+            target_addr = %target.grpc_addr,
+            "forwarding WatchStargates v2 to stargate target"
+        );
+        let (metadata, extensions, message) = request.into_parts();
+        let forwarded = Request::from_parts(metadata, extensions, message);
+        let Some(resp) = self
+            .shutdown
+            .run_until_cancelled(async {
+                let mut client = self.connect_target_addr(&target.grpc_addr).await?;
+                client.watch_stargates(forwarded).await
+            })
+            .await
+        else {
+            return Err(router_shutdown_status());
+        };
+        let (metadata, mut inner, extensions) = resp?.into_parts();
+        let shutdown = self.shutdown.clone();
+        let stream = async_stream::stream! {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        yield Err(router_shutdown_status());
+                        break;
+                    }
+                    message = inner.message() => match message {
+                        Ok(Some(message)) => yield Ok(message),
+                        Ok(None) => break,
+                        Err(error) => {
+                            yield Err(error);
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        Ok(Response::from_parts(metadata, Box::pin(stream), extensions))
+    }
+
     async fn connect_target_addr(
         &self,
         grpc_addr: &str,
@@ -226,10 +296,14 @@ impl StargateControlPlane for RouterControlPlane {
 
     async fn watch_stargates(
         &self,
-        _request: Request<WatchStargatesRequest>,
+        request: Request<WatchStargatesRequest>,
     ) -> Result<Response<Self::WatchStargatesStream>, Status> {
         if self.shutdown.is_cancelled() {
             return Err(router_shutdown_status());
+        }
+        // D-DSC-06 (SRD DSC-13, SVC-04): version 0 keeps the router's own v1 answer.
+        if request.get_ref().version >= stargate_proto::WATCH_STARGATES_VERSION {
+            return self.forward_watch_stargates(request).await;
         }
         Ok(Response::new(self.watch_stargates_stream()))
     }
@@ -330,12 +404,14 @@ fn watch_response_from_snapshot(
                 advertise_addr: format!("{hostname}:{advertised_grpc_port}"),
                 http_advertise_addr: String::new(),
                 grpc_pylon_dial_addr: grpc_pylon_dial_addr.to_string(),
+                ..Default::default()
             }
         })
         .collect();
     WatchStargatesResponse {
         stargates,
         watch_stargate_urls: remote_watch_urls.to_vec(),
+        ..Default::default()
     }
 }
 
@@ -382,10 +458,13 @@ mod tests {
     use super::*;
 
     type MetadataRecords = Arc<Mutex<Vec<(Option<String>, Option<String>)>>>;
+    type WatchRequestRecords = Arc<Mutex<Vec<(u32, Option<String>)>>>;
 
     #[derive(Clone, Default)]
     struct Recorder {
         watch_hits: Arc<AtomicUsize>,
+        /// Each forwarded WatchStargates request's version and authorization.
+        watch_requests: WatchRequestRecords,
         register_hits: Arc<AtomicUsize>,
         metadata: MetadataRecords,
         registrations: Arc<Mutex<Vec<InferenceServerRegistration>>>,
@@ -449,7 +528,7 @@ mod tests {
         client: &mut StargateControlPlaneClient<tonic::transport::Channel>,
     ) -> Response<tonic::Streaming<WatchStargatesResponse>> {
         client
-            .watch_stargates(WatchStargatesRequest {})
+            .watch_stargates(WatchStargatesRequest::default())
             .await
             .expect("watch should route")
     }
@@ -461,17 +540,27 @@ mod tests {
 
         async fn watch_stargates(
             &self,
-            _request: Request<WatchStargatesRequest>,
+            request: Request<WatchStargatesRequest>,
         ) -> Result<Response<Self::WatchStargatesStream>, Status> {
             self.recorder.watch_hits.fetch_add(1, Ordering::Relaxed);
+            self.recorder
+                .watch_requests
+                .lock()
+                .expect("watch request lock poisoned")
+                .push((
+                    request.get_ref().version,
+                    metadata_value(&request, "authorization"),
+                ));
             let response = WatchStargatesResponse {
                 stargates: vec![StargateInfo {
                     stargate_id: self.stargate_id.clone(),
                     advertise_addr: format!("{}.stargate.external:50071", self.stargate_id),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 }],
                 watch_stargate_urls: vec![],
+                ..Default::default()
             };
             let stream: WatchStargatesStream = Box::pin(futures::stream::iter([Ok(response)]));
             let mut response = Response::new(stream);
@@ -809,6 +898,68 @@ mod tests {
         assert_eq!(recorder.register_hits.load(Ordering::Relaxed), 1);
     }
 
+    // D-DSC-01, D-DSC-02 (SRD DSC-02, DSC-10): a v2 request through the regional ingress is
+    // answered by a Stargate pod, round robin, with the caller's token; a v1 request is still
+    // answered by the router.
+    #[tokio::test]
+    async fn watch_stargates_v2_is_forwarded_to_a_ready_stargate() {
+        let recorder_a = Recorder::default();
+        let recorder_b = Recorder::default();
+        let fake_a = start_fake_stargate("stargate-0", recorder_a.clone()).await;
+        let fake_b = start_fake_stargate("stargate-1", recorder_b.clone()).await;
+        let router = start_router(snapshot(&[
+            ("stargate-0", fake_a.addr),
+            ("stargate-1", fake_b.addr),
+        ]))
+        .await;
+        let mut client = router.client("stargate.stargate-local.svc.cluster.local");
+
+        let v2 = || {
+            let mut request = Request::new(WatchStargatesRequest {
+                version: stargate_proto::WATCH_STARGATES_VERSION,
+                scope: 0,
+            });
+            request.metadata_mut().insert(
+                "authorization",
+                "Bearer pool-token".parse().expect("valid metadata"),
+            );
+            request
+        };
+        let first = client.watch_stargates(v2()).await.expect("forwarded");
+        assert_eq!(first.metadata().get("x-upstream").unwrap(), "watch");
+        assert_eq!(
+            first_message(first).await.stargates[0].stargate_id,
+            "stargate-0"
+        );
+        let second = client.watch_stargates(v2()).await.expect("forwarded");
+        assert_eq!(
+            first_message(second).await.stargates[0].stargate_id,
+            "stargate-1",
+            "round robin over ready targets"
+        );
+        assert_eq!(
+            recorder_a
+                .watch_requests
+                .lock()
+                .expect("watch request lock poisoned")
+                .as_slice(),
+            &[(2, Some("Bearer pool-token".to_string()))]
+        );
+
+        let v1 = first_message(watch_once(&mut client).await).await;
+        assert_eq!(v1.stargates.len(), 2, "the router's own v1 list");
+        assert_eq!(recorder_a.watch_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(recorder_b.watch_hits.load(Ordering::Relaxed), 1);
+
+        let empty = start_router(TargetSnapshot::initialized(Vec::new())).await;
+        let error = empty
+            .client("stargate.stargate-local.svc.cluster.local")
+            .watch_stargates(v2())
+            .await
+            .expect_err("no ready target");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
     #[tokio::test]
     async fn registration_with_target_authority_forwards_stream_and_metadata() {
         let recorder_b = Recorder::default();
@@ -907,7 +1058,7 @@ mod tests {
 
         let mut client = router.client("stargate-9.stargate.external");
         let response = client
-            .watch_stargates(WatchStargatesRequest {})
+            .watch_stargates(WatchStargatesRequest::default())
             .await
             .expect("initialized empty snapshot should be routable");
         let snapshot = first_message(response).await;

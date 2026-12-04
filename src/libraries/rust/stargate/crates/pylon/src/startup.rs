@@ -1492,8 +1492,10 @@ mod tests {
                     advertise_addr: self.address.clone(),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 }],
                 watch_stargate_urls: Vec::new(),
+                ..Default::default()
             };
             Ok(Response::new(Box::pin(
                 tokio_stream::once(Ok(snapshot)).chain(tokio_stream::pending()),

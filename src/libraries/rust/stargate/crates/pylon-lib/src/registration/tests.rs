@@ -130,6 +130,7 @@ impl StargateControlPlane for TestTlsControlPlaneService {
                 &self.dial_url,
             )],
             watch_stargate_urls: Vec::new(),
+            ..Default::default()
         };
         Ok(Response::new(Box::pin(
             tokio_stream::once(Ok(response)).chain(tokio_stream::pending()),
@@ -359,6 +360,7 @@ fn stargate_info(
         advertise_addr: advertise_addr.to_string(),
         http_advertise_addr: String::new(),
         grpc_pylon_dial_addr: grpc_pylon_dial_addr.to_string(),
+        ..Default::default()
     }
 }
 
@@ -1365,6 +1367,7 @@ fn watch_response_separates_registration_routers_from_recursive_seeds() {
                 "https://lb.region-a:443",
             )],
             watch_stargate_urls: vec!["https://stargate.region-b:50071".to_string()],
+            ..Default::default()
         },
     );
 
@@ -1394,6 +1397,7 @@ fn watch_response_rejects_non_uri_recursive_seeds() {
                 "ftp://stargate.region-d:50071".to_string(),
                 "https://".to_string(),
             ],
+            ..Default::default()
         },
     );
 

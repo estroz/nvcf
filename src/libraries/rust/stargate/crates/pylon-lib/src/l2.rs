@@ -105,8 +105,9 @@
 //!   afterwards Stargate sends nothing new, and what it still sends is refused with `draining`
 //!   and retried on a sibling replica.
 //! - Design note (D-PRL-02): after a withdraw the process announces nothing again (pool-link's
-//!   relay role makes it final), so Pylon closes its tunnels and stays up, unready, until the
-//!   pod is stopped. Rejoining needs a restart with a declaration file present.
+//!   relay role makes it final), so Pylon closes its tunnels, stops the discovery follower, and
+//!   stays up, unready, until the pod is stopped. Rejoining needs a restart with a declaration
+//!   file present.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets
 //!   it both ways ([`crate::StartupReadiness::set_ready`]).
 

@@ -109,7 +109,9 @@ enum Command {
     },
 }
 
+// D-SEC-02 (SRD SEC-L2-02): `drive` may call an `https://` endpoint; its client uses aws-lc-rs.
 fn main() -> anyhow::Result<()> {
+    stargate_tls::install_default_crypto_provider();
     match Cli::parse().command {
         Command::Simulate {
             config,

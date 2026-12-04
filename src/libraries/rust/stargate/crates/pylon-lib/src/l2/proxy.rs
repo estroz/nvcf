@@ -670,7 +670,8 @@ enum TunnelTasks {
 }
 
 /// Runs the replica tunnels until `tunnels` is cancelled (shutdown or withdraw), waits for every
-/// tunnel to drain, reports that on `tunnels_stopped`, and returns once `stop` is cancelled.
+/// tunnel to drain, reports that on `tunnels_stopped`, and returns once `stop` is cancelled. With
+/// discovery, the follower stops once the tunnels ended.
 async fn run_tunnels(
     tasks: TunnelTasks,
     tunnels: CancellationToken,
@@ -681,13 +682,17 @@ async fn run_tunnels(
         TunnelTasks::Supervisor(supervisor, targets) => {
             supervise_replicas(supervisor, targets, tunnels_stopped, stop).await;
         }
-        // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): the follower keeps the
-        // list until the process stops; the tunnel set drains every tunnel once `tunnels` is
-        // cancelled and returns when all ended.
+        // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03), D-PRL-02 (SRD PRL-02):
+        // the follower keeps the list while the tunnels run; the tunnel set drains every tunnel
+        // once `tunnels` is cancelled (shutdown or withdraw) and returns when all ended. Then the
+        // follower stops too: a withdrawn replica, which stays up, presents its pool token to
+        // the seed no more.
         TunnelTasks::Discovery(discovery, tunnel_set) => {
-            let follow = discovery.run(stop.clone());
+            let following = stop.child_token();
+            let follow = discovery.run(following.clone());
             let drive = async {
                 tunnel_set.run(tunnels).await;
+                following.cancel();
                 tunnels_stopped.send_replace(true);
                 stop.cancelled().await;
             };

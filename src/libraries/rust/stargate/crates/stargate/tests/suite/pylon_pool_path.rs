@@ -37,6 +37,10 @@
 //!   environment seed, Pylon follows real Stargate's WatchStargates v2 list (with its pool
 //!   token) and pool-link's tunnel set dials a replica the list adds, drains one that turns
 //!   draining or that a live list drops, and keeps everything through a list outage.
+//! - D-SEC-02 (SEC-L2-02, PSA-01): an `https` seed is verified against the L2 CA bundle; another
+//!   CA's bundle refuses it.
+//! - D-PXY-06, D-PRL-02 on the discovery path: SIGTERM reports draining to every Stargate before
+//!   the tunnel set drains, within the budget; after a withdraw the follower stops.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -65,9 +69,9 @@ use dynamo_pool_link::control::{LoadSource, RelayRole};
 use dynamo_pool_link::state::{Admission, ModelStats, ModelStatus, PoolShare};
 use pylon_lib::l2::{
     BackoffConfig, DiscoveryConfig, DiscoveryStatus, MemberState, PoolDeclaration, PoolProxyConfig,
-    PoolProxyHandle, RelayTiming, ReplicaStatus, ReplicaTarget, RolePhase, StargateReplicas,
-    TlsTrust, TokenProvider, TunnelClientConfig, TunnelState, load_pool_declaration,
-    start_pool_proxy,
+    PoolProxyHandle, RelayTiming, ReplicaStatus, ReplicaTarget, RolePhase, SeedTrust,
+    StargateReplicas, TlsTrust, TokenProvider, TunnelClientConfig, TunnelState,
+    load_pool_declaration, start_pool_proxy,
 };
 use pylon_lib::{
     CurrentModelStats, DrainSummary, PylonRuntimeState, StartupReadiness, TunnelForwardingConfig,
@@ -81,17 +85,23 @@ use stargate::auth::{ProjectedTokenAuthenticator, TokenVerifier};
 use stargate::proxy::{PoolControlConfig, ReverseTunnelLiveness};
 use stargate::routing::{RoutedInferenceServerSnapshot, RoutingTargetKey};
 use stargate::runtime::StargateHandle;
+use stargate_proto::pb::stargate_control_plane_client::StargateControlPlaneClient;
+use stargate_proto::pb::stargate_control_plane_server::{
+    StargateControlPlane, StargateControlPlaneServer,
+};
 use stargate_proto::pb::{
-    InferenceServerStatus, StargateInfo, StargateReplicaState, WatchStargatesResponse,
+    InferenceServerAck, InferenceServerRegistration, InferenceServerStatus, StargateInfo,
+    StargateReplicaState, WatchStargatesRequest, WatchStargatesResponse,
 };
 use tokio::net::{TcpListener, UdpSocket};
+use tokio_stream::wrappers::TcpListenerStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::sse::{assert_sse_done, chat_completion_contents, parse_sse_events};
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_configured, wait_until,
 };
-use crate::suite::watch_stargates_v2::{RegionState, start_fake_region};
+use crate::suite::watch_stargates_v2::{RegionState, RunningRegion, start_fake_region};
 
 const MODEL: &str = "pool-model";
 const ISSUER: &str = "https://issuer.c1.l2.test";
@@ -461,56 +471,12 @@ impl Fixture {
 
     /// A chat request through the Stargate whose HTTP listener is `http_addr`.
     async fn chat_at(&self, http_addr: SocketAddr, request_id: &str) -> ChatResult {
-        let response = self
-            .client
-            .post(format!("http://{http_addr}/v1/chat/completions"))
-            .header("x-model", MODEL)
-            .header("x-request-id", request_id)
-            .header("x-input-tokens", "4")
-            .header("x-priority", "2")
-            .json(&json!({
-                "model": MODEL,
-                "stream": true,
-                "stream_options": {"include_usage": true},
-                "messages": [{"role": "user", "content": "hello"}],
-            }))
-            .send()
-            .await
-            .expect("request to Stargate");
-        let status = response.status().as_u16();
-        let served_by = response
-            .headers()
-            .get("x-inference-server-id")
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let body = response.text().await.unwrap_or_default();
-        ChatResult {
-            status,
-            served_by,
-            body,
-        }
+        chat_with(&self.client, http_addr, request_id).await
     }
 
     /// The sum of Stargate's metric `stargate_<name>` over series with all `labels`.
     fn metric(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
-        let name = format!("stargate_{name}");
-        self.handle
-            .metrics()
-            .registry()
-            .gather()
-            .into_iter()
-            .filter(|family| family.name() == name)
-            .flat_map(|family| family.get_metric().to_vec())
-            .filter(|metric| {
-                labels.iter().all(|(label, value)| {
-                    metric
-                        .get_label()
-                        .iter()
-                        .any(|pair| pair.name() == *label && pair.value() == *value)
-                })
-            })
-            .map(|metric| metric.get_counter().value() + metric.get_gauge().value())
-            .sum()
+        metric_at(&self.handle, name, labels)
     }
 
     async fn shutdown(self) {
@@ -561,6 +527,63 @@ fn build_l2_stargate(
         http_addr,
         reverse_addr,
     }
+}
+
+/// A chat request through the Stargate whose HTTP listener is `http_addr`.
+async fn chat_with(
+    client: &reqwest::Client,
+    http_addr: SocketAddr,
+    request_id: &str,
+) -> ChatResult {
+    let response = client
+        .post(format!("http://{http_addr}/v1/chat/completions"))
+        .header("x-model", MODEL)
+        .header("x-request-id", request_id)
+        .header("x-input-tokens", "4")
+        .header("x-priority", "2")
+        .json(&json!({
+            "model": MODEL,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "hello"}],
+        }))
+        .send()
+        .await
+        .expect("request to Stargate");
+    let status = response.status().as_u16();
+    let served_by = response
+        .headers()
+        .get("x-inference-server-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let body = response.text().await.unwrap_or_default();
+    ChatResult {
+        status,
+        served_by,
+        body,
+    }
+}
+
+/// The sum of `stargate`'s metric `stargate_<name>` over series with all `labels`.
+fn metric_at(stargate: &StargateHandle, name: &str, labels: &[(&str, &str)]) -> f64 {
+    let name = format!("stargate_{name}");
+    stargate
+        .metrics()
+        .registry()
+        .gather()
+        .into_iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric().to_vec())
+        .filter(|metric| {
+            labels.iter().all(|(label, value)| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|pair| pair.name() == *label && pair.value() == *value)
+            })
+        })
+        .map(|metric| metric.get_counter().value() + metric.get_gauge().value())
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,9 +1485,15 @@ fn list_region(
 /// A replica that follows the list at `seed` (`--l2-discovery-seed`), with short list and
 /// reconnect timing.
 fn follow_seed(seed: String) -> ReplicaOptions {
+    follow_seed_trusting(seed, SeedTrust::Platform)
+}
+
+/// As [`follow_seed`], verifying an `https` seed against `trust`.
+fn follow_seed_trusting(seed: String, trust: SeedTrust) -> ReplicaOptions {
     ReplicaOptions {
         configure: Box::new(move |config| {
             let mut discovery = DiscoveryConfig::new(seed);
+            discovery.trust = trust;
             discovery.heartbeat = LIST_HEARTBEAT;
             discovery.idle_timeout = LIST_HEARTBEAT * 3;
             discovery.open_timeout = Duration::from_secs(2);
@@ -1620,93 +1649,485 @@ async fn the_replica_list_from_one_seed_drives_the_tunnels() {
     fixture.shutdown().await;
 }
 
+/// Stargate A (the fixture, region a) and a running Stargate B in region b. A lists B through
+/// region b's seed, a stand-in (the WatchStargates v2 suite's fake region) whose list the test
+/// sets. Pools follow A.
+struct TwoRegions {
+    fixture: Fixture,
+    b: StargateHandle,
+    b_http: SocketAddr,
+    /// B in region b's list: under the ID its handshake ack announces, at its reverse listener.
+    b_entry: StargateInfo,
+    region_b: RunningRegion,
+}
+
+impl TwoRegions {
+    async fn start() -> Self {
+        let issuer = TestIssuer::new(&[""]);
+        let stargate_b = build_l2_stargate("sg-b", &issuer, |config| {
+            list_region(config, "region-b", false);
+        });
+        let b = stargate_b
+            .runtime
+            .start()
+            .await
+            .expect("stargate b should start");
+        let b_entry = StargateInfo {
+            stargate_id: "region-b/sg-b".to_owned(),
+            advertise_addr: stargate_b.grpc_addr.to_string(),
+            region: "region-b".to_owned(),
+            sni_name: "stargate".to_owned(),
+            ingress_address: stargate_b.reverse_addr.to_string(),
+            state: StargateReplicaState::Ready as i32,
+            ..StargateInfo::default()
+        };
+        let region_b = start_fake_region(RegionState::Serving(Self::region_b_list(vec![
+            b_entry.clone(),
+        ])))
+        .await;
+        let region_b_url = region_b.url.clone();
+        let fixture = Fixture::start_with_issuer("sg-a", issuer, |config| {
+            list_region(config, "region-a", true);
+            config.remote_watch_stargate_urls = vec![region_b_url.clone()];
+            config
+                .watch_stargates
+                .remote_regions
+                .insert(region_b_url, "region-b".to_owned());
+            config.watch_stargates.remote_startup_wait = LIST_HEARTBEAT;
+        })
+        .await;
+        Self {
+            fixture,
+            b,
+            b_http: stargate_b.http_addr,
+            b_entry,
+            region_b,
+        }
+    }
+
+    fn region_b_list(entries: Vec<StargateInfo>) -> WatchStargatesResponse {
+        WatchStargatesResponse {
+            stargates: entries,
+            version: stargate_proto::WATCH_STARGATES_VERSION,
+            region: "region-b".to_owned(),
+            ..WatchStargatesResponse::default()
+        }
+    }
+
+    /// Region b's live list names B, or omits it.
+    fn list_b(&self, listed: bool) {
+        let entries = if listed {
+            vec![self.b_entry.clone()]
+        } else {
+            Vec::new()
+        };
+        self.region_b
+            .state
+            .send(RegionState::Serving(Self::region_b_list(entries)))
+            .unwrap();
+    }
+
+    /// The environment's one seed: Stargate A's gRPC listener.
+    fn seed(&self) -> String {
+        format!("http://{}", self.fixture.grpc_addr)
+    }
+
+    async fn shutdown(self) {
+        self.b.begin_shutdown();
+        assert!(self.b.wait_for_shutdown(Duration::from_secs(10)).await);
+        self.fixture.shutdown().await;
+    }
+}
+
 // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): a replica a live list drops is
-// drained, while it still runs. Region b's seed is a stand-in whose list names real Stargate B;
-// Stargate A follows it, and Pylon follows A. While region b lists B, Pylon dials B and B offers
-// the replica. Once region b's live list omits B, Pylon drains B's tunnel and B stops offering
-// it; an outage of region b then changes nothing, and listing B again dials it again.
+// drained, while it still runs. While region b lists B, Pylon dials B and B offers the replica.
+// Once region b's live list omits B, Pylon drains B's tunnel and B stops offering it; an outage
+// of region b then changes nothing, and listing B again dials it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_the_list_drops_is_drained_while_it_runs() {
-    let issuer = TestIssuer::new(&[""]);
-    let stargate_b = build_l2_stargate("sg-b", &issuer, |config| {
-        list_region(config, "region-b", false);
-    });
-    let b_handle = stargate_b
-        .runtime
-        .start()
-        .await
-        .expect("stargate b should start");
-    // Region b's list: B under the ID its handshake ack announces, at its reverse listener.
-    let b_entry = StargateInfo {
-        stargate_id: "region-b/sg-b".to_owned(),
-        advertise_addr: stargate_b.grpc_addr.to_string(),
-        region: "region-b".to_owned(),
-        sni_name: "stargate".to_owned(),
-        ingress_address: stargate_b.reverse_addr.to_string(),
-        state: StargateReplicaState::Ready as i32,
-        ..StargateInfo::default()
-    };
-    let region_b_list = |entries: Vec<StargateInfo>| WatchStargatesResponse {
-        stargates: entries,
-        version: stargate_proto::WATCH_STARGATES_VERSION,
-        region: "region-b".to_owned(),
-        ..WatchStargatesResponse::default()
-    };
-    let region_b =
-        start_fake_region(RegionState::Serving(region_b_list(vec![b_entry.clone()]))).await;
-    let region_b_url = region_b.url.clone();
-    let fixture = Fixture::start_with_issuer("sg-a", issuer, |config| {
-        list_region(config, "region-a", true);
-        config.remote_watch_stargate_urls = vec![region_b_url.clone()];
-        config
-            .watch_stargates
-            .remote_regions
-            .insert(region_b_url, "region-b".to_owned());
-        config.watch_stargates.remote_startup_wait = LIST_HEARTBEAT;
-    })
-    .await;
+    let regions = TwoRegions::start().await;
+    let fixture = &regions.fixture;
     let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
-    let seed = format!("http://{}", fixture.grpc_addr);
-    let mut replica = Replica::start(&fixture, "replica-a", &declaration, follow_seed(seed)).await;
+    let mut replica = Replica::start(
+        fixture,
+        "replica-a",
+        &declaration,
+        follow_seed(regions.seed()),
+    )
+    .await;
 
     replica.wait_ready().await;
     wait_members(&replica, 2).await;
-    wait_offered_by(&b_handle, "replica-a", true).await;
-    let via_b = fixture.chat_at(stargate_b.http_addr, "via-b-0").await;
+    wait_offered_by(&regions.b, "replica-a", true).await;
+    let via_b = fixture.chat_at(regions.b_http, "via-b-0").await;
     via_b.assert_complete();
 
     // Region b's live list drops B: Pylon drains B's tunnel although B still runs.
-    region_b
-        .state
-        .send(RegionState::Serving(region_b_list(Vec::new())))
-        .unwrap();
+    regions.list_b(false);
     wait_members(&replica, 1).await;
-    wait_offered_by(&b_handle, "replica-a", false).await;
+    wait_offered_by(&regions.b, "replica-a", false).await;
     assert_eq!(running_tunnels(&replica), 1);
     assert!(replica.handle().is_ready(), "still a member of A");
 
     // Region b goes down: a list outage removes nothing and adds nothing (D-DSC-04).
-    region_b.state.send(RegionState::Down).unwrap();
+    regions.region_b.state.send(RegionState::Down).unwrap();
     tokio::time::sleep(LIST_HEARTBEAT * 3).await;
     assert_eq!(running_tunnels(&replica), 1);
     assert!(replica.handle().is_ready());
     fixture.chat("via-a-0").await.assert_complete();
 
     // Region b lists B again: Pylon dials it again.
-    region_b
-        .state
-        .send(RegionState::Serving(region_b_list(vec![b_entry])))
-        .unwrap();
+    regions.list_b(true);
     wait_members(&replica, 2).await;
-    wait_offered_by(&b_handle, "replica-a", true).await;
+    wait_offered_by(&regions.b, "replica-a", true).await;
     fixture
-        .chat_at(stargate_b.http_addr, "via-b-1")
+        .chat_at(regions.b_http, "via-b-1")
         .await
         .assert_complete();
 
     replica.shutdown().await;
-    b_handle.begin_shutdown();
-    assert!(b_handle.wait_for_shutdown(Duration::from_secs(10)).await);
+    regions.shutdown().await;
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05, RES-07):
+// the SIGTERM order on the discovery path. Replica a follows the list (Stargates A and B) next
+// to a sibling, replica b. Replica a's shutdown first reports draining to every Stargate: both
+// stop offering it while each of its two tunnels still carries a stream. Only then is the tunnel
+// set cancelled: the streams finish, both tunnels close and the follower ends, within the
+// shutdown budget. Neither Stargate meets a refusal from replica a, and new requests go to b.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_shutdown_reports_draining_before_the_tunnel_set_drains() {
+    const BUDGET: Duration = Duration::from_secs(10);
+    let regions = TwoRegions::start().await;
+    let seed = regions.seed();
+    let fixture = &regions.fixture;
+    let b_http = regions.b_http;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let stargates = [&fixture.handle, &regions.b];
+
+    // Replica a alone first, so one stream through each Stargate lands on it (about 4 s each).
+    let mut a = Replica::start(
+        fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            token_delay: Duration::from_secs(1),
+            ..follow_seed(seed.clone())
+        },
+    )
+    .await;
+    wait_members(&a, 2).await;
+    for stargate in stargates {
+        wait_offered_by(stargate, "replica-a", true).await;
+    }
+    let in_flight: Vec<_> = [fixture.http_addr, b_http]
+        .into_iter()
+        .enumerate()
+        .map(|(index, http_addr)| {
+            let client = fixture.client.clone();
+            tokio::spawn(async move {
+                chat_with(&client, http_addr, &format!("in-flight-{index}")).await
+            })
+        })
+        .collect();
+    eventually("a stream through each Stargate on replica a", || async {
+        match a.engine.in_flight() {
+            2 => Ok(()),
+            count => Err(format!("{count} in flight")),
+        }
+    })
+    .await;
+    let b = Replica::start(fixture, "replica-b", &declaration, follow_seed(seed)).await;
+    wait_members(&b, 2).await;
+    for stargate in stargates {
+        wait_offered_by(stargate, "replica-b", true).await;
+    }
+    assert_eq!(a.engine.in_flight(), 2, "streams still running");
+    let a_hits = a.engine.hits();
+    let draining_retries = || {
+        stargates
+            .into_iter()
+            .map(|stargate| {
+                metric_at(
+                    stargate,
+                    "proxy_retries_total",
+                    &[("model", MODEL), ("reason", "draining")],
+                )
+            })
+            .sum::<f64>()
+    };
+    let environment_watches =
+        || fixture.metric("watch_stargates_active_streams", &[("view", "environment")]);
+    assert_eq!(environment_watches(), 2.0, "both replicas follow A");
+
+    let started = std::time::Instant::now();
+    let shutdown = tokio::spawn(async move {
+        let summary = a.shutdown().await;
+        (a, summary)
+    });
+    // 1. The draining report: every Stargate stops offering replica a, while both of its
+    // tunnels still carry their stream.
+    for stargate in stargates {
+        wait_offered_by(stargate, "replica-a", false).await;
+    }
+    let reported = started.elapsed();
+    for stargate in stargates {
+        assert_eq!(
+            metric_at(stargate, "pool_members", &[("pool_id", POOL_A)]),
+            2.0,
+            "replica a's tunnels are still up after the report"
+        );
+    }
+    // New requests go to the sibling, with no refusal from replica a.
+    for (index, http_addr) in [fixture.http_addr, b_http, fixture.http_addr, b_http]
+        .into_iter()
+        .enumerate()
+    {
+        let result = fixture
+            .chat_at(http_addr, &format!("during-drain-{index}"))
+            .await;
+        result.assert_complete();
+        assert_eq!(result.served_by.as_deref(), Some("replica-b"), "{result:?}");
+    }
+
+    // 2. The tunnel set drains: the streams finish, then both tunnels close.
+    for request in in_flight {
+        let result = request.await.unwrap();
+        result.assert_complete();
+        assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    }
+    let (a, summary) = shutdown.await.unwrap();
+    let drained = started.elapsed();
+    let summary = summary.expect("a drain summary");
+    assert!(
+        reported < drained,
+        "report {reported:?}, drained {drained:?}"
+    );
+    assert!(drained < BUDGET, "drained in {drained:?}");
+    assert_eq!(summary.in_flight_at_start, 2, "{summary:?}");
+    assert_eq!(summary.accepted, 0, "{summary:?}");
+    assert_eq!(summary.cut_off, 0, "{summary:?}");
+    assert_eq!(a.engine.hits(), a_hits, "nothing new reached replica a");
+    assert_eq!(
+        draining_retries(),
+        0.0,
+        "no Stargate met a refusal from replica a"
+    );
+    for stargate in stargates {
+        wait_until("replica a's tunnel closed", WAIT, POLL, || async {
+            match metric_at(stargate, "pool_members", &[("pool_id", POOL_A)]) {
+                1.0 => Ok(()),
+                members => Err(format!("{members} members")),
+            }
+        })
+        .await;
+    }
+    // Replica a's follower ended with its tunnels; replica b's still watches.
+    eventually("replica a's list watch ended", || async {
+        match environment_watches() {
+            1.0 => Ok(()),
+            watches => Err(format!("{watches} watches")),
+        }
+    })
+    .await;
+    assert!(b.handle().is_ready());
+
+    drop(b);
+    regions.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// An https seed, verified against the L2 CA
+// ---------------------------------------------------------------------------
+
+/// A test CA that issues server certificates: the L2 CA, or another one.
+struct TestCa {
+    cert: rcgen::Certificate,
+    key: rcgen::KeyPair,
+}
+
+impl TestCa {
+    fn new(common_name: &str) -> Self {
+        let mut params = rcgen::CertificateParams::default();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        Self { cert, key }
+    }
+
+    /// The CA bundle a pool is given (`--tls-cert-path` or `--grpc-tls-ca-cert-path`).
+    fn pem(&self) -> Vec<u8> {
+        self.cert.pem().into_bytes()
+    }
+
+    /// A server certificate for `dns_name`, signed by this CA.
+    fn issue(&self, dns_name: &str) -> tonic::transport::Identity {
+        let params = rcgen::CertificateParams::new(vec![dns_name.to_owned()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+        tonic::transport::Identity::from_pem(cert.pem(), key.serialize_pem())
+    }
+}
+
+type WatchStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<WatchStargatesResponse, tonic::Status>> + Send>,
+>;
+type AckStream = std::pin::Pin<
+    Box<dyn futures::Stream<Item = Result<InferenceServerAck, tonic::Status>> + Send>,
+>;
+
+/// A TLS front for a Stargate's plaintext gRPC listener, as an environment's ingress is: it
+/// serves WatchStargates over TLS and forwards each call, with the caller's `authorization`, to
+/// `upstream`.
+#[derive(Clone)]
+struct TlsWatchFront {
+    upstream: String,
+}
+
+#[tonic::async_trait]
+impl StargateControlPlane for TlsWatchFront {
+    type WatchStargatesStream = WatchStream;
+    type RegisterInferenceServerStream = AckStream;
+
+    async fn watch_stargates(
+        &self,
+        request: tonic::Request<WatchStargatesRequest>,
+    ) -> Result<tonic::Response<WatchStream>, tonic::Status> {
+        let authorization = request.metadata().get("authorization").cloned();
+        let mut forwarded = tonic::Request::new(request.into_inner());
+        if let Some(value) = authorization {
+            forwarded.metadata_mut().insert("authorization", value);
+        }
+        let mut client = StargateControlPlaneClient::connect(self.upstream.clone())
+            .await
+            .map_err(|error| tonic::Status::unavailable(error.to_string()))?;
+        let stream = client.watch_stargates(forwarded).await?.into_inner();
+        Ok(tonic::Response::new(Box::pin(stream)))
+    }
+
+    async fn register_inference_server(
+        &self,
+        _request: tonic::Request<tonic::Streaming<InferenceServerRegistration>>,
+    ) -> Result<tonic::Response<AckStream>, tonic::Status> {
+        Err(tonic::Status::unimplemented("watch front"))
+    }
+}
+
+/// Serves a [`TlsWatchFront`] for `upstream` with `identity`; returns its address.
+async fn start_tls_watch_front(
+    upstream: SocketAddr,
+    identity: tonic::transport::Identity,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let front = TlsWatchFront {
+        upstream: format!("http://{upstream}"),
+    };
+    let task = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+            .unwrap()
+            .add_service(StargateControlPlaneServer::new(front))
+            .serve_with_incoming(TcpListenerStream::new(listener))
+            .await
+            .unwrap();
+    });
+    (addr, task)
+}
+
+// D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02, PSA-01), D-SEC-03 (SRD PSA-02): an `https`
+// seed, verified against the L2 CA bundle. Stargate's gRPC listener has no TLS of its own; as an
+// environment's ingress does, a TLS front with a certificate from a test L2 CA forwards
+// WatchStargates to it, with the caller's token. With another CA's bundle the seed's certificate
+// is refused: the list stays unavailable, nothing is dialed and the replica stays unready. With
+// the L2 CA's bundle the list is live and the replica joins. A withdraw then ends the tunnels
+// and the follower: the withdrawn replica, which stays up, watches the list no more (D-PRL-02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_https_seed_is_verified_against_the_l2_ca() {
+    let fixture = Fixture::start_with("sg-a", &[""], |config| {
+        list_region(config, "region-a", true);
+    })
+    .await;
+    let l2_ca = TestCa::new("test L2 CA");
+    let (front_addr, front) =
+        start_tls_watch_front(fixture.grpc_addr, l2_ca.issue("localhost")).await;
+    let seed = format!("https://localhost:{}", front_addr.port());
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let environment_watches =
+        || fixture.metric("watch_stargates_active_streams", &[("view", "environment")]);
+
+    let other_ca = TestCa::new("another CA");
+    let mut refused = Replica::start(
+        &fixture,
+        "replica-x",
+        &declaration,
+        follow_seed_trusting(seed.clone(), SeedTrust::from_pem(&other_ca.pem()).unwrap()),
+    )
+    .await;
+    eventually("the seed's certificate refused, twice", || async {
+        match refused.handle().discovery_status() {
+            // rustls's verdict, through tonic: `invalid peer certificate: UnknownIssuer`.
+            Some(DiscoveryStatus::Unavailable {
+                attempt, reason, ..
+            }) if attempt >= 2 && reason.contains("UnknownIssuer") => Ok(()),
+            status => Err(format!("{status:?}")),
+        }
+    })
+    .await;
+    assert!(!refused.handle().is_ready());
+    assert!(
+        refused.handle().replica_statuses().is_empty(),
+        "nothing dialed"
+    );
+    assert_eq!(environment_watches(), 0.0, "no watch reached Stargate");
+    refused.shutdown().await;
+
+    let mut replica = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        follow_seed_trusting(seed, SeedTrust::from_pem(&l2_ca.pem()).unwrap()),
+    )
+    .await;
+    replica.wait_ready().await;
+    assert!(
+        matches!(
+            replica.handle().discovery_status(),
+            Some(DiscoveryStatus::Live { version: 2 })
+        ),
+        "{:?}",
+        replica.handle().discovery_status()
+    );
+    assert!(
+        fixture.metric("watch_stargates_streams_total", &[("auth", "pool")]) >= 1.0,
+        "the pool token crossed the TLS front"
+    );
+    assert_eq!(environment_watches(), 1.0);
+    fixture.chat("via-https-seed").await.assert_complete();
+
+    // Withdraw: the tunnels end, and so does the follower.
+    std::fs::remove_file(&declaration).unwrap();
+    fixture.wait_offered("the pool withdrawn", &[]).await;
+    eventually("the follower stopped after the withdraw", || async {
+        let status = replica.handle().discovery_status();
+        if matches!(status, Some(DiscoveryStatus::Stopped)) && environment_watches() == 0.0 {
+            Ok(())
+        } else {
+            Err(format!("{status:?}, {} watches", environment_watches()))
+        }
+    })
+    .await;
+    assert!(!replica.handle().is_ready());
+    assert!(matches!(
+        replica.handle().relay_role().phase(),
+        RolePhase::Withdrawn { .. }
+    ));
+
+    replica.shutdown().await;
+    front.abort();
     fixture.shutdown().await;
 }
 

@@ -44,6 +44,7 @@ sse-core = { workspace = true }
 stargate = { workspace = true }
 stargate-proto = { workspace = true }
 stargate-protocol = { workspace = true }
+stargate-tls = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 

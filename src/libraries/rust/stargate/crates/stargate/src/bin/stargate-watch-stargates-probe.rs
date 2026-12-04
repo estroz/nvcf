@@ -50,8 +50,11 @@ struct Args {
     interval_ms: u64,
 }
 
+// D-SEC-02 (SRD SEC-L2-02): an `https://` address makes tonic open TLS; with aws-lc-rs installed
+// it never falls back to ring.
 #[tokio::main]
 async fn main() -> Result<()> {
+    stargate_tls::install_default_crypto_provider();
     let args = Args::parse();
     run_probe_with(&args, |endpoint, request| async move {
         watch_stargates_once(&endpoint, request).await

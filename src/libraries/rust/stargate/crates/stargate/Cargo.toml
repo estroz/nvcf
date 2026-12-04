@@ -87,6 +87,8 @@ hyper-util = { workspace = true }
 opentelemetry_sdk = { workspace = true }
 prost = { workspace = true }
 pylon-lib = { workspace = true, features = ["test-support"] }
+# A test L2 CA and its server certificates (the https discovery seed test).
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 # Paused time for timer-driven tests (pool coverage grace, D-DSC-05); pylon-lib's tests use it too.
 tokio = { workspace = true, features = ["test-util"] }

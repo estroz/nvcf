@@ -221,7 +221,9 @@ impl BenchmarkInputArgs {
     }
 }
 
+// D-SEC-02 (SRD SEC-L2-02): the transport trials and HTTP clients use aws-lc-rs.
 fn main() -> anyhow::Result<()> {
+    stargate_tls::install_default_crypto_provider();
     Cli::parse().command.execute()
 }
 

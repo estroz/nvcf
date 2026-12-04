@@ -66,6 +66,24 @@ impl TlsReloadOutcome {
     }
 }
 
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): one TLS crypto provider in every binary of the workspace.
+/// Installs aws-lc-rs as the process's default rustls crypto provider. Call it first in `main` of
+/// every binary that can open or accept TLS, before any TLS configuration or connection.
+///
+/// rustls's `builder()`, quinn, reqwest and tonic all take the process default when one is
+/// installed. Without one, rustls's `builder()` panics when both providers are compiled in,
+/// and tonic falls back to ring whenever its `tls-ring` feature is on. Feature unification turns
+/// that feature on in every build that includes Pylon (pool-link's `discovery` feature), such
+/// as the container image build and `cargo build --workspace`, so a binary that relies on the
+/// fallback would use ring there.
+///
+/// Returns `false` when a provider was already installed; that one stays.
+pub fn install_default_crypto_provider() -> bool {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_ok()
+}
+
 /// Generates a PEM self-signed certificate and key with SANs for `localhost` and `stargate`.
 pub fn generate_self_signed_cert() -> Result<(Vec<u8>, Vec<u8>)> {
     generate_self_signed_cert_for_names(vec!["localhost".to_string(), "stargate".to_string()])
@@ -687,6 +705,23 @@ mod tests {
 
     fn test_dir() -> TempDir {
         TempDir::new().expect("create TLS test directory")
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02): the binaries' shared provider is aws-lc-rs, and a second call
+    // keeps it.
+    #[test]
+    fn the_default_crypto_provider_is_aws_lc_rs() {
+        install_default_crypto_provider();
+        assert!(!install_default_crypto_provider(), "already installed");
+        let provider =
+            rustls::crypto::CryptoProvider::get_default().expect("a default provider is installed");
+        assert_eq!(
+            format!("{:?}", provider.key_provider),
+            format!(
+                "{:?}",
+                rustls::crypto::aws_lc_rs::default_provider().key_provider
+            )
+        );
     }
 
     #[cfg(unix)]

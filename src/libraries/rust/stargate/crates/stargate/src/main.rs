@@ -596,7 +596,7 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    stargate_tls::install_default_crypto_provider();
 
     run(clap::Parser::parse()).await
 }

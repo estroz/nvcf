@@ -101,30 +101,40 @@ struct `deny_unknown_fields`):
 The issuer host names do not resolve, so keys are pinned inline. A namespace
 has exactly one routing key (several are refused as `ambiguous_routing_key`).
 The pool "region" is a nominal placement label (a, b); pools have no region of
-their own in the current code. A unit test checks the generated document
-against a Python mirror of l2/auth's `IssuerRegistryConfig::validate`.
+their own in the current code. The generated document is checked with
+Stargate's own parser (see `--check` below); an offline Python mirror of that
+schema in the unit tests is an approximation that guards the harness's output.
 
 `up --auth legacy|projected` selects how pools authenticate (the choice is
-remembered in `.state/auth-mode`; switch modes with `down` then `up`):
+remembered in `.state/auth-mode` until `down`):
 
 - `legacy` (default, until l2/auth merges): Pylon presents a static worker
   token from a Secret and Stargate checks it with `stargate-dev-auth`. This is
   what the current code on this branch supports.
 - `projected`: the registry is mounted into every Stargate replica from a
   ConfigMap (`STARGATE_ISSUER_REGISTRY_PATH`, set by patching the Deployment
-  after `helm upgrade`, because the shared chart has no registry option); the
-  pool Pods get a projected service-account token with audience `stargate`
-  (600 s) as the file Pylon already reads with `--auth-token-file` (Pylon
-  re-reads it on every use; l2/auth adds no Pylon flag, so nothing new is
-  needed). Stargate keeps the worker-auth endpoint, so legacy tokens still
-  work next to projected ones. In this mode the pool shows up as
-  `<cluster>/l2-e2e/pool-proxy` in `x-stargate-cluster-id`, and both
-  pool-pylon backends are one pool because they share a service account.
-  It needs a Stargate image that has D-SEC-04. Until l2/auth merges, build from
-  its worktree: `L2_STARGATE_SRC=<wt-l2-auth>/src/libraries/rust/stargate
-  python3 .../l2.py up --auth projected` (the build only reads that tree). On
-  the current branch a Stargate without D-SEC-04 ignores the registry and
-  refuses projected tokens.
+  right after `helm upgrade`, because the shared chart has no registry option;
+  helm does not wait in this mode, so only the final spec is rolled out and
+  awaited, with a short window at first install where a replica may start
+  without the registry); the pool Pods get a projected service-account token
+  with audience `stargate` (600 s) as the file Pylon already reads with
+  `--auth-token-file` (Pylon re-reads it on every use; l2/auth adds no Pylon
+  flag, so nothing new is needed). Stargate keeps the worker-auth endpoint, so
+  legacy tokens still work next to projected ones. In this mode the pool shows
+  up as `<cluster>/l2-e2e/pool-proxy` in `x-stargate-cluster-id`, and both
+  pool-pylon backends are one pool because they share a service account. The
+  Stargate container is found by the chart's name, not by position. It needs a
+  Stargate image with D-SEC-04 (the default build from `nvcf-l2` has it).
+  Before deploying, `up` runs the built Stargate image offline against the
+  generated file (`l2.py issuers --check` does the same on demand): Stargate's own
+  parser either logs `issuer registry loaded` or prints its error, so the check
+  is the real `IssuerRegistryConfig::validate`, not an approximation. An image
+  without D-SEC-04 is reported as such instead of timing out later.
+
+The mode is recorded in `.state/auth-mode`. `down` forgets it, so a plain `up`
+is always legacy. `up --auth legacy` over a projected deployment removes the
+registry volume, mount and env var from the Stargate Deployment and the
+ConfigMap, then converges.
 
 ## Prerequisites
 
@@ -137,12 +147,23 @@ remembered in `.state/auth-mode`; switch modes with `down` then `up`):
   10 GiB of cache the first time).
 - Network access for the first build (Rust toolchain image, crates, the
   distroless runtime image from `nvcr.io`).
-- Images are built from this worktree with
-  `src/libraries/rust/stargate/Dockerfile` (targets `stargate-runtime`,
-  `pylon-runtime`, `mock-dynamo-runtime`, one cargo build of the whole
-  workspace) and `docker/Dockerfile.dev-auth` (the dev worker-auth fixture,
-  which the Stargate Dockerfile builds but does not package). Whatever code the
-  worktree holds is what runs, so this topology tests the branch you are on.
+- Disk: a Docker VM disk that is nearly full leaves the node with a
+  `disk-pressure` taint. Clusters here only evict below 50 MiB free, but they
+  still need about 2 GiB for node and image data plus the build cache.
+- Images are built by `docker/Dockerfile` (harness-owned; one cargo build, four
+  targets: Stargate with the backend router, Pylon, mock-dynamo and the dev
+  worker-auth fixture) from the Stargate workspace in `L2_STARGATE_SRC`. The
+  default is the merged POC checkout, the sibling worktree `nvcf-l2` (branch
+  `l2-sdd-poc`), else this checkout's own `src/libraries/rust/stargate`. The POC
+  workspace depends on `dynamo-pool-link` by a relative path that leaves the
+  Stargate directory, which `src/libraries/rust/stargate/Dockerfile` cannot build.
+  The harness stages the minimum cargo needs (the dynamo workspace root
+  `Cargo.toml` and `lib/global/pool-link`) from `L2_POOL_LINK_SRC` (default:
+  the `ai-dynamo/dynamo-l2` checkout next to the nvcf worktrees), passes it as the
+  named build context `dynamo`, and places the workspace in the container where
+  the relative path resolves. A branch without that dependency builds as is. Both
+  trees are only read. `up --skip-images` builds anyway when the registry lacks
+  the recorded images (after a `down`), and `deploy` fails fast in that case.
 
 ## Commands
 
@@ -159,8 +180,11 @@ python3 deploy/stacks/l2-e2e/scripts/l2.py down      # delete clusters, registry
 ```
 
 Other subcommands: `images` (build and push only), `deploy` (helm only, uses
-the recorded digests), `issuers`. `up` accepts `--skip-images`, `--no-deploy`
-and `--auth`. Every command is idempotent: `up` reuses what exists and
+the recorded digests), `issuers` (`--check` validates the file with Stargate's
+own parser). `up` accepts `--skip-images`, `--no-deploy`, `--auth` and
+`--prune-build-cache` (deletes the harness's own 1.2 GB cargo target cache after
+building, for a nearly full Docker VM disk; `up` builds images before it creates
+the clusters so the cache and the clusters need not coexist). Every command is idempotent: `up` reuses what exists and
 `helm upgrade --install` converges the releases.
 
 Ownership (nothing foreign is ever touched): the harness labels what it creates
@@ -246,29 +270,35 @@ but no gateway token.
   lands; the router `remoteWatchUrls` wiring in `deploy_l2()` goes away.
 - `.state/issuer-registry.json` feeds the auth slice.
 
-## Measured on this branch (2026-12-03, MacBook, Colima 8 CPU / 12 GiB, arm64)
+## Measured (2026-12-03/04, MacBook, Colima 8 CPU / 12 GiB, arm64)
 
-Run against the unmodified Stargate/Pylon code in this worktree (legacy auth).
-Scenario times come from the watcher samples (resolution about 0.5 s).
+Images built from the merged POC checkout `nvcf-l2` (l2-sdd-poc, `ea2688ab0`, with
+projected-token auth, placement and the pool-link shim) and `dynamo-l2`
+(`7d27e4914e`) through `docker/Dockerfile`. Scenario times come from the watcher
+samples (resolution about 0.5 s).
 
 | Step | Time |
 |---|---|
-| `up`, clusters + secrets (4 x k3d create, health checks) | about 105 s |
-| `up`, image build and push, cache warm | about 5 s |
-| `up`, image build, cache cold | several minutes (one workspace cargo build, plus about 1 min for dev-auth) |
-| `up`, deploy (auth, Stargate, routers, pools) until every replica sees all backends | about 40 s |
-| `up` total, warm Docker cache | 2 min 29 s |
-| `smoke` | 6 s, PASSED |
-| `scenario pool-join` | helm returned (Pod Ready) at 2.3 s; all 3 replicas counted the new backend at 1.4 s (it registered before helm returned); baseline restored 2.4 s after removal started; PASSED |
-| `scenario drain` | victim served load first (Stargate: 4 requests, Pylon: 10 completed, 3 registration streams); 205 load requests, 0 failed; 3 long streams (about 12 s), 3 completed including the one on the victim; every replica counted 2 backends 0.3 s after the delete and 3 again 31.2 s after it; old Pod gone at 30.2 s; counts settled at 3; PASSED |
+| `up --auth projected`, images (layer cache warm) | 2 s |
+| `up`, image build with an empty cache mount (4 targets) | about 2 min (one cargo build; earlier cold builds from other trees took several minutes) |
+| `up`, 4 x k3d create plus health checks | about 103 s |
+| `up`, deploy until every replica sees all backends | about 40 s |
+| `up` total, warm layer cache | 2 min 26 s |
+| `up --skip-images` after `down` | builds the missing images itself, then as above |
+| `up --auth legacy` over projected | 2 min 30 s; registry volume, mount, env and ConfigMap removed |
+| Registry check with Stargate's parser | `ok`: `issuer registry loaded ... clusters=2` (under 1 s) |
 
-`up --auth projected` (Stargate and Pylon images built from the l2/auth worktree
-via `L2_STARGATE_SRC`; the build only reads that tree): `up` completed, the
-registry loaded (`issuer registry loaded ... clusters=2`), pools registered
-as `<cluster>/l2-e2e/pool-proxy`, `smoke` PASSED (6 s) with
-`x-stargate-cluster-id: pool-pylon/l2-e2e/pool-proxy` and
-`pool-dyn/l2-e2e/pool-proxy`, and `scenario drain` PASSED with the same
-numbers. That used the l2/auth code as of its commit `0e6323c3f`.
+Projected mode (`up --auth projected`): `smoke` PASSED in 6 s with pools
+`pool-dyn/l2-e2e/pool-proxy` and `pool-pylon/l2-e2e/pool-proxy` served from every
+replica. `scenario drain` PASSED: 208 load requests, 0 failed, 3 long streams
+(one on the victim) all completed, every replica counted 2 backends 0.3 s after the
+delete, 3 again 31.4 s after it, Pod replaced at 31.4 s.
+
+Legacy mode (same images): `smoke` PASSED in 7 s; `scenario pool-join` PASSED
+(helm returned at 2.3 s, all 3 replicas counted the new backend at 1.1 s, baseline
+restored 1.2 s after removal started); `scenario drain` PASSED (208 load requests,
+0 failed, 3/3 long streams completed, 2 backends at 0.3 s, 3 again at 31.6 s, Pod
+replaced at 31.3 s).
 
 Smoke output (abridged):
 
@@ -297,7 +327,7 @@ smoke PASSED in 6s
 - Pylon accepts one `--stargate-address`, so "one seed" is true today; the
   two-seed arrangement above is a stand-in for D-DSC-02.
 - The Stargate Dockerfile builds `stargate-dev-auth` but does not package it,
-  hence `docker/Dockerfile.dev-auth` (Bazel packages it in the AWS stack).
+  hence the `dev-auth-runtime` target in `docker/Dockerfile` (Bazel packages it in the AWS stack).
 
 ## Troubleshooting
 
@@ -314,6 +344,9 @@ smoke PASSED in 6s
   `up` health-checks each cluster twice. A cluster it created moments earlier is
   recreated once; a reused cluster is never deleted automatically, so run `down`
   and `up`.
+- Pods Evicted or Pending right after `up` with the Docker VM disk at 100%: the
+  VM disk is full. The topology needs about 2 GiB plus the build cache; free
+  space (`docker system df`) or use `up --prune-build-cache`.
 - Port `6441-6444` or `5055` busy: set `L2_API_PORT_BASE` / `L2_REGISTRY_PORT`.
 - Build fails pulling `nvcr.io/nvidia/distroless/cc`: log in or mirror the image
   and edit the `FROM` in your local copy; this topology does not change it.

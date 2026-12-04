@@ -35,8 +35,10 @@ CANNED_JWKS = {"keys": [{"use": "sig", "kty": "RSA", "kid": "k1", "alg": "RS256"
                          "e": "AQAB"}]}
 
 
-# ---- Python mirror of l2/auth's registry schema (crates/stargate/src/auth/issuer_registry.rs,
-# docs/pool-authentication.md). Every struct there is deny_unknown_fields. -------------------
+# ---- APPROXIMATION of l2/auth's registry schema (crates/stargate/src/auth/issuer_registry.rs,
+# docs/pool-authentication.md). The real check is `l2.py issuers --check`, which runs the
+# built Stargate's own parser; this mirror only guards the document offline, so it can drift.
+# Every struct there is deny_unknown_fields. ---------------------------------------------------
 ROOT = {"version", "clusters"}
 CLUSTER = {"cluster_id", "region", "scopes", "issuer", "jwks", "audiences",
            "max_token_lifetime_secs", "namespaces", "ingress_callers"}
@@ -44,7 +46,16 @@ JWKS = {"url", "pinned", "ca_cert_path", "refresh_interval_secs", "max_key_age_s
 AUD = {"pool", "upstream"}
 NAMESPACE = {"name", "models", "routing_keys", "identities"}
 IDENTITY = {"service_account", "rights"}
-DNS1123 = re.compile(r"^[a-z0-9.\-]+$")
+DNS1123 = re.compile(r"^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$")  # first and last char alphanumeric
+
+
+def allowlist_ok(values) -> bool:
+    """models / routing_keys: "*" alone allows all; no surrounding whitespace."""
+    if values is None:
+        return True
+    if "*" in values and len(values) != 1:
+        return False
+    return all(v == v.strip() for v in values)
 
 
 def validate_registry(doc: dict) -> None:
@@ -61,6 +72,8 @@ def validate_registry(doc: dict) -> None:
     for c in doc.get("clusters", []):
         unknown(c, CLUSTER, "cluster")
         cid = c["cluster_id"]
+        if c.get("max_token_lifetime_secs", 3600) <= 0:
+            raise ValueError(f"{cid}: max_token_lifetime_secs must be > 0")
         if not cid.strip() or "/" in cid or cid in ids:
             raise ValueError(f"bad cluster_id {cid!r}")
         ids.add(cid)
@@ -73,7 +86,9 @@ def validate_registry(doc: dict) -> None:
             raise ValueError(f"{cid}: jwks must set exactly one of url or pinned")
         if "pinned" in jwks:
             keys = jwks["pinned"].get("keys") if isinstance(jwks["pinned"], dict) else None
-            if not keys or not all(k.get("kty") in ("RSA", "EC") for k in keys):
+            usable = [k for k in keys or [] if (k.get("kty") == "RSA" and k.get("n") and k.get("e"))
+                      or (k.get("kty") == "EC" and k.get("x") and k.get("y"))]
+            if not usable:
                 raise ValueError(f"{cid}: jwks.pinned has no usable RSA or EC signing key")
         aud = c.get("audiences", {})
         unknown(aud, AUD, "audiences")
@@ -84,6 +99,9 @@ def validate_registry(doc: dict) -> None:
         names = set()
         for ns in c.get("namespaces", []):
             unknown(ns, NAMESPACE, "namespace")
+            if not allowlist_ok(ns.get("models")) or not allowlist_ok(ns.get("routing_keys")) \
+                    or any(m == "" for m in ns.get("models") or []):
+                raise ValueError(f"{cid}/{ns['name']}: bad models/routing_keys allowlist")
             if ns["name"] in names or not DNS1123.match(ns["name"]) or len(ns["name"]) > 63:
                 raise ValueError(f"{cid}: bad namespace {ns['name']!r}")
             names.add(ns["name"])
@@ -91,7 +109,7 @@ def validate_registry(doc: dict) -> None:
             for ident in ns.get("identities", []):
                 unknown(ident, IDENTITY, "identity")
                 sa = ident["service_account"]
-                if sa in sas or not DNS1123.match(sa) or not ident["rights"] \
+                if sa in sas or not DNS1123.match(sa) or len(sa) > 253 or not ident["rights"] \
                         or set(ident["rights"]) - {"serve", "publish"}:
                     raise ValueError(f"{cid}/{ns['name']}: bad identity {sa!r}")
                 sas.add(sa)
@@ -289,7 +307,165 @@ class DockerLabelTest(unittest.TestCase):
         self.assertIn("{{json .Labels}}", cmd)
 
 
+class MirrorSelfTest(unittest.TestCase):
+    """The approximation must at least reject what l2/auth rejects for the cases it models."""
+
+    def doc(self, **ns):
+        d = l2.build_issuer_registry([{"cluster_id": "p", "region": "a", "issuer": "https://p", "jwks": CANNED_JWKS}])
+        d["clusters"][0]["namespaces"][0].update(ns)
+        return d
+
+    def test_rejects_bad_names_allowlists_and_keys(self):
+        for bad in ({"name": "-x"}, {"name": "x-"}, {"routing_keys": ["*", "a"]}, {"models": [" m"]},
+                    {"models": [""]}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                validate_registry(self.doc(**bad))
+        d = self.doc()
+        d["clusters"][0]["jwks"] = {"pinned": {"keys": [{"kty": "oct"}]}}
+        with self.assertRaises(ValueError):
+            validate_registry(d)
+        d = self.doc()
+        d["clusters"][0]["max_token_lifetime_secs"] = 0
+        with self.assertRaises(ValueError):
+            validate_registry(d)
+
+
+class RegistryCheckTest(unittest.TestCase):
+    """check_registry maps Stargate's startup output to a status (D-SEC-04)."""
+
+    def run_check(self, output_lines):
+        class FakeProc:
+            def __init__(self, *a, **k):
+                self.stdout = iter(l + "\n" for l in output_lines)
+
+            def wait(self, timeout=None):
+                return 0
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(l2, "STATE_DIR", Path(tmp) / "s"), \
+                mock.patch.object(l2, "registry_host_port", lambda: "5055"), \
+                mock.patch.object(l2.subprocess, "Popen", FakeProc), \
+                mock.patch.object(l2, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")):
+            f = Path(tmp) / "r.json"
+            f.write_text("{}")
+            return l2.check_registry(f, timeout=2)
+
+    def test_ok_when_stargate_logs_the_registry_loaded(self):
+        status, _ = self.run_check(["x starting stargate", "INFO issuer registry loaded path=/r clusters=2"])
+        self.assertEqual(status, "ok")
+
+    def test_invalid_reports_the_parser_error(self):
+        status, detail = self.run_check(["Error: unsupported issuer registry version 0 (expected 1)"])
+        self.assertEqual(status, "invalid")
+        self.assertIn("version 0", detail)
+
+    def test_unsupported_for_an_image_without_the_flag(self):
+        status, _ = self.run_check(["error: unexpected argument '--issuer-registry-path' found"])
+        self.assertEqual(status, "unsupported")
+
+
+class BuildLayoutTest(unittest.TestCase):
+    """The Stargate workspace's relative path dependency must resolve in the container."""
+
+    CARGO = ('[workspace.dependencies]\ndynamo-pool-link = { path = '
+             '"../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link", version = "=1.8.0" }\n')
+
+    def test_path_dependency_resolves_to_the_staged_pool_link(self):
+        stargate_dir, dynamo_root, rel = l2.pool_link_layout(self.CARGO)
+        resolved = os.path.normpath(os.path.join(stargate_dir, rel))
+        self.assertEqual(resolved, f"{dynamo_root}/lib/global/pool-link")
+        self.assertEqual(dynamo_root, "/b/ai-dynamo/dynamo-l2")
+
+    def test_branch_without_the_dependency_builds_as_is(self):
+        self.assertEqual(l2.pool_link_layout("[workspace]\n")[2], None)
+
+    def test_staging_copies_only_root_manifest_and_pool_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dynamo"
+            (root / "lib/global/pool-link/src").mkdir(parents=True)
+            (root / "lib/global/pool-link/target").mkdir()
+            (root / "lib/other").mkdir(parents=True)
+            for f in ("Cargo.toml", "Cargo.lock", "lib/global/pool-link/Cargo.toml", "lib/global/pool-link/target/x",
+                      "lib/other/big"):
+                (root / f).write_text("x")
+            dest = Path(tmp) / "stage"
+            with mock.patch.object(l2, "POOL_LINK_SRC", root):
+                l2.stage_pool_link(dest)
+            files = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+            self.assertEqual(files, ["Cargo.toml", "lib/global/pool-link/Cargo.toml"])
+
+    def test_missing_pool_link_checkout_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(l2, "POOL_LINK_SRC", Path(tmp)):
+            with self.assertRaises(l2.L2Error) as cm:
+                l2.stage_pool_link(Path(tmp) / "s")
+            self.assertIn("L2_POOL_LINK_SRC", str(cm.exception))
+
+
+class PruneTest(unittest.TestCase):
+    def test_prunes_only_records_with_the_harness_marker(self):
+        du = ("ID: aaa\nDescription: cached mount /usr/src/stargate/target from exec cargo build --release\n\n"
+              f"ID: bbb\nDescription: cached mount /b/d0/target from exec set -eux; {l2.BUILD_MARK}; cargo build\n")
+        calls = []
+
+        def fake_run(cmd, **k):
+            calls.append(list(map(str, cmd)))
+            return subprocess.CompletedProcess(cmd, 0, du if cmd[2] == "du" else "", "")
+        with mock.patch.object(l2, "run", fake_run):
+            l2.prune_build_cache()
+        prunes = [c for c in calls if c[2] == "prune"]
+        self.assertEqual(len(prunes), 1)
+        self.assertIn("id=bbb", prunes[0])
+
+
+class ModeSwitchTest(unittest.TestCase):
+    def deployment(self):
+        return {"spec": {"template": {"spec": {
+            "volumes": [{"name": "tls"}, {"name": "issuer-registry"}],
+            "containers": [{"name": "side"}, {"name": "chart",
+                           "env": [{"name": "A"}, {"name": "STARGATE_ISSUER_REGISTRY_PATH"}],
+                           "volumeMounts": [{"name": "issuer-registry"}, {"name": "tls"}]}]}}}}
+
+    def test_removal_ops_target_only_the_registry_entries_of_the_chart_container(self):
+        ops = l2.registry_removal_ops(self.deployment(), "chart")
+        self.assertEqual(sorted(o["path"] for o in ops), sorted([
+            "/spec/template/spec/containers/1/env/1",
+            "/spec/template/spec/containers/1/volumeMounts/0",
+            "/spec/template/spec/volumes/1"]))
+
+    def test_no_ops_for_a_legacy_deployment(self):
+        d = self.deployment()
+        d["spec"]["template"]["spec"]["volumes"] = [{"name": "tls"}]
+        d["spec"]["template"]["spec"]["containers"][1] = {"name": "chart", "env": [{"name": "A"}]}
+        self.assertEqual(l2.registry_removal_ops(d, "chart"), [])
+
+    def test_down_forgets_the_auth_mode_and_recorded_images(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(l2, "STATE_DIR", Path(tmp) / "s"):
+            l2.ensure_state_dir()
+            l2.set_auth_mode("projected")
+            l2.images_file().write_text("{}")
+            with mock.patch.object(l2, "require_tools", lambda *a: None), \
+                    mock.patch.object(l2, "existing_clusters", lambda: set()), \
+                    mock.patch.object(l2, "docker_exists", lambda kind, name: False):
+                l2.cmd_down(mock.Mock(purge=False))
+            self.assertEqual(l2.get_auth_mode(), "legacy")
+            self.assertFalse(l2.images_file().exists())
+
+
 class StateDirTest(unittest.TestCase):
+    def test_marker_is_not_written_into_a_non_empty_foreign_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "precious.txt").write_text("mine")
+            with mock.patch.object(l2, "STATE_DIR", Path(tmp)):
+                with self.assertRaises(l2.L2Error):
+                    l2.ensure_state_dir()
+                self.assertFalse((Path(tmp) / l2.STATE_MARKER).exists())
+                with self.assertRaises(l2.L2Error):
+                    l2.purge_state()
+            self.assertTrue((Path(tmp) / "precious.txt").exists())
+
+    def test_marker_goes_into_an_empty_existing_dir(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(l2, "STATE_DIR", Path(tmp)):
+            l2.ensure_state_dir()
+            self.assertTrue((Path(tmp) / l2.STATE_MARKER).exists())
+
     def test_purge_refuses_a_custom_dir_without_the_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(l2, "STATE_DIR", Path(tmp)):

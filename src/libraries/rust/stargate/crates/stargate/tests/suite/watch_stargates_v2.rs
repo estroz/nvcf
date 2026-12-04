@@ -414,7 +414,11 @@ async fn v1_request_gets_the_unchanged_v1_list() {
     let url = region.url.clone();
     let (grpc_addr, _http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
         config.dns_poll_interval = Duration::from_millis(100);
-        config.remote_watch_stargate_urls = vec![url];
+        config.remote_watch_stargate_urls = vec![url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(url, "region-b".to_owned());
         config.watch_stargates.list = region_a_list();
     });
     let handle = runtime.start().await.expect("stargate failed to start");
@@ -456,7 +460,11 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     let url = region.url.clone();
     let (grpc_addr, http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
         config.dns_poll_interval = Duration::from_millis(100);
-        config.remote_watch_stargate_urls = vec![url];
+        config.remote_watch_stargate_urls = vec![url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(url, "region-b".to_owned());
         config.watch_stargates.list = region_a_list();
         config.watch_stargates.client_token = Some(stargate_auth::AuthTokenProvider::Static(
             "sg-a-token".to_owned(),
@@ -549,7 +557,11 @@ async fn remote_outage_keeps_the_last_set() {
     let url = region.url.clone();
     let (grpc_addr, _http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
         config.dns_poll_interval = Duration::from_millis(100);
-        config.remote_watch_stargate_urls = vec![url];
+        config.remote_watch_stargate_urls = vec![url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(url, "region-b".to_owned());
         config.watch_stargates.list = region_a_list();
     });
     let handle = runtime.start().await.expect("stargate failed to start");
@@ -1039,7 +1051,9 @@ impl ReferenceReader {
     }
 }
 
-fn configured_region_a(url: &str) -> impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig) {
+fn configured_region_a(
+    url: &str,
+) -> impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig) + use<> {
     let url = url.to_owned();
     move |config| {
         config.dns_poll_interval = Duration::from_millis(100);
@@ -1123,6 +1137,24 @@ async fn a_rolling_restart_never_drops_another_region() {
         "region-b/sg-1",
     ])))
     .await;
+    // A legacy seed without a configured region: handed to v1 readers, never followed.
+    let legacy = start_fake_region(RegionState::Serving(WatchStargatesResponse {
+        stargates: vec![StargateInfo {
+            stargate_id: "legacy-0".to_owned(),
+            advertise_addr: "legacy-0.example:50071".to_owned(),
+            ..StargateInfo::default()
+        }],
+        ..WatchStargatesResponse::default()
+    }))
+    .await;
+    let with_legacy = |url: &str| {
+        let configure = configured_region_a(url);
+        let legacy_url = legacy.url.clone();
+        move |config: &mut stargate::runtime::StargateRuntimeConfig| {
+            configure(config);
+            config.remote_watch_stargate_urls.push(legacy_url);
+        }
+    };
     let mut reader = ReferenceReader::default();
     let check = |reader: &ReferenceReader| {
         assert!(
@@ -1133,7 +1165,7 @@ async fn a_rolling_restart_never_drops_another_region() {
     };
 
     let (grpc_1, _http_1, runtime_1) =
-        make_stargate_runtime_configured("sg-a-0", configured_region_a(&region.url));
+        make_stargate_runtime_configured("sg-a-0", with_legacy(&region.url));
     let handle_1 = runtime_1.start().await.expect("replica 1 failed to start");
     let mut stream = open(grpc_1, &v2(WatchStargatesScope::Environment), None)
         .await
@@ -1151,7 +1183,7 @@ async fn a_rolling_restart_never_drops_another_region() {
     handle_1.wait_for_shutdown(TEST_TIMEOUT).await;
 
     let (grpc_2, _http_2, runtime_2) =
-        make_stargate_runtime_configured("sg-a-0", configured_region_a(&region.url));
+        make_stargate_runtime_configured("sg-a-0", with_legacy(&region.url));
     let handle_2 = runtime_2.start().await.expect("replica 2 failed to start");
     let mut stream = open(grpc_2, &v2(WatchStargatesScope::Environment), None)
         .await
@@ -1179,18 +1211,74 @@ async fn a_rolling_restart_never_drops_another_region() {
     .await;
     reader.apply(&list);
     check(&reader);
+    assert_eq!(
+        list.remote_sources.len(),
+        1,
+        "only the regioned seed is followed"
+    );
+    assert!(
+        !reader
+            .entries
+            .keys()
+            .any(|(_, id)| id.as_str() == "legacy-0"),
+        "the legacy seed is never followed"
+    );
+    assert!(legacy.requests.lock().unwrap().is_empty());
+    let mut v1 = open(grpc_2, &WatchStargatesRequest::default(), None)
+        .await
+        .unwrap();
+    assert!(
+        next(&mut v1)
+            .await
+            .watch_stargate_urls
+            .contains(&legacy.url),
+        "the legacy seed is handed to v1 readers"
+    );
 
+    drop(v1);
     drop(stream);
     shutdown([handle_2]).await;
 }
 
-// D-SG-17 (SRD OVL-06): unauthenticated streams share one global cap.
+// D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): following other regions without this
+// replica's region is refused at startup; a legacy remote URL without a region is not.
 #[tokio::test]
-async fn unauthenticated_watches_have_a_global_cap() {
+async fn following_other_regions_without_a_region_is_refused() {
+    init_crypto();
+    let (_grpc, _http, runtime) = make_stargate_runtime_configured("sg-a", |config| {
+        config
+            .watch_stargates
+            .remote_regions
+            .insert("http://127.0.0.1:9".to_owned(), "region-b".to_owned());
+    });
+    let error = runtime
+        .start()
+        .await
+        .err()
+        .expect("startup is refused without --region");
+    assert!(
+        format!("{error:#}").contains("requires this replica's --region"),
+        "{error:#}"
+    );
+
+    let (_grpc, _http, runtime) = make_stargate_runtime_configured("sg-a", |config| {
+        config.remote_watch_stargate_urls = vec!["http://127.0.0.1:9".to_owned()];
+    });
+    let handle = runtime
+        .start()
+        .await
+        .expect("a v1-only remote URL needs no region");
+    shutdown([handle]).await;
+}
+
+// D-SG-17 (SRD OVL-06): open mode is uncapped by default (the released behaviour); a cap an
+// operator sets applies to all unauthenticated streams together.
+#[tokio::test]
+async fn a_configured_unauthenticated_cap_applies_in_open_mode() {
     init_crypto();
     let (grpc_addr, _http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
         config.dns_poll_interval = Duration::from_millis(100);
-        config.watch_stargates.max_unauthenticated_watches = 2;
+        config.watch_stargates.max_unauthenticated_watches = Some(2);
     });
     let handle = runtime.start().await.expect("stargate failed to start");
     let mut first = open(grpc_addr, &WatchStargatesRequest::default(), None)

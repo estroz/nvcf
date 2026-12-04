@@ -117,13 +117,17 @@ spec:
             {{- if contains "/" $region }}
             {{- fail "llmRequestRouter.discovery.region must not contain /" }}
             {{- end }}
+            {{- $remoteRegions := dig "discovery" "remoteRegions" dict .Values.llmRequestRouter }}
+            {{- if and $remoteRegions (not $region) }}
+            {{- fail "llmRequestRouter.discovery.remoteRegions requires llmRequestRouter.discovery.region" }}
+            {{- end }}
             {{- if $region }}
             - --stargate-id={{ $region }}/$(POD_NAME)
             - --region={{ $region }}
             {{- else }}
             - --stargate-id=$(POD_NAME)
             {{- end }}
-            {{- range $remoteRegion, $remoteUrl := (dig "discovery" "remoteRegions" dict .Values.llmRequestRouter) }}
+            {{- range $remoteRegion, $remoteUrl := $remoteRegions }}
             - --remote-region={{ $remoteRegion }}={{ $remoteUrl }}
             {{- end }}
             - --listen-addr=0.0.0.0:{{ .Values.llmRequestRouter.service.grpcPort }}

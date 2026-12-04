@@ -517,9 +517,10 @@ struct Args {
         value_name = "BOOL"
     )]
     follow_remote_regions: bool,
-    /// Region of a remote Watch URL, as `REGION=URL` (repeatable). The URL is followed like a
-    /// `--remote-stargate-url`; the region attributes its replicas and its status before it
-    /// was ever read (SDD D-DSC-04).
+    /// Another region's WatchStargates seed, as `REGION=URL` (repeatable). Only these are
+    /// followed for the v2 environment list, and they require `--region`; a
+    /// `--remote-stargate-url` without a region is handed to v1 readers only (SDD D-DSC-01,
+    /// D-DSC-04).
     #[arg(
         long,
         env = "STARGATE_REMOTE_REGIONS",
@@ -528,9 +529,10 @@ struct Args {
         value_name = "REGION=URL"
     )]
     remote_region: Vec<(String, String)>,
-    /// Longest wait after startup for every remote Watch URL to be read once before the
+    /// Longest wait after startup for every `--remote-region` seed to be read once before the
     /// WatchStargates v2 environment list is served anyway; unread regions are then listed as
-    /// pending (SDD D-DSC-04, Proposed 10 s). 0 serves it at once.
+    /// pending (SDD D-DSC-04, Proposed 10 s). At most two `--watch-heartbeat-ms`. 0 serves it
+    /// at once.
     #[arg(
         long,
         default_value_t = stargate::replica_discovery::DEFAULT_REMOTE_STARTUP_WAIT.as_millis() as u64,
@@ -538,17 +540,16 @@ struct Args {
         value_name = "MS"
     )]
     remote_regions_startup_wait_ms: u64,
-    /// Most concurrent unauthenticated WatchStargates streams, all callers together (no
-    /// issuer registry, or `--allow-unauthenticated-v1-watch`); more are refused with
-    /// RESOURCE_EXHAUSTED (SDD D-SG-17).
+    /// Most concurrent unauthenticated WatchStargates streams, all callers together; more are
+    /// refused with RESOURCE_EXHAUSTED (SDD D-SG-17). Unset: uncapped without the issuer
+    /// registry (the released behaviour), 1024 with `--allow-unauthenticated-v1-watch`.
     #[arg(
         long,
-        default_value_t = stargate::replica_discovery::DEFAULT_MAX_UNAUTHENTICATED_WATCHES,
         value_parser = parse_nonzero_usize,
         env = "STARGATE_MAX_UNAUTHENTICATED_WATCHES",
         value_name = "N"
     )]
-    max_unauthenticated_watches: usize,
+    max_unauthenticated_watches: Option<usize>,
     /// How long a listed Stargate replica may stay unreached by a pool with a control-stream
     /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s).
     #[arg(
@@ -826,7 +827,10 @@ mod tests {
         assert!(config.client_token.is_none() && config.client_tls_ca_pem.is_none());
         assert!(config.remote_regions.is_empty());
         assert_eq!(config.remote_startup_wait, Duration::from_secs(10));
-        assert_eq!(config.max_unauthenticated_watches, 1024);
+        assert_eq!(
+            config.max_unauthenticated_watches, None,
+            "uncapped in open mode, 1024 in the v1 migration mode"
+        );
 
         let config = watch_stargates_config_from_args(&parse_args(
             "--region us-east-1 --replica-sni-name sg-0.a.example \
@@ -887,7 +891,7 @@ mod tests {
             Some("region-b")
         );
         assert_eq!(config.remote_startup_wait, Duration::ZERO);
-        assert_eq!(config.max_unauthenticated_watches, 7);
+        assert_eq!(config.max_unauthenticated_watches, Some(7));
         let runtime = runtime_config_from_args(&args, proxy_transport(&args)).expect("config");
         assert_eq!(
             runtime.remote_watch_stargate_urls,

@@ -302,6 +302,10 @@ pub(crate) struct RemoteSource {
     /// When the state was entered, Unix milliseconds; 0 while pending. Unchanged while the
     /// state holds, so a source's heartbeat does not republish the list.
     pub(crate) since_unix_ms: u64,
+    /// The source's last answer was a v2 list. Within a region, a live v2 source decides; a
+    /// v1 source (a released Stargate, an older router) can add entries but never remove
+    /// those a v2 source of the region listed.
+    pub(crate) v2: bool,
     /// The source reported this replica's own region (a seed resolving to this region):
     /// its entries and status are left out, since they would echo local replicas and, while
     /// stale, keep replicas DNS already dropped.
@@ -504,10 +508,15 @@ impl ReplicaList {
     // D-DSC-01 (SRD DSC-01, DSC-03, DSC-08), D-DSC-04 (SRD DSC-09): every replica of the
     // environment.
     /// Every replica of the environment, merged by (region, ID). Local entries win over a
-    /// remote echo of them. For each other region, only its live sources count when it has
-    /// one (a stale source must not keep a replica a readable source dropped); otherwise its
-    /// stale sources keep their last sets. A remote entry without a region takes its
-    /// source's region. A source without any region is a group of its own.
+    /// remote echo of them. For each other region:
+    /// - with a live v2 source, only its live v2 sources count (a stale source must not keep
+    ///   a replica a readable one dropped, and a v1 answer must not decide);
+    /// - otherwise, with any v2 source, every source counts: v1 answers add entries but never
+    ///   remove those the region's v2 sources listed last (D-DSC-04, mixed versions);
+    /// - with only v1 sources, its live sources count when it has one, else its stale sets.
+    ///
+    /// A remote entry without a region takes its source's region. A source without any
+    /// region is a group of its own.
     fn environment(&self) -> Vec<StargateInfo> {
         let mut all: BTreeMap<EntryKey, StargateInfo> = self
             .local()
@@ -524,13 +533,20 @@ impl ReplicaList {
             groups.entry(group).or_default().push(source);
         }
         for sources in groups.into_values() {
-            let any_live = sources
-                .iter()
-                .any(|source| source.state == SourceState::Live);
-            for source in sources
-                .into_iter()
-                .filter(|source| !any_live || source.state == SourceState::Live)
-            {
+            let live = |source: &&RemoteSource| source.state == SourceState::Live;
+            let any_live_v2 = sources.iter().any(|source| live(source) && source.v2);
+            let any_v2 = sources.iter().any(|source| source.v2);
+            let any_live = sources.iter().any(live);
+            let counts = |source: &&RemoteSource| {
+                if any_live_v2 {
+                    live(source) && source.v2
+                } else if any_v2 {
+                    true
+                } else {
+                    !any_live || live(source)
+                }
+            };
+            for source in sources.iter().copied().filter(counts) {
                 for replica in &source.replicas {
                     let mut replica = replica.clone();
                     if replica.region.is_empty() {
@@ -645,16 +661,24 @@ impl ReplicaList {
         };
         let mut replicas = vec![entry(&self.self_entry, "self")];
         replicas.extend(self.peers.iter().map(|peer| entry(peer, "local")));
-        let local: BTreeSet<String> = replicas
+        // Keyed like the list, by (region, ID), so a cross-region duplicate stays visible.
+        let local: BTreeSet<(String, String)> = replicas
             .iter()
-            .map(|replica| replica.stargate_id.clone())
+            .map(|replica| (self.region.clone(), replica.stargate_id.clone()))
             .collect();
         for (seed, source) in self.listed_remotes() {
             replicas.extend(
                 source
                     .replicas
                     .iter()
-                    .filter(|replica| !local.contains(&replica.stargate_id))
+                    .filter(|replica| {
+                        let region = if replica.region.is_empty() {
+                            source.region()
+                        } else {
+                            &replica.region
+                        };
+                        !local.contains(&(region.to_owned(), replica.stargate_id.clone()))
+                    })
                     .map(|replica| entry(replica, seed)),
             );
         }
@@ -852,6 +876,7 @@ mod tests {
             replicas,
             state,
             since_unix_ms: 42,
+            v2: true,
             own_region: false,
         }
     }
@@ -1108,6 +1133,55 @@ mod tests {
                 .iter()
                 .any(|info| info.stargate_id == "region-b/sg-1"),
             "no live seed: the stale sets stay"
+        );
+    }
+
+    // D-DSC-04 (SRD DSC-09), mixed versions: a v1 answer never removes what a v2 source of the
+    // same region listed; a live v2 source decides alone.
+    #[test]
+    fn v1_answers_never_drop_a_v2_regions_entries() {
+        let b0 = remote("region-b/sg-0", "region-b", StargateReplicaState::Ready);
+        let b1 = remote("region-b/sg-1", "region-b", StargateReplicaState::Ready);
+        let b9 = remote("region-b/sg-9", "region-b", StargateReplicaState::Ready);
+        let v1 = |replicas: Vec<StargateInfo>| RemoteSource {
+            v2: false,
+            ..source("region-b", replicas, SourceState::Live)
+        };
+        let listed = |inputs: &ListInputs| -> Vec<String> {
+            builder()
+                .build(inputs)
+                .view(ListView::Environment)
+                .stargates
+                .into_iter()
+                .filter(|info| info.region == "region-b")
+                .map(|info| info.stargate_id)
+                .collect()
+        };
+        let mut inputs = settled(inputs());
+        inputs.remotes.insert(
+            "https://b-v2.example:443".to_owned(),
+            source("region-b", vec![b0.clone(), b1.clone()], SourceState::Stale),
+        );
+        inputs
+            .remotes
+            .insert("https://b-v1.example:443".to_owned(), v1(vec![b0.clone()]));
+        assert_eq!(
+            listed(&inputs),
+            ["region-b/sg-0", "region-b/sg-1"],
+            "a shrunk v1 answer does not drop the v2 source's entries"
+        );
+
+        inputs.remotes.insert(
+            "https://b-v2.example:443".to_owned(),
+            source("region-b", vec![b0.clone()], SourceState::Live),
+        );
+        inputs
+            .remotes
+            .insert("https://b-v1.example:443".to_owned(), v1(vec![b0, b9]));
+        assert_eq!(
+            listed(&inputs),
+            ["region-b/sg-0"],
+            "a live v2 source decides; the v1 answer neither adds nor keeps"
         );
     }
 

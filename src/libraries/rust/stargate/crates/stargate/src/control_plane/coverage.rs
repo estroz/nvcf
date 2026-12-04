@@ -32,6 +32,10 @@
 //! starts draining; a pool that leaves the view (or has no member left) is dropped from
 //! the report.
 //!
+//! A member's report holds at most pool-link's `MAX_CONNECTED_STARGATES` (256) IDs. A report
+//! at that limit may have been cut short, so its pool is listed as `truncated` with no gap
+//! (its gauge is 0) instead of reporting every unreported replica as missing.
+//!
 //! Design note (D-DSC-05): coverage is per pool, as the SDD words it ("a listed replica the
 //! pool has not reached"), so one proxy replica that cannot reach a Stargate replica is not
 //! reported while another replica of the same pool reaches it. A replica a pool cannot reach
@@ -55,7 +59,7 @@ use tracing::{info, warn};
 
 use super::replica_list::ReplicaList;
 use crate::metrics::StargateMetrics;
-use crate::routing_state::StargateState;
+use crate::routing_state::{CoverageReportInput, StargateState};
 
 /// Default `--pool-coverage-grace-ms`: SDD D-DSC-05, Proposed 30 s.
 pub const DEFAULT_POOL_COVERAGE_GRACE: Duration = Duration::from_secs(30);
@@ -82,6 +86,10 @@ pub(crate) struct PoolCoverage {
     pub(crate) pending: usize,
     /// Missing for longer than the grace, by replica ID.
     pub(crate) missing: Vec<MissingReplica>,
+    /// A member's report held the wire's limit of IDs (pool-link `MAX_CONNECTED_STARGATES`)
+    /// and may have been cut short, so the pool's coverage is unknown: nothing is reported
+    /// missing.
+    pub(crate) truncated: bool,
 }
 
 /// The latest coverage evaluation.
@@ -110,21 +118,40 @@ impl CoverageTracker {
     // D-DSC-05 (SRD DSC-05, OBS-11): compare each pool's reports with the list.
     /// Evaluates coverage at `now`. `listed` is the list's coverage targets, `self_id` this
     /// replica's ID, and `pools` each pool with a member here and the union of its members'
-    /// reports.
+    /// reports. A pool whose report may be truncated is listed as `truncated`, with no gap.
     pub(crate) fn evaluate(
         &mut self,
         now: Instant,
         self_id: &str,
         listed: &BTreeSet<String>,
-        pools: &[(String, BTreeSet<String>)],
+        pools: &[CoverageReportInput],
     ) -> CoverageReport {
-        self.missing_since
-            .retain(|pool_id, _| pools.iter().any(|(id, _)| id == pool_id));
+        self.missing_since.retain(|pool_id, _| {
+            pools
+                .iter()
+                .any(|pool| pool.pool_id == *pool_id && !pool.truncated)
+        });
         let mut report = CoverageReport {
             grace_ms: millis(self.grace),
             pools: Vec::with_capacity(pools.len()),
         };
-        for (pool_id, reported) in pools {
+        for CoverageReportInput {
+            pool_id,
+            reached: reported,
+            truncated,
+        } in pools
+        {
+            if *truncated {
+                report.pools.push(PoolCoverage {
+                    pool_id: pool_id.clone(),
+                    listed: listed.len(),
+                    reached: listed.iter().filter(|id| reported.contains(*id)).count(),
+                    pending: 0,
+                    missing: Vec::new(),
+                    truncated: true,
+                });
+                continue;
+            }
             let since = self.missing_since.entry(pool_id.clone()).or_default();
             let gaps: BTreeSet<&String> = listed
                 .iter()
@@ -148,6 +175,7 @@ impl CoverageTracker {
                 reached: listed.len() - gaps.len(),
                 pending: gaps.len() - missing.len(),
                 missing,
+                truncated: false,
             });
         }
         report.pools.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
@@ -254,6 +282,33 @@ mod tests {
 
     const GRACE: Duration = Duration::from_secs(30);
 
+    fn input(pool_id: &str, reached: &[&str]) -> CoverageReportInput {
+        CoverageReportInput {
+            pool_id: pool_id.to_owned(),
+            reached: set(reached),
+            truncated: false,
+        }
+    }
+
+    // D-DSC-05 (SRD OBS-11): a report at the wire's ID limit may be cut short; its pool is
+    // listed as truncated and reports no gap.
+    #[test]
+    fn a_truncated_report_reports_no_gap() {
+        let mut tracker = CoverageTracker::new(GRACE);
+        let t0 = Instant::now();
+        let listed = set(&["sg-0", "sg-1", "sg-2"]);
+        let pools = vec![CoverageReportInput {
+            truncated: true,
+            ..input("c/ns/pool", &["sg-1"])
+        }];
+        tracker.evaluate(t0, "sg-0", &listed, &pools);
+        let report = tracker.evaluate(t0 + GRACE * 2, "sg-0", &listed, &pools);
+        let pool = &report.pools[0];
+        assert!(pool.truncated);
+        assert!(pool.missing.is_empty() && pool.pending == 0);
+        assert!(tracker.missing_since.is_empty(), "no gap tracked");
+    }
+
     // D-DSC-05 (SRD DSC-05, OBS-11): a listed replica the pool has not reached is reported
     // only after the grace, and recovers as soon as a member reports it.
     #[test]
@@ -261,7 +316,7 @@ mod tests {
         let mut tracker = CoverageTracker::new(GRACE);
         let t0 = Instant::now();
         let listed = set(&["sg-0", "sg-1", "sg-b-0"]);
-        let pools = vec![("c/ns/pool".to_owned(), set(&["sg-1"]))];
+        let pools = vec![input("c/ns/pool", &["sg-1"])];
 
         let report = tracker.evaluate(t0, "sg-0", &listed, &pools);
         let pool = &report.pools[0];
@@ -284,7 +339,7 @@ mod tests {
             }]
         );
 
-        let reached = vec![("c/ns/pool".to_owned(), set(&["sg-1", "sg-b-0"]))];
+        let reached = vec![input("c/ns/pool", &["sg-1", "sg-b-0"])];
         let report = tracker.evaluate(later, "sg-0", &listed, &reached);
         let pool = &report.pools[0];
         assert!(pool.missing.is_empty());
@@ -303,10 +358,7 @@ mod tests {
     fn self_list_changes_and_departed_pools() {
         let mut tracker = CoverageTracker::new(GRACE);
         let t0 = Instant::now();
-        let pools = vec![
-            ("a".to_owned(), BTreeSet::new()),
-            ("b".to_owned(), set(&["sg-1"])),
-        ];
+        let pools = vec![input("a", &[]), input("b", &["sg-1"])];
         tracker.evaluate(t0, "sg-0", &set(&["sg-0", "sg-1"]), &pools);
         let report = tracker.evaluate(t0 + GRACE * 2, "sg-0", &set(&["sg-0", "sg-1"]), &pools);
         assert_eq!(report.pools[0].pool_id, "a");
@@ -422,6 +474,7 @@ mod tests {
                         missing_for_ms: 31_000,
                     })
                     .collect(),
+                truncated: false,
             }],
         };
         let gauge = |metrics: &StargateMetrics| {

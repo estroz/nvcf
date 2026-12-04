@@ -284,6 +284,7 @@ fn apply_remote_list(
         replicas.truncate(MAX_SOURCE_REPLICAS);
     }
     let v2 = list.version >= WATCH_STARGATES_VERSION;
+    source.v2 = v2;
     // A v1 source has no region; its entries have no v2 fields either.
     source.reported_region = if v2 { list.region } else { String::new() };
     if let Some(configured) = &source.configured_region
@@ -307,10 +308,23 @@ fn apply_remote_list(
         );
     }
     source.own_region = own;
-    source.replicas = replicas;
     let remote_dns_stale = list
         .local_source
         .is_some_and(|local| local.state() == WatchStargatesSourceState::Stale);
+    // D-DSC-04 (SRD DSC-09): a frame from a region whose own DNS is stale (for example a fresh
+    // pod whose first lookup failed) only adds to the region's set, as readers apply it.
+    source.replicas = if remote_dns_stale && source.state != SourceState::Pending {
+        let mut merged: BTreeMap<String, StargateInfo> = std::mem::take(&mut source.replicas)
+            .into_iter()
+            .map(|info| (entry_key(&info).to_owned(), info))
+            .collect();
+        for info in replicas {
+            merged.insert(entry_key(&info).to_owned(), info);
+        }
+        merged.into_values().collect()
+    } else {
+        replicas
+    };
     let next = if remote_dns_stale {
         SourceState::Stale
     } else {
@@ -485,28 +499,39 @@ pub(super) fn spawn_watch_stargates_publisher(
     };
     let self_key = builder.self_key().to_owned();
     let handle = ReplicaListHandle::new(builder, metrics);
-    // D-DSC-01 (SRD DSC-01): a seed configured for this replica's own region would echo the
-    // local replicas; it stays a v1 Watch URL but is not followed.
+    // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): only seeds with a configured region
+    // (`--remote-region`) are followed; `WatchStargatesConfig::validate` refuses them without
+    // this replica's own region. A `--remote-stargate-url` without a region stays a v1 Watch
+    // URL for released Pylons. A seed configured for this replica's own region would echo
+    // the local replicas; validation refuses it, and it is skipped here too.
     let followed: Vec<(String, Option<String>)> = if follow_remotes {
         remote_watch_urls
             .iter()
             .filter_map(|url| {
-                let region = remote_regions.get(url).cloned();
-                if !own_region.is_empty() && region.as_deref() == Some(own_region.as_str()) {
+                let region = remote_regions.get(url)?;
+                if own_region.is_empty() || *region == own_region {
                     warn!(
                         source = %url,
-                        region = %own_region,
-                        "remote Watch URL is configured for this replica's own region; not \
-                         following it"
+                        region = %region,
+                        own_region = %own_region,
+                        "remote Watch URL cannot be followed (no --region, or this replica's \
+                         own region); it stays a v1 Watch URL"
                     );
                     return None;
                 }
-                Some((url.clone(), region))
+                Some((url.clone(), Some(region.clone())))
             })
             .collect()
     } else {
         Vec::new()
     };
+    let unfollowed = remote_watch_urls.len() - followed.len();
+    if follow_remotes && unfollowed > 0 {
+        info!(
+            unfollowed,
+            "remote Watch URLs without --remote-region are handed to v1 readers only"
+        );
+    }
     handle.update(|inputs| {
         for (url, region) in &followed {
             inputs
@@ -1240,6 +1265,73 @@ mod tests {
             FollowUpdate::List(v2_list(vec![], "region-b")),
         );
         assert!(inputs.remotes[&seed].own_region);
+    }
+
+    // D-DSC-04 (SRD DSC-09): a frame from a region whose own DNS is stale only adds to the
+    // region's set, as readers apply it; a later live frame replaces it.
+    #[tokio::test]
+    async fn a_stale_remote_frame_only_adds() {
+        let mut inputs = ListInputs::default();
+        let peers = HashMap::new();
+        let seed = "https://region-b:443".to_owned();
+        inputs.remotes.insert(
+            seed.clone(),
+            RemoteSource::pending(Some("region-b".to_owned())),
+        );
+        let frame = |ids: &[&str], dns: WatchStargatesSourceState| {
+            let mut list = v2_list(
+                ids.iter()
+                    .map(|id| stargate(id, &format!("{id}:50071"), ""))
+                    .collect(),
+                "region-b",
+            );
+            list.local_source = Some(WatchStargatesSourceStatus {
+                region: "region-b".to_owned(),
+                since_unix_ms: 1,
+                state: dns as i32,
+            });
+            list
+        };
+        let apply = |inputs: &mut ListInputs, list| {
+            apply_update(
+                inputs,
+                &peers,
+                "region-a",
+                SourceId::Remote(seed.clone()),
+                FollowUpdate::List(list),
+            );
+        };
+        apply(
+            &mut inputs,
+            frame(&["b-0", "b-1", "b-2"], WatchStargatesSourceState::Live),
+        );
+        apply(
+            &mut inputs,
+            frame(&["b-0"], WatchStargatesSourceState::Stale),
+        );
+        let ids = |inputs: &ListInputs| -> Vec<String> {
+            inputs.remotes[&seed]
+                .replicas
+                .iter()
+                .map(|info| info.stargate_id.clone())
+                .collect()
+        };
+        assert_eq!(
+            ids(&inputs),
+            ["b-0", "b-1", "b-2"],
+            "kept: the region's DNS is stale"
+        );
+        assert_eq!(inputs.remotes[&seed].state, SourceState::Stale);
+        apply(
+            &mut inputs,
+            frame(&["b-0", "b-3"], WatchStargatesSourceState::Stale),
+        );
+        assert_eq!(ids(&inputs), ["b-0", "b-1", "b-2", "b-3"], "added");
+        apply(
+            &mut inputs,
+            frame(&["b-0"], WatchStargatesSourceState::Live),
+        );
+        assert_eq!(ids(&inputs), ["b-0"], "a live frame replaces");
     }
 
     // D-DSC-04 (SRD DSC-09, RES-03): a failed lookup keeps the last set and marks it stale;

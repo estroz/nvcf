@@ -219,5 +219,7 @@ printf '%s\n' "${region_args}" | grep -qx -- '--region=region-a' || fail "Starga
 printf '%s\n' "${region_args}" | grep -qx -- '--remote-region=region-b=https://region-b.example.test:50071' || fail "Stargate missing --remote-region"
 assert_render_fails "llmRequestRouter.discovery.region must not contain /" \
   --set llmRequestRouter.discovery.region=a/b
+assert_render_fails "llmRequestRouter.discovery.remoteRegions requires llmRequestRouter.discovery.region" \
+  --set-string 'llmRequestRouter.discovery.remoteRegions.region-b=https://region-b.example.test:50071'
 
 echo "dual workload render checks passed"

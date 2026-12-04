@@ -319,18 +319,33 @@ impl StargateRuntime {
             .validate()
             .map_err(anyhow::Error::msg)
             .context("invalid pool control configuration")?;
+        self.config
+            .watch_stargates
+            .validate(self.config.watch_heartbeat_interval)
+            .map_err(anyhow::Error::msg)
+            .context("invalid WatchStargates configuration")?;
         // D-DSC-01 (SRD DSC-01), D-DSC-05 (SRD OBS-11): the v2 handshake ack announces this
         // replica's v2 list ID, so pools report connections (`connectedStargates`) by the ID
         // the list carries: `<region>/<id>` when the region is set.
+        let discovery_id = self
+            .discovery
+            .initial_stargates()
+            .first()
+            .map(|info| info.stargate_id.clone())
+            .unwrap_or_else(|| self.config.stargate_id.clone());
         let list_self_id = qualify_id(
             self.config.watch_stargates.list.region.trim(),
-            &self
-                .discovery
-                .initial_stargates()
-                .first()
-                .map(|info| info.stargate_id.clone())
-                .unwrap_or_else(|| self.config.stargate_id.clone()),
+            &discovery_id,
         );
+        if list_self_id != discovery_id {
+            // Logged once: readers see the replica under this ID, so `--region` belongs on
+            // every replica in one rollout, before v2 readers depend on IDs.
+            info!(
+                discovery_id = %discovery_id,
+                list_id = %list_self_id,
+                "WatchStargates v2 lists this replica under its region-qualified ID"
+            );
+        }
         if list_self_id != self.config.stargate_id {
             info!(
                 stargate_id = %self.config.stargate_id,

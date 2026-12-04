@@ -264,9 +264,10 @@ llmRequestRouter:
     # is unique across the environment. Set it in every region of a
     # multi-region environment. Must not contain "/".
     region: ""
-    # Region of each remote Watch URL, as region: URL (SDD D-DSC-04). A fresh
-    # replica then lists a region it has not read yet as pending instead of
-    # omitting it. The URLs are followed like remoteWatchUrls entries.
+    # Other regions' WatchStargates seeds, as region: URL (SDD D-DSC-01,
+    # D-DSC-04). Only these are followed for the v2 environment list, and they
+    # require region above. remoteWatchUrls entries without a region are handed
+    # to v1 readers (Pylons) only.
     remoteRegions: {}
 
   transport:

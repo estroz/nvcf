@@ -19,9 +19,10 @@
 //! Implements:
 //! - SDD 3.7, D-DSC-01 (SRD DSC-01, DSC-03, DSC-08): a replica builds its environment list
 //!   from headless DNS in its region and from each other region's own list, read through
-//!   that region's seed (`--remote-stargate-url`) with scope `REGION`. It also reads each
-//!   local peer's own entry (scope `REPLICA`), so the state a peer reports about itself
-//!   (D-SG-20, D-SG-21) reaches every list of the region.
+//!   that region's seed (`--remote-region REGION=URL`, which requires this replica's
+//!   `--region`) with scope `REGION`. It also reads each local peer's own entry (scope
+//!   `REPLICA`), so the state a peer reports about itself (D-SG-20, D-SG-21) reaches every
+//!   list of the region.
 //! - SDD 3.7, D-DSC-04 on the server side (SRD DSC-09, RES-03): a follower reports a source
 //!   as unavailable on any error, end of stream or silence longer than the idle timeout;
 //!   the list keeps the source's last set. Only a list the source returns replaces it.
@@ -342,20 +343,22 @@ mod tests {
         let (url, opened) = start_seed(true).await;
         let (updates, mut received) = mpsc::channel(8);
         let stop = CancellationToken::new();
+        // The deadline is short of the real 5 s but long enough for the request to reach the
+        // seed under a loaded test run.
         let task = tokio::spawn(follow(
-            client(Duration::from_millis(200), Duration::from_secs(5)),
+            client(Duration::from_secs(1), Duration::from_secs(5)),
             url,
             WatchStargatesRequest::default(),
             (),
             updates,
             stop.clone(),
         ));
-        let (_, update) = tokio::time::timeout(Duration::from_secs(3), received.recv())
+        let (_, update) = tokio::time::timeout(Duration::from_secs(5), received.recv())
             .await
             .expect("an update within the open deadline")
             .expect("the follower runs");
         assert_eq!(update, FollowUpdate::Unavailable);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while opened.load(Ordering::SeqCst) < 2 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

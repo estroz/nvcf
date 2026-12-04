@@ -55,8 +55,12 @@ rejected instead of defaulting to plaintext.
 set, Stargate runs with `--region` and `--stargate-id=<region>/<pod name>`, so
 its WatchStargates v2 replica IDs are unique across a multi-region environment
 (set it in every region). `llmRequestRouter.discovery.remoteRegions` maps each
-other region to its Watch URL (`--remote-region`), so a fresh replica can list a
-region it has not read yet. See the Stargate
+other region to its Watch URL (`--remote-region`); only these are followed for
+the v2 environment list, and they require `discovery.region` (rendering fails
+otherwise). `remoteWatchUrls` entries without a region are handed to v1 readers
+only. Set `discovery.region` on every replica in one rollout, before v2 readers
+depend on replica IDs: the IDs change from `<pod>` to `<region>/<pod>`. See the
+Stargate
 [replica discovery](../../../src/libraries/rust/stargate/docs/replica-discovery.md)
 page.
 

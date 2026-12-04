@@ -22,14 +22,15 @@
 //!   tunnels (SDD 4.7, D-SEC-03, SRD PSA-06) and end when their credential lapses.
 //! - SDD 3.4, D-SG-17 (SRD OVL-06, SEC-L2-08): at most `--max-watches-per-principal`
 //!   concurrent streams per authenticated principal (a pool ID; a legacy token's routing
-//!   key, or the token itself when it has none), and at most
-//!   `--max-unauthenticated-watches` unauthenticated streams in all; more are refused with
+//!   key, or the token itself when it has none), and, for unauthenticated streams, a global
+//!   cap ([`unauthenticated_cap`]: none by default in open mode, 1024 by default in the v1
+//!   migration mode, `--max-unauthenticated-watches` in either); more are refused with
 //!   `RESOURCE_EXHAUSTED`. Dead connections release their streams through HTTP/2 keepalive
 //!   on the control-plane server (`runtime::server_tasks`).
 //!
 //! Compatibility: without the issuer registry (legacy worker tokens only, the development
 //! open mode, or the fail-closed default with no authenticator) WatchStargates stays
-//! unauthenticated, as it always was, under the global unauthenticated cap (default 1024); only the registration stream and the
+//! unauthenticated and uncapped, as it always was, unless an operator sets a cap; only the registration stream and the
 //! tunnel handshake are refused in the fail-closed default. With the registry, released
 //! Pylons, which send no token on WatchStargates, are refused unless
 //! `--allow-unauthenticated-v1-watch` is set: then a request without a token gets the v1
@@ -60,8 +61,26 @@ use crate::metrics::StargateMetrics;
 /// the replica identity's principal.
 pub const DEFAULT_MAX_WATCHES_PER_PRINCIPAL: usize = 256;
 
-/// Default `--max-unauthenticated-watches`: unauthenticated streams of all callers together.
+/// Default cap on unauthenticated streams, all callers together, in the v1 migration mode
+/// (issuer registry with `--allow-unauthenticated-v1-watch`). Open mode (no registry, the
+/// released behaviour) is uncapped unless `--max-unauthenticated-watches` is set.
 pub const DEFAULT_MAX_UNAUTHENTICATED_WATCHES: usize = 1024;
+
+/// The cap on unauthenticated streams for `auth`: `configured` (`--max-unauthenticated-watches`)
+/// in either mode; otherwise none in open mode, which keeps the released behaviour of an
+/// uncapped WatchStargates (released Pylons watch Stargate directly, and a cap would leave
+/// them unregistered), and [`DEFAULT_MAX_UNAUTHENTICATED_WATCHES`] in the v1 migration mode.
+// D-SG-17 (SRD OVL-06): a new limit on a released path is opt-in.
+pub(crate) fn unauthenticated_cap(
+    auth: WatchStargatesAuth,
+    configured: Option<usize>,
+) -> Option<usize> {
+    match (configured, auth) {
+        (Some(cap), _) => Some(cap),
+        (None, WatchStargatesAuth::Open) => None,
+        (None, WatchStargatesAuth::PoolToken { .. }) => Some(DEFAULT_MAX_UNAUTHENTICATED_WATCHES),
+    }
+}
 
 /// The one principal unauthenticated streams share for the global cap.
 const UNAUTHENTICATED_PRINCIPAL: &str = "unauthenticated";
@@ -200,8 +219,8 @@ pub(crate) struct WatchAccess {
     pub(crate) authenticator: Arc<dyn WorkerAuthenticator>,
     /// Per authenticated principal.
     pub(crate) limiter: Arc<PrincipalLimiter>,
-    /// All unauthenticated streams together.
-    pub(crate) unauthenticated: Arc<PrincipalLimiter>,
+    /// All unauthenticated streams together; `None` is uncapped.
+    pub(crate) unauthenticated: Option<Arc<PrincipalLimiter>>,
     pub(crate) metrics: Option<Arc<StargateMetrics>>,
 }
 
@@ -232,13 +251,17 @@ impl WatchAccess {
         }
     }
 
-    /// A permit under the global unauthenticated cap, or the refusal.
-    fn unauthenticated_permit(&self) -> Result<WatchPermit, Status> {
-        self.unauthenticated
+    /// A permit under the global unauthenticated cap (none when uncapped), or the refusal.
+    fn unauthenticated_permit(&self) -> Result<Option<WatchPermit>, Status> {
+        let Some(limiter) = &self.unauthenticated else {
+            return Ok(None);
+        };
+        limiter
             .try_acquire(UNAUTHENTICATED_PRINCIPAL.to_owned())
+            .map(Some)
             .ok_or_else(|| {
                 warn!(
-                    max = self.unauthenticated.max,
+                    max = limiter.max,
                     "too many concurrent unauthenticated WatchStargates streams"
                 );
                 self.refuse(
@@ -261,7 +284,7 @@ impl WatchAccess {
         let allow_unauthenticated_v1 = match self.auth {
             WatchStargatesAuth::Open => {
                 let permit = self.unauthenticated_permit()?;
-                return Ok(self.accept(view, "open", None, Some(permit)));
+                return Ok(self.accept(view, "open", None, permit));
             }
             WatchStargatesAuth::PoolToken {
                 allow_unauthenticated_v1,
@@ -271,7 +294,7 @@ impl WatchAccess {
         if token.is_none() && view == ListView::V1 && allow_unauthenticated_v1 {
             let permit = self.unauthenticated_permit()?;
             debug!("unauthenticated v1 WatchStargates stream accepted (migration mode)");
-            return Ok(self.accept(view, "unauthenticated_v1", None, Some(permit)));
+            return Ok(self.accept(view, "unauthenticated_v1", None, permit));
         }
         let result = self
             .authenticator
@@ -363,6 +386,22 @@ mod tests {
             "a refused principal leaves no entry"
         );
     }
+    // D-SG-17 (SRD OVL-06): open mode keeps the released, uncapped behaviour by default; the v1
+    // migration mode is capped at 1024 by default; a configured cap applies in either mode.
+    #[test]
+    fn unauthenticated_cap_defaults_per_mode() {
+        let migration = WatchStargatesAuth::PoolToken {
+            allow_unauthenticated_v1: true,
+        };
+        assert_eq!(unauthenticated_cap(WatchStargatesAuth::Open, None), None);
+        assert_eq!(unauthenticated_cap(migration, None), Some(1024));
+        assert_eq!(
+            unauthenticated_cap(WatchStargatesAuth::Open, Some(5)),
+            Some(5)
+        );
+        assert_eq!(unauthenticated_cap(migration, Some(5)), Some(5));
+    }
+
     // D-SG-17 (SRD OVL-06): legacy tokens without a routing key do not share one cap.
     #[test]
     fn unscoped_legacy_tokens_have_their_own_principal() {

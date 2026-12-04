@@ -15,7 +15,27 @@ backendCount: 1
 proxy:
   kind: pylon
 
-# Stargate seed for WatchStargates. Pylon follows the seed's remote watch
+# Pool path. grpc: legacy registration (Pylon's gRPC path, worker tokens or
+# projected tokens). l2: Pylon as an L2 pool proxy (docs/pylon-pool-path.md):
+# handshake v2 and the control stream, projected token required.
+path: grpc
+
+# l2 path only: one `HOST:PORT=SNI` per Stargate replica in every region (the
+# regional router's UDP address and the replica's SNI name), until pool-side
+# discovery lands. l2.py computes them from the live Stargate Pods.
+l2:
+  seeds: []
+
+# l2 path only: the pool declaration (docs/pylon-pool-path.md), rendered to
+# pool.json. Unknown fields are refused by Pylon. routing_key must be the
+# namespace's single key in the issuer registry (leave it out for an unscoped
+# namespace).
+declaration:
+  backend_kind: openai_http
+  models: []
+  desired_state: active
+
+# Stargate seed for WatchStargates (grpc path). Pylon follows the seed's remote watch
 # URLs, so one seed per pool reaches every Stargate replica in every region.
 stargate:
   seedAddress: ""

@@ -399,6 +399,141 @@ class BuildLayoutTest(unittest.TestCase):
             self.assertIn("L2_POOL_LINK_SRC", str(cm.exception))
 
 
+class L2PathTest(unittest.TestCase):
+    """The L2 pool path (D-PXY-01, D-DSC-01, D-SG-11): modes, registry, patch, chart."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+
+    def test_projected_defaults_to_the_l2_path_and_legacy_stays_grpc(self):
+        self.assertEqual((l2.get_auth_mode(), l2.get_pool_path(), l2.l2_path()), ("legacy", "grpc", False))
+        l2.set_auth_mode("projected")
+        self.assertEqual((l2.get_pool_path(), l2.l2_path()), ("l2", True))
+        l2.set_pool_path("grpc")
+        self.assertFalse(l2.l2_path())
+
+    def test_stale_l2_path_file_cannot_leak_into_legacy(self):
+        l2.set_auth_mode("projected")
+        l2.set_pool_path("l2")
+        l2.set_auth_mode("legacy")
+        self.assertEqual(l2.get_pool_path(), "grpc")
+
+    def test_registry_trusts_the_stargate_clusters_as_discovery_only(self):
+        pools = [{"cluster_id": c.name, "region": c.region, "issuer": c.issuer, "jwks": CANNED_JWKS}
+                 for c in l2.POOL_CLUSTERS]
+        stargates = [{"cluster_id": c.name, "region": c.region, "issuer": c.issuer, "jwks": CANNED_JWKS}
+                     for c in l2.L2_CLUSTERS]
+        doc = l2.build_issuer_registry(pools, stargates)
+        validate_registry(doc)
+        by_id = {c["cluster_id"]: c for c in doc["clusters"]}
+        ns = by_id["l2-a"]["namespaces"][0]
+        self.assertEqual(ns["identities"], [{"service_account": l2.STARGATE_SA, "rights": ["publish"]}])
+        self.assertNotIn("routing_keys", ns)  # no key and no models: reads the list, serves nothing
+        self.assertNotIn("models", ns)
+        self.assertEqual(by_id["pool-dyn"]["namespaces"][0]["routing_keys"], [l2.ROUTING_KEY])
+
+    def test_patch_adds_the_watch_token_only_for_federation(self):
+        plain = l2.stargate_registry_patch("c")["spec"]["template"]["spec"]
+        fed = l2.stargate_registry_patch("c", federation=True)["spec"]["template"]["spec"]
+        self.assertEqual([v["name"] for v in plain["volumes"]], ["issuer-registry"])
+        self.assertEqual([v["name"] for v in fed["volumes"]], ["issuer-registry", "watch-token"])
+        env = {e["name"]: e["value"] for e in fed["containers"][0]["env"]}
+        self.assertEqual(env["STARGATE_WATCH_CLIENT_TOKEN_PATH"], f"{l2.WATCH_TOKEN_MOUNT}/token")
+        aud = fed["volumes"][1]["projected"]["sources"][0]["serviceAccountToken"]["audience"]
+        self.assertEqual(aud, l2.POOL_TOKEN_AUDIENCE)
+
+    def test_removal_covers_the_watch_token(self):
+        d = {"spec": {"template": {"spec": {
+            "volumes": [{"name": "issuer-registry"}, {"name": "x"}, {"name": "watch-token"}],
+            "containers": [{"name": "c", "env": [{"name": "STARGATE_ISSUER_REGISTRY_PATH"}, {"name": "A"},
+                                                 {"name": "STARGATE_WATCH_CLIENT_TOKEN_PATH"}],
+                            "volumeMounts": [{"name": "watch-token"}, {"name": "issuer-registry"}]}]}}}}
+        paths = [o["path"] for o in l2.registry_removal_ops(d, "c")]
+        self.assertEqual(paths, ["/spec/template/spec/containers/0/env/2",
+                                 "/spec/template/spec/containers/0/env/0",
+                                 "/spec/template/spec/containers/0/volumeMounts/1",
+                                 "/spec/template/spec/containers/0/volumeMounts/0",
+                                 "/spec/template/spec/volumes/2", "/spec/template/spec/volumes/0"])
+
+    def test_lb_config_refuses_stateful_requests_with_first_turn_placement(self):
+        model = l2.LB_MODEL_CONFIG["models"][l2.MODEL]
+        self.assertEqual(model, {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"})
+
+    def test_unreachable_seeds_keep_the_sni_and_break_only_one_region(self):
+        seeds = ["172.21.0.4:50072=p1.router.a.l2-e2e.test", "172.21.0.7:50072=p2.router.b.l2-e2e.test"]
+        out = l2.unreachable_seeds(seeds, "router.b.l2-e2e.test")
+        self.assertEqual(out, [seeds[0], "192.0.2.1:50072=p2.router.b.l2-e2e.test"])
+
+    def test_pool_metric_parsing(self):
+        body = ('stargate_pool_members{pool_id="pool-dyn/l2-e2e/pool-proxy"} 1\n'
+                'stargate_pool_members{pool_id="pool-pylon/l2-e2e/pool-proxy"} 2\n'
+                'stargate_pool_coverage_missing_stargates{pool_id="pool-dyn/l2-e2e/pool-proxy"} 1\n')
+        self.assertEqual(l2.metric_series(body, "pool_members"),
+                         {"pool-dyn/l2-e2e/pool-proxy": 1.0, "pool-pylon/l2-e2e/pool-proxy": 2.0})
+        self.assertEqual(l2.metric_series(body, "pool_coverage_missing_stargates"),
+                         {"pool-dyn/l2-e2e/pool-proxy": 1.0})
+
+    def test_listed_replicas_reads_the_debug_state(self):
+        state = {"replica_discovery": {"list": {"replicas": [{"stargate_id": "b/x"}, {"stargate_id": "a/y"}]}}}
+        self.assertEqual(l2.listed_replicas(state), ["a/y", "b/x"])
+        self.assertEqual(l2.listed_replicas({}), [])
+
+    def test_l2_only_scenarios_refuse_legacy_mode(self):
+        for name in ("conversation", "replica-shutdown", "pool-withdraw", "stateful", "coverage"):
+            with self.assertRaises(l2.L2Error, msg=name) as cm:
+                l2.SCENARIOS[name][0](mock.Mock())
+            self.assertIn("L2 pool path", str(cm.exception))
+
+    def test_conversation_turn_builders(self):
+        first, second = l2.first_turn("hi"), l2.second_turn("hi")
+        self.assertEqual(second[0], first[0])  # same first message: same conversation key
+        self.assertEqual([m["role"] for m in second], ["user", "assistant", "user"])
+
+    def helm_l2(self, count=2, seeds="{1.2.3.4:50072=a.test,5.6.7.8:50072=b.test}"):
+        seed_args = ["--set", f"l2.seeds={seeds}"] if seeds else []
+        return subprocess.run(
+            ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=pool-x",
+             "--set", "modelName=m", "--set", "workerToken=t", f"--set=backendCount={count}",
+             "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+             "--set", "auth.mode=projected", *seed_args,
+             "--set", "declaration.models[0].name=m", "--set", "declaration.routing_key=l2-e2e"],
+            capture_output=True, text=True, check=True).stdout
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_renders_the_pool_path_flags_and_declaration(self):
+        out = self.helm_l2()
+        for flag in ("--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
+                     "--l2-replica-id=pool-x-0", "--l2-replica-id=pool-x-1",
+                     "--l2-seed=1.2.3.4:50072=a.test", "--l2-seed=5.6.7.8:50072=b.test"):
+            self.assertIn(flag, out)
+        for gone in ("--stargate-address", "--cluster-id", "--backend-connectivity", "--tunnel-protocol",
+                     "--auth-token-file", "--quic-insecure"):
+            self.assertNotIn(f"- {gone}", out)  # as an argument (the comments may name them)
+        self.assertIn("--tls-cert-path=/var/run/l2/tls/ca.crt", out)
+        self.assertIn("path: /ready", out)
+        self.assertIn("kind: ConfigMap", out)
+        decl = json.loads(json.loads(re.search(r"pool\.json: (\".*\")", out).group(1)))
+        self.assertEqual(decl["backend_kind"], "openai_http")
+        self.assertEqual(decl["models"], [{"name": "m"}])
+        self.assertEqual(decl["routing_key"], "l2-e2e")
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_refuses_the_pool_path_without_seeds_or_projected_auth(self):
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.helm_l2(seeds=None)
+        bad = subprocess.run(
+            ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+             "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b",
+             "--set", "path=l2", "--set", "l2.seeds={a=b}"], capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("projected", bad.stderr)
+
+
 class PruneTest(unittest.TestCase):
     def test_prunes_only_records_with_the_harness_marker(self):
         cmd = "exec /bin/sh -c set -eux; cargo build"

@@ -358,16 +358,56 @@ LLM Gateway and presents a token. The smoke and scenario clients send the
 trusted headers (`x-request-id`, `x-model`, `x-input-tokens`, `x-routing-key`)
 but no gateway token.
 
-## Swapping in the new pool proxies later
+## Dynamo-frontend pool (prepared, off by default)
 
-- `charts/l2-pool` has `proxy.kind` (only `pylon` today). A Dynamo-frontend
-  pool proxy adds a second kind in `templates/` and is selected for `pool-dyn`
-  in `CLUSTERS` / `pool_values()` in `scripts/l2.py`.
-- A Pylon pool proxy keeps its role in `pool-pylon`; only the container args
-  change.
-- The seed (`stargate.seedAddress`) becomes the single seed name once D-DSC-02
-  lands; the router `remoteWatchUrls` wiring in `deploy_l2()` goes away.
-- `.state/issuer-registry.json` feeds the auth slice.
+`up --auth projected --dyn-pool dynamo` makes pool-dyn a real Dynamo frontend (`python -m
+dynamo.frontend` with the L2 pool proxy, backend kind `dynamo`) with a CPU mock engine
+(`python -m dynamo.mocker`) behind it, so the topology covers both backend kinds. pool-pylon
+stays Pylon in front of mock-dynamo. It is not deployed live yet and several scenarios are not
+adapted (they refuse with a clear message): the pool-request counters, `pool-withdraw` and
+`coverage` still assume Pylon. Legacy auth always uses Pylon.
+
+- Image: `l2.py dynamo-image [--no-push] [--prune-build-cache]` builds `docker/Dockerfile.dynamo`
+  from `L2_DYNAMO_SRC` (default: the `ai-dynamo/dynamo-l2` checkout; point it at the frontend
+  branch's worktree for the L2 flags). A staging directory with the checkout's `lib/`,
+  `components/src/dynamo` and root build files is the named context `dynamo-src`. The wheel is built
+  with `maturin build --release` in a `python:3.11-bookworm` stage with Rust 1.96.1 and the release
+  profile overridden (no LTO, 16 codegen units, no debug info, stripped; `nixl-sys` falls back to its
+  stub, so no NIXL). The runtime stage is `python:3.11-slim-bookworm` with both wheels installed
+  `--no-deps` plus `uvloop pydantic msgspec PyYAML jinja2 packaging typing_extensions aiohttp`
+  (found by running the frontend: `aiohttp` is imported by `dynamo.common.http`; `numpy`,
+  `transformers` and the Kubernetes client are not needed).
+- Pod (chart `proxy.kind: dynamo`, needs `path: l2`): a `frontend` and a `mocker` container of one
+  image share an `emptyDir` with file-based discovery (`DYN_FILE_KV`, no etcd or NATS) and the
+  tokenizer files from a ConfigMap (`l2-model-files`, made by `l2.py` from the checkout's
+  `mock-llama-3.1-8b-instruct` sample model). The frontend gets `--l2-discovery-seed`,
+  `--l2-pool-config` (the same declaration ConfigMap as Pylon with `backend_kind: dynamo`),
+  `--l2-token-file`, `--l2-replica-id` and `--l2-tls-ca-path`, never `--l2-tls-insecure`;
+  readiness is `GET /health` (200 once the worker registered and a Stargate replica counts the
+  replica a member), liveness and startup `GET /live`. The chart refuses a dynamo pool without the
+  image or model ConfigMap, a declared model that is not the served one, a `backend_kind`
+  mismatch, `l2.seeds` (the frontend's `--l2-seed` names one replica), and the grpc path.
+
+Measured on the Colima VM (8 CPU, 12 GiB, arm64) against `dynamo-l2` `l2-sdd-poc` `3fcc66264b`,
+which has no L2 frontend flags yet (so this validates the build and the mock engine, not L2):
+
+| Item | Result |
+|---|---|
+| Cold build | about 9 min wall in two runs (a missing `libprotobuf-dev` stopped the first run in a build script after 3.5 min of compiling; the second finished in 3 min 30 s from the cached target), including pulling the Rust and Python base images |
+| Rebuild, nothing changed | 16 to 30 s (layer cache) |
+| Image size | 634 MB (the stripped `dynamo._core` extension is 195 MB, Python base 130 MB, dependencies about 150 MB); 875 MB with numpy and a wheel layer |
+| Disk | 4.9 GB used before, 16.8 GB peak (+11.8 GB: base images, cargo registry, 3.9 GB target cache), 13.0 GB after pruning the target cache mount (the 1.7 GB cargo registry cache is shared with the Stargate build and kept) |
+| `--help` of frontend and mocker | run with the short dependency list |
+| Frontend plus mocker, file discovery, one container | `/health` 200 about 4 s after start; `/v1/models` lists `l2-model`; 90 MiB memory idle |
+| Streaming chat completion | 200; usage `completion_tokens` equals `max_tokens` (16 and 600); a request without `max_tokens` gets an error event (the mocker requires it) |
+| Per-token pace, `--speedup-ratio 1.0` | 16 tokens in 0.13 s, 600 in 3.5 s (5.8 ms per token) |
+| Per-token pace, `--speedup-ratio 0.3` (chart default) | 16 tokens in 0.36 s, 600 in 11.6 s (19 ms per token), like mock-dynamo's 12 s long stream |
+| `/v1/responses` | works for the mocker model with `max_output_tokens` (terminal event `response.incomplete`); without it `response.failed` |
+| Frontend counter | `dynamo_frontend_requests_total{endpoint,status,...}`; validation errors are counted too, so cross-checks must sum `status="success"` |
+
+The mocker emits no content deltas: a stream is a role chunk, then a finish chunk when the
+tokens are done (3 SSE events), so the connection is in flight for the whole generation but a
+stream shows no token-by-token progress.
 
 ## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU, arm64, cold build)
 

@@ -26,8 +26,35 @@
 {{- if and (eq .Values.path "l2") (not .Values.declaration.models) }}
 {{- fail "path l2 needs declaration.models: a pool declaration lists at least one model (docs/pylon-pool-path.md)" }}
 {{- end }}
-{{- if ne .Values.proxy.kind "pylon" }}
-{{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
+{{- if not (has .Values.proxy.kind (list "pylon" "dynamo")) }}
+{{- fail "proxy.kind must be pylon or dynamo" }}
+{{- end }}
+{{- if eq .Values.proxy.kind "dynamo" }}
+{{- /* D-PXY-01 (SRD PXY-12, BKD-04): the Dynamo frontend is the pool proxy; it has no gRPC
+registration path, so it needs the L2 path, and its model must be the one the mocker serves
+and the declaration announces. */}}
+{{- if ne .Values.path "l2" }}
+{{- fail "proxy.kind dynamo needs path l2: the Dynamo frontend only joins L2 through the pool path" }}
+{{- end }}
+{{- if not .Values.images.dynamo }}
+{{- fail "proxy.kind dynamo needs images.dynamo" }}
+{{- end }}
+{{- if not .Values.dynamo.model.configMap }}
+{{- fail "proxy.kind dynamo needs dynamo.model.configMap (the tokenizer files the mocker serves)" }}
+{{- end }}
+{{- $declared := list }}
+{{- range .Values.declaration.models }}{{- $declared = append $declared .name }}{{- end }}
+{{- if ne (toString $declared) (toString (list .Values.dynamo.model.name)) }}
+{{- fail "declaration.models must be exactly [dynamo.model.name]: the frontend announces the model its mocker serves" }}
+{{- end }}
+{{- if ne .Values.declaration.backend_kind "dynamo" }}
+{{- fail "proxy.kind dynamo needs declaration.backend_kind dynamo" }}
+{{- end }}
+{{- if .Values.l2.seeds }}
+{{- fail "proxy.kind dynamo takes l2.discoverySeed only: the frontend's --l2-seed names one replica, not a list" }}
+{{- end }}
+{{- else if eq .Values.declaration.backend_kind "dynamo" }}
+{{- fail "declaration.backend_kind dynamo needs proxy.kind dynamo" }}
 {{- end }}
 {{- range $index := until (int .Values.backendCount) }}
 {{- $backendId := printf "%s-%d" $.Values.clusterId $index }}
@@ -69,6 +96,77 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        {{- if eq $.Values.proxy.kind "dynamo" }}
+        - name: frontend
+          image: {{ $.Values.images.dynamo | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, dynamo.frontend]
+          args:
+            - --http-port=8000
+            - --discovery-backend=file
+            - --router-mode=round-robin
+            # L2 pool proxy of the Dynamo frontend: follows the Stargate replica list from the
+            # regional seed and dials every listed replica. Never --l2-tls-insecure.
+            - --l2-discovery-seed={{ $.Values.l2.discoverySeed }}
+            - --l2-pool-config=/etc/l2/pool/pool.json
+            - --l2-token-file=/var/run/l2/auth/token
+            - --l2-replica-id={{ $backendId }}
+            - --l2-tls-ca-path=/var/run/l2/tls/ca.crt
+          env:
+            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, value: "15"}
+            - {name: RUST_LOG, value: info}
+            - {name: NO_COLOR, value: "1"}
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+          # 200 only once the worker has registered and a Stargate replica counts this
+          # replica a member (the 503 body names waiting_for: l2_membership).
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 3
+          startupProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml $.Values.resources.dynamoFrontend | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
+            - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
+            - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
+            - {name: shared, mountPath: /shared}
+            - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
+        - name: mocker
+          image: {{ $.Values.images.dynamo | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, dynamo.mocker]
+          args:
+            - --model-path=/models/{{ $.Values.dynamo.model.name }}
+            - --model-name={{ $.Values.dynamo.model.name }}
+            - --discovery-backend=file
+            - --speedup-ratio={{ $.Values.dynamo.speedupRatio }}
+            - --max-num-seqs={{ $.Values.dynamo.maxNumSeqs }}
+          env:
+            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: RUST_LOG, value: info}
+            - {name: NO_COLOR, value: "1"}
+          resources:
+            {{- toYaml $.Values.resources.dynamoMocker | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: shared, mountPath: /shared}
+            - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
+        {{- else }}
         - name: mock-dynamo
           image: {{ $.Values.images.mockDynamo | quote }}
           imagePullPolicy: IfNotPresent
@@ -157,7 +255,15 @@ spec:
             {{- if eq $.Values.path "l2" }}
             - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
             {{- end }}
+      {{- end }}
       volumes:
+        {{- if eq $.Values.proxy.kind "dynamo" }}
+        - name: shared
+          emptyDir: {}
+        - name: model
+          configMap:
+            name: {{ $.Values.dynamo.model.configMap }}
+        {{- end }}
         {{- if eq $.Values.path "l2" }}
         - name: pool-declaration
           configMap:

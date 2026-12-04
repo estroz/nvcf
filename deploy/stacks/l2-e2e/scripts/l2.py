@@ -74,6 +74,9 @@ STARGATE_SRC = Path(os.environ.get("L2_STARGATE_SRC", default_stargate_src()))
 # ai-dynamo checkout that holds lib/global/pool-link, which the Stargate workspace
 # on the POC branches depends on by relative path. Override with L2_POOL_LINK_SRC.
 POOL_LINK_SRC = Path(os.environ.get("L2_POOL_LINK_SRC", REPO_ROOT.parents[1] / "ai-dynamo" / "dynamo-l2"))
+# ai-dynamo checkout the Dynamo frontend and mocker image is built from (read-only). Until the L2
+# frontend slice is merged into dynamo-l2, point it at the frontend worktree.
+DYNAMO_SRC = Path(os.environ.get("L2_DYNAMO_SRC", REPO_ROOT.parents[1] / "ai-dynamo" / "dynamo-l2"))
 ROUTER_CHART = REPO_ROOT / "deploy/helm/llm-request-router/llm-request-router"
 AUTH_CHART = REPO_ROOT / "deploy/stacks/stargate-dev/charts/stargate-dev-auth"
 POOL_CHART = STACK_DIR / "charts/l2-pool"
@@ -113,6 +116,8 @@ IMAGES = {
 }
 DEV_AUTH_REPO = "stargate-dev-auth"
 DOCKERFILE = STACK_DIR / "docker/Dockerfile"
+DYNAMO_DOCKERFILE = STACK_DIR / "docker/Dockerfile.dynamo"
+DYNAMO_REPO = "dynamo"
 
 
 class Cluster:
@@ -594,6 +599,59 @@ def stage_pool_link(dest: Path) -> None:
                     ignore=shutil.ignore_patterns("target", ".git"))
 
 
+# What the Dynamo image build needs from a checkout: the Rust workspace members under lib/ (the
+# root Cargo.toml supplies their workspace inheritance) and the pure-Python package.
+DYNAMO_STAGE_FILES = ("Cargo.toml", "pyproject.toml", "hatch_build.py", "README.md", "LICENSE",
+                      "rust-toolchain.toml")
+
+
+def stage_dynamo_src(dest: Path, src: Path | None = None) -> None:
+    """Copy the parts of a dynamo checkout the image build needs into `dest`."""
+    src = src or DYNAMO_SRC
+    for need in ("lib/bindings/python/Cargo.toml", "components/src/dynamo", "Cargo.toml", "pyproject.toml"):
+        if not (src / need).exists():
+            raise L2Error(f"{src} is not a dynamo checkout (no {need}); set L2_DYNAMO_SRC")
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    ignore = shutil.ignore_patterns("target", ".git", "__pycache__", "*.pyc", "node_modules")
+    shutil.copytree(src / "lib", dest / "lib", ignore=ignore)
+    (dest / "components/src").mkdir(parents=True)
+    shutil.copytree(src / "components/src/dynamo", dest / "components/src/dynamo", ignore=ignore)
+    for name in DYNAMO_STAGE_FILES:
+        if (src / name).is_file():
+            shutil.copy2(src / name, dest / name)
+
+
+def build_dynamo_image(push: bool = True, wheel_features: str = "") -> str:
+    """Build the Dynamo frontend and mocker image from DYNAMO_SRC (docker/Dockerfile.dynamo).
+
+    Returns the local tag, or, with `push`, the registry reference by digest."""
+    require_tools("docker")
+    ensure_state_dir()
+    stage = STATE_DIR / "dynamo-src-ctx"
+    stage_dynamo_src(stage)
+    tag = f"l2e2e-{DYNAMO_REPO}:local"
+    t0 = time.time()
+    log(f"docker build {DYNAMO_REPO} from {DYNAMO_SRC} (cold cargo build: 10 to 20 minutes)")
+    run(["docker", "build", "-f", DYNAMO_DOCKERFILE, "--build-context", f"dynamo-src={stage}",
+         *(["--build-arg", f"WHEEL_FEATURES={wheel_features}"] if wheel_features else []),
+         "-t", tag, STACK_DIR / "docker"], capture=False)
+    log(f"  built {tag} in {time.time() - t0:.0f}s")
+    if not push:
+        return tag
+    host_port = registry_host_port()
+    ref = f"127.0.0.1:{host_port}/{DYNAMO_REPO}:{IMAGE_TAG}"
+    run(["docker", "tag", tag, ref])
+    run(["docker", "push", ref], capture=False)
+    info = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", ref]).stdout
+    prefix = f"127.0.0.1:{host_port}/{DYNAMO_REPO}@"
+    found = {d.removeprefix(prefix) for d in json.loads(info or "null") or [] if d.startswith(prefix)}
+    if len(found) != 1:
+        raise L2Error(f"cannot read one registry digest for {ref}: {info}")
+    return f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{DYNAMO_REPO}@{found.pop()}"
+
+
 def registry_host_port() -> str:
     out = run(["docker", "port", REGISTRY_CONTAINER, f"{REGISTRY_PORT_IN_NETWORK}/tcp"]).stdout
     for line in out.splitlines():
@@ -654,6 +712,9 @@ def build_images() -> dict:
 # The cargo `target` cache mount id in docker/Dockerfile. Matching the id, not the RUN command,
 # keeps the shared cargo registry and git cache mounts of the same RUN out of the prune.
 BUILD_MARK = 'with id "/l2e2e-target"'
+# The Dynamo image's RUN also names its own cargo registry and git cache mounts (unique text, so
+# the shared Stargate-build registry cache is not matched).
+BUILD_MARKS = (BUILD_MARK, 'with id "/l2e2e-dynamo-target"', "cd /src/lib/bindings/python")
 
 
 def prune_build_cache() -> None:
@@ -668,7 +729,7 @@ def prune_build_cache() -> None:
     out = run(["docker", "buildx", "du", "--verbose", "--filter", "type=exec.cachemount"], check=False).stdout
     freed = 0
     for block in out.split("\n\n"):
-        if BUILD_MARK not in block:
+        if not any(mark in block for mark in BUILD_MARKS):
             continue
         m = re.search(r"^ID:\s+(\S+)", block, re.M)
         if m and run(["docker", "buildx", "prune", "-f", "--filter", f"id={m.group(1)}"], check=False).returncode == 0:
@@ -681,8 +742,9 @@ def images_missing() -> list:
     if not images_file().exists():
         return list(IMAGES.values())
     host_port = registry_host_port()
-    missing = []
-    for repo, ref in json.loads(images_file().read_text()).items():
+    recorded = json.loads(images_file().read_text())
+    missing = [DYNAMO_REPO] if get_dyn_pool() == "dynamo" and DYNAMO_REPO not in recorded else []
+    for repo, ref in recorded.items():
         digest = ref.partition("@")[2]
         req = urllib.request.Request(
             f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{digest}", method="HEAD",
@@ -826,6 +888,37 @@ def set_pool_path(path: str) -> None:
     pool_path_file().write_text(path + "\n")
 
 
+DYN_POOL_KINDS = ("pylon", "dynamo")
+MODEL_CONFIGMAP = "l2-model-files"
+SAMPLE_MODEL_DIR = "lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+
+
+def dyn_pool_file() -> Path:
+    return STATE_DIR / "dyn-pool"
+
+
+def get_dyn_pool() -> str:
+    """Backend kind of pool-dyn recorded by `up`: pylon (mock-dynamo behind Pylon, the default)
+    or dynamo (the Dynamo frontend with a mocker). Only the L2 path can run the latter."""
+    if not l2_path():
+        return "pylon"
+    try:
+        kind = dyn_pool_file().read_text().strip()
+    except OSError:
+        return "pylon"
+    return kind if kind in DYN_POOL_KINDS else "pylon"
+
+
+def set_dyn_pool(kind: str) -> None:
+    ensure_state_dir()
+    dyn_pool_file().write_text(kind + "\n")
+
+
+def pool_kind(c: Cluster) -> str:
+    """The proxy kind of a pool: `dynamo` only for pool-dyn with `up --dyn-pool dynamo`."""
+    return "dynamo" if c.name == "pool-dyn" and get_dyn_pool() == "dynamo" else "pylon"
+
+
 def l2_path() -> bool:
     """True when pools run on the L2 pool path (projected tokens, control stream)."""
     return get_auth_mode() == "projected" and get_pool_path() == "l2"
@@ -848,6 +941,7 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
                 path: str | None = None) -> dict:
     mode = mode or get_auth_mode()
     path = path or get_pool_path()
+    kind = pool_kind(c)
     values = {
         "clusterId": c.name,
         "modelName": MODEL,
@@ -860,20 +954,38 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
                  "tokenAudience": POOL_TOKEN_AUDIENCE},
         "path": path,
     }
+    if kind == "dynamo":
+        values["proxy"] = {"kind": "dynamo"}
+        values["images"]["dynamo"] = imgs[DYNAMO_REPO]
+        values["dynamo"] = {"model": {"name": MODEL, "configMap": MODEL_CONFIGMAP}}
     if path == "l2":
         # D-DSC-02 (SRD DSC-02): one seed per pool, the regional router's gRPC ingress. The
         # list it serves spans both regions, so seeds never need refreshing.
         values["l2"] = {"discoverySeed": f"http://{seed_ip}:50071"}
         # D-PXY-04 (SRD PXY-04): the declaration; routing_key is the namespace's one key
         # in the issuer registry, models are covered by its `models` allowlist.
-        values["declaration"] = {"backend_kind": "openai_http", "models": [{"name": MODEL}],
+        values["declaration"] = {"backend_kind": "dynamo" if kind == "dynamo" else "openai_http",
+                                 "models": [{"name": MODEL}],
                                  "routing_key": ROUTING_KEY, "desired_state": "active"}
     return values
+
+
+def ensure_model_configmap(c: Cluster) -> None:
+    """The tokenizer files the mocker serves, from the dynamo checkout's sample model
+    (a few KiB), as the ConfigMap the dynamo pool mounts."""
+    model_dir = DYNAMO_SRC / SAMPLE_MODEL_DIR
+    files = sorted(p for p in model_dir.glob("*.json")) if model_dir.is_dir() else []
+    if not files:
+        raise L2Error(f"{model_dir} has no sample model files; set L2_DYNAMO_SRC to a dynamo checkout")
+    apply_manifest(c.context, ["-n", NAMESPACE, "create", "configmap", MODEL_CONFIGMAP,
+                               *[f"--from-file={p.name}={p}" for p in files]])
 
 
 def deploy_pool(c: Cluster, imgs: dict) -> None:
     seed = next(x for x in L2_CLUSTERS if x.region == c.seed_region)
     seed_ip = node_ip(seed)
+    if pool_kind(c) == "dynamo":
+        ensure_model_configmap(c)
     if l2_path():
         log(f"{c.name}: L2 pool path, {c.backends} replica(s), pool {pool_identity(c)}, "
             f"discovery seed http://{seed_ip}:50071")
@@ -1331,6 +1443,13 @@ def cmd_up(args) -> None:
         if get_auth_mode() == "legacy" and args.pool_path == "l2":
             raise L2Error("--pool-path l2 needs --auth projected: the pool path uses projected tokens")
         set_pool_path(args.pool_path)
+    if args.dyn_pool:
+        if args.dyn_pool == "dynamo" and not l2_path():
+            raise L2Error("--dyn-pool dynamo needs --auth projected on the L2 pool path: the Dynamo "
+                          "frontend has no gRPC registration")
+        set_dyn_pool(args.dyn_pool)
+    elif dyn_pool_file().exists() and not l2_path():
+        dyn_pool_file().unlink()
     log(f"pool authentication: {get_auth_mode()}, pool path: {get_pool_path()}")
     ensure_network()
     ensure_registry()
@@ -1344,6 +1463,10 @@ def cmd_up(args) -> None:
     t1 = time.time()
     if not args.skip_images:
         build_images()
+        if get_dyn_pool() == "dynamo":
+            imgs = load_images()
+            imgs[DYNAMO_REPO] = build_dynamo_image()
+            images_file().write_text(json.dumps(imgs, indent=2) + "\n")
         if args.prune_build_cache:
             prune_build_cache()
     t2 = time.time()
@@ -1377,6 +1500,13 @@ def print_endpoints() -> None:
 
 def cmd_images(_args) -> None:
     build_images()
+
+
+def cmd_dynamo_image(args) -> None:
+    ref = build_dynamo_image(push=not args.no_push, wheel_features=args.features)
+    print(ref)
+    if args.prune_build_cache:
+        prune_build_cache()
 
 
 def cmd_deploy(args) -> None:
@@ -1445,6 +1575,7 @@ def cmd_down(args) -> None:
         images_file().unlink(missing_ok=True)
     auth_mode_file().unlink(missing_ok=True)
     pool_path_file().unlink(missing_ok=True)
+    dyn_pool_file().unlink(missing_ok=True)
     for what in left:
         log(f"left {what} alone: it was not created by this harness (no {HARNESS_LABEL} label)")
     if args.purge and STATE_DIR.exists():
@@ -1765,6 +1896,9 @@ def pylon_pool_requests() -> dict:
     Pylon's own counters are a second witness next to Stargate's response headers."""
     out = {}
     for c in POOL_CLUSTERS:
+        if pool_kind(c) == "dynamo":
+            raise L2Error(f"{c.name} runs the Dynamo frontend: Pylon's request counters do not exist there and "
+                          "this scenario is not adapted to a dynamo pool yet (dynamo-pool-plan.md, section 4)")
         total = 0
         for i in range(c.backends):
             with forward(c.context, f"{c.name}-{i}-0", [9089]) as ports:
@@ -2472,9 +2606,11 @@ def scenario_stateful(args) -> None:
         controls = 0
         for c, pod, port in reps.entries:
             r = post_json(port, "/v1/responses", {"model": MODEL, "input": "hello", "stream": True,
-                                                  "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
+                                                  "max_output_tokens": 16, "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
             # A Responses stream ends with a `response.completed` event (chat streams with [DONE]).
-            done = "event: response.completed" in r["body"] or "data: [DONE]" in r["body"]
+            # (the Dynamo mocker ends a stream cut by max_output_tokens with response.incomplete)
+            done = any(m in r["body"] for m in ("event: response.completed", "event: response.incomplete",
+                                                 "data: [DONE]"))
             print(f"  {c.name}/{pod}: previous_response_id null: {r['status']}, stream completed: {done}")
             controls += 1
             if r["status"] != 200 or not done:
@@ -2780,6 +2916,10 @@ def main(argv=None) -> int:
                     help="how pools reach Stargate: l2 (default with --auth projected: Pylon as an L2 pool proxy, "
                          "handshake v2 and the control stream, first-turn placement) or grpc (the older "
                          "registration with projected tokens)")
+    up.add_argument("--dyn-pool", choices=DYN_POOL_KINDS, default=None,
+                    help="backend kind of pool-dyn: pylon (default, mock-dynamo behind Pylon) or dynamo (the "
+                         "Dynamo frontend with a mocker; needs the L2 path and builds docker/Dockerfile.dynamo "
+                         "from L2_DYNAMO_SRC). Several scenarios are not adapted to it yet.")
     up.add_argument("--prune-build-cache", action="store_true",
                     help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
                          "Docker VM disk; the next changed build recompiles from scratch")
@@ -2789,6 +2929,10 @@ def main(argv=None) -> int:
                          "projected (issuer registry + projected service-account tokens; needs a "
                          "Stargate with D-SEC-04, see README)")
     sub.add_parser("images", help="build from this worktree and push images to the registry")
+    di = sub.add_parser("dynamo-image", help="build the Dynamo frontend and mocker image (docker/Dockerfile.dynamo)")
+    di.add_argument("--no-push", action="store_true", help="keep the image local (no registry needed)")
+    di.add_argument("--features", default="", help="extra maturin cargo features for the wheel")
+    di.add_argument("--prune-build-cache", action="store_true", help="delete the harness's cargo cache mounts afterwards")
     dp = sub.add_parser("deploy", help="helm install auth, Stargate+router, and the pools")
     dp.add_argument("--auth", choices=AUTH_MODES, default=None)
     dp.add_argument("--pool-path", choices=POOL_PATHS, default=None)
@@ -2806,7 +2950,7 @@ def main(argv=None) -> int:
     dn = sub.add_parser("down", help="delete clusters, registry, network")
     dn.add_argument("--purge", action="store_true", help="also delete .state")
     args = p.parse_args(argv)
-    handlers = {"up": cmd_up, "images": cmd_images, "deploy": cmd_deploy, "issuers": cmd_issuers,
+    handlers = {"up": cmd_up, "images": cmd_images, "dynamo-image": cmd_dynamo_image, "deploy": cmd_deploy, "issuers": cmd_issuers,
                 "status": cmd_status, "smoke": cmd_smoke, "scenario": cmd_scenario, "down": cmd_down}
     try:
         handlers[args.command](args)

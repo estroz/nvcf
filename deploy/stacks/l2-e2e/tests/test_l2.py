@@ -481,6 +481,138 @@ class ScenarioWindowTest(unittest.TestCase):
         self.assertEqual(l2.pylon_request_count(body), 7)
 
 
+class DynamoPoolTest(unittest.TestCase):
+    """The Dynamo-frontend pool (proxy.kind dynamo): option, values, staging and chart (D-PXY-01, BKD-04)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+
+    def test_off_by_default_and_only_on_the_l2_path(self):
+        self.assertEqual(l2.get_dyn_pool(), "pylon")
+        l2.set_dyn_pool("dynamo")
+        self.assertEqual(l2.get_dyn_pool(), "pylon")  # legacy auth: the file is ignored
+        l2.set_auth_mode("projected")
+        self.assertEqual(l2.get_dyn_pool(), "dynamo")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-dyn"]), "dynamo")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-pylon"]), "pylon")  # only pool-dyn changes
+        l2.set_pool_path("grpc")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-dyn"]), "pylon")
+
+    def test_up_refuses_the_option_without_the_l2_path(self):
+        args = mock.Mock(auth=None, pool_path=None, dyn_pool="dynamo", skip_images=True, prune_build_cache=False,
+                         no_deploy=True)
+        with mock.patch.object(l2, "require_tools", lambda *a: None), \
+                mock.patch.object(l2, "OPENSSL", "/bin/sh"):
+            with self.assertRaises(l2.L2Error) as cm:
+                l2.cmd_up(args)
+        self.assertIn("L2 pool path", str(cm.exception))
+
+    def test_values_select_the_dynamo_kind_declaration_and_model(self):
+        l2.set_auth_mode("projected")
+        l2.set_dyn_pool("dynamo")
+        imgs = {"mock-dynamo": "m", "pylon": "p", "dynamo": "reg/dynamo@sha256:abc"}
+        with mock.patch.object(l2, "credentials", lambda: {"workerToken": "t"}):
+            dyn = l2.pool_values(l2.BY_NAME["pool-dyn"], imgs, "172.21.0.4")
+            pyl = l2.pool_values(l2.BY_NAME["pool-pylon"], imgs, "172.21.0.7")
+        self.assertEqual(dyn["proxy"], {"kind": "dynamo"})
+        self.assertEqual(dyn["images"]["dynamo"], "reg/dynamo@sha256:abc")
+        self.assertEqual(dyn["declaration"]["backend_kind"], "dynamo")
+        self.assertEqual(dyn["dynamo"]["model"], {"name": l2.MODEL, "configMap": l2.MODEL_CONFIGMAP})
+        self.assertEqual(dyn["l2"], {"discoverySeed": "http://172.21.0.4:50071"})
+        self.assertNotIn("proxy", pyl)
+        self.assertEqual(pyl["declaration"]["backend_kind"], "openai_http")
+
+    def test_pylon_counters_refuse_a_dynamo_pool_loudly(self):
+        l2.set_auth_mode("projected")
+        l2.set_dyn_pool("dynamo")
+        with self.assertRaises(l2.L2Error) as cm:
+            l2.pylon_pool_requests()
+        self.assertIn("not adapted", str(cm.exception))
+
+    def test_stage_copies_lib_components_and_build_files_only(self):
+        src = Path(self.tmp.name) / "dynamo"
+        for f in ("lib/bindings/python/Cargo.toml", "lib/frontend/llm/src/x.rs", "lib/frontend/llm/target/junk",
+                  "components/src/dynamo/frontend/main.py", "components/src/dynamo/__pycache__/a.pyc",
+                  "Cargo.toml", "pyproject.toml", "hatch_build.py", "docs/big.md", "container/x"):
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text("x")
+        dest = Path(self.tmp.name) / "stage"
+        l2.stage_dynamo_src(dest, src)
+        files = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+        self.assertEqual(files, ["Cargo.toml", "components/src/dynamo/frontend/main.py", "hatch_build.py",
+                                 "lib/bindings/python/Cargo.toml", "lib/frontend/llm/src/x.rs", "pyproject.toml"])
+
+    def test_stage_refuses_something_that_is_not_a_dynamo_checkout(self):
+        with self.assertRaises(l2.L2Error) as cm:
+            l2.stage_dynamo_src(Path(self.tmp.name) / "stage", Path(self.tmp.name))
+        self.assertIn("L2_DYNAMO_SRC", str(cm.exception))
+
+    def test_prune_marks_cover_the_dynamo_target_cache(self):
+        self.assertIn('with id "/l2e2e-dynamo-target"', l2.BUILD_MARKS)
+
+    BASE = ["--set", "clusterId=pool-x", "--set", "modelName=l2-model", "--set", "workerToken=t",
+            "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+            "--set", "auth.mode=projected", "--set", "l2.discoverySeed=http://1.2.3.4:50071",
+            "--set", "declaration.models[0].name=l2-model"]
+    DYN = ["--set", "proxy.kind=dynamo", "--set", "images.dynamo=img", "--set", "dynamo.model.configMap=m",
+           "--set", "declaration.backend_kind=dynamo"]
+
+    def helm(self, *extra):
+        return subprocess.run(["helm", "template", "t", str(STACK / "charts/l2-pool"), *self.BASE, *extra],
+                              capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_renders_a_frontend_and_a_mocker_with_the_l2_flags(self):
+        r = self.helm(*self.DYN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        for needle in ("name: frontend", "name: mocker", "command: [python, -m, dynamo.frontend]",
+                       "command: [python, -m, dynamo.mocker]", "--l2-discovery-seed=http://1.2.3.4:50071",
+                       "--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
+                       "--l2-replica-id=pool-x-0", "--l2-tls-ca-path=/var/run/l2/tls/ca.crt",
+                       "--discovery-backend=file", "--model-path=/models/l2-model", "--model-name=l2-model",
+                       "httpGet: {path: /health, port: http}", "mountPath: /models/l2-model", "name: shared"):
+            self.assertIn(needle, out)
+        self.assertNotIn("- --l2-tls-insecure", out)
+        self.assertNotIn("name: pylon", out)
+        decl = json.loads(json.loads(re.search(r"pool\.json: (\".*\")", out).group(1)))
+        self.assertEqual(decl["backend_kind"], "dynamo")
+        self.assertEqual(decl["models"], [{"name": "l2-model"}])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_default_kind_is_still_pylon(self):
+        out = self.helm().stdout
+        self.assertIn("name: pylon", out)
+        self.assertNotIn("name: frontend", out)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_refuses_inconsistent_dynamo_settings(self):
+        def err(*extra, base=None):
+            r = subprocess.run(["helm", "template", "t", str(STACK / "charts/l2-pool"), *(base or self.BASE), *extra],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, extra)
+            return r.stderr
+        self.assertIn("needs images.dynamo", err("--set", "proxy.kind=dynamo", "--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("dynamo.model.configMap", err("--set", "proxy.kind=dynamo", "--set", "images.dynamo=i",
+                                                     "--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("declaration.models must be exactly", err(*self.DYN, "--set", "dynamo.model.name=other"))
+        self.assertIn("backend_kind dynamo", err("--set", "proxy.kind=dynamo", "--set", "images.dynamo=i",
+                                                 "--set", "dynamo.model.configMap=m"))
+        self.assertIn("needs proxy.kind dynamo", err("--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("proxy.kind must be pylon or dynamo", err("--set", "proxy.kind=other"))
+        self.assertIn("l2.discoverySeed only", err(*self.DYN, "--set", "l2.discoverySeed=", "--set",
+                                                    "l2.seeds={1.2.3.4:50072=a.test}"))
+        grpc = ["--set", "clusterId=x", "--set", "modelName=m", "--set", "workerToken=t",
+                "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "proxy.kind=dynamo",
+                "--set", "images.dynamo=i", "--set", "dynamo.model.configMap=m"]
+        self.assertIn("needs path l2", err(base=grpc))
+
+
 class L2PathTest(unittest.TestCase):
     """The L2 pool path (D-PXY-01, D-DSC-01, D-SG-11): modes, registry, patch, chart."""
 

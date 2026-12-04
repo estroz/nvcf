@@ -244,6 +244,11 @@ pub(super) fn is_internal_capacity_rejection(status: StatusCode, headers: &Heade
         )
 }
 
+// D-SG-04 (SRD ING-08, SEL-08): only the queue mismatch releases the reservation it was refused
+// for. A `draining` refusal deliberately keeps it until its TTL: the reservation then biases
+// selection away from the replica that is leaving, which the sibling retry wants anyway.
+/// Whether a refusal frees the routing reservation made for the refusing backend at once: only
+/// Pylon's 429 `queue_estimate_mismatch`, whose backend never queued the request.
 pub(super) fn should_release_queue_mismatch_reservation(
     status: StatusCode,
     headers: &HeaderMap,

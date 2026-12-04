@@ -153,6 +153,8 @@ impl TunnelRequestTransport for PoolLinkTransport<'_> {
                 }
                 error => anyhow::Error::new(error).context("failed to read request body"),
             })?;
+        // One copy of the body (at most `max_request_body_bytes`), into the `Vec` that Pylon's
+        // forwarding takes on every path; it is consumed once by the upstream request.
         Ok(bytes.to_vec())
     }
 

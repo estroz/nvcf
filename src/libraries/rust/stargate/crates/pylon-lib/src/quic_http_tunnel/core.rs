@@ -27,7 +27,11 @@
 //!   `should_forward_header` loop, the `/v1/messages` allowlist and the decision routes'
 //!   credential stripping), the response filter (`relay_response_headers`), and the priority
 //!   mapping (`backend::dynamo`). Each reproduces Pylon's rule exactly (pool-link's tests mirror
-//!   Pylon's), so the legacy path's behaviour is unchanged.
+//!   Pylon's), so the legacy path's behaviour is unchanged. Compatibility note: the header set
+//!   is the same, and so is the order of a relayed response head (Pylon's retry signal, then
+//!   the engine's headers). Toward the engine on `/v1/messages` and the decision routes, headers
+//!   now keep their inbound order; Pylon's former filter removed names with
+//!   `HeaderMap::remove`, which reorders the rest. Nothing reads header order.
 //! - D-PXY-03 (SRD PXY-04, OVL-03), D-API-10 (SRD ING-06, ING-07, PXY-04, BKD-08): the engine
 //!   error classification is pool-link's `classify_engine_error` and `retry_after_millis`, the
 //!   same rules as Pylon's former `backend_error_retry_reason` and `retry_after_millis`. On the
@@ -1413,8 +1417,9 @@ pub(super) fn build_response_headers(
         metrics,
         inference_server_id,
     );
-    // D-PXY-12 (SRD PXY-05, PXY-06): the shared response filter, Pylon's former loop.
-    let mut header_frame = relay_response_headers(response_headers);
+    // The retry signal comes first and the engine's headers after it, the order released
+    // Pylons send (the engine's headers are never internal, so no name is in both).
+    let mut header_frame = HeaderMap::new();
     if let Some(refusal) = refusal {
         insert_retry_metadata(&mut header_frame, true, refusal.reason.as_str());
         if let Some(retry_after_ms) = refusal.retry_after_ms {
@@ -1424,6 +1429,10 @@ pub(super) fn build_response_headers(
                     .expect("a decimal u64 is always a valid HTTP header value"),
             );
         }
+    }
+    // D-PXY-12 (SRD PXY-05, PXY-06): the shared response filter, Pylon's former loop.
+    for (name, value) in &relay_response_headers(response_headers) {
+        header_frame.append(name, value.clone());
     }
     Ok(header_frame)
 }
@@ -1505,11 +1514,15 @@ fn classify_upstream_response(
             reason_label,
         );
     }
-    let retry_after_ms = retry
-        .propagate_retry_after
-        .then(|| dynamo_pool_link::refusal::retry_after_millis(response_headers, SystemTime::now()))
-        .flatten();
-    reason.map(|reason| Refusal::new(status, reason).with_retry_after_ms(retry_after_ms))
+    reason.map(|reason| {
+        let retry_after_ms = retry
+            .propagate_retry_after
+            .then(|| {
+                dynamo_pool_link::refusal::retry_after_millis(response_headers, SystemTime::now())
+            })
+            .flatten();
+        Refusal::new(status, reason).with_retry_after_ms(retry_after_ms)
+    })
 }
 
 pub(super) fn queue_mismatch_response_headers(
@@ -3190,6 +3203,17 @@ mod tests {
         let (app, _observations) = observed_app(upstream.as_str());
         let (status, headers, _) = answer(app.clone(), TunnelPath::Legacy, request(), body).await;
         assert_eq!(status.as_u16(), 529);
+        // Released order: Pylon's retry signal first, then the engine's headers.
+        let names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        assert_eq!(
+            names[..3],
+            [
+                "x-stargate-retryable",
+                "x-stargate-retry-reason",
+                "x-stargate-retry-after-ms"
+            ],
+            "{names:?}"
+        );
         assert_eq!(headers["x-stargate-retryable"], "true");
         assert_eq!(headers["x-stargate-retry-reason"], "upstream_overloaded");
         assert_eq!(headers["x-stargate-retry-after-ms"], "2000");

@@ -687,6 +687,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 name = "dynamo-pool-link"
 version = "1.8.0"
 dependencies = [
+ "base64",
  "bytes",
  "capnp",
  "capnp-futures",
@@ -694,9 +695,12 @@ dependencies = [
  "http",
  "httpdate",
  "quinn",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
  "tracing",
  "xxhash-rust",
 ]

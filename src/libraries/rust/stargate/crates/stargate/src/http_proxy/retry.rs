@@ -13,9 +13,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Retry decisions for one proxied request: which failures and refusals are retried, and where.
+//!
+//! D-SG-04 (SDD 3.2; SRD ING-08, SEL-08): a refused or failed attempt moves on only before any
+//! response byte reached the caller, and the replay buffer supplies the body again. Where it
+//! moves depends on the refusal's reason ([`UpstreamRetry`]):
+//!
+//! - `queue_estimate_mismatch` (Pylon's local queue is behind Stargate's estimate) and `draining`
+//!   (the pool proxy replica is shutting down, pool-link `refusal::RETRY_REASON_DRAINING`) are
+//!   about one replica, not its pool: the attempt retries on a sibling replica of the same pool
+//!   (cluster) first, which keeps the pool's cache, and on another pool only when no sibling is
+//!   left (`run.rs`, `select_unfailed_backend`).
+//! - Every other retryable refusal is about the pool: the attempt retries on another pool,
+//!   excluding the refusing one.
+//!
+//! Compatibility: released Pylons never send `draining`; for them nothing changes.
+
 use std::time::{Duration, Instant};
 
 use axum::http::{HeaderMap, HeaderName, StatusCode};
+use dynamo_pool_link::refusal::RETRY_REASON_DRAINING;
 use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
     RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
@@ -95,10 +112,25 @@ impl FinalRetryDisposition {
     }
 }
 
+/// Where a retryable upstream refusal is retried. Each carries the retry reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum UpstreamRetry {
+    /// On a sibling backend (replica) of the same cluster (pool); on another cluster only when
+    /// the cluster has no untried backend left.
     AlternateBackend(String),
+    /// On another cluster (pool), excluding this one.
     AlternateCluster(String),
+}
+
+// D-SG-04 (SRD ING-08, SEL-08): refusals about one replica stay in its pool first.
+/// Whether a refusal with `reason` concerns only the refusing replica, so a sibling replica of
+/// the same pool is tried before another pool: Pylon's local queue mismatch, and a draining
+/// pool proxy replica (D-PXY-06).
+fn retries_same_pool_first(reason: &str) -> bool {
+    matches!(
+        reason,
+        RETRY_REASON_QUEUE_ESTIMATE_MISMATCH | RETRY_REASON_DRAINING
+    )
 }
 
 pub(super) fn decide_upstream_response_retry(
@@ -122,7 +154,8 @@ pub(super) fn decide_upstream_response_retry(
     }
 
     match replay_readiness {
-        ReplayReadiness::Ready if retry_reason == RETRY_REASON_QUEUE_ESTIMATE_MISMATCH => {
+        // D-SG-04 (SRD ING-08, SEL-08): a draining replica's refusal goes to a sibling first.
+        ReplayReadiness::Ready if retries_same_pool_first(&retry_reason) => {
             RetryDecision::Retry(UpstreamRetry::AlternateBackend(retry_reason))
         }
         ReplayReadiness::Ready => {
@@ -511,6 +544,92 @@ mod tests {
                 RETRY_REASON_QUEUE_ESTIMATE_MISMATCH.to_string()
             ))
         );
+    }
+
+    // D-SG-04 (SRD ING-08, SEL-08): a draining pool proxy replica's refusal is retried on a
+    // sibling replica of the same pool before any other pool; other reasons still leave the pool.
+    #[test]
+    fn draining_refusal_retries_a_sibling_before_another_pool() {
+        let retry = ProxyRetryConfig::default();
+        let draining = retry_headers("true", Some(RETRY_REASON_DRAINING));
+        assert_eq!(
+            decide_upstream_response_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &draining,
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Retry(UpstreamRetry::AlternateBackend(
+                RETRY_REASON_DRAINING.to_string()
+            ))
+        );
+        // The refusal pool-link's tunnel client actually sends is classified the same way.
+        let refusal = dynamo_pool_link::client::draining_refusal().response(Some("req-1"), None);
+        assert_eq!(
+            decide_upstream_response_retry(
+                refusal.status,
+                &refusal.headers,
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Retry(UpstreamRetry::AlternateBackend(
+                RETRY_REASON_DRAINING.to_string()
+            ))
+        );
+        // Not retried at all past the retry limit or without a replayable body.
+        assert_eq!(
+            decide_upstream_response_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &draining,
+                &retry,
+                true,
+                retry.max_request_retries,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Final(FinalRetryDisposition::Exhausted(
+                RETRY_REASON_DRAINING.to_string()
+            ))
+        );
+        assert_eq!(
+            decide_upstream_response_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &draining,
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Incomplete,
+            ),
+            RetryDecision::Final(FinalRetryDisposition::ReplayIncomplete(
+                RETRY_REASON_DRAINING.to_string()
+            ))
+        );
+        // Other pool proxy reasons still move to another pool.
+        for reason in [
+            "upstream_unavailable",
+            "model_generation_unavailable",
+            "queue_deadline",
+        ] {
+            assert!(matches!(
+                decide_upstream_response_retry(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &retry_headers("true", Some(reason)),
+                    &retry,
+                    true,
+                    0,
+                    ReplayReadiness::Ready,
+                ),
+                RetryDecision::Retry(UpstreamRetry::AlternateCluster(_))
+            ));
+        }
+        // A draining refusal is not a capacity rejection.
+        assert!(!is_internal_capacity_rejection(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &draining
+        ));
     }
 
     #[test]

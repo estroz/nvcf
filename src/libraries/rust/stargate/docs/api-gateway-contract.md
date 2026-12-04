@@ -295,8 +295,17 @@ marks a `404` with `content-length: 0`, which a Dynamo frontend answers after
 the model leaves its registry. By default, other model server errors, such as
 `429` and `500`, reach the client unchanged.
 
-Stargate retries a marked response on a cluster that this request has not
-tried, up to `--proxy-max-request-retries` (default 2). When no untried
+A pool proxy replica that is shutting down (an L2 pool proxy, see
+[Pylon pool path](pylon-pool-path.md#shutdown)) refuses new tunnel streams
+with a retryable `503` and `x-stargate-retry-reason: draining`, before any
+response byte. Stargate retries it on another backend of the same cluster
+(another replica of the same pool) first, which keeps the pool's cache, and
+on another cluster only when the cluster has no untried backend left (SDD
+D-SG-04). `queue_estimate_mismatch` is retried the same way. Released Pylons
+never send `draining`.
+
+Stargate retries any other marked response on a cluster that this request has
+not tried, up to `--proxy-max-request-retries` (default 2). When no untried
 cluster is left or the retries run out, the client gets the last model server
 response. If every answer that the request got was a `529`, the client gets
 `503` with `x-stargate-error-code: overloaded_error` instead. The LLM API
@@ -315,7 +324,10 @@ sum before its first output, and each retry can wait that long again.
 
 When a reverse-tunnel Pylon gets SIGTERM, it closes its registrations, accepts
 new tunnel streams for up to 2 s more, waits for in-flight requests, and keeps a raw
-QUIC tunnel open up to 1 s after its last request.
+QUIC tunnel open up to 1 s after its last request. On the L2 pool path it
+instead reports its models `draining` on every control stream, waits up to 2 s
+for Stargate's acknowledgement, and then refuses new streams with `draining`
+while in-flight requests finish ([Pylon pool path](pylon-pool-path.md#shutdown)).
 `--pylon-shutdown-drain-timeout-ms` (default 90000) bounds all of these,
 counted from the signal. Pylon then needs up to 5 s more to stop, so set the
 timeout at least 5 s below the pod's termination grace period. With the

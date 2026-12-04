@@ -237,7 +237,8 @@ life of the process.
 ## What a Pool Proxy Must Send
 
 For a pool proxy replica (Pylon or the Dynamo frontend, with pool-link's tunnel
-client and relay role) to become routable on a Stargate replica:
+client and relay role) to become routable on a Stargate replica (Pylon's
+implementation: [Pylon pool path](pylon-pool-path.md)):
 
 1. Dial the reverse listener over raw QUIC (no ALPN), with a projected
    service-account token whose identity holds `serve` and `publish` and whose
@@ -277,7 +278,9 @@ client and relay role) to become routable on a Stargate replica:
    this replica; the pool's other replicas take them), keep serving in-flight
    request streams until they finish, then finish the control stream and close
    the tunnel. Stargate drops only this replica's share, and starts the lease
-   only if it was the pool's last member. Never send `withdraw` or
+   only if it was the pool's last member. Streams Stargate opens before it
+   processed the report get a retryable `draining` refusal, which Stargate
+   retries on another replica of the same pool first (D-SG-04). Never send `withdraw` or
    `desiredState: draining` for a replica's own shutdown: `withdraw` ends the
    whole pool's membership on that Stargate replica, every replica included,
    and `desiredState: draining` stops new conversations for the whole pool.

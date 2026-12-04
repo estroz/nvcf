@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: v2
+name: l2-pool
+description: Mock pool for the L2 end-to-end topology (Pylon plus mock-dynamo pairs sharing one cluster id)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

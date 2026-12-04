@@ -270,13 +270,14 @@ impl WorkerAuthenticator for WatchTokens {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-enum RegionState {
+pub(super) enum RegionState {
     Serving(WatchStargatesResponse),
     Down,
 }
 
 /// Another region's WatchStargates: serves the list it is given, or is down (ends open
 /// streams with an error and refuses new ones). Records each request and its credential.
+/// Shared with the Pylon pool-path suite, whose pools follow a list that includes it.
 #[derive(Clone)]
 struct FakeRegion {
     state: watch::Receiver<RegionState>,
@@ -335,9 +336,9 @@ impl StargateControlPlane for FakeRegion {
     }
 }
 
-struct RunningRegion {
-    url: String,
-    state: watch::Sender<RegionState>,
+pub(super) struct RunningRegion {
+    pub(super) url: String,
+    pub(super) state: watch::Sender<RegionState>,
     requests: RequestLog,
     task: tokio::task::JoinHandle<()>,
 }
@@ -348,7 +349,7 @@ impl Drop for RunningRegion {
     }
 }
 
-async fn start_fake_region(initial: RegionState) -> RunningRegion {
+pub(super) async fn start_fake_region(initial: RegionState) -> RunningRegion {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (state, receiver) = watch::channel(initial);

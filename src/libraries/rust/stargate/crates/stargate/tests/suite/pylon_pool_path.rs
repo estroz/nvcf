@@ -33,6 +33,10 @@
 //!   join, serve, aggregate, stall and liveness, refresh, replica shutdown, withdraw.
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
+//! - D-DSC-02, D-DSC-03, D-DSC-04 (DSC-02, PRL-05, RES-07, DSC-09, RES-03): with one
+//!   environment seed, Pylon follows real Stargate's WatchStargates v2 list (with its pool
+//!   token) and pool-link's tunnel set dials a replica the list adds, drains one that turns
+//!   draining or that a live list drops, and keeps everything through a list outage.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -60,9 +64,10 @@ use dynamo_pool_link::client::{
 use dynamo_pool_link::control::{LoadSource, RelayRole};
 use dynamo_pool_link::state::{Admission, ModelStats, ModelStatus, PoolShare};
 use pylon_lib::l2::{
-    BackoffConfig, MemberState, PoolDeclaration, PoolProxyConfig, PoolProxyHandle, RelayTiming,
-    ReplicaStatus, ReplicaTarget, RolePhase, StargateReplicas, TlsTrust, TokenProvider,
-    TunnelClientConfig, load_pool_declaration, start_pool_proxy,
+    BackoffConfig, DiscoveryConfig, DiscoveryStatus, MemberState, PoolDeclaration, PoolProxyConfig,
+    PoolProxyHandle, RelayTiming, ReplicaStatus, ReplicaTarget, RolePhase, StargateReplicas,
+    TlsTrust, TokenProvider, TunnelClientConfig, TunnelState, load_pool_declaration,
+    start_pool_proxy,
 };
 use pylon_lib::{
     CurrentModelStats, DrainSummary, PylonRuntimeState, StartupReadiness, TunnelForwardingConfig,
@@ -76,7 +81,9 @@ use stargate::auth::{ProjectedTokenAuthenticator, TokenVerifier};
 use stargate::proxy::{PoolControlConfig, ReverseTunnelLiveness};
 use stargate::routing::{RoutedInferenceServerSnapshot, RoutingTargetKey};
 use stargate::runtime::StargateHandle;
-use stargate_proto::pb::InferenceServerStatus;
+use stargate_proto::pb::{
+    InferenceServerStatus, StargateInfo, StargateReplicaState, WatchStargatesResponse,
+};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
@@ -84,6 +91,7 @@ use crate::common::sse::{assert_sse_done, chat_completion_contents, parse_sse_ev
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_configured, wait_until,
 };
+use crate::suite::watch_stargates_v2::{RegionState, start_fake_region};
 
 const MODEL: &str = "pool-model";
 const ISSUER: &str = "https://issuer.c1.l2.test";
@@ -322,6 +330,7 @@ async fn engine_chat(State(state): State<EngineState>, headers: HeaderMap) -> Re
 struct Fixture {
     issuer: TestIssuer,
     handle: StargateHandle,
+    grpc_addr: SocketAddr,
     http_addr: SocketAddr,
     reverse_addr: SocketAddr,
     stargate_id: String,
@@ -365,34 +374,22 @@ impl Fixture {
         routing_keys: &[&str],
         configure: impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig),
     ) -> Self {
-        init_crypto();
-        let issuer = TestIssuer::new(routing_keys);
-        let authenticator = issuer.authenticator();
-        let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
-        let (_grpc_addr, http_addr, runtime) = make_stargate_runtime_with_reverse_configured(
-            stargate_id,
-            reverse_addr,
-            reverse_socket,
-            |config| {
-                config.authenticator = authenticator;
-                // Tunnel liveness short enough to watch a silent tunnel close (D-PXY-01).
-                config.proxy_transport.quic.reverse_tunnel_liveness = ReverseTunnelLiveness {
-                    keep_alive_interval: Duration::from_millis(300),
-                    max_idle_timeout: Duration::from_millis(2000),
-                };
-                config.pool_control = PoolControlConfig {
-                    go_away_drain: Duration::from_secs(1),
-                    ..PoolControlConfig::default()
-                };
-                configure(config);
-            },
-        );
-        let handle = runtime.start().await.expect("stargate should start");
+        Self::start_with_issuer(stargate_id, TestIssuer::new(routing_keys), configure).await
+    }
+
+    async fn start_with_issuer(
+        stargate_id: &str,
+        issuer: TestIssuer,
+        configure: impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig),
+    ) -> Self {
+        let built = build_l2_stargate(stargate_id, &issuer, configure);
+        let handle = built.runtime.start().await.expect("stargate should start");
         Self {
             issuer,
             handle,
-            http_addr,
-            reverse_addr,
+            grpc_addr: built.grpc_addr,
+            http_addr: built.http_addr,
+            reverse_addr: built.reverse_addr,
             stargate_id: stargate_id.to_owned(),
             files: tempfile::tempdir().unwrap(),
             client: reqwest::Client::new(),
@@ -459,9 +456,14 @@ impl Fixture {
     }
 
     async fn chat(&self, request_id: &str) -> ChatResult {
+        self.chat_at(self.http_addr, request_id).await
+    }
+
+    /// A chat request through the Stargate whose HTTP listener is `http_addr`.
+    async fn chat_at(&self, http_addr: SocketAddr, request_id: &str) -> ChatResult {
         let response = self
             .client
-            .post(format!("http://{}/v1/chat/completions", self.http_addr))
+            .post(format!("http://{http_addr}/v1/chat/completions"))
             .header("x-model", MODEL)
             .header("x-request-id", request_id)
             .header("x-input-tokens", "4")
@@ -514,6 +516,50 @@ impl Fixture {
     async fn shutdown(self) {
         self.handle.begin_shutdown();
         self.handle.wait_for_shutdown(Duration::from_secs(10)).await;
+    }
+}
+
+/// A Stargate with projected-token pool auth, built (its listeners bound) but not started.
+struct BuiltStargate {
+    runtime: stargate::runtime::StargateRuntime,
+    grpc_addr: SocketAddr,
+    http_addr: SocketAddr,
+    reverse_addr: SocketAddr,
+}
+
+/// Builds a Stargate for these tests: `issuer`'s production pool authenticator, the reverse
+/// listener, short tunnel liveness and goAway drain, then `configure`.
+fn build_l2_stargate(
+    stargate_id: &str,
+    issuer: &TestIssuer,
+    configure: impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig),
+) -> BuiltStargate {
+    init_crypto();
+    let authenticator = issuer.authenticator();
+    let (reverse_addr, reverse_socket) = bind_ephemeral_udp();
+    let (grpc_addr, http_addr, runtime) = make_stargate_runtime_with_reverse_configured(
+        stargate_id,
+        reverse_addr,
+        reverse_socket,
+        |config| {
+            config.authenticator = authenticator;
+            // Tunnel liveness short enough to watch a silent tunnel close (D-PXY-01).
+            config.proxy_transport.quic.reverse_tunnel_liveness = ReverseTunnelLiveness {
+                keep_alive_interval: Duration::from_millis(300),
+                max_idle_timeout: Duration::from_millis(2000),
+            };
+            config.pool_control = PoolControlConfig {
+                go_away_drain: Duration::from_secs(1),
+                ..PoolControlConfig::default()
+            };
+            configure(config);
+        },
+    );
+    BuiltStargate {
+        runtime,
+        grpc_addr,
+        http_addr,
+        reverse_addr,
     }
 }
 
@@ -1385,6 +1431,282 @@ async fn a_permanently_refused_hello_leaves_the_replica_unready() {
     assert_eq!(a.handle().relay_role().stats().hello_retries, 0);
     let result = fixture.chat("refused").await;
     assert_ne!(result.status, 200);
+    fixture.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Discovery: the replica list drives the tunnels
+// ---------------------------------------------------------------------------
+
+/// Stargate's list heartbeat in the discovery test: short, so a list change reaches the pool
+/// fast and a fresh replica's startup hold (clamped to two heartbeats) is short.
+const LIST_HEARTBEAT: Duration = Duration::from_millis(500);
+
+/// Configures a Stargate of `region` that lists its replicas with WatchStargates v2 and
+/// requires a pool token for it (the mode with an issuer registry, D-DSC-01).
+fn list_region(
+    config: &mut stargate::runtime::StargateRuntimeConfig,
+    region: &str,
+    require_token: bool,
+) {
+    config.dns_poll_interval = Duration::from_millis(100);
+    config.watch_heartbeat_interval = LIST_HEARTBEAT;
+    config.watch_stargates.list.region = region.to_owned();
+    if require_token {
+        config.watch_stargates.auth = stargate::replica_discovery::WatchStargatesAuth::PoolToken {
+            allow_unauthenticated_v1: false,
+        };
+    }
+}
+
+/// A replica that follows the list at `seed` (`--l2-discovery-seed`), with short list and
+/// reconnect timing.
+fn follow_seed(seed: String) -> ReplicaOptions {
+    ReplicaOptions {
+        configure: Box::new(move |config| {
+            let mut discovery = DiscoveryConfig::new(seed);
+            discovery.heartbeat = LIST_HEARTBEAT;
+            discovery.idle_timeout = LIST_HEARTBEAT * 3;
+            discovery.open_timeout = Duration::from_secs(2);
+            discovery.backoff = BackoffConfig {
+                initial: Duration::from_millis(100),
+                max: Duration::from_millis(500),
+                reset_after: Duration::from_secs(60),
+            };
+            config.replicas = StargateReplicas::Discovery(Box::new(discovery));
+        }),
+        ..ReplicaOptions::default()
+    }
+}
+
+/// Waits until `count` Stargate replicas count `replica` a member.
+async fn wait_members(replica: &Replica, count: usize) {
+    let handle = replica.handle();
+    eventually(&format!("a member of {count} Stargate replicas"), || {
+        let members = handle
+            .relay_role()
+            .status()
+            .values()
+            .filter(|state| **state == MemberState::Member)
+            .count();
+        let states = handle.tunnel_states().unwrap_or_default();
+        async move {
+            if members == count {
+                Ok(())
+            } else {
+                Err(format!("{members} members, tunnels {states:?}"))
+            }
+        }
+    })
+    .await;
+}
+
+/// Waits until `stargate` offers (`offered`) or stops offering replica `name` for [`MODEL`].
+async fn wait_offered_by(stargate: &StargateHandle, name: &str, offered: bool) {
+    let what = format!("{name} offered: {offered}");
+    eventually(&what, || async {
+        let candidates = stargate
+            .state()
+            .candidates_for_target(&RoutingTargetKey {
+                routing_key: None,
+                model_id: MODEL.to_owned(),
+            })
+            .await;
+        let is_offered = candidates
+            .iter()
+            .any(|snapshot| snapshot.inference_server_id == name);
+        if is_offered == offered {
+            Ok(())
+        } else {
+            Err(format!("{} offered", candidates.len()))
+        }
+    })
+    .await;
+}
+
+/// How many tunnels the replica's tunnel set runs.
+fn running_tunnels(replica: &Replica) -> usize {
+    replica
+        .handle()
+        .tunnel_states()
+        .unwrap_or_default()
+        .values()
+        .filter(|state| matches!(state, TunnelState::Running(_)))
+        .count()
+}
+
+// D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03), D-PXY-05
+// (SRD PXY-08): one environment seed. Pylon follows Stargate A's environment list (region a, which
+// follows region b) with its pool token; pool-link's tunnel set dials every listed replica. A
+// Stargate that starts in region b is added to the list and dialed, and the pool becomes a member
+// there too; once it shuts down it is listed as draining and its tunnel is drained, while the
+// replica stays a member of A and ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_replica_list_from_one_seed_drives_the_tunnels() {
+    let issuer = TestIssuer::new(&[""]);
+    // Region b's Stargate: built now so its address is known, started later. Region a reads its
+    // list without a token (its own watch auth stays open in this test).
+    let region_b = build_l2_stargate("sg-b", &issuer, |config| {
+        list_region(config, "region-b", false);
+    });
+    let region_b_url = format!("http://{}", region_b.grpc_addr);
+    let fixture = Fixture::start_with_issuer("sg-a", issuer, |config| {
+        list_region(config, "region-a", true);
+        config.remote_watch_stargate_urls = vec![region_b_url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(region_b_url.clone(), "region-b".to_owned());
+        config.watch_stargates.remote_startup_wait = LIST_HEARTBEAT;
+    })
+    .await;
+    let seed = format!("http://{}", fixture.grpc_addr);
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let replica = Replica::start(&fixture, "replica-a", &declaration, follow_seed(seed)).await;
+
+    // Region a only: the list holds Stargate A, and region b is still pending.
+    replica.wait_ready().await;
+    fixture
+        .wait_offered("replica-a offered by A", &["replica-a"])
+        .await;
+    let handle = replica.handle();
+    assert!(
+        matches!(
+            handle.discovery_status(),
+            Some(DiscoveryStatus::Live { version: 2 })
+        ),
+        "{:?}",
+        handle.discovery_status()
+    );
+    assert_eq!(handle.replica_statuses().len(), 1);
+    // D-SEC-03 (SRD PSA-02): the list was read with the pool's projected token.
+    assert!(
+        fixture.metric("watch_stargates_streams_total", &[("auth", "pool")]) >= 1.0,
+        "the seed authenticated the pool token"
+    );
+    fixture.chat("via-a-0").await.assert_complete();
+
+    // A Stargate starts in region b: A lists it, and Pylon dials it.
+    let b_handle = region_b
+        .runtime
+        .start()
+        .await
+        .expect("region b's stargate should start");
+    wait_members(&replica, 2).await;
+    assert_eq!(replica.handle().replica_statuses().len(), 2);
+    wait_offered_by(&b_handle, "replica-a", true).await;
+    let via_b = fixture.chat_at(region_b.http_addr, "via-b-0").await;
+    via_b.assert_complete();
+    assert_eq!(via_b.served_by.as_deref(), Some("replica-a"));
+
+    // Region b's Stargate shuts down: it lists itself draining, and Pylon drains its tunnel; the
+    // relay forgets it, and the replica stays a ready member of A.
+    b_handle.begin_shutdown();
+    eventually("region b's tunnel drained", || async {
+        match running_tunnels(&replica) {
+            1 => Ok(()),
+            running => Err(format!("{running} running")),
+        }
+    })
+    .await;
+    wait_members(&replica, 1).await;
+    assert!(b_handle.wait_for_shutdown(Duration::from_secs(10)).await);
+    assert!(replica.handle().is_ready());
+    for index in 0..3 {
+        let result = fixture.chat(&format!("via-a-after-{index}")).await;
+        result.assert_complete();
+        assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    }
+    fixture.shutdown().await;
+}
+
+// D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): a replica a live list drops is
+// drained, while it still runs. Region b's seed is a stand-in whose list names real Stargate B;
+// Stargate A follows it, and Pylon follows A. While region b lists B, Pylon dials B and B offers
+// the replica. Once region b's live list omits B, Pylon drains B's tunnel and B stops offering
+// it; an outage of region b then changes nothing, and listing B again dials it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_the_list_drops_is_drained_while_it_runs() {
+    let issuer = TestIssuer::new(&[""]);
+    let stargate_b = build_l2_stargate("sg-b", &issuer, |config| {
+        list_region(config, "region-b", false);
+    });
+    let b_handle = stargate_b
+        .runtime
+        .start()
+        .await
+        .expect("stargate b should start");
+    // Region b's list: B under the ID its handshake ack announces, at its reverse listener.
+    let b_entry = StargateInfo {
+        stargate_id: "region-b/sg-b".to_owned(),
+        advertise_addr: stargate_b.grpc_addr.to_string(),
+        region: "region-b".to_owned(),
+        sni_name: "stargate".to_owned(),
+        ingress_address: stargate_b.reverse_addr.to_string(),
+        state: StargateReplicaState::Ready as i32,
+        ..StargateInfo::default()
+    };
+    let region_b_list = |entries: Vec<StargateInfo>| WatchStargatesResponse {
+        stargates: entries,
+        version: stargate_proto::WATCH_STARGATES_VERSION,
+        region: "region-b".to_owned(),
+        ..WatchStargatesResponse::default()
+    };
+    let region_b =
+        start_fake_region(RegionState::Serving(region_b_list(vec![b_entry.clone()]))).await;
+    let region_b_url = region_b.url.clone();
+    let fixture = Fixture::start_with_issuer("sg-a", issuer, |config| {
+        list_region(config, "region-a", true);
+        config.remote_watch_stargate_urls = vec![region_b_url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(region_b_url, "region-b".to_owned());
+        config.watch_stargates.remote_startup_wait = LIST_HEARTBEAT;
+    })
+    .await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let seed = format!("http://{}", fixture.grpc_addr);
+    let mut replica = Replica::start(&fixture, "replica-a", &declaration, follow_seed(seed)).await;
+
+    replica.wait_ready().await;
+    wait_members(&replica, 2).await;
+    wait_offered_by(&b_handle, "replica-a", true).await;
+    let via_b = fixture.chat_at(stargate_b.http_addr, "via-b-0").await;
+    via_b.assert_complete();
+
+    // Region b's live list drops B: Pylon drains B's tunnel although B still runs.
+    region_b
+        .state
+        .send(RegionState::Serving(region_b_list(Vec::new())))
+        .unwrap();
+    wait_members(&replica, 1).await;
+    wait_offered_by(&b_handle, "replica-a", false).await;
+    assert_eq!(running_tunnels(&replica), 1);
+    assert!(replica.handle().is_ready(), "still a member of A");
+
+    // Region b goes down: a list outage removes nothing and adds nothing (D-DSC-04).
+    region_b.state.send(RegionState::Down).unwrap();
+    tokio::time::sleep(LIST_HEARTBEAT * 3).await;
+    assert_eq!(running_tunnels(&replica), 1);
+    assert!(replica.handle().is_ready());
+    fixture.chat("via-a-0").await.assert_complete();
+
+    // Region b lists B again: Pylon dials it again.
+    region_b
+        .state
+        .send(RegionState::Serving(region_b_list(vec![b_entry])))
+        .unwrap();
+    wait_members(&replica, 2).await;
+    wait_offered_by(&b_handle, "replica-a", true).await;
+    fixture
+        .chat_at(stargate_b.http_addr, "via-b-1")
+        .await
+        .assert_complete();
+
+    replica.shutdown().await;
+    b_handle.begin_shutdown();
+    assert!(b_handle.wait_for_shutdown(Duration::from_secs(10)).await);
     fixture.shutdown().await;
 }
 

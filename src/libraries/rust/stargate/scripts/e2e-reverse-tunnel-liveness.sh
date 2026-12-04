@@ -40,11 +40,14 @@ Before the cases, Stargate must refuse to start with a keep-alive interval
 that is not below the idle timeout.
 
 The protocol `l2-pool` runs the same cases on the L2 projected-token path
-(SDD D-PXY-01, D-PRL-01, D-SEC-03): Stargate authenticates pools with a test
-issuer registry (a pinned RS256 key), and each Pylon is a pool proxy replica of
-its own pool (`--l2-pool-config`, `--l2-token-file`, `--l2-seed`) that dials
-with pool-link's tunnel client, handshake v2 and the control stream. Tunnel
-closes and rejoins are read from Stargate's `stargate_pool_members` gauge.
+(SDD D-PXY-01, D-PRL-01, D-SEC-03, D-DSC-02): Stargate authenticates pools
+with a test issuer registry (a pinned RS256 key) and lists itself in
+WatchStargates v2 (`--region`, `--replica-ingress-address`). Each Pylon is a
+pool proxy replica of its own pool (`--l2-pool-config`, `--l2-token-file`)
+that follows that list from one seed (`--l2-discovery-seed`, with its pool
+token) and dials the listed replica with pool-link's tunnel client, handshake
+v2 and the control stream. Tunnel closes and rejoins are read from Stargate's
+`stargate_pool_members` gauge.
 
 The script exits non-zero when any expectation fails.
 
@@ -232,7 +235,9 @@ stargate_args() {
     local protocol="$1"
     if [[ "${protocol}" == l2-pool ]]; then
         protocol=raw-quic
-        printf '%s\n' --issuer-registry-path "${l2_dir}/registry.yaml"
+        printf '%s\n' --issuer-registry-path "${l2_dir}/registry.yaml" \
+            --region e2e-region \
+            --replica-ingress-address "127.0.0.1:${sg_reverse}"
     fi
     printf '%s\n' \
         --stargate-id e2e-stargate \
@@ -382,7 +387,7 @@ start_stack() {
             link_args=(
                 --l2-pool-config "${l2_dir}/pool.json"
                 --l2-token-file "${l2_dir}/token-${name}"
-                --l2-seed "127.0.0.1:${sg_reverse}"
+                --l2-discovery-seed "http://127.0.0.1:${sg_grpc}"
                 --l2-replica-id "pylon-${name}"
             )
         else

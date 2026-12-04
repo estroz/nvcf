@@ -174,9 +174,10 @@ last pool left goes back to `WARMING`. `DRAINING` is never undone.
   bound passed; then a region still unread is listed as `PENDING` with its
   configured region and no entry. A reader following the rule above therefore
   never drops another region's replicas because a replica restarted. The bound
-  must be at most two `--watch-heartbeat-ms` (Stargate refuses to start
-  otherwise), so the held stream sends its first list at least one heartbeat
-  before a reader's idle timeout (three heartbeats) would give up on it.
+  is clamped, with a warning, to two `--watch-heartbeat-ms`, so the held stream
+  sends its first list at least one heartbeat before a reader's idle timeout
+  (three heartbeats) would give up on it. The chart renders it as
+  `min(10000, 2 x watchHeartbeatMs)` when `remoteRegions` is set.
 
 Outbound watches retry with jittered exponential backoff from 1 s to 30 s,
 reset only once a stream stayed up for a heartbeat (so a source that answers
@@ -195,7 +196,12 @@ Removal and outages (D-DSC-04, server side; SRD DSC-09):
   only add to the region's set (a fresh remote pod whose first lookup failed
   answers with itself alone), as a reader applies them. The
   `watch_stargates_stale_remote_sources` gauge counts stale sources.
-- Mixed versions: a v1 source is `LIVE` only while its stream is up. A region
+- Mixed versions: `v2` is sticky per seed. Once a seed has answered v2, a later
+  v1 answer from it (an old pod reached through the router while its region
+  upgrades) is reachable but not authoritative: the source stays `STALE` with
+  its last v2 set until a v2 answer comes again, so IDs never flip between the
+  bare and the region-qualified form. A v1 source is `LIVE` only while its
+  stream is up. A region
   served only by v1 sources is best effort: a released Stargate whose lookup
   fails answers with itself alone, and an older router with no ready pod
   answers an empty list, which removes the region's replicas until it answers
@@ -362,7 +368,7 @@ already labels them. SDD D-API-06 moves it to a restricted listener.
 | `--follow-remote-regions` | `STARGATE_FOLLOW_REMOTE_REGIONS` | `true` | Read the other regions' lists |
 | `--pool-coverage-grace-ms` | `STARGATE_POOL_COVERAGE_GRACE_MS` | `30000` | Coverage grace |
 | `--remote-region` | `STARGATE_REMOTE_REGIONS` | none | `REGION=URL`: another region's seed, followed for the v2 environment list; requires `--region` (repeatable) |
-| `--remote-regions-startup-wait-ms` | `STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS` | `10000` | Longest hold of the environment list for unread regions after startup; at most two `--watch-heartbeat-ms` |
+| `--remote-regions-startup-wait-ms` | `STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS` | `10000` | Longest hold of the environment list for unread regions after startup; clamped to two `--watch-heartbeat-ms` |
 | `--max-unauthenticated-watches` | `STARGATE_MAX_UNAUTHENTICATED_WATCHES` | unset: uncapped without the registry, 1024 in the v1 migration mode | Concurrent unauthenticated streams, all callers |
 
 stargate-k8s-router: `--max-forwarded-watches` (`STARGATE_ROUTER_MAX_FORWARDED_WATCHES`,

@@ -143,16 +143,15 @@ impl Default for WatchStargatesConfig {
 impl WatchStargatesConfig {
     // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): federation needs regions, and the startup
     // hold must end well before a reader gives up on a silent stream.
-    /// Checks the settings against the WatchStargates heartbeat:
+    /// Checks the settings:
     /// - following other regions (`--remote-region`) requires this replica's `--region`:
     ///   region-qualified IDs and the reader rule (sources attributed to regions) rest on it;
-    /// - no `--remote-region` names this replica's own region;
-    /// - the startup hold (`--remote-regions-startup-wait-ms`) is at most two heartbeats, so
-    ///   it ends at least one heartbeat before a reader's idle timeout (three heartbeats).
+    /// - no `--remote-region` names this replica's own region.
     ///
     /// `--remote-stargate-url` without a region needs none of this: it is handed to v1
-    /// readers only and never followed.
-    pub fn validate(&self, watch_heartbeat: Duration) -> Result<(), String> {
+    /// readers only and never followed. The startup hold is clamped, not refused
+    /// ([`Self::effective_remote_startup_wait`]).
+    pub fn validate(&self) -> Result<(), String> {
         if !self.follow_remote_regions || self.remote_regions.is_empty() {
             return Ok(());
         }
@@ -174,17 +173,27 @@ impl WatchStargatesConfig {
                 "--remote-region names this replica's own region {region} for {url}"
             ));
         }
+        Ok(())
+    }
+
+    // D-DSC-04 (SRD DSC-09): the startup hold ends well before a reader gives up on a silent
+    // stream.
+    /// The startup hold (`--remote-regions-startup-wait-ms`) clamped to two heartbeats, so
+    /// it ends at least one heartbeat before a reader's idle timeout (three heartbeats). A
+    /// longer configured value is clamped with a warning rather than refused, so a lower
+    /// `--watch-heartbeat-ms` never stops a replica from starting.
+    pub fn effective_remote_startup_wait(&self, watch_heartbeat: Duration) -> Duration {
         let longest = watch_heartbeat.saturating_mul(2);
         if self.remote_startup_wait > longest {
-            return Err(format!(
-                "--remote-regions-startup-wait-ms ({} ms) must be at most two \
-                 --watch-heartbeat-ms ({} ms): readers treat a stream silent for three \
-                 heartbeats as unavailable",
-                self.remote_startup_wait.as_millis(),
-                longest.as_millis()
-            ));
+            warn!(
+                configured_ms = self.remote_startup_wait.as_millis(),
+                clamped_ms = longest.as_millis(),
+                "--remote-regions-startup-wait-ms is longer than two --watch-heartbeat-ms; \
+                 clamping it so readers do not time out on the held environment list"
+            );
+            return longest;
         }
-        Ok(())
+        self.remote_startup_wait
     }
 }
 
@@ -297,7 +306,8 @@ impl StargateService {
                         .map(|url| (url, region.clone()))
                 })
                 .collect(),
-            remote_startup_wait: watch.remote_startup_wait,
+            remote_startup_wait: watch
+                .effective_remote_startup_wait(config.watch_heartbeat_interval),
             metrics: config.metrics.clone(),
         });
         if !matches!(watch.auth, WatchStargatesAuth::Open) {
@@ -629,7 +639,7 @@ mod tests {
         let heartbeat = Duration::from_secs(5);
         let mut config = WatchStargatesConfig::default();
         assert_eq!(
-            config.validate(heartbeat),
+            config.validate(),
             Ok(()),
             "no remote regions: no region needed"
         );
@@ -637,29 +647,41 @@ mod tests {
         config
             .remote_regions
             .insert("https://b.example:443".to_owned(), "region-b".to_owned());
-        let error = config.validate(heartbeat).unwrap_err();
+        let error = config.validate().unwrap_err();
         assert!(
             error.contains("requires this replica's --region"),
             "{error}"
         );
 
         config.list.region = "region-a".to_owned();
-        assert_eq!(config.validate(heartbeat), Ok(()));
+        assert_eq!(config.validate(), Ok(()));
 
+        assert_eq!(
+            config.effective_remote_startup_wait(heartbeat),
+            Duration::from_secs(10),
+            "the default is exactly two heartbeats"
+        );
         config.remote_startup_wait = Duration::from_millis(10_001);
-        let error = config.validate(heartbeat).unwrap_err();
-        assert!(error.contains("at most two"), "{error}");
+        assert_eq!(
+            config.validate(),
+            Ok(()),
+            "a longer hold is clamped, not refused"
+        );
+        assert_eq!(
+            config.effective_remote_startup_wait(Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
         config.remote_startup_wait = Duration::from_secs(10);
 
         config
             .remote_regions
             .insert("https://a.example:443".to_owned(), "region-a".to_owned());
-        let error = config.validate(heartbeat).unwrap_err();
+        let error = config.validate().unwrap_err();
         assert!(error.contains("own region"), "{error}");
 
         config.follow_remote_regions = false;
         config.list.region.clear();
-        assert_eq!(config.validate(heartbeat), Ok(()), "nothing is followed");
+        assert_eq!(config.validate(), Ok(()), "nothing is followed");
     }
 
     fn list_models_request(routing_key: Option<&str>, model_ids: &[&str]) -> ListModelsRequest {

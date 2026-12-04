@@ -302,9 +302,11 @@ pub(crate) struct RemoteSource {
     /// When the state was entered, Unix milliseconds; 0 while pending. Unchanged while the
     /// state holds, so a source's heartbeat does not republish the list.
     pub(crate) since_unix_ms: u64,
-    /// The source's last answer was a v2 list. Within a region, a live v2 source decides; a
-    /// v1 source (a released Stargate, an older router) can add entries but never remove
-    /// those a v2 source of the region listed.
+    /// The seed has answered with a v2 list at least once (sticky). Within a region, a live
+    /// v2 source decides; a v1 source (a released Stargate, an older router) can add entries
+    /// but never remove those a v2 source of the region listed. A v1 answer from a seed that
+    /// answered v2 before (an old pod reached during the region's upgrade) leaves the source
+    /// stale with its last v2 set: its bare IDs must not replace the region-qualified ones.
     pub(crate) v2: bool,
     /// The source reported this replica's own region (a seed resolving to this region):
     /// its entries and status are left out, since they would echo local replicas and, while

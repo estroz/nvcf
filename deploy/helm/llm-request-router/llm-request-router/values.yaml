@@ -267,7 +267,8 @@ llmRequestRouter:
     # Other regions' WatchStargates seeds, as region: URL (SDD D-DSC-01,
     # D-DSC-04). Only these are followed for the v2 environment list, and they
     # require region above. remoteWatchUrls entries without a region are handed
-    # to v1 readers (Pylons) only.
+    # to v1 readers (Pylons) only. With remoteRegions set, the startup hold of the
+    # v2 environment list renders as min(10000, 2 x watchHeartbeatMs).
     remoteRegions: {}
 
   transport:

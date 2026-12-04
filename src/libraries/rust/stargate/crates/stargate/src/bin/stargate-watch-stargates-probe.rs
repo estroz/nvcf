@@ -67,8 +67,10 @@ where
     let endpoint = endpoint_from_addr(&args.addr);
 
     let mut last_error = "no attempts ran".to_string();
+    // A v1 request (version 0): the probe checks the list released clients read.
+    let v1 = WatchStargatesRequest::default();
     for attempt in 1..=args.attempts {
-        last_error = match watch_stargates_fn(endpoint.clone(), WatchStargatesRequest {}).await {
+        last_error = match watch_stargates_fn(endpoint.clone(), v1).await {
             Ok(response) => match validate_snapshot(&response, args) {
                 Ok(()) => {
                     let ids: Vec<_> = response
@@ -278,8 +280,10 @@ mod tests {
                 advertise_addr: format!("{stargate_id}.stargate.external:50071"),
                 http_advertise_addr: String::new(),
                 grpc_pylon_dial_addr: String::new(),
+                ..Default::default()
             }],
             watch_stargate_urls: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -377,7 +381,7 @@ mod tests {
     async fn watch_stargates_once_reads_first_snapshot() {
         let endpoint = spawn_watch_server(response_with_stargate("stargate-0")).await;
 
-        let response = watch_stargates_once(&endpoint, WatchStargatesRequest {})
+        let response = watch_stargates_once(&endpoint, WatchStargatesRequest::default())
             .await
             .expect("watch call should read first snapshot");
 
@@ -411,6 +415,7 @@ mod tests {
                         http_advertise_addr: String::new(),
                         grpc_pylon_dial_addr: "stargate-grpc-lb.region-a.svc.cluster.local:443"
                             .to_string(),
+                        ..Default::default()
                     },
                     StargateInfo {
                         stargate_id: "stargate-0".to_string(),
@@ -420,9 +425,11 @@ mod tests {
                         http_advertise_addr: String::new(),
                         grpc_pylon_dial_addr: "stargate-grpc-lb.region-a.svc.cluster.local:443"
                             .to_string(),
+                        ..Default::default()
                     },
                 ],
                 watch_stargate_urls: vec!["stargate.region-b.svc.cluster.local:50071".to_string()],
+                ..Default::default()
             },
             &args,
         )
@@ -444,8 +451,10 @@ mod tests {
                     advertise_addr: "stargate.region-b.svc.cluster.local:50071".to_string(),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 }],
                 watch_stargate_urls: vec!["stargate.region-b.svc.cluster.local:50071".to_string()],
+                ..Default::default()
             },
             &args,
         )

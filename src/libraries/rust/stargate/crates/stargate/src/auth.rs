@@ -101,6 +101,12 @@ pub enum AuthPurpose {
     Publish,
     /// Both rights; the strictest purpose, used when none is given.
     ServeAndPublish,
+    /// Read the Stargate replica list (WatchStargates): any right, and no
+    /// routing key binding, so a discovery-only identity (one whose
+    /// namespace declares no routing key) can read it.
+    // D-DSC-01 (SRD DSC-10): WatchStargates v2 authenticates callers with a pool
+    // token holding any right.
+    Discover,
 }
 
 impl AuthPurpose {
@@ -111,17 +117,30 @@ impl AuthPurpose {
             Self::Serve => "serve",
             Self::Publish => "publish",
             Self::ServeAndPublish => "serve_and_publish",
+            Self::Discover => "discover",
         }
     }
 
-    /// Rights an identity must hold for this purpose.
+    /// Rights an identity must hold for this purpose. [`Self::Discover`] needs
+    /// none in particular but at least one ([`Self::needs_any_right`]).
     pub const fn required_rights(self) -> &'static [PoolRight] {
         match self {
-            Self::Any => &[],
+            Self::Any | Self::Discover => &[],
             Self::Serve => &[PoolRight::Serve],
             Self::Publish => &[PoolRight::Publish],
             Self::ServeAndPublish => &[PoolRight::Serve, PoolRight::Publish],
         }
+    }
+
+    /// Whether the identity must hold at least one right, whichever it is.
+    pub const fn needs_any_right(self) -> bool {
+        matches!(self, Self::Discover)
+    }
+
+    /// Whether the purpose works without binding the connection to one
+    /// routing key (identity-only and discovery purposes).
+    pub const fn binds_routing_key(self) -> bool {
+        !matches!(self, Self::Any | Self::Discover)
     }
 }
 
@@ -155,6 +174,19 @@ pub trait WorkerAuthenticator: Send + Sync {
     /// the refusal that should close its stream or connection. Counts
     /// refusals. Default: unchanged, for authenticators without principals.
     fn revalidate_pool(
+        &self,
+        principal: &Arc<PoolPrincipal>,
+    ) -> std::result::Result<Arc<PoolPrincipal>, AuthRefusal> {
+        Ok(principal.clone())
+    }
+
+    /// Re-checks a live principal that was authenticated for
+    /// [`AuthPurpose::Discover`] (a WatchStargates stream): like
+    /// [`Self::revalidate_pool`], but without the routing key binding, which
+    /// discovery never had. Default: unchanged.
+    // D-DSC-01 (SRD DSC-10), D-SEC-03 (SRD PSA-06): a watch stream ends when its
+    // credential lapses.
+    fn revalidate_discovery(
         &self,
         principal: &Arc<PoolPrincipal>,
     ) -> std::result::Result<Arc<PoolPrincipal>, AuthRefusal> {

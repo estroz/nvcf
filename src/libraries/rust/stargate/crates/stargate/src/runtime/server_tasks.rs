@@ -40,6 +40,16 @@ pub(super) fn into_tokio_tcp_listener(
         .with_context(|| format!("failed to convert {name} listener"))
 }
 
+/// HTTP/2 keepalive ping interval on the control-plane gRPC server.
+pub(crate) const CONTROL_PLANE_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(20);
+/// How long an unanswered keepalive ping waits before the connection is closed.
+pub(crate) const CONTROL_PLANE_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+// D-SG-17 (SRD OVL-06): HTTP/2 keepalive closes a silently dead connection within about
+// 30 s, so its WatchStargates streams release their per-principal and global permits
+// instead of holding them until TCP gives up.
 pub(super) fn spawn_control_plane_grpc_server(
     tasks: &CriticalTaskGroup,
     listener: tokio::net::TcpListener,
@@ -54,6 +64,8 @@ pub(super) fn spawn_control_plane_grpc_server(
             req
         });
         Server::builder()
+            .http2_keepalive_interval(Some(CONTROL_PLANE_HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(CONTROL_PLANE_HTTP2_KEEPALIVE_TIMEOUT))
             .layer(authority_layer)
             .add_service(StargateControlPlaneServer::new(service))
             .serve_with_incoming_shutdown(incoming, stop.cancelled_owned())

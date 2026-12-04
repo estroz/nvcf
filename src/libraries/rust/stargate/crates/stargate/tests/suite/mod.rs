@@ -29,3 +29,4 @@ mod reverse_tunnel;
 mod routing_expressions;
 mod routing_key;
 mod stats_discovery;
+mod watch_stargates_v2;

@@ -38,8 +38,8 @@ pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_view::{
-    AdmitRefusal, AdmittedMember, AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd,
-    MemberSlot, PoolMember, PoolView,
+    AdmitRefusal, AdmittedMember, AnnouncedDrain, CoverageReportInput, LeaseTicket,
+    MemberAdmission, MemberEnd, MemberSlot, PoolMember, PoolView,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]

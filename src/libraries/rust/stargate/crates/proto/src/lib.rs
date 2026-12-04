@@ -19,6 +19,16 @@ pub mod gateway_pb {
 
 pub const REGISTRATION_HEARTBEAT_MS_METADATA: &str = "x-stargate-registration-heartbeat-ms";
 
+/// WatchStargates list protocol version this build serves and requests (SDD 3.7, D-DSC-01,
+/// D-DSC-06; SRD DSC-13, SVC-04).
+///
+/// `WatchStargatesRequest::version` 0 (an empty request, as released Pylons send) asks for the
+/// v1 list; `WatchStargatesResponse::version` 0 (a released server) means the answer is a v1
+/// list. A v2 reader that gets version 0 falls back to v1 behaviour: it follows
+/// `watch_stargate_urls` and treats every listed replica as serving.
+// D-DSC-06 (SRD DSC-13, SVC-04): the discovery interface carries a version.
+pub const WATCH_STARGATES_VERSION: u32 = 2;
+
 pub mod pb {
     tonic::include_proto!("stargate");
 
@@ -93,6 +103,9 @@ pub mod pb {
 mod released_wire_fixtures;
 
 #[cfg(test)]
+mod watch_stargates_contract;
+
+#[cfg(test)]
 mod tests {
     use crate::pb::{StargateInfo, WatchStargatesResponse};
     use prost::Message;
@@ -129,18 +142,21 @@ mod tests {
                     advertise_addr: "10.0.0.2:50071".to_string(),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 },
                 StargateInfo {
                     stargate_id: "stargate-0".to_string(),
                     advertise_addr: "10.0.0.1:50071".to_string(),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 },
                 StargateInfo {
                     stargate_id: "stargate-1".to_string(),
                     advertise_addr: "duplicate-should-be-dropped:50071".to_string(),
                     http_advertise_addr: String::new(),
                     grpc_pylon_dial_addr: String::new(),
+                    ..Default::default()
                 },
             ],
             watch_stargate_urls: vec![
@@ -149,6 +165,7 @@ mod tests {
                 "remote-a:50071".to_string(),
                 "remote-b:50071".to_string(),
             ],
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&response).expect("response should serialize");

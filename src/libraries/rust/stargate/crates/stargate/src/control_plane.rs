@@ -13,13 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::Stream;
-use tokio::sync::watch;
+use parking_lot::Mutex;
+use serde::Serialize;
+use stargate_auth::AuthTokenProvider;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
 
@@ -29,6 +32,7 @@ use stargate_forwarding::{
 
 use crate::auth::{AuthPurpose, WorkerAuthenticator};
 use crate::discovery::Discovery;
+use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use stargate_runtime::CriticalTaskGroup;
 
@@ -40,9 +44,28 @@ use stargate_proto::pb::{
     WatchStargatesRequest, WatchStargatesResponse,
 };
 
+mod coverage;
 mod registration;
+mod replica_follower;
+mod replica_list;
+mod watch_access;
 mod watch_stargates;
 
+pub use self::coverage::DEFAULT_POOL_COVERAGE_GRACE;
+pub(crate) use self::replica_list::ListView;
+pub(crate) use self::replica_list::ReverseTunnelFacts;
+pub(crate) use self::replica_list::qualify_id;
+pub use self::replica_list::{PeerSniTemplate, ReplicaListConfig};
+pub use self::watch_access::{
+    DEFAULT_MAX_UNAUTHENTICATED_WATCHES, DEFAULT_MAX_WATCHES_PER_PRINCIPAL, WatchStargatesAuth,
+};
+pub(crate) use self::watch_access::{
+    REFUSAL_REASONS as WATCH_REFUSAL_REASONS, STREAM_AUTH as WATCH_STREAM_AUTH,
+};
+pub use self::watch_stargates::DEFAULT_REMOTE_STARTUP_WAIT;
+pub(crate) use self::watch_stargates::ReplicaListHandle;
+
+use self::coverage::CoverageReport;
 /// The gRPC registration path, for tests that run it next to a control stream (D-SG-30).
 #[cfg(test)]
 pub(crate) use self::registration::process_registration_stream as process_registration_stream_for_test;
@@ -55,17 +78,148 @@ pub(crate) use self::registration::{
 use self::registration::{
     negotiated_registration_update_idle_timeout, process_registration_stream,
 };
+use self::replica_follower::WatchClient;
+use self::replica_list::{ReplicaDescription, ReplicaListDebug};
+use self::watch_access::{PrincipalLimiter, WatchAccess};
 use self::watch_stargates::{
-    WatchStargatesPublisherConfig, spawn_watch_stargates_publisher,
-    watch_stargates_stream_from_receiver,
+    WatchStargatesPublisherConfig, spawn_watch_stargates_publisher, watch_stargates_stream,
 };
+
+/// WatchStargates v2 settings (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05; SDD 3.4, D-SG-17).
+/// The defaults keep the v1 behaviour: no authentication, and v2 fields from the reverse
+/// tunnel's settings.
+#[derive(Clone, Debug)]
+pub struct WatchStargatesConfig {
+    /// How this replica describes itself and its local peers.
+    pub list: ReplicaListConfig,
+    /// Who may watch.
+    pub auth: WatchStargatesAuth,
+    /// Concurrent streams per authenticated principal (D-SG-17).
+    pub max_watches_per_principal: usize,
+    /// Bearer token this replica presents on its own outbound watches (other regions, local
+    /// peers): `--watch-client-token-path`, re-read on every connection.
+    pub client_token: Option<AuthTokenProvider>,
+    /// Trust roots for `https` remote seeds; `None` uses the platform roots.
+    pub client_tls_ca_pem: Option<Vec<u8>>,
+    /// Read each local peer's own entry, so its state reaches this replica's list.
+    pub follow_peer_replica_state: bool,
+    /// Read the other regions' lists through their `--remote-region` seeds, so the v2
+    /// environment list covers them. `--remote-stargate-url` without a region is never
+    /// followed.
+    pub follow_remote_regions: bool,
+    /// How long a listed replica may stay unreached by a pool before it is reported
+    /// (D-DSC-05, Proposed 30 s).
+    pub pool_coverage_grace: Duration,
+    /// Region of each remote seed, by URL (`--remote-region REGION=URL`). It attributes a
+    /// source to its region before the source was ever read (D-DSC-04).
+    pub remote_regions: BTreeMap<String, String>,
+    /// Longest wait, after startup, for every remote source to be read once before the
+    /// environment list is served anyway (D-DSC-04, Proposed 10 s).
+    pub remote_startup_wait: Duration,
+    /// Most concurrent unauthenticated WatchStargates streams, all callers together
+    /// (D-SG-17). `None`: uncapped in open mode (the released behaviour), 1024 in the v1
+    /// migration mode.
+    pub max_unauthenticated_watches: Option<usize>,
+}
+
+impl Default for WatchStargatesConfig {
+    fn default() -> Self {
+        Self {
+            list: ReplicaListConfig::default(),
+            auth: WatchStargatesAuth::default(),
+            max_watches_per_principal: DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
+            client_token: None,
+            client_tls_ca_pem: None,
+            follow_peer_replica_state: true,
+            follow_remote_regions: true,
+            pool_coverage_grace: DEFAULT_POOL_COVERAGE_GRACE,
+            remote_regions: BTreeMap::new(),
+            remote_startup_wait: DEFAULT_REMOTE_STARTUP_WAIT,
+            max_unauthenticated_watches: None,
+        }
+    }
+}
+
+impl WatchStargatesConfig {
+    // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): federation needs regions, and the startup
+    // hold must end well before a reader gives up on a silent stream.
+    /// Checks the settings against the WatchStargates heartbeat:
+    /// - following other regions (`--remote-region`) requires this replica's `--region`:
+    ///   region-qualified IDs and the reader rule (sources attributed to regions) rest on it;
+    /// - no `--remote-region` names this replica's own region;
+    /// - the startup hold (`--remote-regions-startup-wait-ms`) is at most two heartbeats, so
+    ///   it ends at least one heartbeat before a reader's idle timeout (three heartbeats).
+    ///
+    /// `--remote-stargate-url` without a region needs none of this: it is handed to v1
+    /// readers only and never followed.
+    pub fn validate(&self, watch_heartbeat: Duration) -> Result<(), String> {
+        if !self.follow_remote_regions || self.remote_regions.is_empty() {
+            return Ok(());
+        }
+        let region = self.list.region.trim();
+        if region.is_empty() {
+            return Err(
+                "following other regions (--remote-region) requires this replica's \
+                        --region: v2 replica IDs and the readers' per-region rule need a region \
+                        on every side"
+                    .to_string(),
+            );
+        }
+        if let Some((url, _)) = self
+            .remote_regions
+            .iter()
+            .find(|(_, remote)| remote.trim() == region)
+        {
+            return Err(format!(
+                "--remote-region names this replica's own region {region} for {url}"
+            ));
+        }
+        let longest = watch_heartbeat.saturating_mul(2);
+        if self.remote_startup_wait > longest {
+            return Err(format!(
+                "--remote-regions-startup-wait-ms ({} ms) must be at most two \
+                 --watch-heartbeat-ms ({} ms): readers treat a stream silent for three \
+                 heartbeats as unavailable",
+                self.remote_startup_wait.as_millis(),
+                longest.as_millis()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What `/debug/state` shows of discovery (D-DSC-01, D-DSC-05).
+#[derive(Clone)]
+pub(crate) struct DiscoveryDebugSource {
+    list: ReplicaListHandle,
+    coverage: Arc<Mutex<CoverageReport>>,
+}
+
+/// `/debug/state` field `replica_discovery`.
+#[derive(Serialize)]
+pub(crate) struct DiscoveryDebug {
+    list: ReplicaListDebug,
+    coverage: CoverageReport,
+}
+
+impl DiscoveryDebugSource {
+    pub(crate) fn snapshot(&self) -> DiscoveryDebug {
+        DiscoveryDebug {
+            list: self.list.current().debug(),
+            coverage: self.coverage.lock().clone(),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct StargateService {
     stargate_id: String,
     advertise_addr: SocketAddr,
     discovery_dns_name: String,
-    watch_stargates_rx: watch::Receiver<WatchStargatesResponse>,
+    replica_list: ReplicaListHandle,
+    watch_access: WatchAccess,
+    watch_heartbeat_interval: Duration,
+    coverage: Arc<Mutex<CoverageReport>>,
     state: Arc<StargateState>,
     registration_connection_config: RegistrationConnectionConfig,
     registration_update_idle_timeout: Duration,
@@ -91,6 +245,11 @@ pub(crate) struct StargateServiceConfig {
     pub(crate) registration_connection_config: RegistrationConnectionConfig,
     pub(crate) forwarding: Option<Arc<dyn ForwardingResolver>>,
     pub(crate) authenticator: Arc<dyn WorkerAuthenticator>,
+    pub(crate) watch: WatchStargatesConfig,
+    /// The reverse tunnel's SNI host and Pylon dial address, the defaults of this replica's
+    /// v2 fields; `None` in direct mode.
+    pub(crate) reverse_tunnel: Option<ReverseTunnelFacts>,
+    pub(crate) metrics: Option<Arc<StargateMetrics>>,
 }
 
 impl StargateService {
@@ -109,22 +268,75 @@ impl StargateService {
         }
 
         let tasks = config.tasks.clone();
-        let watch_stargates_rx = spawn_watch_stargates_publisher(WatchStargatesPublisherConfig {
+        let watch = config.watch;
+        let replica_list = spawn_watch_stargates_publisher(WatchStargatesPublisherConfig {
             advertise_addr: config.advertise_addr,
             discovery_dns_name: config.discovery_dns_name.clone(),
             discovery: config.discovery,
             remote_watch_stargate_urls: config.remote_watch_stargate_urls,
             grpc_pylon_dial_addr: config.grpc_pylon_dial_addr,
             discovery_poll_interval: config.discovery_poll_interval,
-            watch_heartbeat_interval: config.watch_heartbeat_interval,
             tasks: config.tasks,
+            state: config.state.clone(),
+            description: ReplicaDescription::resolve(&watch.list, config.reverse_tunnel.as_ref()),
+            client: Arc::new(WatchClient {
+                token: watch.client_token.clone(),
+                tls_ca_pem: watch.client_tls_ca_pem.clone(),
+                heartbeat: config.watch_heartbeat_interval,
+                idle_timeout: config.watch_heartbeat_interval.saturating_mul(3),
+                open_timeout: replica_follower::FOLLOW_OPEN_TIMEOUT,
+            }),
+            follow_peers: watch.follow_peer_replica_state,
+            follow_remotes: watch.follow_remote_regions,
+            remote_regions: watch
+                .remote_regions
+                .iter()
+                .filter_map(|(url, region)| {
+                    stargate_protocol::parse_explicit_http_uri(url)
+                        .ok()
+                        .map(|url| (url, region.clone()))
+                })
+                .collect(),
+            remote_startup_wait: watch.remote_startup_wait,
+            metrics: config.metrics.clone(),
         });
+        if !matches!(watch.auth, WatchStargatesAuth::Open) {
+            info!(
+                auth = ?watch.auth,
+                max_watches_per_principal = watch.max_watches_per_principal,
+                "WatchStargates requires a pool token"
+            );
+        }
+        let watch_access = WatchAccess {
+            auth: watch.auth,
+            authenticator: config.authenticator.clone(),
+            limiter: PrincipalLimiter::new(watch.max_watches_per_principal),
+            unauthenticated: watch_access::unauthenticated_cap(
+                watch.auth,
+                watch.max_unauthenticated_watches,
+            )
+            .map(PrincipalLimiter::new),
+            metrics: config.metrics.clone(),
+        };
+        // D-DSC-05 (SRD DSC-05, OBS-11): coverage of each member pool against the list.
+        let coverage = Arc::new(Mutex::new(CoverageReport::default()));
+        tasks.task_tracker().spawn(coverage::run_coverage(
+            config.state.clone(),
+            replica_list.subscribe(),
+            watch.pool_coverage_grace,
+            config.metrics,
+            coverage.clone(),
+            tasks.shutdown_signal(),
+        ));
 
         Self {
             stargate_id: config.stargate_id,
             advertise_addr: config.advertise_addr,
             discovery_dns_name: config.discovery_dns_name,
-            watch_stargates_rx,
+            replica_list,
+            watch_access,
+            watch_heartbeat_interval: config.watch_heartbeat_interval,
+            coverage,
             state: config.state,
             registration_connection_config: config.registration_connection_config,
             registration_update_idle_timeout: config.registration_update_idle_timeout,
@@ -164,6 +376,20 @@ impl StargateService {
     pub fn state(&self) -> Arc<StargateState> {
         self.state.clone()
     }
+
+    /// The published replica list (D-DSC-01); the runtime marks it draining on shutdown
+    /// (D-SG-21).
+    pub(crate) fn replica_list(&self) -> ReplicaListHandle {
+        self.replica_list.clone()
+    }
+
+    /// Discovery's part of `/debug/state`.
+    pub(crate) fn discovery_debug(&self) -> DiscoveryDebugSource {
+        DiscoveryDebugSource {
+            list: self.replica_list.clone(),
+            coverage: self.coverage.clone(),
+        }
+    }
 }
 
 fn bearer_token(metadata: &tonic::metadata::MetadataMap) -> Option<&str> {
@@ -191,9 +417,12 @@ impl StargateControlPlane for StargateService {
                 "forwarding watch_stargates to peer"
             );
             let mut peer_client = Self::connect_peer(&peer.dial_addr).await?;
-            let resp = peer_client
-                .watch_stargates(WatchStargatesRequest {})
-                .await?;
+            // The peer authenticates and serves the view itself: forward the request's
+            // version, scope and credentials as they came.
+            let (metadata, _, message) = request.into_parts();
+            let mut forwarded = Request::new(message);
+            *forwarded.metadata_mut() = metadata;
+            let resp = peer_client.watch_stargates(forwarded).await?;
             let mut inner = resp.into_inner();
             let stream = async_stream::stream! {
                 let _client = peer_client;
@@ -204,14 +433,28 @@ impl StargateControlPlane for StargateService {
             return Ok(Response::new(Box::pin(stream)));
         }
 
+        // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): authenticate and cap before serving.
+        let admitted = self
+            .watch_access
+            .admit(bearer_token(request.metadata()), request.get_ref())
+            .await?;
+
         info!(
             stargate_id = %self.stargate_id,
             advertise_addr = %self.advertise_addr,
             dns_name = %self.discovery_dns_name,
+            view = admitted.view.label(),
+            pool_id = admitted.principal.as_ref().map(|pool| pool.pool_id.as_str()),
             "watch stargates stream opened"
         );
 
-        let out = watch_stargates_stream_from_receiver(self.watch_stargates_rx.clone());
+        let out = watch_stargates_stream(
+            self.replica_list.subscribe(),
+            admitted,
+            self.watch_heartbeat_interval,
+            self.watch_access.authenticator.clone(),
+            self.tasks.shutdown_signal(),
+        );
 
         Ok(Response::new(Box::pin(out)))
     }
@@ -378,6 +621,46 @@ fn normalize_list_models_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // D-DSC-01 (SRD DSC-01), D-DSC-04 (SRD DSC-09): federation needs this replica's region and
+    // a region per followed seed; the startup hold ends before a reader's idle timeout.
+    #[test]
+    fn watch_config_validation() {
+        let heartbeat = Duration::from_secs(5);
+        let mut config = WatchStargatesConfig::default();
+        assert_eq!(
+            config.validate(heartbeat),
+            Ok(()),
+            "no remote regions: no region needed"
+        );
+
+        config
+            .remote_regions
+            .insert("https://b.example:443".to_owned(), "region-b".to_owned());
+        let error = config.validate(heartbeat).unwrap_err();
+        assert!(
+            error.contains("requires this replica's --region"),
+            "{error}"
+        );
+
+        config.list.region = "region-a".to_owned();
+        assert_eq!(config.validate(heartbeat), Ok(()));
+
+        config.remote_startup_wait = Duration::from_millis(10_001);
+        let error = config.validate(heartbeat).unwrap_err();
+        assert!(error.contains("at most two"), "{error}");
+        config.remote_startup_wait = Duration::from_secs(10);
+
+        config
+            .remote_regions
+            .insert("https://a.example:443".to_owned(), "region-a".to_owned());
+        let error = config.validate(heartbeat).unwrap_err();
+        assert!(error.contains("own region"), "{error}");
+
+        config.follow_remote_regions = false;
+        config.list.region.clear();
+        assert_eq!(config.validate(heartbeat), Ok(()), "nothing is followed");
+    }
 
     fn list_models_request(routing_key: Option<&str>, model_ids: &[&str]) -> ListModelsRequest {
         ListModelsRequest {

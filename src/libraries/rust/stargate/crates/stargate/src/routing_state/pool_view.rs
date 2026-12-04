@@ -376,6 +376,18 @@ impl PoolTable {
     }
 }
 
+/// One pool's reports, for the coverage evaluation (D-DSC-05).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CoverageReportInput {
+    pub(crate) pool_id: String,
+    /// Union of the members' `connectedStargates`.
+    pub(crate) reached: BTreeSet<String>,
+    /// A member's report holds the wire's limit of IDs (pool-link
+    /// `MAX_CONNECTED_STARGATES`), so it may have been cut short: the pool's coverage is
+    /// unknown, not missing.
+    pub(crate) truncated: bool,
+}
+
 /// `(pool ID, replica ID)`.
 type ReplicaKey = (String, String);
 type AdmissionLock = Arc<tokio::sync::Mutex<()>>;
@@ -594,6 +606,30 @@ impl PoolView {
         let drain = *pool.drain.borrow();
         self.publish_members(&member.pool_id, Some(pool));
         Some(drain)
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): the Stargate replicas each pool reports reaching.
+    /// Each pool with at least one member, with the union of its members' reported Stargate
+    /// replicas (`connectedStargates`). Pools in their lease have no member and are left out.
+    pub(crate) fn coverage_reports(&self) -> Vec<CoverageReportInput> {
+        self.table
+            .lock()
+            .pools
+            .iter()
+            .filter(|(_, pool)| !pool.members.is_empty())
+            .map(|(pool_id, pool)| CoverageReportInput {
+                pool_id: pool_id.clone(),
+                reached: pool
+                    .members
+                    .values()
+                    .flat_map(|record| record.connected_stargates.iter().cloned())
+                    .collect(),
+                truncated: pool.members.values().any(|record| {
+                    record.connected_stargates.len()
+                        >= stargate_protocol::control::MAX_CONNECTED_STARGATES
+                }),
+            })
+            .collect()
     }
 
     // D-SG-08 (SRD DSC-06, DSC-07): the lease starts when the last member leaves.

@@ -88,6 +88,8 @@ opentelemetry_sdk = { workspace = true }
 prost = { workspace = true }
 pylon-lib = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
+# Paused time for timer-driven tests (pool coverage grace, D-DSC-05); pylon-lib's tests use it too.
+tokio = { workspace = true, features = ["test-util"] }
 
 [build-dependencies]
 built = { version = "0.8.0", features = ["git2"] }

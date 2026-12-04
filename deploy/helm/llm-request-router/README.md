@@ -51,6 +51,19 @@ Watch URIs. Development plaintext endpoints require an explicit `http://` URI
 and `allowInsecureRemoteWatchHttp=true`; scheme-less and unsupported values are
 rejected instead of defaulting to plaintext.
 
+`llmRequestRouter.discovery.region` names the region of this deployment. When
+set, Stargate runs with `--region` and `--stargate-id=<region>/<pod name>`, so
+its WatchStargates v2 replica IDs are unique across a multi-region environment
+(set it in every region). `llmRequestRouter.discovery.remoteRegions` maps each
+other region to its Watch URL (`--remote-region`); only these are followed for
+the v2 environment list, and they require `discovery.region` (rendering fails
+otherwise). `remoteWatchUrls` entries without a region are handed to v1 readers
+only. Set `discovery.region` on every replica in one rollout, before v2 readers
+depend on replica IDs: the IDs change from `<pod>` to `<region>/<pod>`. See the
+Stargate
+[replica discovery](../../../src/libraries/rust/stargate/docs/replica-discovery.md)
+page.
+
 `llmRequestRouter.kubernetes.advertisedHostnameTemplate` supports the Stargate
 placeholders `{pod_name}` and `{namespace}`. Stargate resolves both placeholders
 at runtime. For certificate validation, the chart substitutes the deployment

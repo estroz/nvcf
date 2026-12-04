@@ -162,7 +162,10 @@ account>` (D-SEC-05); it never comes from a frame.
   cannot register over gRPC. A v1 handshake never attaches a tunnel to a
   control-stream member's registration. Legacy Pylons are unaffected.
 - **Coverage (D-DSC-05).** Each member's `connectedStargates` is recorded; the
-  union size per pool is the `pool_coverage_stargates` gauge.
+  union size per pool is the `pool_coverage_stargates` gauge. Listed replicas
+  (WatchStargates v2) a pool has not reached within `--pool-coverage-grace-ms`
+  are reported as `pool_coverage_missing_stargates` and in `/debug/state`
+  ([replica discovery](replica-discovery.md#coverage-d-dsc-05)).
 
 ## Token Refresh and Revalidation (D-SEC-03)
 
@@ -191,7 +194,9 @@ revoked trust, as for v1 tunnels. Token contents are never logged.
 
 ## Graceful Shutdown (D-SG-21)
 
-When Stargate starts draining, every control session sends `goAway` with
+When Stargate starts draining, it first marks itself `DRAINING` in
+WatchStargates ([replica discovery](replica-discovery.md#graceful-shutdown-d-sg-21)).
+Then every control session sends `goAway` with
 `drainDeadlineUnixMs` = now + the goAway drain (`--pool-go-away-drain-ms`,
 default five sixths of `--shutdown-drain-timeout-ms`, so 25 s, and always at
 least 250 ms below it), removes its
@@ -223,6 +228,7 @@ The default drain deadline (5 minutes) is a constant
 | `stargate_pool_members` | Gauge | `pool_id` | Replicas holding an accepted control stream; `0` during the lease; removed when the pool leaves the view |
 | `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
 | `stargate_pool_coverage_stargates` | Gauge | `pool_id` | Distinct Stargate replicas the pool's members report reaching |
+| `stargate_pool_coverage_missing_stargates` | Gauge | `pool_id` | Listed Stargate replicas the pool has not reached within the coverage grace |
 
 Pool IDs are bounded by the issuer registry. The per-pool gauges are removed
 when a pool leaves the view; the per-pool counters keep their totals for the
@@ -319,6 +325,5 @@ client and relay role) to become routable on a Stargate replica:
   drain; `provisional_admission` and `pool_ramp_weight` are unchanged).
 - Feature gating per model (D-SG-24) and the D-SG-09 eligibility filter for
   draining pools before the fallback algorithms.
-- Region and scope attributes on snapshots; comparing coverage with the
-  discovered Stargate set (D-DSC-05 report).
+- Region and scope attributes on snapshots.
 - WebTransport and HTTP/3 tunnels with a control stream.

@@ -633,6 +633,105 @@ async fn rights_are_separate() {
     );
 }
 
+// D-DSC-01 (SRD DSC-10): WatchStargates accepts a valid pool token whose identity
+// holds any right, without binding a routing key, and refuses an invalid one. A
+// discovery stream revalidates without the routing key binding, but still ends
+// when the token expires.
+#[tokio::test]
+async fn discover_needs_any_right_and_no_routing_key() {
+    // A discovery-only identity (for example another region's Stargate): no
+    // routing key and no model, so it can neither serve nor publish.
+    let extra = "      - name: l2-stargate\n        identities:\n          - service_account: stargate\n            rights: [publish]\n";
+    let h = Harness::with_registry(&registry_yaml(ec_key_b(), extra)).await;
+    for sa in ["pool", "announcer", "server"] {
+        let result = h.pool(&h.pool_token(sa), AuthPurpose::Discover).await;
+        assert!(result.is_ok(), "{sa}: any right reads the list");
+    }
+    let multi = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "team-multi", "pool"));
+    assert_eq!(
+        h.pool(&multi, AuthPurpose::Discover)
+            .await
+            .unwrap()
+            .routing_key,
+        None,
+        "several routing keys do not stop discovery"
+    );
+    assert_eq!(
+        h.refused(&multi, AuthPurpose::Serve).await,
+        AuthRefusalReason::AmbiguousRoutingKey
+    );
+    let stargate = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "l2-stargate", "stargate"));
+    let principal = h
+        .pool(&stargate, AuthPurpose::Discover)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert_eq!(principal.pool_id, "cluster-a/l2-stargate/stargate");
+    assert_eq!(
+        h.refused(&stargate, AuthPurpose::Publish).await,
+        AuthRefusalReason::NoRoutingKey,
+        "a discovery-only identity cannot publish"
+    );
+    assert_eq!(
+        h.refused(&h.pool_token("undeclared"), AuthPurpose::Discover)
+            .await,
+        AuthRefusalReason::UnknownIdentity
+    );
+    assert_eq!(
+        h.refused("not-a-jwt", AuthPurpose::Discover).await,
+        AuthRefusalReason::Malformed
+    );
+    let ingress = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate-ingress", "team-a", "pool"));
+    assert_eq!(
+        h.refused(&ingress, AuthPurpose::Discover).await,
+        AuthRefusalReason::BadAudience
+    );
+    let pool_auth = PoolAuthenticator::new(h.projected.clone(), None, h.metrics.clone());
+    let missing = pool_auth
+        .authenticate_for(None, AuthPurpose::Discover)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        AuthRefusal::from_error(&missing).unwrap().reason,
+        AuthRefusalReason::MissingToken
+    );
+
+    assert!(h.projected.revalidate_discovery(&principal).is_ok());
+    assert_eq!(
+        h.projected.revalidate(&principal).unwrap_err().reason,
+        AuthRefusalReason::RoutingKeyRevoked,
+        "the binding check is what discovery revalidation leaves out"
+    );
+    // Withdrawing one of several rights keeps a discovery stream: any right is enough.
+    let pool = h
+        .pool(&h.pool_token("pool"), AuthPurpose::Discover)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    let narrowed = registry_yaml(ec_key_b(), extra).replacen(
+        "          - service_account: pool\n            rights: [serve, publish]",
+        "          - service_account: pool\n            rights: [serve]",
+        1,
+    );
+    std::fs::write(&h.path, narrowed).unwrap();
+    h.registry.reload();
+    assert!(h.projected.revalidate_discovery(&pool).is_ok());
+    assert_eq!(
+        h.projected.revalidate(&pool).unwrap_err().reason,
+        AuthRefusalReason::MissingRight,
+        "a serving principal keeps every right it was granted"
+    );
+    h.advance(Duration::from_secs(3600) + DEFAULT_TOKEN_LEEWAY + Duration::from_secs(1));
+    assert_eq!(
+        WorkerAuthenticator::revalidate_discovery(&pool_auth, &principal)
+            .unwrap_err()
+            .reason,
+        AuthRefusalReason::Expired
+    );
+}
+
 // D-SEC-07 (SRD PSA-11) and D-SEC-05 (SRD PSA-09, DSC-10): registration
 // state is bound to the authenticated pool and its declared models.
 #[tokio::test]

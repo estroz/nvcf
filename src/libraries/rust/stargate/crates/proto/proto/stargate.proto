@@ -28,9 +28,54 @@ service StargateModelDiscovery {
   rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
 }
 
-message WatchStargatesRequest {}
+// WatchStargates v2 (SDD 3.7, D-DSC-01, D-DSC-06; SRD DSC-01, DSC-03, DSC-08,
+// DSC-13, SVC-04). Every v2 field is additive: a released client sends an empty
+// request (version 0) and gets the v1 list it always got; a released server
+// ignores the new request fields and answers with version 0, which tells a v2
+// client to fall back to v1 behaviour.
+message WatchStargatesRequest {
+  // List protocol version the client reads. 0 (absent) is v1: the answering
+  // replica's region from headless DNS plus `watch_stargate_urls` to follow.
+  // 2 asks for the v2 list: authoritative, complete for the requested scope,
+  // with the per-replica v2 fields. Values above 2 are answered as 2.
+  uint32 version = 1;
+  // Which replicas a v2 list covers. Requires `version` 2 or more.
+  WatchStargatesScope scope = 2;
+}
+
+// What a v2 list covers (D-DSC-01).
+enum WatchStargatesScope {
+  // Every replica of the L2 environment: this region from headless DNS and the
+  // other regions from their own lists. What pool proxies read.
+  WATCH_STARGATES_SCOPE_ENVIRONMENT = 0;
+  // This region only: the answering replica and its local peers. What a
+  // Stargate replica in another region reads to build its environment list.
+  WATCH_STARGATES_SCOPE_REGION = 1;
+  // Only the answering replica. What a peer in the same region reads to learn
+  // the replica's own state.
+  WATCH_STARGATES_SCOPE_REPLICA = 2;
+}
+
+// A listed replica's own state (SDD 3.3, D-SG-20, D-SG-21). Readers connect to
+// every listed replica that is not draining: a warming replica becomes ready
+// only because pools connect to it (SRD DSC-08, RES-06).
+enum StargateReplicaState {
+  // Not reported: a v1 server, or a replica the answering server knows only
+  // from DNS. Treat it as serving.
+  STARGATE_REPLICA_STATE_UNSPECIFIED = 0;
+  // Accepting pools, but no fresh pool state for any model yet (D-SG-20).
+  STARGATE_REPLICA_STATE_WARMING = 1;
+  // Has fresh state from at least one pool for at least one model (D-SG-20).
+  STARGATE_REPLICA_STATE_READY = 2;
+  // Shutting down (D-SG-21): open no new connection to it. Its tunnels get
+  // goAway and drain.
+  STARGATE_REPLICA_STATE_DRAINING = 3;
+}
 
 message StargateInfo {
+  // In a v2 list, unique across the L2 environment (D-DSC-01): a replica that
+  // knows its region lists itself and its local peers as `<region>/<id>`, and
+  // the v2 handshake ack announces the same value as `stargateId`.
   string stargate_id = 1;
   string advertise_addr = 2;
   string http_advertise_addr = 3;
@@ -38,6 +83,50 @@ message StargateInfo {
   // this address but keep `advertise_addr` as the gRPC authority/SNI routing
   // identity so a load balancer can route to the selected Stargate pod.
   string grpc_pylon_dial_addr = 4;
+  // v2 (D-DSC-01): region of the replica; empty when not known.
+  string region = 5;
+  // v2 (D-DSC-01): TLS server name (SNI) a pool presents when it dials the
+  // replica's reverse tunnel. stargate-k8s-router routes QUIC by it.
+  string sni_name = 6;
+  // v2 (D-DSC-01): host:port a pool dials for the replica's reverse tunnel
+  // (QUIC), usually the regional stargate-k8s-router address that every
+  // replica of the region shares; empty when not known.
+  string ingress_address = 7;
+  // v2 (D-SG-20, D-SG-21): the replica's own state.
+  StargateReplicaState state = 8;
+}
+
+// v2 (D-DSC-04 on the server side): the state of one source of a list, this
+// region's headless DNS or another region's list.
+enum WatchStargatesSourceState {
+  // Not reported.
+  WATCH_STARGATES_SOURCE_STATE_UNSPECIFIED = 0;
+  // Readable: the source's entries are current. Only a live source removes a
+  // replica of its region.
+  WATCH_STARGATES_SOURCE_STATE_LIVE = 1;
+  // Read before, unreadable now: its entries are the last set it returned.
+  WATCH_STARGATES_SOURCE_STATE_STALE = 2;
+  // Never read yet: it has no entries.
+  WATCH_STARGATES_SOURCE_STATE_PENDING = 3;
+}
+
+// v2 (D-DSC-04 on the server side): the status of one source of a list.
+//
+// Reader rule: keep your previous entries of any region whose sources are all
+// pending or stale, adding the entries listed for it; drop a replica only when
+// a live source of its region no longer lists it.
+message WatchStargatesSourceStatus {
+  // Region the source covers: configured on the server, else reported by the
+  // source; empty when neither is known (a v1 source without configuration).
+  string region = 1;
+  // Field 2 was a pre-release `bool stale`, replaced by `state`.
+  reserved 2;
+  reserved "stale";
+  // When the source entered its current state, Unix milliseconds. It does not
+  // move while the state holds, so an unchanged list is not resent. 0 for a
+  // pending source.
+  uint64 since_unix_ms = 3;
+  WatchStargatesSourceState state = 4;
 }
 
 message WatchStargatesResponse {
@@ -47,6 +136,20 @@ message WatchStargatesResponse {
   // discovery seeds, not registration targets; clients register only with
   // concrete entries from `stargates`.
   repeated string watch_stargate_urls = 2;
+  // v2 (D-DSC-06): the list protocol version this response follows; 0 from v1
+  // servers. A v2 response is complete for its scope, so `watch_stargate_urls`
+  // is empty and must not be followed.
+  uint32 version = 3;
+  // v2: region of the answering replica.
+  string region = 4;
+  // v2: status of each other region's source of an environment list, one per
+  // configured seed. An environment list is sent only once every seed was
+  // read, or after a startup bound; a seed still unread then is listed as
+  // pending with its configured region.
+  repeated WatchStargatesSourceStatus remote_sources = 5;
+  // v2: status of this region's source (headless DNS) in environment and
+  // region lists. A failed lookup keeps the last set and marks it stale.
+  WatchStargatesSourceStatus local_source = 6;
 }
 
 // ListModels is an eventually consistent discovery hint, not a routing

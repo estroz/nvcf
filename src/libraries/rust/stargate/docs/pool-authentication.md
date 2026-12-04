@@ -59,7 +59,9 @@ Stargate refuses every pool connection unless one of these is configured
   production check).
 
 With none of them, the reverse handshake, the WebTransport CONNECT and the
-registration stream are refused with reason `not_configured`.
+registration stream are refused with reason `not_configured`. WatchStargates
+stays unauthenticated in that case, as before; it requires a pool token only
+with the issuer registry ([replica discovery](replica-discovery.md)).
 
 Compatibility: development launchers that never configured authentication
 now set `STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true`. An environment variable
@@ -234,6 +236,7 @@ Rights (PSA-10):
 | --- | --- |
 | Reverse tunnel handshake, reverse WebTransport CONNECT | `serve` |
 | gRPC registration stream | `publish` |
+| WatchStargates, with the registry ([replica discovery](replica-discovery.md)) | any right; no routing key binding |
 | `authenticate` without a purpose | `serve` and `publish` |
 
 Projected-token pools must register for the reverse tunnel. A direct

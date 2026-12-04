@@ -98,6 +98,7 @@ impl SelfDiscovery {
                 advertise_addr: grpc_addr.to_string(),
                 http_advertise_addr: http_addr.to_string(),
                 grpc_pylon_dial_addr: String::new(),
+                ..Default::default()
             },
         }
     }
@@ -119,6 +120,8 @@ impl Discovery for SelfDiscovery {
 pub struct SharedDiscovery {
     self_info: StargateInfo,
     peers: Arc<Mutex<Vec<StargateInfo>>>,
+    /// While set, lookups fail (`discover_stargates_checked` returns `None`).
+    fail: Arc<AtomicBool>,
 }
 
 impl SharedDiscovery {
@@ -133,9 +136,20 @@ impl SharedDiscovery {
             advertise_addr: grpc_addr.to_string(),
             http_advertise_addr: http_addr.to_string(),
             grpc_pylon_dial_addr: String::new(),
+            ..Default::default()
         };
         peers.lock().unwrap().push(self_info.clone());
-        Self { self_info, peers }
+        Self {
+            self_info,
+            peers,
+            fail: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Makes lookups fail while `fail` is set.
+    pub fn with_failure_switch(mut self, fail: Arc<AtomicBool>) -> Self {
+        self.fail = fail;
+        self
     }
 }
 
@@ -147,6 +161,10 @@ impl Discovery for SharedDiscovery {
 
     async fn discover_stargates(&self) -> Vec<StargateInfo> {
         self.peers.lock().unwrap().clone()
+    }
+
+    async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
+        (!self.fail.load(Ordering::SeqCst)).then(|| self.peers.lock().unwrap().clone())
     }
 }
 
@@ -590,6 +608,7 @@ pub fn base_config(
         upstream_authenticator: None,
         warmup: WarmupConfig::default(),
         pool_control: stargate::proxy::PoolControlConfig::default(),
+        watch_stargates: Default::default(),
     }
 }
 
@@ -695,6 +714,8 @@ fn base_ephemeral_config(id: &str) -> StargateRuntimeConfig {
 enum TestDiscovery {
     SelfOnly,
     Shared(Arc<Mutex<Vec<StargateInfo>>>),
+    /// Shared, with lookups failing while the switch is set.
+    FlakyShared(Arc<Mutex<Vec<StargateInfo>>>, Arc<AtomicBool>),
 }
 
 struct BuiltTestRuntime {
@@ -735,6 +756,9 @@ fn build_test_runtime(
         TestDiscovery::Shared(peers) => {
             Box::new(SharedDiscovery::new(id, grpc_addr, http_addr, peers))
         }
+        TestDiscovery::FlakyShared(peers, fail) => Box::new(
+            SharedDiscovery::new(id, grpc_addr, http_addr, peers).with_failure_switch(fail),
+        ),
     };
     BuiltTestRuntime {
         grpc_addr,
@@ -876,6 +900,43 @@ pub fn make_stargate_runtime_with_reverse_and_auth(
     config.authenticator = authenticator;
     let reverse_tunnel = reverse_tunnel_config(reverse_addr, reverse_socket);
     build_test_runtime(id, config, TestDiscovery::SelfOnly, Some(reverse_tunnel)).standard()
+}
+
+/// Creates a self-only stargate runtime after `configure` adjusts its configuration.
+pub fn make_stargate_runtime_configured(
+    id: &str,
+    configure: impl FnOnce(&mut StargateRuntimeConfig),
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    configure(&mut config);
+    build_test_runtime(id, config, TestDiscovery::SelfOnly, None).standard()
+}
+
+/// Like [`make_stargate_runtime_with_shared_discovery`], after `configure` adjusts the
+/// configuration.
+pub fn make_stargate_runtime_with_shared_discovery_configured(
+    id: &str,
+    peers: Arc<Mutex<Vec<StargateInfo>>>,
+    configure: impl FnOnce(&mut StargateRuntimeConfig),
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.dns_poll_interval = Duration::from_secs(1);
+    configure(&mut config);
+    build_test_runtime(id, config, TestDiscovery::Shared(peers), None).standard()
+}
+
+/// Like [`make_stargate_runtime_with_shared_discovery_configured`], with lookups failing
+/// while `fail` is set.
+pub fn make_stargate_runtime_with_flaky_shared_discovery(
+    id: &str,
+    peers: Arc<Mutex<Vec<StargateInfo>>>,
+    fail: Arc<AtomicBool>,
+    configure: impl FnOnce(&mut StargateRuntimeConfig),
+) -> (SocketAddr, SocketAddr, StargateRuntime) {
+    let mut config = base_ephemeral_config(id);
+    config.dns_poll_interval = Duration::from_millis(200);
+    configure(&mut config);
+    build_test_runtime(id, config, TestDiscovery::FlakyShared(peers, fail), None).standard()
 }
 
 /// Creates a stargate runtime backed by a `SharedDiscovery` so that multiple

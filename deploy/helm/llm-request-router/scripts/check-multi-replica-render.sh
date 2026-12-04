@@ -202,4 +202,24 @@ for invalid_remote_url in \
     --set-string "llmRequestRouter.discovery.remoteWatchUrls[0]=${invalid_remote_url}"
 done
 
+# SDD D-DSC-01: replica IDs are unique across the environment when the region is
+# set; without it the ID stays the pod name.
+default_region_args="$(workload_args "${secure_remote_manifest}" Deployment)"
+printf '%s\n' "${default_region_args}" | grep -qx -- '--stargate-id=$(POD_NAME)' || fail "default Stargate ID changed"
+if printf '%s\n' "${default_region_args}" | grep -q -- '^--region='; then
+  fail "--region rendered without a region"
+fi
+region_manifest="${tmp_dir}/region.yaml"
+render "${region_manifest}" \
+  --set llmRequestRouter.discovery.region=region-a \
+  --set-string 'llmRequestRouter.discovery.remoteRegions.region-b=https://region-b.example.test:50071'
+region_args="$(workload_args "${region_manifest}" Deployment)"
+printf '%s\n' "${region_args}" | grep -qx -- '--stargate-id=region-a/$(POD_NAME)' || fail "Stargate ID is not region-qualified"
+printf '%s\n' "${region_args}" | grep -qx -- '--region=region-a' || fail "Stargate missing --region"
+printf '%s\n' "${region_args}" | grep -qx -- '--remote-region=region-b=https://region-b.example.test:50071' || fail "Stargate missing --remote-region"
+assert_render_fails "llmRequestRouter.discovery.region must not contain /" \
+  --set llmRequestRouter.discovery.region=a/b
+assert_render_fails "llmRequestRouter.discovery.remoteRegions requires llmRequestRouter.discovery.region" \
+  --set-string 'llmRequestRouter.discovery.remoteRegions.region-b=https://region-b.example.test:50071'
+
 echo "dual workload render checks passed"

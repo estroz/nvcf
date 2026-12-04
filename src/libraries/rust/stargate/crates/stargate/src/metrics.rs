@@ -129,6 +129,9 @@ define_stargate_metrics! {
         conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source, ck1 result and turn", ["routing_key", "model", "source", "result", "turn"]);
         // D-SG-06 (SRD ING-12): stateful Responses requests by member and action.
         stateful_requests_total("stateful_requests_total", "Responses requests with a stateful top-level member, or whose stateful scan was undetermined, by member and action", ["routing_key", "model", "member", "action"]);
+        // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): WatchStargates admission, bounded labels.
+        watch_stargates_streams_total("watch_stargates_streams_total", "WatchStargates streams accepted, by list view and how the caller authenticated", ["view", "auth"]);
+        watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
@@ -144,6 +147,14 @@ define_stargate_metrics! {
         tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
         pool_members("pool_members", "Pool proxy replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
         pool_coverage_stargates("pool_coverage_stargates", "Distinct Stargate replicas a pool's members report being connected to", ["pool_id"]);
+        // D-DSC-05 (SRD DSC-05, OBS-11): listed replicas a pool has not reached within the grace.
+        pool_coverage_missing_stargates("pool_coverage_missing_stargates", "Listed Stargate replicas a pool with a member here has not reached for longer than the coverage grace", ["pool_id"]);
+        // D-DSC-01 (SRD DSC-01): open WatchStargates streams by list view.
+        watch_stargates_active_streams("watch_stargates_active_streams", "Open WatchStargates streams, by list view", ["view"]);
+        // D-DSC-04 (SRD DSC-09): remote region sources serving their last known list.
+        watch_stargates_stale_remote_sources("watch_stargates_stale_remote_sources", "Remote region WatchStargates sources that cannot be read; their replicas stay listed as last returned", []);
+        // D-DSC-01 (SRD DSC-01): replica IDs must be unique across the environment.
+        watch_stargates_duplicate_replica_ids("watch_stargates_duplicate_replica_ids", "Stargate replica IDs listed for more than one region in the environment list", []);
     }
 }
 
@@ -192,6 +203,21 @@ impl StargateMetrics {
                 .pool_control_frames_total("go_away", result)
                 .inc_by(0);
         }
+        // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): every view, auth mode and refusal
+        // reason starts at zero.
+        for view in crate::control_plane::ListView::ALL {
+            for auth in crate::control_plane::WATCH_STREAM_AUTH {
+                metrics
+                    .watch_stargates_streams_total(view.label(), auth)
+                    .inc_by(0);
+            }
+            metrics.watch_stargates_active_streams(view.label()).set(0);
+        }
+        for reason in crate::control_plane::WATCH_REFUSAL_REASONS {
+            metrics.watch_stargates_refusals_total(reason).inc_by(0);
+        }
+        metrics.set_watch_stargates_stale_remote_sources(0);
+        metrics.set_watch_stargates_duplicate_replica_ids(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
                 metrics
@@ -256,6 +282,8 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, pool_lease_expiries_total(pool_id: &str) => [pool_id];
         GenericCounter<AtomicU64>, conversation_keys_total(routing_key: Option<&str>, model: &str, source: &str, result: &str, turn: &str) => [routing_key.unwrap_or(""), model, source, result, turn];
         GenericCounter<AtomicU64>, stateful_requests_total(routing_key: Option<&str>, model: &str, member: &str, action: &str) => [routing_key.unwrap_or(""), model, member, action];
+        GenericCounter<AtomicU64>, watch_stargates_streams_total(view: &str, auth: &str) => [view, auth];
+        GenericCounter<AtomicU64>, watch_stargates_refusals_total(reason: &str) => [reason];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
@@ -294,6 +322,41 @@ impl StargateMetrics {
     pub(crate) fn remove_pool_series(&self, pool_id: &str) {
         let _ = self.pool_members.remove_label_values(&[pool_id]);
         let _ = self.pool_coverage_stargates.remove_label_values(&[pool_id]);
+        self.remove_pool_coverage_missing_stargates(pool_id);
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): listed replicas a pool has not reached within the grace.
+    pub(crate) fn set_pool_coverage_missing_stargates(&self, pool_id: &str, missing: usize) {
+        self.pool_coverage_missing_stargates
+            .with_label_values(&[pool_id])
+            .set(missing.try_into().unwrap_or(i64::MAX));
+    }
+
+    /// Drops a pool's coverage series once it has no member here.
+    pub(crate) fn remove_pool_coverage_missing_stargates(&self, pool_id: &str) {
+        let _ = self
+            .pool_coverage_missing_stargates
+            .remove_label_values(&[pool_id]);
+    }
+
+    // D-DSC-01 (SRD DSC-01): open WatchStargates streams per view.
+    pub(crate) fn watch_stargates_active_streams(&self, view: &str) -> prometheus::IntGauge {
+        self.watch_stargates_active_streams
+            .with_label_values(&[view])
+    }
+
+    // D-DSC-01 (SRD DSC-01): IDs listed for more than one region.
+    pub(crate) fn set_watch_stargates_duplicate_replica_ids(&self, duplicates: usize) {
+        self.watch_stargates_duplicate_replica_ids
+            .with_label_values::<&str>(&[])
+            .set(duplicates.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-DSC-04 (SRD DSC-09): remote sources serving their last known list.
+    pub(crate) fn set_watch_stargates_stale_remote_sources(&self, stale: usize) {
+        self.watch_stargates_stale_remote_sources
+            .with_label_values::<&str>(&[])
+            .set(stale.try_into().unwrap_or(i64::MAX));
     }
 
     #[inline]

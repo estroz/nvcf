@@ -84,6 +84,28 @@ fn parse_remote_watch_url(value: &str) -> std::result::Result<String, String> {
         .map_err(|_| "remote Watch URL must be an explicit http:// or https:// URI".to_string())
 }
 
+fn parse_remote_region(value: &str) -> std::result::Result<(String, String), String> {
+    let (region, url) = value
+        .trim()
+        .split_once('=')
+        .ok_or_else(|| "expected REGION=URL".to_string())?;
+    let region = region.trim();
+    if region.is_empty() || region.contains('/') {
+        return Err("the region must be non-empty and contain no '/'".to_string());
+    }
+    Ok((region.to_string(), parse_remote_watch_url(url)?))
+}
+
+fn parse_host_port(value: &str) -> std::result::Result<String, String> {
+    let value = value.trim();
+    match value.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
+            Ok(value.to_owned())
+        }
+        _ => Err("expected host:port".to_string()),
+    }
+}
+
 fn parse_grpc_pylon_dial_uri(value: &str) -> std::result::Result<String, String> {
     parse_explicit_http_uri(value).map_err(|_| {
         "Pylon gRPC dial address must be an explicit http:// or https:// URI".to_string()
@@ -427,6 +449,117 @@ struct Args {
         env = "STARGATE_PRODUCTION_CONFIG_CHECK"
     )]
     production_config_check: bool,
+    /// Region of this replica, listed in WatchStargates v2 for it and its local peers (SDD
+    /// D-DSC-01). Empty: not known.
+    #[arg(
+        long,
+        env = "STARGATE_REGION",
+        default_value = "",
+        value_name = "REGION"
+    )]
+    region: String,
+    /// TLS server name (SNI) pools present when dialing this replica's reverse tunnel, listed
+    /// in WatchStargates v2. Default: the reverse tunnel's advertised host.
+    #[arg(long, env = "STARGATE_REPLICA_SNI_NAME", value_name = "NAME")]
+    replica_sni_name: Option<String>,
+    /// Regional ingress `host:port` pools dial for QUIC through stargate-k8s-router, listed in
+    /// WatchStargates v2 for this replica and its local peers. Default for this replica:
+    /// `--reverse-tunnel-pylon-dial-addr`, else the reverse tunnel target.
+    #[arg(
+        long,
+        env = "STARGATE_REPLICA_INGRESS_ADDRESS",
+        value_parser = parse_host_port,
+        value_name = "HOST:PORT"
+    )]
+    replica_ingress_address: Option<String>,
+    /// With `--issuer-registry-path`, let a WatchStargates request without a token read the
+    /// v1 list (released Pylons send none). v2 lists always need a pool token.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_ALLOW_UNAUTHENTICATED_V1_WATCH"
+    )]
+    allow_unauthenticated_v1_watch: bool,
+    /// Most concurrent WatchStargates streams per authenticated principal (pool ID, or a
+    /// legacy token's routing key); more are refused with RESOURCE_EXHAUSTED (SDD D-SG-17).
+    #[arg(
+        long,
+        default_value_t = stargate::replica_discovery::DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
+        value_parser = parse_nonzero_usize,
+        env = "STARGATE_MAX_WATCHES_PER_PRINCIPAL",
+        value_name = "N"
+    )]
+    max_watches_per_principal: usize,
+    /// Token file (a projected service-account token) presented on this replica's own
+    /// WatchStargates streams to other regions and local peers; re-read on every connection.
+    #[arg(long, env = "STARGATE_WATCH_CLIENT_TOKEN_PATH", value_name = "PATH")]
+    watch_client_token_path: Option<String>,
+    /// PEM trust roots for `https` remote Watch URLs; default: the platform roots.
+    #[arg(long, env = "STARGATE_WATCH_CLIENT_CA_CERT_PATH", value_name = "PATH")]
+    watch_client_ca_cert_path: Option<String>,
+    /// Read each local peer's own WatchStargates entry so its state (warming, ready,
+    /// draining) is listed by every replica of the region (SDD D-SG-20, D-SG-21).
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        default_value_t = true,
+        env = "STARGATE_FOLLOW_PEER_REPLICA_STATE",
+        value_name = "BOOL"
+    )]
+    follow_peer_replica_state: bool,
+    /// Read the other regions' replica lists through `--remote-stargate-url`, so WatchStargates
+    /// v2 lists every region (SDD D-DSC-01). v1 lists are unaffected.
+    #[arg(
+        long,
+        action = clap::ArgAction::Set,
+        default_value_t = true,
+        env = "STARGATE_FOLLOW_REMOTE_REGIONS",
+        value_name = "BOOL"
+    )]
+    follow_remote_regions: bool,
+    /// Another region's WatchStargates seed, as `REGION=URL` (repeatable). Only these are
+    /// followed for the v2 environment list, and they require `--region`; a
+    /// `--remote-stargate-url` without a region is handed to v1 readers only (SDD D-DSC-01,
+    /// D-DSC-04).
+    #[arg(
+        long,
+        env = "STARGATE_REMOTE_REGIONS",
+        value_delimiter = ',',
+        value_parser = parse_remote_region,
+        value_name = "REGION=URL"
+    )]
+    remote_region: Vec<(String, String)>,
+    /// Longest wait after startup for every `--remote-region` seed to be read once before the
+    /// WatchStargates v2 environment list is served anyway; unread regions are then listed as
+    /// pending (SDD D-DSC-04, Proposed 10 s). At most two `--watch-heartbeat-ms`. 0 serves it
+    /// at once.
+    #[arg(
+        long,
+        default_value_t = stargate::replica_discovery::DEFAULT_REMOTE_STARTUP_WAIT.as_millis() as u64,
+        env = "STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS",
+        value_name = "MS"
+    )]
+    remote_regions_startup_wait_ms: u64,
+    /// Most concurrent unauthenticated WatchStargates streams, all callers together; more are
+    /// refused with RESOURCE_EXHAUSTED (SDD D-SG-17). Unset: uncapped without the issuer
+    /// registry (the released behaviour), 1024 with `--allow-unauthenticated-v1-watch`.
+    #[arg(
+        long,
+        value_parser = parse_nonzero_usize,
+        env = "STARGATE_MAX_UNAUTHENTICATED_WATCHES",
+        value_name = "N"
+    )]
+    max_unauthenticated_watches: Option<usize>,
+    /// How long a listed Stargate replica may stay unreached by a pool with a control-stream
+    /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s).
+    #[arg(
+        long,
+        default_value_t = stargate::replica_discovery::DEFAULT_POOL_COVERAGE_GRACE.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_POOL_COVERAGE_GRACE_MS",
+        value_name = "MS"
+    )]
+    pool_coverage_grace_ms: u64,
     /// Startup warmup window: `/readyz` returns `503` for this many milliseconds after startup.
     /// Zero disables the warmup and the replica is ready immediately.
     /// During the warmup the stabilization sampler may promote the replica to ready earlier
@@ -613,7 +746,7 @@ mod tests {
         DiscoveryAndForwarding, WorkerAuthStartup, bind_reverse_tunnel_from_args,
         make_discovery_with_resolver_and_addresses, make_resolver, pool_control_config_from_args,
         proxy_retry_config_from_args, proxy_transport_config_from_args, runtime_config_from_args,
-        worker_auth_startup_from_args,
+        watch_stargates_config_from_args, worker_auth_startup_from_args,
     };
     use super::*;
 
@@ -674,6 +807,101 @@ mod tests {
         assert_error_contains(&error, "shorter than the pool state freshness");
         assert_parse_error("--pool-lease-ms 0", "--pool-lease-ms");
         assert_parse_error("--pool-lease-ms 4294967296", "--pool-lease-ms");
+    }
+
+    // D-DSC-01 (SRD DSC-01, DSC-10), D-DSC-05 (SRD OBS-11), D-SG-17 (SRD OVL-06): the
+    // WatchStargates v2 flags default to today's behaviour (no authentication without the
+    // registry, v2 fields from the reverse tunnel) and the SDD values.
+    #[test]
+    fn watch_stargates_flags_default_to_todays_behaviour_and_the_sdd_values() {
+        use stargate::replica_discovery::{PeerSniTemplate, WatchStargatesAuth};
+
+        let config = watch_stargates_config_from_args(&parse_args("")).expect("defaults");
+        assert_eq!(config.list.region, "");
+        assert_eq!(config.list.sni_name, None);
+        assert_eq!(config.list.ingress_address, None);
+        assert_eq!(config.auth, WatchStargatesAuth::Open);
+        assert_eq!(config.max_watches_per_principal, 256);
+        assert!(config.follow_peer_replica_state && config.follow_remote_regions);
+        assert_eq!(config.pool_coverage_grace, Duration::from_secs(30));
+        assert!(config.client_token.is_none() && config.client_tls_ca_pem.is_none());
+        assert!(config.remote_regions.is_empty());
+        assert_eq!(config.remote_startup_wait, Duration::from_secs(10));
+        assert_eq!(
+            config.max_unauthenticated_watches, None,
+            "uncapped in open mode, 1024 in the v1 migration mode"
+        );
+
+        let config = watch_stargates_config_from_args(&parse_args(
+            "--region us-east-1 --replica-sni-name sg-0.a.example \
+             --replica-ingress-address quic.a.example:50072 --max-watches-per-principal 8 \
+             --follow-peer-replica-state false --follow-remote-regions false \
+             --pool-coverage-grace-ms 5000 --watch-client-token-path /var/run/token \
+             --pod-name sg-0 --pod-namespace ns --advertised-hostname-template {pod_name}.a.example",
+        ))
+        .expect("custom values");
+        assert_eq!(config.list.region, "us-east-1");
+        assert_eq!(config.list.sni_name.as_deref(), Some("sg-0.a.example"));
+        assert_eq!(
+            config.list.ingress_address.as_deref(),
+            Some("quic.a.example:50072")
+        );
+        assert_eq!(
+            config.list.peer_sni_template,
+            Some(PeerSniTemplate {
+                template: "{pod_name}.a.example".to_string(),
+                namespace: "ns".to_string(),
+            })
+        );
+        assert_eq!(config.max_watches_per_principal, 8);
+        assert!(!config.follow_peer_replica_state && !config.follow_remote_regions);
+        assert_eq!(config.pool_coverage_grace, Duration::from_secs(5));
+        assert!(config.client_token.is_some());
+
+        assert_parse_error(
+            "--replica-ingress-address quic.a.example",
+            "--replica-ingress-address",
+        );
+        assert_parse_error(
+            "--max-watches-per-principal 0",
+            "--max-watches-per-principal",
+        );
+        assert_parse_error("--pool-coverage-grace-ms 0", "--pool-coverage-grace-ms");
+        assert_parse_error(
+            "--max-unauthenticated-watches 0",
+            "--max-unauthenticated-watches",
+        );
+        assert_parse_error("--remote-region https://b.example:443", "--remote-region");
+        assert_parse_error(
+            "--remote-region a/b=https://b.example:443",
+            "--remote-region",
+        );
+
+        // D-DSC-04 (SRD DSC-09): a remote seed's region, and its URL as a remote Watch URL.
+        let args = parse_args(
+            "--remote-region region-b=https://b.example:443 --remote-regions-startup-wait-ms 0 \
+             --max-unauthenticated-watches 7",
+        );
+        let config = watch_stargates_config_from_args(&args).expect("remote regions");
+        assert_eq!(
+            config
+                .remote_regions
+                .get("https://b.example:443")
+                .map(String::as_str),
+            Some("region-b")
+        );
+        assert_eq!(config.remote_startup_wait, Duration::ZERO);
+        assert_eq!(config.max_unauthenticated_watches, Some(7));
+        let runtime = runtime_config_from_args(&args, proxy_transport(&args)).expect("config");
+        assert_eq!(
+            runtime.remote_watch_stargate_urls,
+            ["https://b.example:443"]
+        );
+        let error = watch_stargates_config_from_args(&parse_args(
+            "--watch-client-ca-cert-path /nonexistent/ca.pem",
+        ))
+        .expect_err("an unreadable CA file fails startup");
+        assert_error_contains(&error, "--watch-client-ca-cert-path");
     }
 
     // Long options and environment variables listed by `stargate --help` in

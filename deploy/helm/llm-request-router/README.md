@@ -64,6 +64,14 @@ Stargate
 [replica discovery](../../../src/libraries/rust/stargate/docs/replica-discovery.md)
 page.
 
+WatchStargates v2 lists a replica's local peers with an ingress address only when
+Stargate has `--replica-ingress-address`. With the backend router enabled and
+`discovery.region` set, the chart passes
+`backendRouter.pylonReverseTunnelDialAddress` (the regional router's QUIC address), so
+pools that follow the list can dial every replica. Set
+`llmRequestRouter.discovery.replicaIngressAddress` (`host:port`) to use another
+address; it wins in every case.
+
 `llmRequestRouter.kubernetes.advertisedHostnameTemplate` supports the Stargate
 placeholders `{pod_name}` and `{namespace}`. Stargate resolves both placeholders
 at runtime. For certificate validation, the chart substitutes the deployment

@@ -270,6 +270,13 @@ llmRequestRouter:
     # to v1 readers (Pylons) only. With remoteRegions set, the startup hold of the
     # v2 environment list renders as min(10000, 2 x watchHeartbeatMs).
     remoteRegions: {}
+    # Regional QUIC ingress `host:port` that WatchStargates v2 lists for this replica
+    # and its local peers (--replica-ingress-address), which pools that follow the list
+    # dial. Empty: with the backend router and discovery.region set, the chart uses
+    # backendRouter.pylonReverseTunnelDialAddress (the address Pylons already dial);
+    # otherwise the flag is not set and peers are listed without an ingress. A value
+    # here wins in every case.
+    replicaIngressAddress: ""
 
   transport:
     quicConnectTimeoutMs: 2000

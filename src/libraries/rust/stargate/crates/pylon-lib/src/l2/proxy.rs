@@ -437,7 +437,14 @@ impl<H: TunnelHandler> ReplicaRunner for TunnelClient<H> {
         shutdown: CancellationToken,
     ) -> Result<(watch::Receiver<ReplicaStatus>, TunnelRun), TunnelError> {
         let (tunnel, status) = self.replica(target.clone())?;
-        Ok((status, Box::pin(tunnel.run(shutdown))))
+        // The supervisor only needs to know that the run ended; pool-link's `ReplicaEnd` (shutdown
+        // or goAway) matters once the discovery follower owns replica lifetimes (D-DSC-03).
+        Ok((
+            status,
+            Box::pin(async move {
+                let _ = tunnel.run(shutdown).await;
+            }),
+        ))
     }
 }
 

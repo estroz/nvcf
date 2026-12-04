@@ -221,6 +221,22 @@ printf '%s\n' "${region_args}" | grep -qx -- '--remote-regions-startup-wait-ms=1
 if printf '%s\n' "${default_region_args}" | grep -q -- '^--remote-regions-startup-wait-ms='; then
   fail "startup hold rendered without remoteRegions"
 fi
+# SDD D-DSC-01: with the backend router and a region, the replica ingress address WatchStargates
+# v2 lists for peers is the address Pylons already dial; without a region the flag is absent;
+# discovery.replicaIngressAddress wins.
+dial_addr="$(printf '%s\n' "${region_args}" | sed -n 's/^--reverse-tunnel-pylon-dial-addr=//p')"
+[[ -n "${dial_addr}" ]] || fail "no --reverse-tunnel-pylon-dial-addr rendered with the backend router"
+printf '%s\n' "${region_args}" | grep -qx -- "--replica-ingress-address=${dial_addr}" || fail "--replica-ingress-address is not the reverse tunnel dial address"
+if printf '%s\n' "${default_region_args}" | grep -q -- '^--replica-ingress-address='; then
+  fail "--replica-ingress-address rendered without a region"
+fi
+ingress_override_manifest="${tmp_dir}/ingress-override.yaml"
+render "${ingress_override_manifest}" \
+  --set llmRequestRouter.discovery.region=region-a \
+  --set llmRequestRouter.discovery.replicaIngressAddress=ingress.example.test:50072
+ingress_override_args="$(workload_args "${ingress_override_manifest}" Deployment)"
+printf '%s\n' "${ingress_override_args}" | grep -qx -- '--replica-ingress-address=ingress.example.test:50072' || fail "replicaIngressAddress override not rendered"
+[[ "$(printf '%s\n' "${ingress_override_args}" | grep -c -- '^--replica-ingress-address=')" == 1 ]] || fail "--replica-ingress-address rendered more than once"
 # SDD D-DSC-04: a short heartbeat shortens the startup hold to two heartbeats, so
 # Stargate never has to clamp it.
 short_heartbeat_manifest="${tmp_dir}/short-heartbeat.yaml"

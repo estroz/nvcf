@@ -891,8 +891,7 @@ REGISTRY_CONFIGMAP = "l2-issuer-registry"
 WATCH_TOKEN_MOUNT = "/var/run/l2/watch"
 
 
-def stargate_registry_patch(container: str, federation: bool = False, ingress: str | None = None,
-                            sni_suffix: str | None = None) -> dict:
+def stargate_registry_patch(container: str, federation: bool = False) -> dict:
     """Strategic-merge patch that mounts the issuer registry into the Stargate
     Deployment and sets STARGATE_ISSUER_REGISTRY_PATH (D-SEC-04 (SRD PSA-03)).
     `container` is the chart's container name (the chart name, read from the
@@ -915,17 +914,6 @@ def stargate_registry_patch(container: str, federation: bool = False, ingress: s
             "path": "token", "audience": POOL_TOKEN_AUDIENCE, "expirationSeconds": 600}}]}})
         mounts.append({"name": "watch-token", "mountPath": WATCH_TOKEN_MOUNT, "readOnly": True})
         env.append({"name": "STARGATE_WATCH_CLIENT_TOKEN_PATH", "value": f"{WATCH_TOKEN_MOUNT}/token"})
-    if ingress:
-        # D-DSC-01 (SRD DSC-01): what pools dial for the replicas of this region that
-        # WatchStargates v2 lists. The ingress is the regional router's UDP address, listed
-        # for this replica and its DNS peers; the SNI the router routes by is
-        # `<pod>.<router host>`, set for this replica from its own pod name (peers get it
-        # from the advertised hostname template).
-        # A strategic merge puts new env entries before the chart's own, so the chart's POD_NAME
-        # is not yet defined when $(VAR) is expanded: define the pod name again, just before.
-        env.append({"name": "STARGATE_REPLICA_INGRESS_ADDRESS", "value": ingress})
-        env.append({"name": "L2E2E_POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}})
-        env.append({"name": "STARGATE_REPLICA_SNI_NAME", "value": f"$(L2E2E_POD_NAME).{sni_suffix}"})
     return {"spec": {"template": {"spec": {
         "volumes": volumes,
         "containers": [{"name": container, "volumeMounts": mounts, "env": env}]}}}}
@@ -940,9 +928,7 @@ def chart_name() -> str:
 
 
 def patch_registry(c: Cluster, federation: bool = False) -> None:
-    patch = stargate_registry_patch(chart_name(), federation,
-                                    ingress=f"{node_ip(c)}:50072" if federation else None,
-                                    sni_suffix=c.router_hostname)
+    patch = stargate_registry_patch(chart_name(), federation)
     kubectl(c.context, "-n", NAMESPACE, "patch", "deployment", "llm-request-router", "--type", "strategic",
             "-p", json.dumps(patch))
 
@@ -957,6 +943,7 @@ def registry_removal_ops(deployment: dict, container: str) -> list:
         if cont["name"] != container:
             continue
         for key, names in (("env", {"STARGATE_ISSUER_REGISTRY_PATH", "STARGATE_WATCH_CLIENT_TOKEN_PATH",
+                                    # earlier harness versions also patched these in
                                     "STARGATE_REPLICA_INGRESS_ADDRESS", "STARGATE_REPLICA_SNI_NAME",
                                     "L2E2E_POD_NAME"}),
                            ("volumeMounts", {"issuer-registry", "watch-token"})):
@@ -2159,7 +2146,7 @@ class LongStreams:
 
 
 def scenario_conversation(args) -> None:
-    """D-TST-03 (SRD RES-05, SEL-04): conversation placement.
+    """D-TST-03 (SRD RES-05): conversation placement, exercising D-SG-12 (SRD SEL-05, SEL-06).
 
     N conversations, each sends turn 1 through one Stargate replica and turn 2
     (the same first message, an assistant message, a follow-up) through a
@@ -2222,7 +2209,7 @@ def scenario_conversation(args) -> None:
 
 
 def scenario_replica_shutdown(args) -> None:
-    """D-TST-03 (SRD RES-05, PXY-06): proxy replica shutdown within a pool.
+    """D-TST-03 (SRD RES-05): proxy replica shutdown within a pool, exercising D-PXY-06 (SRD PXY-09).
 
     Deletes one replica of the two-replica pool (pool-pylon-0 of pool-pylon: SIGTERM,
     default grace) under load through a Stargate replica in each region, with long
@@ -2342,7 +2329,7 @@ def scenario_replica_shutdown(args) -> None:
 
 
 def scenario_pool_withdraw(args) -> None:
-    """D-TST-03 (SRD RES-05, PXY-07): pool withdraw.
+    """D-TST-03 (SRD RES-05): pool withdraw, exercising D-SG-08 (SRD DSC-06).
 
     Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
     Pylon reads the file every second; once it is missing on two reads it sends
@@ -2440,7 +2427,7 @@ def scenario_pool_withdraw(args) -> None:
 
 
 def scenario_stateful(args) -> None:
-    """D-TST-03 (SRD RES-05, API-10): stateful Responses requests are refused.
+    """D-TST-03 (SRD RES-05): stateful Responses requests are refused.
 
     On every Stargate replica a /v1/responses request with `previous_response_id`
     (and one with `conversation`) must get 400 `stateful_request_unsupported` with an
@@ -2508,31 +2495,41 @@ def scenario_stateful(args) -> None:
     log("scenario stateful PASSED")
 
 
-def never_below(samples: list, names: list, expected: int, after: float) -> tuple | None:
+def never_below(samples: list, names: list, expected: int, after: float, min_valid: int = 1) -> tuple | None:
     """First (time, replica, value) at or after `after` where one of `names` read a value
-    below `expected` (a missed read, None, is not a violation); None when it never dipped."""
+    below `expected`; None when it never dipped. A missed read (None) is not a dip, but each
+    named replica must have at least `min_valid` valid reads after `after`: a dead probe
+    shows as ("blind", replica, n) instead of passing."""
+    valid = {name: 0 for name in names}
     for t, snap in samples:
         if t >= after:
             for name in names:
                 v = snap.get(name)
-                if v is not None and v < expected:
-                    return (t, name, v)
+                if v is not None:
+                    valid[name] += 1
+                    if v < expected:
+                        return (t, name, v)
+    for name, n in valid.items():
+        if n < min_valid:
+            return (after, f"blind:{name}", n)
     return None
 
 
-def pool_pod_uids() -> dict:
-    """UID of every pool Pod, to show a scenario did not redeploy the pools."""
+def pool_pod_state() -> dict:
+    """UID and the sum of container restart counts of every pool Pod, to show a scenario
+    neither replaced a pool Pod nor restarted a container inside one."""
     out = {}
     for c in POOL_CLUSTERS:
         for i in range(c.backends):
             pod = f"{c.name}-{i}-0"
-            out[pod] = kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o",
-                               "jsonpath={.metadata.uid}").stdout.strip()
+            info = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o", "json").stdout)
+            restarts = sum(cs.get("restartCount", 0) for cs in info["status"].get("containerStatuses", []))
+            out[pod] = (info["metadata"]["uid"], restarts)
     return out
 
 
 def scenario_stargate_restart(args) -> None:
-    """D-TST-03 (SRD RES-05, DSC-02, DSC-03): Stargate replica restart.
+    """D-TST-03 (SRD RES-05): Stargate replica restart, exercising D-DSC-03 (SRD PRL-05, RES-07).
 
     Deletes one of the two region-a Stargate Pods under load through the other replicas.
     Pools follow Stargate's replica list (`--l2-discovery-seed`), so nothing is redeployed:
@@ -2541,7 +2538,7 @@ def scenario_stargate_restart(args) -> None:
     surviving replicas); the pools' `stargate_pool_members` on the surviving replicas never
     dips; the replacement Pod counts every pool's replicas (pool-dyn 1, pool-pylon 2);
     the surviving replicas list the replacement and no longer list the old replica; no
-    pool Pod was restarted or replaced (same UIDs). Reports the time from the delete to
+    pool Pod was replaced and no container in one restarted (same UIDs and restart counts). Reports the time from the delete to
     the replacement being Ready and to full membership.
     """
     require_l2_path("stargate-restart")
@@ -2551,7 +2548,7 @@ def scenario_stargate_restart(args) -> None:
     b_pod = expect_replicas(b)[0]
     wait_fleet(TOTAL_BACKENDS, 60)
     want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}
-    uids = pool_pod_uids()
+    uids = pool_pod_state()
     survivors = [f"{a.name}/{survivor}", f"{b.name}/{b_pod}"]
     problems = []
     with contextlib.ExitStack() as stack:
@@ -2589,17 +2586,19 @@ def scenario_stargate_restart(args) -> None:
                     break
                 time.sleep(3)
         time.sleep(3)
-        dips = {pid: never_below(w.samples, survivors, want[pid], t_del) for pid, w in watchers.items()}
+        # at least one valid read per 8 s on each survivor, so a dead probe cannot pass
+        min_valid = max(3, int((time.monotonic() - t_del) / 8))
+        dips = {pid: never_below(w.samples, survivors, want[pid], t_del, min_valid) for pid, w in watchers.items()}
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    after_uids = pool_pod_uids()
+    after_uids = pool_pod_state()
     print(f"  deleted {victim}; replacement {new_pod}: Ready at "
           f"{(t_ready - t_del) if t_ready else float('nan'):.1f}s, counted as a member of every pool "
           f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members})")
     print(f"  load through the surviving replicas: {len(results)} requests, {len(failed)} failed; "
           f"pool members on the survivors never below target: {all(v is None for v in dips.values())}; "
           f"survivors list the replacement: {listed_new}, still list the old replica: {listed_old}; "
-          f"pool Pods unchanged: {uids == after_uids}")
+          f"pool Pods unchanged (UID and container restart counts): {uids == after_uids}")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
     if failed:
@@ -2609,12 +2608,16 @@ def scenario_stargate_restart(args) -> None:
     elif t_full is None:
         problems.append(f"the replacement did not count every pool's replicas ({want}) within 150 s: {members}")
     for pid, dip in dips.items():
-        if dip:
+        if dip and dip[1].startswith("blind:"):
+            problems.append(f"{pid}: the metrics probe of {dip[1][6:]} was blind: {dip[2]} valid reads "
+                            f"(need {min_valid}), so 'never dipped' is not shown")
+        elif dip:
             problems.append(f"{pid}: members on {dip[1]} dropped to {dip[2]} (target {want[pid]}) while a replica restarted")
     if new_pod and not (listed_new and not listed_old):
         problems.append(f"the surviving replica's list: replacement listed {listed_new}, old replica still listed {listed_old}")
     if uids != after_uids:
-        problems.append(f"pool Pods changed during the restart: {uids} -> {after_uids}")
+        problems.append(f"pool Pods were replaced or a container restarted during the restart (UID, restarts): "
+                        f"{uids} -> {after_uids}")
     if problems:
         for p_ in problems:
             print("FAIL", p_)
@@ -2632,7 +2635,7 @@ def region_a_seeds() -> list:
 
 
 def scenario_coverage(args) -> None:
-    """D-TST-03 (SRD RES-05, DSC-05, OBS-11): pool coverage of the Stargate replicas.
+    """D-TST-03 (SRD RES-05): pool coverage of the Stargate replicas, exercising D-DSC-05 (SRD DSC-05, OBS-11).
 
     Redeploys pool-dyn with fixed `--l2-seed`s for the region-a replicas only instead of
     the discovery seed, so the pool never reaches the region-b replica although

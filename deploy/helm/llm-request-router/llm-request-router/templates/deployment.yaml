@@ -121,6 +121,10 @@ spec:
             {{- if and $remoteRegions (not $region) }}
             {{- fail "llmRequestRouter.discovery.remoteRegions requires llmRequestRouter.discovery.region" }}
             {{- end }}
+            {{- $replicaIngressAddress := trim (toString (dig "discovery" "replicaIngressAddress" "" .Values.llmRequestRouter)) }}
+            {{- if $replicaIngressAddress }}
+            - --replica-ingress-address={{ $replicaIngressAddress }}
+            {{- end }}
             {{- if $region }}
             - --stargate-id={{ $region }}/$(POD_NAME)
             - --region={{ $region }}
@@ -180,6 +184,14 @@ spec:
             {{- if $backendRouterEnabled }}
             - --grpc-pylon-dial-addr={{ include "llm-request-router.backendRouterGrpcDialAddress" . }}
             - --reverse-tunnel-pylon-dial-addr={{ include "llm-request-router.backendRouterReverseTunnelDialAddress" . }}
+            {{- if not $replicaIngressAddress }}
+            {{- /* SDD D-DSC-01: WatchStargates v2 lists a local peer's ingress only from
+            --replica-ingress-address, so pools that follow the list can dial the peers
+            through the regional router. The default is the address Pylons already dial. */}}
+            {{- if $region }}
+            - --replica-ingress-address={{ include "llm-request-router.backendRouterReverseTunnelDialAddress" . }}
+            {{- end }}
+            {{- end }}
             {{- else if and .Values.llmRequestRouter.transport.reverseTunnelListenAddr (gt $replicaCount 1) }}
             - --reverse-tunnel-pylon-dial-addr=$(POD_IP):{{ .Values.llmRequestRouter.service.reverseTunnelPort }}
             {{- end }}

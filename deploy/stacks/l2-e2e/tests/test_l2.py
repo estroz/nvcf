@@ -552,28 +552,30 @@ class L2PathTest(unittest.TestCase):
             self.assertEqual(l2.region_a_seeds(), ["172.21.0.4:50072=p1.router.a.l2-e2e.test",
                                                    "172.21.0.4:50072=p2.router.a.l2-e2e.test"])
 
-    def test_patch_sets_the_replica_ingress_and_sni_for_the_replica_list(self):
-        patch = l2.stargate_registry_patch("c", federation=True, ingress="172.21.0.4:50072",
-                                           sni_suffix="router.a.l2-e2e.test")
-        env = {e["name"]: e.get("value") for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]}
-        self.assertEqual(env["STARGATE_REPLICA_INGRESS_ADDRESS"], "172.21.0.4:50072")
-        self.assertEqual(env["STARGATE_REPLICA_SNI_NAME"], "$(L2E2E_POD_NAME).router.a.l2-e2e.test")
-        names = [e["name"] for e in patch["spec"]["template"]["spec"]["containers"][0]["env"]]
-        self.assertLess(names.index("L2E2E_POD_NAME"), names.index("STARGATE_REPLICA_SNI_NAME"))  # defined before use
-        plain = l2.stargate_registry_patch("c")["spec"]["template"]["spec"]["containers"][0]["env"]
-        self.assertNotIn("STARGATE_REPLICA_INGRESS_ADDRESS", [e["name"] for e in plain])
-
-    def test_removal_covers_the_replica_ingress_env(self):
-        d = {"spec": {"template": {"spec": {"volumes": [], "containers": [{"name": "c", "env": [
-            {"name": "STARGATE_REPLICA_INGRESS_ADDRESS"}, {"name": "STARGATE_REPLICA_SNI_NAME"}, {"name": "L2E2E_POD_NAME"}, {"name": "A"}]}]}}}}
-        self.assertEqual([o["path"] for o in l2.registry_removal_ops(d, "c")],
-                         ["/spec/template/spec/containers/0/env/2", "/spec/template/spec/containers/0/env/1", "/spec/template/spec/containers/0/env/0"])
+    def test_patch_leaves_replica_ingress_and_sni_to_the_chart(self):
+        env = [e["name"] for e in l2.stargate_registry_patch("c", federation=True)["spec"]["template"]["spec"]["containers"][0]["env"]]
+        for name in ("STARGATE_REPLICA_INGRESS_ADDRESS", "STARGATE_REPLICA_SNI_NAME", "L2E2E_POD_NAME"):
+            self.assertNotIn(name, env)
 
     def test_never_below_flags_a_dip_on_a_named_replica_only(self):
         samples = [(1.0, {"a": 2, "b": 2, "v": 2}), (2.0, {"a": 2, "b": None, "v": 0}), (3.0, {"a": 1, "b": 2, "v": 2})]
         self.assertEqual(l2.never_below(samples, ["a", "b"], 2, 0.0), (3.0, "a", 1))
         self.assertIsNone(l2.never_below(samples, ["b"], 2, 0.0))  # a missed read is not a dip
-        self.assertIsNone(l2.never_below(samples, ["a"], 2, 3.5))  # only samples after the delete count
+        self.assertIsNone(l2.never_below(samples, ["a"], 2, 3.5, min_valid=0))  # only samples after the delete count
+
+    def test_never_below_fails_a_blind_probe(self):
+        blind = [(float(t), {"a": None, "b": 2}) for t in range(10)]
+        got = l2.never_below(blind, ["a", "b"], 2, 0.0, min_valid=3)
+        self.assertEqual(got[1], "blind:a")  # every read of "a" was missed: nothing is shown
+        self.assertIsNone(l2.never_below(blind, ["b"], 2, 0.0, min_valid=3))
+        sparse = [(0.0, {"a": 2}), (1.0, {"a": None}), (2.0, {"a": None})]
+        self.assertEqual(l2.never_below(sparse, ["a"], 2, 0.0, min_valid=2)[1], "blind:a")
+        self.assertEqual(l2.never_below([], ["a"], 2, 0.0, min_valid=1)[1], "blind:a")
+
+    def test_removal_still_cleans_up_envs_patched_by_older_harness_versions(self):
+        d = {"spec": {"template": {"spec": {"volumes": [], "containers": [{"name": "c", "env": [
+            {"name": "STARGATE_REPLICA_SNI_NAME"}, {"name": "L2E2E_POD_NAME"}, {"name": "A"}]}]}}}}
+        self.assertEqual(len(l2.registry_removal_ops(d, "c")), 2)
 
     def test_pool_metric_parsing(self):
         body = ('stargate_pool_members{pool_id="pool-dyn/l2-e2e/pool-proxy"} 1\n'
@@ -645,6 +647,14 @@ class L2PathTest(unittest.TestCase):
              "--set", "declaration.models[0].name=m"], capture_output=True, text=True)
         self.assertNotEqual(bad_seed.returncode, 0)
         self.assertIn("l2.discoverySeed", bad_seed.stderr)
+        both = subprocess.run(
+            ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+             "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+             "--set", "auth.mode=projected", "--set", "l2.discoverySeed=http://1.2.3.4:50071",
+             "--set", "l2.seeds={1.2.3.4:50072=a.test}", "--set", "declaration.models[0].name=m"],
+            capture_output=True, text=True)
+        self.assertNotEqual(both.returncode, 0)
+        self.assertIn("not both", both.stderr)
         bad = subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b",

@@ -343,9 +343,10 @@ distinct first messages on the L2 path, since placement is by conversation key).
   never below target, the replacement Pod counts every pool's replicas (pool-dyn 1,
   pool-pylon 2), the survivors list the replacement and no longer the old replica, and
   no pool Pod was restarted or replaced (same UIDs). Reports the time to Ready and to
-  full membership. The Stargate Deployment gets `STARGATE_REPLICA_INGRESS_ADDRESS`
-  (the router's udp/50072) and `STARGATE_REPLICA_SNI_NAME` (`<pod>.router.<region>...`),
-  patched in with the registry, so the list carries what pools dial.
+  full membership. The list carries what pools dial without any harness patch: the
+  chart passes `--replica-ingress-address` (the regional router's udp/50072, from
+  `backendRouter.pylonReverseTunnelDialAddress`) when `discovery.region` is set, and
+  Stargate defaults each replica's SNI to the advertised-hostname template.
 
 Skeletons that print the intended assertion and exit 1: `drain-deadline`,
 `proxy-kill`, `region-down`. Not listed: seed unreachable,
@@ -385,7 +386,7 @@ from the watcher samples (resolution about 0.5 s).
 | `coverage` | PASSED. Gauge 0 at 10 s, 1 on every region-a replica 31.3 s after the pool joined; `/debug/state` missing `b/<pod>`, reached 2 of 3; cleared (gauge 0, member on region b, reached 3 of 3) after the discovery seed was restored |
 | `drain` | PASSED. 128 requests, 0 failed, long stream completed; 2 backends at 0.3 s, 3 again at 15.1 s; Pod gone at 13.6 s |
 | `pool-join` | PASSED. Pod Ready 2.2 s, counted by all replicas 0.8 s, baseline restored 1.6 s after removal started |
-| `stargate-restart` | PASSED. 79 to 80 requests through the survivors, 0 failed; the replacement counted as a member of every pool 2.8 s after the delete, Ready at 7.7 s; survivors' members never dipped; survivors list the replacement and not the old replica; pool Pods untouched |
+| `stargate-restart` | PASSED. 79 to 80 requests through the survivors, 0 failed; the replacement counted as a member of every pool 2.8 s after the delete (5.5 s on a later run with the chart's `--replica-ingress-address` and no harness patch), Ready at 7.6 to 7.7 s; survivors' members never dipped; survivors list the replacement and not the old replica; pool Pods untouched |
 | legacy `up`, `smoke`, `drain`, `down` | PASSED unchanged: `up` 3 min 49 s; `smoke` 7 s; `drain` 121 requests, 0 failed, 2 backends at 0.3 s, 3 again at 15.1 s |
 
 Notes from the run:
@@ -395,12 +396,12 @@ Notes from the run:
   replacement starts only after the old Pod is gone, so the dip (`stargate_pool_members`,
   `active_inference_servers`) is observable and the drain overlap with the same replica ID
   cannot hide it.
-- A listed replica needs an ingress address and an SNI that the router can route by. The
-  list reports `ingress_address` only for the replica itself or from
-  `STARGATE_REPLICA_INGRESS_ADDRESS`, and the SNI from `STARGATE_REPLICA_SNI_NAME`, else the
-  reverse-tunnel advertised host (the router's IP here, which cannot route). The harness sets
-  both. The SNI value refers to the pod name, which a strategic merge placed before the chart's
-  `POD_NAME`, so `$(POD_NAME)` was not expanded; the patch defines its own variable first.
+- A listed replica needs an ingress address and an SNI the router can route by. The SNI
+  defaults to the advertised-hostname template. The ingress address of a local peer comes
+  only from `--replica-ingress-address`, which the chart did not set: it now does (with the
+  backend router and a region), and `discovery.replicaIngressAddress` overrides it. The
+  harness used to patch both in; an earlier `$(POD_NAME)` in the patch was not expanded
+  because a strategic merge puts new env entries before the chart's own.
 - A Responses stream ends with a `response.completed` event, not `[DONE]`.
 - After a withdraw Pylon stays unready; `helm upgrade --wait` would wait for it, so the
   restore applies without `--wait` and then restarts the Pod.

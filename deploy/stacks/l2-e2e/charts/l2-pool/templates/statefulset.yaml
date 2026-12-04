@@ -10,6 +10,9 @@
 {{- if and (eq .Values.path "l2") (ne .Values.auth.mode "projected") }}
 {{- fail "path l2 needs auth.mode projected: the pool path authenticates with a projected token" }}
 {{- end }}
+{{- if and (eq .Values.path "l2") .Values.l2.seeds .Values.l2.discoverySeed }}
+{{- fail "path l2 takes either l2.discoverySeed or l2.seeds, not both" }}
+{{- end }}
 {{- if and (eq .Values.path "l2") (not .Values.l2.seeds) (not (regexMatch "^https?://[^/]+$" (toString .Values.l2.discoverySeed))) }}
 {{- fail "path l2 needs l2.discoverySeed, the regional Stargate gRPC ingress as http(s)://HOST[:PORT]" }}
 {{- end }}

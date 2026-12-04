@@ -25,7 +25,17 @@ use stargate_proto::pb::StargateInfo;
 pub trait Discovery: Send + Sync + 'static {
     /// This replica alone; its first entry is this replica's own identity.
     fn initial_stargates(&self) -> Vec<StargateInfo>;
+    /// The current set; on a lookup failure, this replica alone.
     async fn discover_stargates(&self) -> Vec<StargateInfo>;
+
+    /// The current set, or `None` when the lookup failed (resolver timeout, SERVFAIL, no
+    /// records). Callers that publish an authoritative list keep their last set on `None`
+    /// instead of shrinking it to this replica (SDD 3.7, D-DSC-04 on the server side).
+    /// Default: [`Self::discover_stargates`], for sources that cannot fail.
+    // D-DSC-04 (SRD DSC-09, RES-03): a lookup error is distinguishable from an answer.
+    async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
+        Some(self.discover_stargates().await)
+    }
 
     /// The gRPC URL at which this replica reaches a discovered local peer directly, to read
     /// the peer's own WatchStargates entry (SDD 3.7, D-DSC-01; SDD 3.3, D-SG-20, D-SG-21).
@@ -47,6 +57,10 @@ impl Discovery for Box<dyn Discovery> {
 
     async fn discover_stargates(&self) -> Vec<StargateInfo> {
         (**self).discover_stargates().await
+    }
+
+    async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
+        (**self).discover_stargates_checked().await
     }
 
     fn peer_watch_url(&self, peer: &StargateInfo) -> Option<String> {
@@ -130,17 +144,26 @@ impl Discovery for HeadlessDnsDiscovery {
             .then(|| format!("http://{}.{dns_name}:{port}", peer.stargate_id))
     }
 
+    async fn discover_stargates(&self) -> Vec<StargateInfo> {
+        match self.discover_stargates_checked().await {
+            Some(stargates) => stargates,
+            None => self.initial_stargates(),
+        }
+    }
+
     // StatefulSet-backed headless Service SRV records carry canonical pod
     // hostnames. The Service controls whether warming endpoints are published.
-    async fn discover_stargates(&self) -> Vec<StargateInfo> {
+    async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
         let config = &self.config;
         let srv_lookup_name = format!("_grpc._tcp.{}", config.discovery_dns_name);
 
         match config.resolver.srv_lookup(&srv_lookup_name).await {
-            Ok(lookup) => self.stargates_from_srv_records(
-                lookup
-                    .iter()
-                    .map(|srv| (srv.target().to_utf8(), srv.port())),
+            Ok(lookup) => Some(
+                self.stargates_from_srv_records(
+                    lookup
+                        .iter()
+                        .map(|srv| (srv.target().to_utf8(), srv.port())),
+                ),
             ),
             Err(e) => {
                 warn!(
@@ -148,7 +171,7 @@ impl Discovery for HeadlessDnsDiscovery {
                     error = %e,
                     "headless service SRV lookup failed"
                 );
-                self.initial_stargates()
+                None
             }
         }
     }
@@ -296,15 +319,22 @@ impl Discovery for DnsDiscovery {
     }
 
     async fn discover_stargates(&self) -> Vec<StargateInfo> {
+        match self.discover_stargates_checked().await {
+            Some(stargates) => stargates,
+            None => self.initial_stargates(),
+        }
+    }
+
+    async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
         match self.resolver.lookup_ip(&self.discovery_dns_name).await {
-            Ok(lookup) => self.stargates_from_ips(lookup.iter()),
+            Ok(lookup) => Some(self.stargates_from_ips(lookup.iter())),
             Err(err) => {
                 warn!(
                     dns_name = %self.discovery_dns_name,
                     error = %err,
                     "dns lookup failed"
                 );
-                self.initial_stargates()
+                None
             }
         }
     }

@@ -67,6 +67,15 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
     if args.production_config_check {
         check_production_config(&args)?;
     }
+    if args.watch_client_token_path.is_none()
+        && args.follow_remote_regions
+        && (!args.remote_stargate_url.is_empty() || !args.remote_region.is_empty())
+    {
+        warn!(
+            "--watch-client-token-path is not set: if the other regions require a pool token \
+             on WatchStargates, their lists cannot be read and they stay pending or stale"
+        );
+    }
     let issuer_auth = issuer_auth_from_args(&args).await?;
     let proxy_transport = proxy_transport_config_from_args(&args)?;
     let reverse_tunnel = bind_reverse_tunnel_from_args(&args)?;
@@ -110,14 +119,10 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
             runtime_config.watch_stargates.auth = WatchStargatesAuth::PoolToken {
                 allow_unauthenticated_v1: args.allow_unauthenticated_v1_watch,
             };
-            if args.watch_client_token_path.is_none()
-                && (args.follow_peer_replica_state
-                    || (args.follow_remote_regions && !args.remote_stargate_url.is_empty()))
-            {
+            if args.watch_client_token_path.is_none() && args.follow_peer_replica_state {
                 warn!(
                     "WatchStargates requires a pool token, but --watch-client-token-path is not \
-                     set: peers and other regions that require one too cannot be read, so their \
-                     states and replicas stay unknown"
+                     set: local peers cannot be read, so their states stay unknown"
                 );
             }
             if args.allow_unauthenticated_v1_watch {
@@ -263,7 +268,13 @@ pub(super) fn runtime_config_from_args(
         metrics_listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], args.metrics_port))),
         advertise_addr: args.advertise_addr,
         stargate_discovery_dns_name: args.stargate_discovery_dns_name.clone(),
-        remote_watch_stargate_urls: args.remote_stargate_url.clone(),
+        // `--remote-region` URLs are remote Watch URLs too.
+        remote_watch_stargate_urls: args
+            .remote_stargate_url
+            .iter()
+            .cloned()
+            .chain(args.remote_region.iter().map(|(_, url)| url.clone()))
+            .collect(),
         grpc_pylon_dial_addr: args.grpc_pylon_dial_addr.clone(),
         dns_poll_interval: millis(args.dns_poll_ms),
         watch_heartbeat_interval: millis(args.watch_heartbeat_ms),
@@ -327,6 +338,13 @@ pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStarg
         follow_peer_replica_state: args.follow_peer_replica_state,
         follow_remote_regions: args.follow_remote_regions,
         pool_coverage_grace: Duration::from_millis(args.pool_coverage_grace_ms),
+        remote_regions: args
+            .remote_region
+            .iter()
+            .map(|(region, url)| (url.clone(), region.clone()))
+            .collect(),
+        remote_startup_wait: Duration::from_millis(args.remote_regions_startup_wait_ms),
+        max_unauthenticated_watches: args.max_unauthenticated_watches,
     })
 }
 
@@ -430,6 +448,7 @@ pub(super) fn validate_discovery_args(args: &Args) -> Result<()> {
             || !args
                 .remote_stargate_url
                 .iter()
+                .chain(args.remote_region.iter().map(|(_, url)| url))
                 .any(|url| url.starts_with("http://")),
         "http:// remote Watch URLs require --allow-insecure-remote-watch-http"
     );

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -53,11 +54,15 @@ mod watch_stargates;
 pub use self::coverage::DEFAULT_POOL_COVERAGE_GRACE;
 pub(crate) use self::replica_list::ListView;
 pub(crate) use self::replica_list::ReverseTunnelFacts;
+pub(crate) use self::replica_list::qualify_id;
 pub use self::replica_list::{PeerSniTemplate, ReplicaListConfig};
-pub use self::watch_access::{DEFAULT_MAX_WATCHES_PER_PRINCIPAL, WatchStargatesAuth};
+pub use self::watch_access::{
+    DEFAULT_MAX_UNAUTHENTICATED_WATCHES, DEFAULT_MAX_WATCHES_PER_PRINCIPAL, WatchStargatesAuth,
+};
 pub(crate) use self::watch_access::{
     REFUSAL_REASONS as WATCH_REFUSAL_REASONS, STREAM_AUTH as WATCH_STREAM_AUTH,
 };
+pub use self::watch_stargates::DEFAULT_REMOTE_STARTUP_WAIT;
 pub(crate) use self::watch_stargates::ReplicaListHandle;
 
 use self::coverage::CoverageReport;
@@ -104,6 +109,15 @@ pub struct WatchStargatesConfig {
     /// How long a listed replica may stay unreached by a pool before it is reported
     /// (D-DSC-05, Proposed 30 s).
     pub pool_coverage_grace: Duration,
+    /// Region of each remote seed, by URL (`--remote-region REGION=URL`). It attributes a
+    /// source to its region before the source was ever read (D-DSC-04).
+    pub remote_regions: BTreeMap<String, String>,
+    /// Longest wait, after startup, for every remote source to be read once before the
+    /// environment list is served anyway (D-DSC-04, Proposed 10 s).
+    pub remote_startup_wait: Duration,
+    /// Most concurrent unauthenticated WatchStargates streams (no issuer registry, or the v1
+    /// migration mode), all callers together (D-SG-17).
+    pub max_unauthenticated_watches: usize,
 }
 
 impl Default for WatchStargatesConfig {
@@ -117,6 +131,9 @@ impl Default for WatchStargatesConfig {
             follow_peer_replica_state: true,
             follow_remote_regions: true,
             pool_coverage_grace: DEFAULT_POOL_COVERAGE_GRACE,
+            remote_regions: BTreeMap::new(),
+            remote_startup_wait: DEFAULT_REMOTE_STARTUP_WAIT,
+            max_unauthenticated_watches: DEFAULT_MAX_UNAUTHENTICATED_WATCHES,
         }
     }
 }
@@ -215,10 +232,22 @@ impl StargateService {
             client: Arc::new(WatchClient {
                 token: watch.client_token.clone(),
                 tls_ca_pem: watch.client_tls_ca_pem.clone(),
+                heartbeat: config.watch_heartbeat_interval,
                 idle_timeout: config.watch_heartbeat_interval.saturating_mul(3),
+                open_timeout: replica_follower::FOLLOW_OPEN_TIMEOUT,
             }),
             follow_peers: watch.follow_peer_replica_state,
             follow_remotes: watch.follow_remote_regions,
+            remote_regions: watch
+                .remote_regions
+                .iter()
+                .filter_map(|(url, region)| {
+                    stargate_protocol::parse_explicit_http_uri(url)
+                        .ok()
+                        .map(|url| (url, region.clone()))
+                })
+                .collect(),
+            remote_startup_wait: watch.remote_startup_wait,
             metrics: config.metrics.clone(),
         });
         if !matches!(watch.auth, WatchStargatesAuth::Open) {
@@ -232,6 +261,7 @@ impl StargateService {
             auth: watch.auth,
             authenticator: config.authenticator.clone(),
             limiter: PrincipalLimiter::new(watch.max_watches_per_principal),
+            unauthenticated: PrincipalLimiter::new(watch.max_unauthenticated_watches),
             metrics: config.metrics.clone(),
         };
         // D-DSC-05 (SRD DSC-05, OBS-11): coverage of each member pool against the list.

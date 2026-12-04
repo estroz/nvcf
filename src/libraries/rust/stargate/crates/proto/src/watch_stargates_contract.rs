@@ -30,7 +30,7 @@ use prost::Message;
 use crate::WATCH_STARGATES_VERSION;
 use crate::pb::{
     StargateInfo, StargateReplicaState, WatchStargatesRequest, WatchStargatesResponse,
-    WatchStargatesScope, WatchStargatesSourceStatus,
+    WatchStargatesScope, WatchStargatesSourceState, WatchStargatesSourceStatus,
 };
 
 /// `StargateInfo` as released (fields 1-4).
@@ -85,16 +85,30 @@ fn v2_response() -> WatchStargatesResponse {
         watch_stargate_urls: Vec::new(),
         version: WATCH_STARGATES_VERSION,
         region: "region-a".to_string(),
-        remote_sources: vec![WatchStargatesSourceStatus {
-            region: "region-b".to_string(),
-            stale: true,
-            since_unix_ms: 1_800_000_000_000,
-        }],
+        remote_sources: vec![
+            WatchStargatesSourceStatus {
+                region: "region-b".to_string(),
+                since_unix_ms: 1_800_000_000_000,
+                state: WatchStargatesSourceState::Stale as i32,
+            },
+            WatchStargatesSourceStatus {
+                region: "region-c".to_string(),
+                since_unix_ms: 0,
+                state: WatchStargatesSourceState::Pending as i32,
+            },
+        ],
+        local_source: Some(WatchStargatesSourceStatus {
+            region: "region-a".to_string(),
+            since_unix_ms: 1_799_999_000_000,
+            state: WatchStargatesSourceState::Live as i32,
+        }),
     }
 }
 
 /// The v2 response above, encoded by this candidate. Frozen: do not regenerate. A change
-/// here is a wire change for every v2 reader.
+/// here is a wire change for every v2 reader. (Regenerated once before any release, when
+/// review round 1 replaced the source status's `stale` flag with `state` and added
+/// `local_source`.)
 const V2_WATCH: &str = concat!(
     "0a8c010a0673672d612d30121d73672d612d302e726567696f6e2d612e6578616d706c653a353030",
     "3731222168747470733a2f2f677270632e726567696f6e2d612e6578616d706c653a3434332a0872",
@@ -102,8 +116,8 @@ const V2_WATCH: &str = concat!(
     "6567696f6e2d612e6578616d706c653a353030373240020a690a0673672d622d30121d73672d622d",
     "302e726567696f6e2d622e6578616d706c653a35303037312a08726567696f6e2d62321773672d62",
     "2d302e726567696f6e2d622e6578616d706c653a1b717569632e726567696f6e2d622e6578616d70",
-    "6c653a3530303732400318022208726567696f6e2d612a130a08726567696f6e2d6210011880a0f1",
-    "c2b134",
+    "6c653a3530303732400318022208726567696f6e2d612a130a08726567696f6e2d621880a0f1c2b1",
+    "3420022a0c0a08726567696f6e2d63200332130a08726567696f6e2d6118c09bb4c2b1342001",
 );
 
 fn bytes(hex: &str) -> Vec<u8> {
@@ -206,4 +220,8 @@ fn v2_enum_values_are_frozen() {
     assert_eq!(StargateReplicaState::Warming as i32, 1);
     assert_eq!(StargateReplicaState::Ready as i32, 2);
     assert_eq!(StargateReplicaState::Draining as i32, 3);
+    assert_eq!(WatchStargatesSourceState::Unspecified as i32, 0);
+    assert_eq!(WatchStargatesSourceState::Live as i32, 1);
+    assert_eq!(WatchStargatesSourceState::Stale as i32, 2);
+    assert_eq!(WatchStargatesSourceState::Pending as i32, 3);
 }

@@ -33,6 +33,7 @@ use crate::auth::upstream::{UpstreamAuthenticator, with_upstream_auth};
 use crate::control_plane::{
     RegistrationConnectionConfig, ReplicaListHandle, ReverseTunnelFacts,
     ReverseTunnelRegistrationConfig, StargateService, StargateServiceConfig, WatchStargatesConfig,
+    qualify_id,
 };
 use crate::discovery::Discovery;
 use crate::http_proxy::{
@@ -318,15 +319,31 @@ impl StargateRuntime {
             .validate()
             .map_err(anyhow::Error::msg)
             .context("invalid pool control configuration")?;
+        // D-DSC-01 (SRD DSC-01), D-DSC-05 (SRD OBS-11): the v2 handshake ack announces this
+        // replica's v2 list ID, so pools report connections (`connectedStargates`) by the ID
+        // the list carries: `<region>/<id>` when the region is set.
+        let list_self_id = qualify_id(
+            self.config.watch_stargates.list.region.trim(),
+            &self
+                .discovery
+                .initial_stargates()
+                .first()
+                .map(|info| info.stargate_id.clone())
+                .unwrap_or_else(|| self.config.stargate_id.clone()),
+        );
+        if list_self_id != self.config.stargate_id {
+            info!(
+                stargate_id = %self.config.stargate_id,
+                list_id = %list_self_id,
+                "v2 pool proxies see this replica by its WatchStargates v2 list ID"
+            );
+        }
         let quic_proxy = QuicHttpProxy::new(
             self.config.proxy_transport.quic.clone(),
             self.config.authenticator.clone(),
         )
         .context("failed to initialize quic proxy")?
-        .with_pool_control(
-            self.config.stargate_id.clone(),
-            self.config.pool_control.clone(),
-        );
+        .with_pool_control(list_self_id.clone(), self.config.pool_control.clone());
         let quic_proxy = Arc::new(quic_proxy);
         let shared_state = Arc::new(
             StargateState::new_with_metrics(metrics.clone())
@@ -492,6 +509,8 @@ impl StargateRuntime {
             metrics,
             state: shared_state,
             replica_list: Some(replica_list),
+            #[cfg(test)]
+            ack_stargate_id: list_self_id,
         })
     }
 }
@@ -514,6 +533,9 @@ pub struct StargateHandle {
     state: Arc<StargateState>,
     /// The WatchStargates list, marked draining before shutdown starts (D-SG-21).
     replica_list: Option<ReplicaListHandle>,
+    /// The `stargateId` the v2 handshake ack announces.
+    #[cfg(test)]
+    ack_stargate_id: String,
 }
 
 impl StargateHandle {
@@ -746,6 +768,7 @@ mod tests {
             metrics: StargateMetrics::new().expect("metrics should initialize"),
             state: Arc::new(StargateState::new()),
             replica_list: None,
+            ack_stargate_id: String::new(),
         }
     }
 
@@ -807,6 +830,30 @@ mod tests {
             *probe.observed.lock(),
             Some(stargate_proto::pb::StargateReplicaState::Draining)
         );
+        assert!(handle.wait_for_shutdown(Duration::from_secs(10)).await);
+    }
+
+    // D-DSC-01 (SRD DSC-01), D-DSC-05 (SRD OBS-11): the v2 handshake ack announces the
+    // replica's region-qualified list ID, the ID pools report in `connectedStargates`.
+    #[tokio::test]
+    async fn the_v2_ack_announces_the_list_id() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut config = test_runtime_config("sg-0");
+        config.watch_stargates.list.region = "us-east".to_owned();
+        let listeners = BoundStargateListeners::bind(&mut config).unwrap();
+        let discovery = Box::new(crate::discovery::SelfOnlyDiscovery::new(
+            config.advertise_addr,
+            config.stargate_id.clone(),
+            config.http_listen_addr.port(),
+        ));
+        let handle = StargateRuntime::new(config, discovery, listeners, None)
+            .start()
+            .await
+            .expect("runtime starts");
+        let list = handle.replica_list.clone().unwrap().current();
+        assert_eq!(list.self_entry().stargate_id, "us-east/sg-0");
+        assert_eq!(handle.ack_stargate_id, list.self_entry().stargate_id);
+        handle.begin_shutdown();
         assert!(handle.wait_for_shutdown(Duration::from_secs(10)).await);
     }
 

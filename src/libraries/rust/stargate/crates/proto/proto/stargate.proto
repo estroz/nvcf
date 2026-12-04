@@ -73,6 +73,9 @@ enum StargateReplicaState {
 }
 
 message StargateInfo {
+  // In a v2 list, unique across the L2 environment (D-DSC-01): a replica that
+  // knows its region lists itself and its local peers as `<region>/<id>`, and
+  // the v2 handshake ack announces the same value as `stargateId`.
   string stargate_id = 1;
   string advertise_addr = 2;
   string http_advertise_addr = 3;
@@ -93,20 +96,37 @@ message StargateInfo {
   StargateReplicaState state = 8;
 }
 
-// v2 (D-DSC-04 on the server side): one remote region merged into an
-// environment list.
+// v2 (D-DSC-04 on the server side): the state of one source of a list, this
+// region's headless DNS or another region's list.
+enum WatchStargatesSourceState {
+  // Not reported.
+  WATCH_STARGATES_SOURCE_STATE_UNSPECIFIED = 0;
+  // Readable: the source's entries are current. Only a live source removes a
+  // replica of its region.
+  WATCH_STARGATES_SOURCE_STATE_LIVE = 1;
+  // Read before, unreadable now: its entries are the last set it returned.
+  WATCH_STARGATES_SOURCE_STATE_STALE = 2;
+  // Never read yet: it has no entries.
+  WATCH_STARGATES_SOURCE_STATE_PENDING = 3;
+}
+
+// v2 (D-DSC-04 on the server side): the status of one source of a list.
+//
+// Reader rule: keep your previous entries of any region whose sources are all
+// pending or stale, adding the entries listed for it; drop a replica only when
+// a live source of its region no longer lists it.
 message WatchStargatesSourceStatus {
-  // Region the source reported; empty for a v1 source.
+  // Region the source covers: configured on the server, else reported by the
+  // source; empty when neither is known (a v1 source without configuration).
   string region = 1;
-  // True while the source cannot be read. Its replicas stay listed as the last
-  // set it returned; a replica leaves the list only when a source that can be
-  // read stops returning it.
-  bool stale = 2;
-  // When the source entered its current state, Unix milliseconds: when it
-  // became readable, or when it became unavailable (`stale`). It does not move
-  // while the state holds, so an unchanged list is not resent. 0 if the source
-  // was never read.
+  // Field 2 was a pre-release `bool stale`, replaced by `state`.
+  reserved 2;
+  reserved "stale";
+  // When the source entered its current state, Unix milliseconds. It does not
+  // move while the state holds, so an unchanged list is not resent. 0 for a
+  // pending source.
   uint64 since_unix_ms = 3;
+  WatchStargatesSourceState state = 4;
 }
 
 message WatchStargatesResponse {
@@ -122,8 +142,14 @@ message WatchStargatesResponse {
   uint32 version = 3;
   // v2: region of the answering replica.
   string region = 4;
-  // v2: status of each remote region source of an environment list.
+  // v2: status of each other region's source of an environment list, one per
+  // configured seed. An environment list is sent only once every seed was
+  // read, or after a startup bound; a seed still unread then is listed as
+  // pending with its configured region.
   repeated WatchStargatesSourceStatus remote_sources = 5;
+  // v2: status of this region's source (headless DNS) in environment and
+  // region lists. A failed lookup keeps the last set and marks it stale.
+  WatchStargatesSourceStatus local_source = 6;
 }
 
 // ListModels is an eventually consistent discovery hint, not a routing

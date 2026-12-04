@@ -113,7 +113,19 @@ spec:
           image: {{ include "llm-request-router.image" . }}
           imagePullPolicy: {{ .Values.llmRequestRouter.image.pullPolicy }}
           args:
+            {{- $region := trim (toString (dig "discovery" "region" "" .Values.llmRequestRouter)) }}
+            {{- if contains "/" $region }}
+            {{- fail "llmRequestRouter.discovery.region must not contain /" }}
+            {{- end }}
+            {{- if $region }}
+            - --stargate-id={{ $region }}/$(POD_NAME)
+            - --region={{ $region }}
+            {{- else }}
             - --stargate-id=$(POD_NAME)
+            {{- end }}
+            {{- range $remoteRegion, $remoteUrl := (dig "discovery" "remoteRegions" dict .Values.llmRequestRouter) }}
+            - --remote-region={{ $remoteRegion }}={{ $remoteUrl }}
+            {{- end }}
             - --listen-addr=0.0.0.0:{{ .Values.llmRequestRouter.service.grpcPort }}
             - --http-listen-addr=0.0.0.0:{{ .Values.llmRequestRouter.service.httpPort }}
             - --advertise-addr=$(POD_IP):{{ .Values.llmRequestRouter.service.grpcPort }}

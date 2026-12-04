@@ -648,7 +648,7 @@ impl ProjectedTokenAuthenticator {
 
     /// [`Self::revalidate`] for a principal authenticated for
     /// [`AuthPurpose::Discover`]: the same checks except the routing key
-    /// binding, which a discovery stream never had.
+    /// binding, which a discovery stream never had, and with any right enough.
     // D-DSC-01 (SRD DSC-10), D-SEC-03 (SRD PSA-06): watch streams end when trust lapses.
     pub fn revalidate_discovery(
         &self,
@@ -678,7 +678,14 @@ impl ProjectedTokenAuthenticator {
             .identities
             .get(&principal.identity.service_account)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
-        if !principal.rights.iter().all(|right| rights.contains(right)) {
+        // A discovery stream needs any right (AuthPurpose::Discover), so withdrawing one of
+        // several does not end it; other streams keep every right they were granted.
+        let rights_held = if check_binding {
+            principal.rights.iter().all(|right| rights.contains(right))
+        } else {
+            !rights.is_empty()
+        };
+        if !rights_held {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
         if check_binding && bind_routing_key(policy).ok() != Some(principal.routing_key.clone()) {

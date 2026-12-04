@@ -88,7 +88,8 @@ pub mod proxy {
 /// regions and local peers, and pool coverage (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05).
 pub mod replica_discovery {
     pub use crate::control_plane::{
-        DEFAULT_MAX_WATCHES_PER_PRINCIPAL, DEFAULT_POOL_COVERAGE_GRACE, PeerSniTemplate,
+        DEFAULT_MAX_UNAUTHENTICATED_WATCHES, DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
+        DEFAULT_POOL_COVERAGE_GRACE, DEFAULT_REMOTE_STARTUP_WAIT, PeerSniTemplate,
         ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
     };
 }

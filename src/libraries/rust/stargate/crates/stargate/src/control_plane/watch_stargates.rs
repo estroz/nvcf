@@ -25,10 +25,15 @@
 //! - SDD 3.3, D-SG-21 (SRD RES-08, DSC-03, SVC-03): [`ReplicaListHandle::mark_draining`]
 //!   publishes this replica as `DRAINING` synchronously; the runtime calls it before it starts
 //!   the shutdown that sends `goAway` on every control stream, so the list says so first.
-//! - SDD 3.7, D-DSC-04 on the server side (SRD DSC-09, RES-03): an unavailable remote source
-//!   keeps its last set (marked stale); a peer that cannot be read keeps its last report while
-//!   DNS still lists it. A replica leaves the list only when DNS or a readable remote source
-//!   stops returning it.
+//! - SDD 3.7, D-DSC-04 on the server side (SRD DSC-09, RES-03): a failed DNS lookup keeps the
+//!   last set (the local source is marked stale) and the peer followers ([`apply_poll`]); an
+//!   unavailable remote source keeps its last set (marked stale), and so does one whose own
+//!   DNS is stale; a peer that cannot be read keeps its last report while DNS still lists it.
+//!   A replica leaves the list only when a successful lookup or a live remote source stops
+//!   returning it. The environment view waits for every remote source to be read once, at
+//!   most `--remote-regions-startup-wait-ms`.
+//! - SDD 3.7, D-DSC-01 (SRD DSC-01): a duplicate ID across regions is logged and counted
+//!   (`watch_stargates_duplicate_replica_ids`), never dropped.
 //!
 //! Streams send the current view when it changes, and the same view again when nothing was
 //! sent for `--watch-heartbeat-ms` (each stream keeps its own heartbeat), so a reader can
@@ -51,6 +56,7 @@ use parking_lot::Mutex;
 use stargate_proto::WATCH_STARGATES_VERSION;
 use stargate_proto::pb::{
     StargateInfo, WatchStargatesRequest, WatchStargatesResponse, WatchStargatesScope,
+    WatchStargatesSourceState,
 };
 use stargate_protocol::parse_explicit_http_uri;
 use stargate_runtime::{CriticalTaskGroup, OwnedTask};
@@ -62,8 +68,8 @@ use url::Url;
 
 use super::replica_follower::{FollowUpdate, WatchClient, follow};
 use super::replica_list::{
-    ListBuilder, ListInputs, MAX_SOURCE_REPLICAS, RemoteSource, ReplicaDescription, ReplicaList,
-    entry_key,
+    ListBuilder, ListInputs, LocalSource, MAX_SOURCE_REPLICAS, RemoteSource, ReplicaDescription,
+    ReplicaList, SourceState, entry_key,
 };
 use super::watch_access::AdmittedWatch;
 use crate::auth::WorkerAuthenticator;
@@ -73,6 +79,9 @@ use crate::routing_state::StargateState;
 
 /// Most local peers this replica follows; DNS beyond that is listed but not followed.
 pub(crate) const MAX_PEER_FOLLOWERS: usize = 64;
+
+/// Default `--remote-regions-startup-wait-ms`: SDD D-DSC-04 server side, Proposed 10 s.
+pub const DEFAULT_REMOTE_STARTUP_WAIT: Duration = Duration::from_secs(10);
 
 pub(super) struct WatchStargatesPublisherConfig {
     pub(super) advertise_addr: SocketAddr,
@@ -91,6 +100,11 @@ pub(super) struct WatchStargatesPublisherConfig {
     pub(super) follow_peers: bool,
     /// Follow the other regions' lists (`--follow-remote-regions`).
     pub(super) follow_remotes: bool,
+    /// Configured region of remote seeds by URL (`--remote-region`).
+    pub(super) remote_regions: BTreeMap<String, String>,
+    /// Longest wait for every remote source to be read once before the environment view is
+    /// served anyway (`--remote-regions-startup-wait-ms`).
+    pub(super) remote_startup_wait: Duration,
     pub(super) metrics: Option<Arc<StargateMetrics>>,
 }
 
@@ -99,6 +113,8 @@ struct ListShared {
     inputs: Mutex<ListInputs>,
     tx: watch::Sender<Arc<ReplicaList>>,
     metrics: Option<Arc<StargateMetrics>>,
+    /// IDs last seen listed for more than one region, to log changes once.
+    duplicate_ids: Mutex<Vec<String>>,
 }
 
 /// The published replica list, shared by the publisher, the gRPC streams, coverage, the
@@ -118,6 +134,7 @@ impl ReplicaListHandle {
                 inputs: Mutex::new(inputs),
                 tx,
                 metrics,
+                duplicate_ids: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -141,6 +158,7 @@ impl ReplicaListHandle {
         );
         handle.update(|inputs| {
             inputs.polled = true;
+            inputs.remotes_settled = true;
             inputs.discovered = ids.iter().map(|id| info(id)).collect();
         });
         handle
@@ -161,8 +179,25 @@ impl ReplicaListHandle {
         let mut inputs = self.shared.inputs.lock();
         change(&mut inputs);
         let list = self.shared.builder.build(&inputs);
+        // D-DSC-01 (SRD DSC-01): a duplicate ID across regions is logged and counted, never
+        // dropped.
+        let duplicates = list.duplicate_ids();
+        {
+            let mut known = self.shared.duplicate_ids.lock();
+            if *known != duplicates {
+                if !duplicates.is_empty() {
+                    warn!(
+                        ids = ?duplicates,
+                        "Stargate replica IDs are listed for more than one region; IDs must be \
+                         unique across the environment (set --region)"
+                    );
+                }
+                *known = duplicates.clone();
+            }
+        }
         if let Some(metrics) = &self.shared.metrics {
             metrics.set_watch_stargates_stale_remote_sources(list.stale_remote_sources());
+            metrics.set_watch_stargates_duplicate_replica_ids(duplicates.len());
         }
         self.shared.tx.send_if_modified(|current| {
             if **current == list {
@@ -211,8 +246,29 @@ fn unix_ms_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Moves a source to `state`, stamping when it entered it; a source already in it keeps its
+/// time, so an unchanged list is not republished.
+fn enter(state: &mut SourceState, since_unix_ms: &mut u64, next: SourceState) {
+    if *state != next {
+        *state = next;
+        *since_unix_ms = if next == SourceState::Pending {
+            0
+        } else {
+            unix_ms_now()
+        };
+    }
+}
+
 // D-DSC-01 (SRD DSC-01, DSC-08): a remote source's list replaces its set.
-fn remote_source_from(seed: &str, list: WatchStargatesResponse) -> RemoteSource {
+/// Applies a list a remote source returned. A source that reports this replica's own
+/// region is left out of the views (it would echo local replicas). A source whose own DNS
+/// is stale (`local_source`) is stale here too: its entries are its last known set.
+fn apply_remote_list(
+    source: &mut RemoteSource,
+    seed: &str,
+    own_region: &str,
+    list: WatchStargatesResponse,
+) {
     let mut replicas: Vec<StargateInfo> = list
         .stargates
         .into_iter()
@@ -227,17 +283,40 @@ fn remote_source_from(seed: &str, list: WatchStargatesResponse) -> RemoteSource 
         );
         replicas.truncate(MAX_SOURCE_REPLICAS);
     }
-    RemoteSource {
-        // A v1 source has no region; its entries have no v2 fields either.
-        region: if list.version >= WATCH_STARGATES_VERSION {
-            list.region
-        } else {
-            String::new()
-        },
-        replicas,
-        stale: false,
-        since_unix_ms: unix_ms_now(),
+    let v2 = list.version >= WATCH_STARGATES_VERSION;
+    // A v1 source has no region; its entries have no v2 fields either.
+    source.reported_region = if v2 { list.region } else { String::new() };
+    if let Some(configured) = &source.configured_region
+        && !source.reported_region.is_empty()
+        && source.reported_region != *configured
+    {
+        warn!(
+            source = %seed,
+            configured = %configured,
+            reported = %source.reported_region,
+            "remote WatchStargates source reports another region than configured; using the \
+             configured one"
+        );
     }
+    let own = !own_region.is_empty() && source.region() == own_region;
+    if own && !source.own_region {
+        warn!(
+            source = %seed,
+            region = %own_region,
+            "remote WatchStargates source answers for this replica's own region; ignoring it"
+        );
+    }
+    source.own_region = own;
+    source.replicas = replicas;
+    let remote_dns_stale = list
+        .local_source
+        .is_some_and(|local| local.state() == WatchStargatesSourceState::Stale);
+    let next = if remote_dns_stale {
+        SourceState::Stale
+    } else {
+        SourceState::Live
+    };
+    enter(&mut source.state, &mut source.since_unix_ms, next);
 }
 
 /// Applies one follower update to the inputs. Updates from a peer follower that was stopped
@@ -245,26 +324,30 @@ fn remote_source_from(seed: &str, list: WatchStargatesResponse) -> RemoteSource 
 fn apply_update(
     inputs: &mut ListInputs,
     peers: &HashMap<String, PeerFollower>,
+    own_region: &str,
     id: SourceId,
     update: FollowUpdate,
 ) {
     match (id, update) {
         (SourceId::Remote(seed), FollowUpdate::List(list)) => {
-            let mut source = remote_source_from(&seed, list);
-            if let Some(previous) = inputs.remotes.get(&seed)
-                && !previous.stale
-            {
-                source.since_unix_ms = previous.since_unix_ms;
-            }
-            inputs.remotes.insert(seed, source);
+            let source = inputs
+                .remotes
+                .entry(seed.clone())
+                .or_insert_with(|| RemoteSource::pending(None));
+            apply_remote_list(source, &seed, own_region, list);
+            settle_if_read(inputs);
         }
-        // D-DSC-04 (SRD DSC-09): an outage keeps the last set.
+        // D-DSC-04 (SRD DSC-09): an outage keeps the last set. A source never read stays
+        // pending: it has no set to keep.
         (SourceId::Remote(seed), FollowUpdate::Unavailable) => {
             if let Some(source) = inputs.remotes.get_mut(&seed)
-                && !source.stale
+                && source.state == SourceState::Live
             {
-                source.stale = true;
-                source.since_unix_ms = unix_ms_now();
+                enter(
+                    &mut source.state,
+                    &mut source.since_unix_ms,
+                    SourceState::Stale,
+                );
             }
         }
         (SourceId::Peer { key, generation }, update) => {
@@ -289,6 +372,66 @@ fn apply_update(
             }
         }
     }
+}
+
+/// Serves the environment view once every remote source has been read.
+fn settle_if_read(inputs: &mut ListInputs) {
+    if !inputs.remotes_settled
+        && inputs
+            .remotes
+            .values()
+            .all(|source| source.state != SourceState::Pending)
+    {
+        inputs.remotes_settled = true;
+        info!("every remote WatchStargates source was read; serving the environment list");
+    }
+}
+
+// D-DSC-04 (SRD DSC-09): a failed lookup never shrinks the list.
+/// Applies one discovery poll: an answer replaces the DNS set and makes the local source
+/// live; a failed lookup keeps the last set and marks it stale (before any answer, this
+/// replica alone stands in).
+fn apply_poll(
+    inputs: &mut ListInputs,
+    answer: Option<Vec<StargateInfo>>,
+    initial: &[StargateInfo],
+) {
+    match answer {
+        Some(discovered) => {
+            if inputs.discovered != discovered {
+                debug!(
+                    stargate_count = discovered.len(),
+                    "discovered Stargate replicas changed"
+                );
+            }
+            inputs.discovered = discovered;
+            if inputs.local.state == SourceState::Stale {
+                info!("headless DNS lookups succeed again");
+            }
+            let LocalSource {
+                state,
+                since_unix_ms,
+            } = &mut inputs.local;
+            enter(state, since_unix_ms, SourceState::Live);
+        }
+        None => {
+            if !inputs.polled {
+                inputs.discovered = normalize_stargates(initial.to_vec());
+            }
+            if inputs.local.state != SourceState::Stale {
+                warn!(
+                    stargate_count = inputs.discovered.len(),
+                    "Stargate discovery lookup failed; keeping the last known replicas"
+                );
+            }
+            let LocalSource {
+                state,
+                since_unix_ms,
+            } = &mut inputs.local;
+            enter(state, since_unix_ms, SourceState::Stale);
+        }
+    }
+    inputs.polled = true;
 }
 
 fn spawn_follower(
@@ -324,75 +467,119 @@ pub(super) fn spawn_watch_stargates_publisher(
         client,
         follow_peers,
         follow_remotes,
+        remote_regions,
+        remote_startup_wait,
         metrics,
     }: WatchStargatesPublisherConfig,
 ) -> ReplicaListHandle {
     let local_watch_endpoint_keys = local_watch_endpoint_keys(advertise_addr, &discovery_dns_name);
     let remote_watch_urls =
         normalize_remote_watch_urls(remote_watch_stargate_urls, &local_watch_endpoint_keys);
-    let self_info = discovery
-        .initial_stargates()
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let initial = discovery.initial_stargates();
+    let own_region = description.region.clone();
     let builder = ListBuilder {
-        self_info,
+        self_info: initial.first().cloned().unwrap_or_default(),
         description,
         remote_watch_urls: remote_watch_urls.clone(),
         grpc_pylon_dial_addr,
     };
     let self_key = builder.self_key().to_owned();
     let handle = ReplicaListHandle::new(builder, metrics);
-    if follow_remotes {
-        handle.update(|inputs| {
-            for url in &remote_watch_urls {
-                inputs.remotes.insert(url.clone(), RemoteSource::pending());
-            }
-        });
-    }
+    // D-DSC-01 (SRD DSC-01): a seed configured for this replica's own region would echo the
+    // local replicas; it stays a v1 Watch URL but is not followed.
+    let followed: Vec<(String, Option<String>)> = if follow_remotes {
+        remote_watch_urls
+            .iter()
+            .filter_map(|url| {
+                let region = remote_regions.get(url).cloned();
+                if !own_region.is_empty() && region.as_deref() == Some(own_region.as_str()) {
+                    warn!(
+                        source = %url,
+                        region = %own_region,
+                        "remote Watch URL is configured for this replica's own region; not \
+                         following it"
+                    );
+                    return None;
+                }
+                Some((url.clone(), region))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    handle.update(|inputs| {
+        for (url, region) in &followed {
+            inputs
+                .remotes
+                .insert(url.clone(), RemoteSource::pending(region.clone()));
+        }
+        inputs.remotes_settled = followed.is_empty();
+    });
 
     let publisher = handle.clone();
     tasks.spawn_critical("WatchStargates publisher", move |stop| async move {
         let (updates_tx, mut updates_rx) = mpsc::channel::<(SourceId, FollowUpdate)>(64);
-        let _remote_followers: Vec<OwnedTask> = if follow_remotes {
-            remote_watch_urls
-                .iter()
-                .map(|url| {
-                    spawn_follower(
-                        &client,
-                        url.clone(),
-                        WatchStargatesScope::Region,
-                        SourceId::Remote(url.clone()),
-                        &updates_tx,
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let _remote_followers: Vec<OwnedTask> = followed
+            .iter()
+            .map(|(url, _)| {
+                spawn_follower(
+                    &client,
+                    url.clone(),
+                    WatchStargatesScope::Region,
+                    SourceId::Remote(url.clone()),
+                    &updates_tx,
+                )
+            })
+            .collect();
         let mut peers: HashMap<String, PeerFollower> = HashMap::new();
         let mut next_generation = 0_u64;
         let mut poll = tokio::time::interval(discovery_poll_interval);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // D-DSC-04 (SRD DSC-09): the environment view waits for every other region, at most
+        // this long.
+        let mut settle_bound = pin!(tokio::time::sleep(remote_startup_wait));
+        let mut settle_pending = !followed.is_empty();
 
         loop {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 Some((id, update)) = updates_rx.recv() => {
-                    publisher.update(|inputs| apply_update(inputs, &peers, id, update));
+                    publisher.update(|inputs| apply_update(inputs, &peers, &own_region, id, update));
+                    continue;
+                }
+                _ = settle_bound.as_mut(), if settle_pending => {
+                    settle_pending = false;
+                    publisher.update(|inputs| {
+                        if !inputs.remotes_settled {
+                            let unread: Vec<&str> = inputs
+                                .remotes
+                                .iter()
+                                .filter(|(_, source)| source.state == SourceState::Pending)
+                                .map(|(seed, _)| seed.as_str())
+                                .collect();
+                            warn!(
+                                unread = ?unread,
+                                wait_ms = remote_startup_wait.as_millis(),
+                                "serving the environment list before every remote \
+                                 WatchStargates source was read; they are listed as pending"
+                            );
+                            inputs.remotes_settled = true;
+                        }
+                    });
                     continue;
                 }
                 _ = poll.tick() => {}
             }
 
-            let discovered = tokio::select! {
+            let answer = tokio::select! {
                 _ = stop.cancelled() => break,
-                stargates = discovery.discover_stargates() => normalize_stargates(stargates),
+                answer = discovery.discover_stargates_checked() => answer.map(normalize_stargates),
             };
             // D-SG-20 (SRD RES-06): ready once some model has fresh pool state.
             let has_state = state.total_active_backend_count().await > 0;
 
-            if follow_peers {
+            // A failed lookup keeps the peer followers as they are (D-DSC-04).
+            if follow_peers && let Some(discovered) = &answer {
                 let desired: BTreeMap<String, String> = discovered
                     .iter()
                     .filter(|info| entry_key(info) != self_key)
@@ -436,17 +623,9 @@ pub(super) fn spawn_watch_stargates_publisher(
             }
 
             publisher.update(|inputs| {
-                let changed = inputs.discovered != discovered;
-                inputs.polled = true;
-                inputs.discovered = discovered;
+                apply_poll(inputs, answer, &initial);
                 inputs.status.has_state = has_state;
                 inputs.peer_reports.retain(|key, _| peers.contains_key(key));
-                if changed {
-                    debug!(
-                        stargate_count = inputs.discovered.len(),
-                        "discovered Stargate replicas changed"
-                    );
-                }
             });
         }
         Ok(())
@@ -659,7 +838,7 @@ mod tests {
     use std::pin::Pin;
 
     use futures::{FutureExt, StreamExt};
-    use stargate_proto::pb::StargateReplicaState;
+    use stargate_proto::pb::{StargateReplicaState, WatchStargatesSourceStatus};
 
     use super::super::replica_list::{ListView, ReplicaDescription};
     use super::super::watch_access::StreamGuard;
@@ -828,6 +1007,7 @@ mod tests {
     fn polled(handle: &ReplicaListHandle) {
         handle.update(|inputs| {
             inputs.polled = true;
+            inputs.remotes_settled = true;
             inputs.discovered = vec![stargate("sg-0", "10.0.0.1:50071", "")];
         });
     }
@@ -913,28 +1093,53 @@ mod tests {
     }
 
     // D-DSC-04 (SRD DSC-09, RES-03): an unavailable remote source keeps its set (stale); only a
-    // list replaces it. A v1 source has no region.
+    // list replaces it; a heartbeat does not move its state's time. A v1 source has no
+    // region of its own; a pending source stays pending until read. The environment view
+    // settles once every source was read.
     #[tokio::test]
     async fn remote_updates_replace_on_list_and_keep_on_outage() {
         let mut inputs = ListInputs::default();
         let peers = HashMap::new();
         let seed = "https://region-b:443".to_owned();
-        inputs.remotes.insert(seed.clone(), RemoteSource::pending());
-        let list = v2_list(
-            vec![
-                stargate("sg-b-0", "b0:50071", ""),
-                stargate("sg-b-1", "b1:50071", ""),
-            ],
-            "region-b",
+        inputs.remotes.insert(
+            seed.clone(),
+            RemoteSource::pending(Some("region-b".to_owned())),
         );
         apply_update(
             &mut inputs,
             &peers,
+            "region-a",
             SourceId::Remote(seed.clone()),
-            FollowUpdate::List(list),
+            FollowUpdate::Unavailable,
         );
+        assert_eq!(
+            inputs.remotes[&seed].state,
+            SourceState::Pending,
+            "never read"
+        );
+        assert!(!inputs.remotes_settled);
+
+        let list = |ids: &[&str]| {
+            v2_list(
+                ids.iter()
+                    .map(|id| stargate(id, &format!("{id}:50071"), ""))
+                    .collect(),
+                "region-b",
+            )
+        };
+        apply_update(
+            &mut inputs,
+            &peers,
+            "region-a",
+            SourceId::Remote(seed.clone()),
+            FollowUpdate::List(list(&["sg-b-0", "sg-b-1"])),
+        );
+        assert!(inputs.remotes_settled, "every source was read once");
         let source = &inputs.remotes[&seed];
-        assert_eq!((source.region.as_str(), source.stale), ("region-b", false));
+        assert_eq!(
+            (source.region(), source.state),
+            ("region-b", SourceState::Live)
+        );
         assert_eq!(source.replicas.len(), 2);
         let readable_since = source.since_unix_ms;
         assert!(readable_since > 0);
@@ -942,14 +1147,9 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "region-a",
             SourceId::Remote(seed.clone()),
-            FollowUpdate::List(v2_list(
-                vec![
-                    stargate("sg-b-0", "b0:50071", ""),
-                    stargate("sg-b-1", "b1:50071", ""),
-                ],
-                "region-b",
-            )),
+            FollowUpdate::List(list(&["sg-b-0", "sg-b-1"])),
         );
         assert_eq!(
             inputs.remotes[&seed].since_unix_ms, readable_since,
@@ -959,11 +1159,12 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "region-a",
             SourceId::Remote(seed.clone()),
             FollowUpdate::Unavailable,
         );
         let source = &inputs.remotes[&seed];
-        assert!(source.stale);
+        assert_eq!(source.state, SourceState::Stale);
         assert_eq!(source.replicas.len(), 2, "the last set stays");
         assert!(
             source.since_unix_ms > readable_since,
@@ -978,11 +1179,18 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "region-a",
             SourceId::Remote(seed.clone()),
             FollowUpdate::List(v1),
         );
         let source = &inputs.remotes[&seed];
-        assert_eq!((source.region.as_str(), source.stale), ("", false));
+        assert_eq!(source.reported_region, "", "a v1 source reports no region");
+        assert_eq!(
+            source.region(),
+            "region-b",
+            "the configured one attributes it"
+        );
+        assert_eq!(source.state, SourceState::Live);
         assert_eq!(source.replicas.len(), 1, "removed by a readable list");
 
         let many = v2_list(
@@ -994,10 +1202,212 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "region-a",
             SourceId::Remote(seed.clone()),
             FollowUpdate::List(many),
         );
         assert_eq!(inputs.remotes[&seed].replicas.len(), MAX_SOURCE_REPLICAS);
+    }
+
+    // D-DSC-04 (SRD DSC-09): a region whose own DNS is stale is stale here too; a source that
+    // answers for this replica's own region is ignored.
+    #[tokio::test]
+    async fn remote_dns_staleness_propagates_and_own_region_is_ignored() {
+        let mut inputs = ListInputs::default();
+        let peers = HashMap::new();
+        let seed = "https://region-b:443".to_owned();
+        let mut stale_b = v2_list(vec![stargate("region-b/sg-0", "b0:50071", "")], "region-b");
+        stale_b.local_source = Some(WatchStargatesSourceStatus {
+            region: "region-b".to_owned(),
+            since_unix_ms: 1,
+            state: WatchStargatesSourceState::Stale as i32,
+        });
+        apply_update(
+            &mut inputs,
+            &peers,
+            "region-a",
+            SourceId::Remote(seed.clone()),
+            FollowUpdate::List(stale_b),
+        );
+        assert_eq!(inputs.remotes[&seed].state, SourceState::Stale);
+        assert!(!inputs.remotes[&seed].own_region);
+
+        apply_update(
+            &mut inputs,
+            &peers,
+            "region-b",
+            SourceId::Remote(seed.clone()),
+            FollowUpdate::List(v2_list(vec![], "region-b")),
+        );
+        assert!(inputs.remotes[&seed].own_region);
+    }
+
+    // D-DSC-04 (SRD DSC-09, RES-03): a failed lookup keeps the last set and marks it stale;
+    // the first lookup failing stands in this replica alone; an answer makes it live again.
+    #[test]
+    fn a_failed_lookup_keeps_the_last_set() {
+        let me = stargate("sg-0", "sg-0:50071", "");
+        let all = vec![
+            me.clone(),
+            stargate("sg-1", "sg-1:50071", ""),
+            stargate("sg-2", "sg-2:50071", ""),
+        ];
+        let mut inputs = ListInputs::default();
+        apply_poll(&mut inputs, None, std::slice::from_ref(&me));
+        assert!(inputs.polled);
+        assert_eq!(inputs.discovered, std::slice::from_ref(&me));
+        assert_eq!(inputs.local.state, SourceState::Stale);
+
+        apply_poll(&mut inputs, Some(all.clone()), std::slice::from_ref(&me));
+        assert_eq!(inputs.discovered, all);
+        assert_eq!(inputs.local.state, SourceState::Live);
+        let live_since = inputs.local.since_unix_ms;
+
+        apply_poll(&mut inputs, None, std::slice::from_ref(&me));
+        assert_eq!(inputs.discovered, all, "never shrinks on an error");
+        assert_eq!(inputs.local.state, SourceState::Stale);
+        assert!(inputs.local.since_unix_ms >= live_since);
+
+        apply_poll(
+            &mut inputs,
+            Some(all[..2].to_vec()),
+            std::slice::from_ref(&me),
+        );
+        assert_eq!(inputs.discovered.len(), 2, "an answer removes");
+        assert_eq!(inputs.local.state, SourceState::Live);
+    }
+
+    /// Discovery whose lookups fail while `fail` is set.
+    struct FlakyDiscovery {
+        me: StargateInfo,
+        answer: parking_lot::Mutex<Vec<StargateInfo>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Discovery for FlakyDiscovery {
+        fn initial_stargates(&self) -> Vec<StargateInfo> {
+            vec![self.me.clone()]
+        }
+
+        async fn discover_stargates(&self) -> Vec<StargateInfo> {
+            self.answer.lock().clone()
+        }
+
+        async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
+            (!self.fail.load(std::sync::atomic::Ordering::SeqCst))
+                .then(|| self.answer.lock().clone())
+        }
+
+        fn peer_watch_url(&self, _peer: &StargateInfo) -> Option<String> {
+            None
+        }
+    }
+
+    // D-DSC-04 (SRD DSC-09, RES-03): through the publisher, a DNS error leaves the region
+    // view as it was (marked stale) and recovery applies the next answer.
+    #[tokio::test(start_paused = true)]
+    async fn publisher_keeps_the_region_through_a_dns_error() {
+        let me = stargate("sg-0", "sg-0:50071", "");
+        let discovery = Arc::new(FlakyDiscovery {
+            me: me.clone(),
+            answer: parking_lot::Mutex::new(vec![
+                me.clone(),
+                stargate("sg-1", "sg-1:50071", ""),
+                stargate("sg-2", "sg-2:50071", ""),
+            ]),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (tasks, _failures) = CriticalTaskGroup::new("test");
+        let handle = spawn_watch_stargates_publisher(WatchStargatesPublisherConfig {
+            advertise_addr: "127.0.0.1:50071".parse().unwrap(),
+            discovery_dns_name: "stargate-headless".to_owned(),
+            discovery: Box::new(SharedFlaky(discovery.clone())),
+            remote_watch_stargate_urls: Vec::new(),
+            grpc_pylon_dial_addr: None,
+            discovery_poll_interval: Duration::from_secs(1),
+            tasks: tasks.clone(),
+            state: Arc::new(StargateState::new()),
+            description: ReplicaDescription::default(),
+            client: Arc::new(WatchClient {
+                token: None,
+                tls_ca_pem: None,
+                heartbeat: Duration::from_secs(5),
+                idle_timeout: Duration::from_secs(15),
+                open_timeout: Duration::from_secs(5),
+            }),
+            follow_peers: true,
+            follow_remotes: true,
+            remote_regions: BTreeMap::new(),
+            remote_startup_wait: DEFAULT_REMOTE_STARTUP_WAIT,
+            metrics: None,
+        });
+        let region = |handle: &ReplicaListHandle| handle.current().view(ListView::Region);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let before = region(&handle);
+        assert_eq!(before.stargates.len(), 3);
+        assert_eq!(
+            before.local_source.as_ref().unwrap().state(),
+            WatchStargatesSourceState::Live
+        );
+        assert!(
+            !handle
+                .current()
+                .view(ListView::Environment)
+                .stargates
+                .is_empty(),
+            "no remote source: the environment list is served at once"
+        );
+
+        discovery
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let during = region(&handle);
+        assert_eq!(
+            during.stargates, before.stargates,
+            "unchanged through the error"
+        );
+        assert_eq!(
+            during.local_source.as_ref().unwrap().state(),
+            WatchStargatesSourceState::Stale
+        );
+
+        discovery.answer.lock().truncate(2);
+        discovery
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = region(&handle);
+        assert_eq!(after.stargates.len(), 2, "a successful lookup removes");
+        assert_eq!(
+            after.local_source.as_ref().unwrap().state(),
+            WatchStargatesSourceState::Live
+        );
+        tasks.begin_shutdown();
+        tasks.wait().await;
+    }
+
+    /// `Box<dyn Discovery>` from a shared [`FlakyDiscovery`].
+    struct SharedFlaky(Arc<FlakyDiscovery>);
+
+    #[async_trait::async_trait]
+    impl Discovery for SharedFlaky {
+        fn initial_stargates(&self) -> Vec<StargateInfo> {
+            self.0.initial_stargates()
+        }
+
+        async fn discover_stargates(&self) -> Vec<StargateInfo> {
+            self.0.discover_stargates().await
+        }
+
+        async fn discover_stargates_checked(&self) -> Option<Vec<StargateInfo>> {
+            self.0.discover_stargates_checked().await
+        }
+
+        fn peer_watch_url(&self, peer: &StargateInfo) -> Option<String> {
+            self.0.peer_watch_url(peer)
+        }
     }
 
     // D-SG-20 (SRD RES-06), D-SG-21 (SRD RES-08): a peer's own v2 entry is kept while it is
@@ -1017,11 +1427,12 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "",
             peer(7),
             FollowUpdate::List(v2_list(vec![report.clone()], "region-a")),
         );
         assert_eq!(inputs.peer_reports["sg-1"], report);
-        apply_update(&mut inputs, &peers, peer(7), FollowUpdate::Unavailable);
+        apply_update(&mut inputs, &peers, "", peer(7), FollowUpdate::Unavailable);
         assert_eq!(
             inputs.peer_reports["sg-1"], report,
             "kept while unreachable"
@@ -1029,6 +1440,7 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "",
             peer(6),
             FollowUpdate::List(v2_list(Vec::new(), "region-a")),
         );
@@ -1036,6 +1448,7 @@ mod tests {
         apply_update(
             &mut inputs,
             &peers,
+            "",
             peer(7),
             FollowUpdate::List(WatchStargatesResponse {
                 stargates: vec![stargate("sg-1", "sg-1:50071", "")],

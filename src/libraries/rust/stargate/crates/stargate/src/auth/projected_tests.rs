@@ -703,6 +703,26 @@ async fn discover_needs_any_right_and_no_routing_key() {
         AuthRefusalReason::RoutingKeyRevoked,
         "the binding check is what discovery revalidation leaves out"
     );
+    // Withdrawing one of several rights keeps a discovery stream: any right is enough.
+    let pool = h
+        .pool(&h.pool_token("pool"), AuthPurpose::Discover)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    let narrowed = registry_yaml(ec_key_b(), extra).replacen(
+        "          - service_account: pool\n            rights: [serve, publish]",
+        "          - service_account: pool\n            rights: [serve]",
+        1,
+    );
+    std::fs::write(&h.path, narrowed).unwrap();
+    h.registry.reload();
+    assert!(h.projected.revalidate_discovery(&pool).is_ok());
+    assert_eq!(
+        h.projected.revalidate(&pool).unwrap_err().reason,
+        AuthRefusalReason::MissingRight,
+        "a serving principal keeps every right it was granted"
+    );
     h.advance(Duration::from_secs(3600) + DEFAULT_TOKEN_LEEWAY + Duration::from_secs(1));
     assert_eq!(
         WorkerAuthenticator::revalidate_discovery(&pool_auth, &principal)

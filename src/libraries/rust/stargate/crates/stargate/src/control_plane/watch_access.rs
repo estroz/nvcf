@@ -21,12 +21,15 @@
 //!   missing or invalid token is refused. Live projected-token streams are revalidated like
 //!   tunnels (SDD 4.7, D-SEC-03, SRD PSA-06) and end when their credential lapses.
 //! - SDD 3.4, D-SG-17 (SRD OVL-06, SEC-L2-08): at most `--max-watches-per-principal`
-//!   concurrent streams per authenticated principal (a pool ID, or a legacy token's routing
-//!   key); more are refused with `RESOURCE_EXHAUSTED`.
+//!   concurrent streams per authenticated principal (a pool ID; a legacy token's routing
+//!   key, or the token itself when it has none), and at most
+//!   `--max-unauthenticated-watches` unauthenticated streams in all; more are refused with
+//!   `RESOURCE_EXHAUSTED`. Dead connections release their streams through HTTP/2 keepalive
+//!   on the control-plane server (`runtime::server_tasks`).
 //!
 //! Compatibility: without the issuer registry (legacy worker tokens only, the development
 //! open mode, or the fail-closed default with no authenticator) WatchStargates stays
-//! unauthenticated and uncapped, as it always was; only the registration stream and the
+//! unauthenticated, as it always was, under the global unauthenticated cap (default 1024); only the registration stream and the
 //! tunnel handshake are refused in the fail-closed default. With the registry, released
 //! Pylons, which send no token on WatchStargates, are refused unless
 //! `--allow-unauthenticated-v1-watch` is set: then a request without a token gets the v1
@@ -57,6 +60,12 @@ use crate::metrics::StargateMetrics;
 /// the replica identity's principal.
 pub const DEFAULT_MAX_WATCHES_PER_PRINCIPAL: usize = 256;
 
+/// Default `--max-unauthenticated-watches`: unauthenticated streams of all callers together.
+pub const DEFAULT_MAX_UNAUTHENTICATED_WATCHES: usize = 1024;
+
+/// The one principal unauthenticated streams share for the global cap.
+const UNAUTHENTICATED_PRINCIPAL: &str = "unauthenticated";
+
 /// How WatchStargates authenticates callers (D-DSC-01).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WatchStargatesAuth {
@@ -72,12 +81,13 @@ pub enum WatchStargatesAuth {
 }
 
 /// `reason` label values of `watch_stargates_refusals_total`.
-pub(crate) const REFUSAL_REASONS: [&str; 5] = [
+pub(crate) const REFUSAL_REASONS: [&str; 6] = [
     "invalid_request",
     "unauthenticated",
     "permission_denied",
     "auth_unavailable",
     "principal_limit",
+    "unauthenticated_limit",
 ];
 
 /// `auth` label values of `watch_stargates_streams_total`.
@@ -188,7 +198,10 @@ pub(crate) struct AdmittedWatch {
 pub(crate) struct WatchAccess {
     pub(crate) auth: WatchStargatesAuth,
     pub(crate) authenticator: Arc<dyn WorkerAuthenticator>,
+    /// Per authenticated principal.
     pub(crate) limiter: Arc<PrincipalLimiter>,
+    /// All unauthenticated streams together.
+    pub(crate) unauthenticated: Arc<PrincipalLimiter>,
     pub(crate) metrics: Option<Arc<StargateMetrics>>,
 }
 
@@ -219,6 +232,22 @@ impl WatchAccess {
         }
     }
 
+    /// A permit under the global unauthenticated cap, or the refusal.
+    fn unauthenticated_permit(&self) -> Result<WatchPermit, Status> {
+        self.unauthenticated
+            .try_acquire(UNAUTHENTICATED_PRINCIPAL.to_owned())
+            .ok_or_else(|| {
+                warn!(
+                    max = self.unauthenticated.max,
+                    "too many concurrent unauthenticated WatchStargates streams"
+                );
+                self.refuse(
+                    "unauthenticated_limit",
+                    Status::resource_exhausted("too many concurrent WatchStargates streams"),
+                )
+            })
+    }
+
     // D-DSC-01 (SRD DSC-10): authenticate the caller; D-SG-17 (SRD OVL-06): cap its streams.
     /// Checks a WatchStargates request: its version and scope, the caller's token under the
     /// configured [`WatchStargatesAuth`], and the caller's stream count.
@@ -230,15 +259,19 @@ impl WatchAccess {
         let view = ListView::from_request(request)
             .map_err(|reason| self.refuse("invalid_request", Status::invalid_argument(reason)))?;
         let allow_unauthenticated_v1 = match self.auth {
-            WatchStargatesAuth::Open => return Ok(self.accept(view, "open", None, None)),
+            WatchStargatesAuth::Open => {
+                let permit = self.unauthenticated_permit()?;
+                return Ok(self.accept(view, "open", None, Some(permit)));
+            }
             WatchStargatesAuth::PoolToken {
                 allow_unauthenticated_v1,
             } => allow_unauthenticated_v1,
         };
         let token = token.filter(|token| !token.trim().is_empty());
         if token.is_none() && view == ListView::V1 && allow_unauthenticated_v1 {
+            let permit = self.unauthenticated_permit()?;
             debug!("unauthenticated v1 WatchStargates stream accepted (migration mode)");
-            return Ok(self.accept(view, "unauthenticated_v1", None, None));
+            return Ok(self.accept(view, "unauthenticated_v1", None, Some(permit)));
         }
         let result = self
             .authenticator
@@ -270,15 +303,17 @@ impl WatchAccess {
             })?;
         let (principal_key, auth, principal) = match result.pool {
             Some(pool) => (format!("pool:{}", pool.pool_id), "pool", Some(pool)),
-            None => (
-                format!("legacy:{}", result.routing_key.as_deref().unwrap_or("")),
-                "legacy",
-                None,
-            ),
+            None => (legacy_principal(&result.routing_key, token), "legacy", None),
         };
         let Some(permit) = self.limiter.try_acquire(principal_key.clone()) else {
+            // A token-derived key is never logged.
+            let logged = if principal_key.starts_with("legacy-token:") {
+                "legacy-token"
+            } else {
+                principal_key.as_str()
+            };
             warn!(
-                principal = %principal_key,
+                principal = %logged,
                 max = self.limiter.max,
                 "too many concurrent WatchStargates streams for one principal"
             );
@@ -290,6 +325,18 @@ impl WatchAccess {
             ));
         };
         Ok(self.accept(view, auth, principal, Some(permit)))
+    }
+}
+
+/// The cap principal of a legacy worker token: its routing key, or, for a token bound to no
+/// routing key, a hash of the token, so unscoped legacy callers do not share one cap.
+fn legacy_principal(routing_key: &Option<String>, token: Option<&str>) -> String {
+    match routing_key {
+        Some(routing_key) => format!("legacy:{routing_key}"),
+        None => format!(
+            "legacy-token:{:016x}",
+            xxhash_rust::xxh3::xxh3_64(token.unwrap_or("").as_bytes())
+        ),
     }
 }
 
@@ -314,6 +361,18 @@ mod tests {
         assert!(
             zero.active.lock().is_empty(),
             "a refused principal leaves no entry"
+        );
+    }
+    // D-SG-17 (SRD OVL-06): legacy tokens without a routing key do not share one cap.
+    #[test]
+    fn unscoped_legacy_tokens_have_their_own_principal() {
+        let a = legacy_principal(&None, Some("token-a"));
+        let b = legacy_principal(&None, Some("token-b"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("legacy-token:") && !a.contains("token-a"));
+        assert_eq!(
+            legacy_principal(&Some("rk".to_owned()), Some("token-a")),
+            "legacy:rk"
         );
     }
 }

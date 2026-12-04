@@ -20,9 +20,19 @@
 //!   It is built from headless DNS in this region (the replica and its local peers) and from
 //!   the other regions' own lists (remote sources). Each entry carries the v2 fields: region,
 //!   SNI name, ingress address and the replica's state.
-//! - SDD 3.7, D-DSC-04 on the server side (SRD DSC-09, RES-03): a remote source that cannot be
-//!   read keeps its last set and is marked stale; its replicas leave the list only when a
-//!   readable source stops returning them.
+//! - SDD 3.7, D-DSC-01 (SRD DSC-01, DSC-08): v2 replica IDs are unique across the environment:
+//!   a replica that knows its region lists itself and its DNS peers as `<region>/<id>`
+//!   ([`qualify_id`]), and the v2 handshake ack announces the same ID. Entries are merged by
+//!   (region, ID); an ID listed for two regions is kept for both and reported
+//!   ([`ReplicaList::duplicate_ids`]).
+//! - SDD 3.7, D-DSC-04 on the server side (SRD DSC-09, RES-03): every source (this region's
+//!   DNS, each other region's seed) is live, stale or pending ([`SourceState`]). A source
+//!   that cannot be read keeps its last set and is marked stale; for a region with a live
+//!   source only live sources count, so its replicas leave the list only when a readable
+//!   source stops returning them. The environment view is held until every remote source was
+//!   read once or a startup bound passed, and then lists unread sources as pending with their
+//!   configured region. Reader rule: keep the previous entries of a region whose sources are
+//!   all pending or stale; drop a replica only when a live source of its region omits it.
 //! - SDD 3.7, D-DSC-06 (SRD DSC-13, SVC-04): the view is chosen by the request's version. A
 //!   version 0 request (released Pylons) gets the v1 list exactly as before this change.
 //! - SDD 3.3, D-SG-20 (SRD RES-06) and D-SG-21 (SRD RES-08, DSC-03, SVC-03): the replica's own
@@ -38,7 +48,8 @@
 //! | version 2, scope `REGION` | this replica and its local peers |
 //! | version 2, scope `REPLICA` | this replica only |
 //!
-//! A v2 view is complete for its scope: `watch_stargate_urls` is empty.
+//! A v2 view is complete for its scope: `watch_stargate_urls` is empty. Region and
+//! environment views carry `local_source`; the environment view carries `remote_sources`.
 //!
 //! # Where the v2 fields come from
 //!
@@ -70,7 +81,7 @@ use stargate_forwarding::render_hostname;
 use stargate_proto::WATCH_STARGATES_VERSION;
 use stargate_proto::pb::{
     StargateInfo, StargateReplicaState, WatchStargatesRequest, WatchStargatesResponse,
-    WatchStargatesScope, WatchStargatesSourceStatus,
+    WatchStargatesScope, WatchStargatesSourceState, WatchStargatesSourceStatus,
 };
 
 /// Most replicas taken from one remote source; the rest are dropped with a warning
@@ -238,27 +249,79 @@ impl SelfStatus {
     }
 }
 
+/// The state of one source of the list (proto `WatchStargatesSourceState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SourceState {
+    /// Never read: no entries.
+    #[default]
+    Pending,
+    /// Readable: its entries are current, and only it removes replicas of its region.
+    Live,
+    /// Read before, unreadable now: its entries are the last set it returned (D-DSC-04).
+    Stale,
+}
+
+impl SourceState {
+    fn wire(self) -> WatchStargatesSourceState {
+        match self {
+            Self::Pending => WatchStargatesSourceState::Pending,
+            Self::Live => WatchStargatesSourceState::Live,
+            Self::Stale => WatchStargatesSourceState::Stale,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Live => "live",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+/// This region's source, headless DNS (D-DSC-04 on the server side).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LocalSource {
+    /// `Pending` before the first poll, `Stale` while lookups fail (the last answer stays).
+    pub(crate) state: SourceState,
+    /// When the state was entered, Unix milliseconds.
+    pub(crate) since_unix_ms: u64,
+}
+
 /// One remote region source: another region's list, read through its seed (D-DSC-01).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RemoteSource {
+    /// The region configured for the seed (`--remote-region`); it attributes the source
+    /// before its first answer and wins over the region the source reports.
+    pub(crate) configured_region: Option<String>,
     /// The region the source reported; empty for a v1 source or before its first list.
-    pub(crate) region: String,
+    pub(crate) reported_region: String,
     /// Its replicas as it last returned them (D-DSC-04: kept while it cannot be read).
     pub(crate) replicas: Vec<StargateInfo>,
-    /// The source cannot be read right now.
-    pub(crate) stale: bool,
-    /// When the source became readable, or unavailable; Unix milliseconds, 0 if never read.
-    /// Unchanged while the state holds, so a source's heartbeat does not republish the list.
+    pub(crate) state: SourceState,
+    /// When the state was entered, Unix milliseconds; 0 while pending. Unchanged while the
+    /// state holds, so a source's heartbeat does not republish the list.
     pub(crate) since_unix_ms: u64,
+    /// The source reported this replica's own region (a seed resolving to this region):
+    /// its entries and status are left out, since they would echo local replicas and, while
+    /// stale, keep replicas DNS already dropped.
+    pub(crate) own_region: bool,
 }
 
 impl RemoteSource {
     /// A source that was never read.
-    pub(crate) fn pending() -> Self {
+    pub(crate) fn pending(configured_region: Option<String>) -> Self {
         Self {
-            stale: true,
+            configured_region,
             ..Self::default()
         }
+    }
+
+    /// The region the source covers: configured, else reported.
+    pub(crate) fn region(&self) -> &str {
+        self.configured_region
+            .as_deref()
+            .unwrap_or(&self.reported_region)
     }
 }
 
@@ -268,13 +331,18 @@ pub(crate) struct ListInputs {
     /// Set by the first discovery poll. Before it every view is empty, so streams wait for
     /// the first real list instead of a self-only placeholder.
     pub(crate) polled: bool,
-    /// The DNS list, normalized: this region, this replica included.
+    /// The DNS list, normalized: this region, this replica included. A failed lookup keeps
+    /// the last answer (D-DSC-04).
     pub(crate) discovered: Vec<StargateInfo>,
+    pub(crate) local: LocalSource,
     pub(crate) status: SelfStatus,
     /// Each followed local peer's own entry (its replica-scope list), by the peer's DNS key.
     pub(crate) peer_reports: HashMap<String, StargateInfo>,
     /// Remote region sources by seed URL.
     pub(crate) remotes: BTreeMap<String, RemoteSource>,
+    /// Every remote source has been read once, or the startup bound passed. Before that
+    /// the environment view is empty, so no reader sees a list without other regions.
+    pub(crate) remotes_settled: bool,
 }
 
 /// The fixed parts of every list this replica builds.
@@ -297,10 +365,26 @@ pub(crate) fn entry_key(info: &StargateInfo) -> &str {
     }
 }
 
+// D-DSC-01 (SRD DSC-01, DSC-08): replica IDs are unique across the environment.
+/// The v2 list ID of a replica of `region`: `<region>/<id>`. An ID that already carries the
+/// prefix, an empty ID, or an unknown region leaves the ID as it is.
+pub(crate) fn qualify_id(region: &str, id: &str) -> String {
+    if region.is_empty() || id.is_empty() || id.starts_with(&format!("{region}/")) {
+        id.to_owned()
+    } else {
+        format!("{region}/{id}")
+    }
+}
+
 impl ListBuilder {
-    /// The key of this replica's entry.
+    /// The key of this replica's entry in the v1 (DNS) list.
     pub(crate) fn self_key(&self) -> &str {
         entry_key(&self.self_info)
+    }
+
+    /// This replica's v2 list ID, which the v2 handshake ack announces as `stargateId`.
+    pub(crate) fn self_list_id(&self) -> String {
+        qualify_id(&self.description.region, &self.self_info.stargate_id)
     }
 
     /// Builds the list from `inputs`.
@@ -310,7 +394,9 @@ impl ListBuilder {
             &self.remote_watch_urls,
             self.grpc_pylon_dial_addr.as_deref(),
         );
+        let region = &self.description.region;
         let self_key = self.self_key();
+        let self_list_id = self.self_list_id();
         // D-SG-20 (SRD RES-06), D-SG-21 (SRD RES-08): this replica's own entry and state.
         let mut self_entry = v1
             .stargates
@@ -324,7 +410,8 @@ impl ListBuilder {
                 }
                 info
             });
-        self_entry.region.clone_from(&self.description.region);
+        self_entry.stargate_id.clone_from(&self_list_id);
+        self_entry.region.clone_from(region);
         self_entry.sni_name.clone_from(&self.description.sni_name);
         self_entry
             .ingress_address
@@ -343,10 +430,11 @@ impl ListBuilder {
                 None => {
                     let mut peer = discovered.clone();
                     self.description.derive_peer(&mut peer);
+                    peer.stargate_id = qualify_id(region, &peer.stargate_id);
                     peer
                 }
             };
-            if entry_key(&peer) == self_key {
+            if entry_key(&peer) == self_list_id {
                 continue;
             }
             peers.entry(entry_key(&peer).to_owned()).or_insert(peer);
@@ -354,15 +442,17 @@ impl ListBuilder {
 
         ReplicaList {
             polled: inputs.polled,
-            region: self.description.region.clone(),
+            region: region.clone(),
             v1,
             self_entry,
             peers: peers.into_values().collect(),
+            local: inputs.local,
             remotes: inputs
                 .remotes
                 .iter()
                 .map(|(seed, source)| (seed.clone(), source.clone()))
                 .collect(),
+            remotes_settled: inputs.remotes_settled,
         }
     }
 }
@@ -378,9 +468,14 @@ pub(crate) struct ReplicaList {
     self_entry: StargateInfo,
     /// Local peers with their v2 fields, sorted by key, without this replica.
     peers: Vec<StargateInfo>,
+    local: LocalSource,
     /// Remote sources by seed URL.
     remotes: Vec<(String, RemoteSource)>,
+    remotes_settled: bool,
 }
+
+/// The merge key of an environment entry: (region, ID).
+type EntryKey = (String, String);
 
 impl ReplicaList {
     /// This replica's own entry.
@@ -401,25 +496,82 @@ impl ReplicaList {
         local.into_values().collect()
     }
 
-    // D-DSC-01 (SRD DSC-01, DSC-03, DSC-08): every replica of the environment, local first.
+    /// Remote sources that take part in the views (not echoes of this region).
+    fn listed_remotes(&self) -> impl Iterator<Item = &(String, RemoteSource)> {
+        self.remotes.iter().filter(|(_, source)| !source.own_region)
+    }
+
+    // D-DSC-01 (SRD DSC-01, DSC-03, DSC-08), D-DSC-04 (SRD DSC-09): every replica of the
+    // environment.
+    /// Every replica of the environment, merged by (region, ID). Local entries win over a
+    /// remote echo of them. For each other region, only its live sources count when it has
+    /// one (a stale source must not keep a replica a readable source dropped); otherwise its
+    /// stale sources keep their last sets. A remote entry without a region takes its
+    /// source's region. A source without any region is a group of its own.
     fn environment(&self) -> Vec<StargateInfo> {
-        let mut all: BTreeMap<String, StargateInfo> = self
+        let mut all: BTreeMap<EntryKey, StargateInfo> = self
             .local()
             .into_iter()
-            .map(|info| (entry_key(&info).to_owned(), info))
+            .map(|info| ((self.region.clone(), entry_key(&info).to_owned()), info))
             .collect();
-        for (_, source) in &self.remotes {
-            for replica in &source.replicas {
-                // A local entry wins over a remote echo of it; among remote sources the first
-                // seed (in URL order) wins.
-                all.entry(entry_key(replica).to_owned())
-                    .or_insert_with(|| replica.clone());
+        let mut groups: BTreeMap<String, Vec<&RemoteSource>> = BTreeMap::new();
+        for (seed, source) in self.listed_remotes() {
+            let group = if source.region().is_empty() {
+                format!("seed:{seed}")
+            } else {
+                format!("region:{}", source.region())
+            };
+            groups.entry(group).or_default().push(source);
+        }
+        for sources in groups.into_values() {
+            let any_live = sources
+                .iter()
+                .any(|source| source.state == SourceState::Live);
+            for source in sources
+                .into_iter()
+                .filter(|source| !any_live || source.state == SourceState::Live)
+            {
+                for replica in &source.replicas {
+                    let mut replica = replica.clone();
+                    if replica.region.is_empty() {
+                        replica.region = source.region().to_owned();
+                    }
+                    all.entry((replica.region.clone(), entry_key(&replica).to_owned()))
+                        .or_insert(replica);
+                }
             }
         }
         all.into_values().collect()
     }
 
-    /// The response for `view`. Before the first discovery poll every view is empty.
+    // D-DSC-01 (SRD DSC-01): IDs must be unique across the environment.
+    /// IDs listed for more than one region. Every entry stays listed; these are logged and
+    /// counted (`watch_stargates_duplicate_replica_ids`).
+    pub(crate) fn duplicate_ids(&self) -> Vec<String> {
+        let mut regions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for info in self.environment() {
+            regions
+                .entry(info.stargate_id.clone())
+                .or_default()
+                .insert(info.region);
+        }
+        regions
+            .into_iter()
+            .filter(|(id, regions)| !id.is_empty() && regions.len() > 1)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn local_status(&self) -> WatchStargatesSourceStatus {
+        WatchStargatesSourceStatus {
+            region: self.region.clone(),
+            since_unix_ms: self.local.since_unix_ms,
+            state: self.local.state.wire() as i32,
+        }
+    }
+
+    /// The response for `view`. Before the first discovery poll every view is empty, and the
+    /// environment view also until the remote sources settled.
     pub(crate) fn view(&self, view: ListView) -> WatchStargatesResponse {
         if !self.polled {
             return WatchStargatesResponse::default();
@@ -433,17 +585,23 @@ impl ReplicaList {
         match view {
             ListView::V1 => self.v1.clone(),
             ListView::Replica => v2(vec![self.self_entry.clone()]),
-            ListView::Region => v2(self.local()),
+            ListView::Region => WatchStargatesResponse {
+                local_source: Some(self.local_status()),
+                ..v2(self.local())
+            },
+            // D-DSC-04 (SRD DSC-09): no environment list before the other regions were read
+            // once, or the startup bound passed.
+            ListView::Environment if !self.remotes_settled => WatchStargatesResponse::default(),
             ListView::Environment => WatchStargatesResponse {
                 remote_sources: self
-                    .remotes
-                    .iter()
+                    .listed_remotes()
                     .map(|(_, source)| WatchStargatesSourceStatus {
-                        region: source.region.clone(),
-                        stale: source.stale,
+                        region: source.region().to_owned(),
                         since_unix_ms: source.since_unix_ms,
+                        state: source.state.wire() as i32,
                     })
                     .collect(),
+                local_source: Some(self.local_status()),
                 ..v2(self.environment())
             },
         }
@@ -468,9 +626,8 @@ impl ReplicaList {
 
     /// Number of remote sources that cannot be read right now.
     pub(crate) fn stale_remote_sources(&self) -> usize {
-        self.remotes
-            .iter()
-            .filter(|(_, source)| source.stale)
+        self.listed_remotes()
+            .filter(|(_, source)| source.state == SourceState::Stale)
             .count()
     }
 
@@ -492,7 +649,7 @@ impl ReplicaList {
             .iter()
             .map(|replica| replica.stargate_id.clone())
             .collect();
-        for (seed, source) in &self.remotes {
+        for (seed, source) in self.listed_remotes() {
             replicas.extend(
                 source
                     .replicas
@@ -505,18 +662,29 @@ impl ReplicaList {
             version: WATCH_STARGATES_VERSION,
             polled: self.polled,
             region: self.region.clone(),
+            local_source: SourceDebug {
+                seed: "dns".to_owned(),
+                region: self.region.clone(),
+                state: self.local.state.label(),
+                since_unix_ms: self.local.since_unix_ms,
+                replicas: 1 + self.peers.len(),
+                ignored_own_region: false,
+            },
+            remotes_settled: self.remotes_settled,
             replicas,
             remote_sources: self
                 .remotes
                 .iter()
-                .map(|(seed, source)| RemoteSourceDebug {
+                .map(|(seed, source)| SourceDebug {
                     seed: seed.clone(),
-                    region: source.region.clone(),
-                    stale: source.stale,
+                    region: source.region().to_owned(),
+                    state: source.state.label(),
                     since_unix_ms: source.since_unix_ms,
                     replicas: source.replicas.len(),
+                    ignored_own_region: source.own_region,
                 })
                 .collect(),
+            duplicate_ids: self.duplicate_ids(),
         }
     }
 }
@@ -537,8 +705,14 @@ pub(crate) struct ReplicaListDebug {
     version: u32,
     polled: bool,
     region: String,
+    local_source: SourceDebug,
+    /// Whether the environment view is served (every remote source read once, or the
+    /// startup bound passed).
+    remotes_settled: bool,
     replicas: Vec<ReplicaDebug>,
-    remote_sources: Vec<RemoteSourceDebug>,
+    remote_sources: Vec<SourceDebug>,
+    /// IDs listed for more than one region.
+    duplicate_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -554,12 +728,16 @@ struct ReplicaDebug {
 }
 
 #[derive(Clone, Debug, Serialize)]
-struct RemoteSourceDebug {
+struct SourceDebug {
+    /// The seed URL, or `dns` for this region.
     seed: String,
     region: String,
-    stale: bool,
+    /// `pending`, `live` or `stale`.
+    state: &'static str,
     since_unix_ms: u64,
     replicas: usize,
+    /// The seed answered for this replica's own region and is left out of the lists.
+    ignored_own_region: bool,
 }
 
 #[cfg(test)]
@@ -667,19 +845,42 @@ mod tests {
         );
     }
 
-    // D-DSC-06 (SRD SVC-04): the v1 view is today's response: DNS entries and remote Watch
-    // URLs, no v2 field, no remote replica.
+    fn source(region: &str, replicas: Vec<StargateInfo>, state: SourceState) -> RemoteSource {
+        RemoteSource {
+            configured_region: Some(region.to_owned()),
+            reported_region: region.to_owned(),
+            replicas,
+            state,
+            since_unix_ms: 42,
+            own_region: false,
+        }
+    }
+
+    fn settled(mut inputs: ListInputs) -> ListInputs {
+        inputs.remotes_settled = true;
+        inputs.local = LocalSource {
+            state: SourceState::Live,
+            since_unix_ms: 7,
+        };
+        inputs
+    }
+
+    // D-DSC-06 (SRD SVC-04): the v1 view is today's response: DNS entries (bare IDs) and
+    // remote Watch URLs, no v2 field, no remote replica.
     #[test]
     fn v1_view_is_unchanged() {
-        let mut inputs = inputs();
+        let mut inputs = settled(inputs());
         inputs.remotes.insert(
             "https://region-b.example:443".to_owned(),
-            RemoteSource {
-                region: "region-b".to_owned(),
-                replicas: vec![remote("sg-b-0", "region-b", StargateReplicaState::Ready)],
-                stale: false,
-                since_unix_ms: 1,
-            },
+            source(
+                "region-b",
+                vec![remote(
+                    "region-b/sg-0",
+                    "region-b",
+                    StargateReplicaState::Ready,
+                )],
+                SourceState::Live,
+            ),
         );
         inputs.status.has_state = true;
         let list = builder().build(&inputs);
@@ -694,6 +895,7 @@ mod tests {
         );
         assert_eq!(ids(&v1), ["sg-0", "sg-1"]);
         assert_eq!(v1.version, 0);
+        assert!(v1.local_source.is_none() && v1.remote_sources.is_empty());
         assert!(v1.stargates.iter().all(|info| info.region.is_empty()
             && info.sni_name.is_empty()
             && info.ingress_address.is_empty()
@@ -701,25 +903,28 @@ mod tests {
         assert_eq!(v1.watch_stargate_urls, ["https://region-b.example:443"]);
     }
 
-    // D-DSC-01 (SRD DSC-01, DSC-03): v2 fields for this replica and for a peer known only from
-    // DNS; the environment view adds remote replicas and their source status.
+    // D-DSC-01 (SRD DSC-01, DSC-03): v2 fields and region-qualified IDs for this replica and
+    // for a peer known only from DNS; the environment view adds remote replicas, attributed
+    // to their region, and every source's status.
     #[test]
     fn v2_views_fill_the_new_fields() {
-        let mut inputs = inputs();
+        let mut inputs = settled(inputs());
         inputs.remotes.insert(
             "https://region-b.example:443".to_owned(),
-            RemoteSource {
-                region: "region-b".to_owned(),
-                replicas: vec![
-                    remote("sg-b-0", "region-b", StargateReplicaState::Ready),
+            source(
+                "region-b",
+                vec![
+                    remote("region-b/sg-0", "region-b", StargateReplicaState::Ready),
+                    // A v1 source's entry has no region: it takes its source's.
+                    info("sg-legacy", "sg-legacy.region-b.example:50071"),
                     // An echo of a local replica never replaces the local entry.
-                    remote("sg-1", "region-b", StargateReplicaState::Draining),
+                    remote("region-a/sg-1", "region-a", StargateReplicaState::Draining),
                 ],
-                stale: false,
-                since_unix_ms: 42,
-            },
+                SourceState::Live,
+            ),
         );
         let list = builder().build(&inputs);
+        assert_eq!(builder().self_list_id(), "region-a/sg-0");
 
         let replica = list.view(ListView::Replica);
         assert_eq!(replica.version, 2);
@@ -727,7 +932,10 @@ mod tests {
         let [me] = replica.stargates.as_slice() else {
             panic!("one entry: {replica:?}");
         };
-        assert_eq!(me.stargate_id, "sg-0");
+        assert_eq!(
+            me.stargate_id, "region-a/sg-0",
+            "unique across the environment"
+        );
         assert_eq!(me.region, "region-a");
         assert_eq!(
             me.sni_name, "sg-0.a.example",
@@ -740,45 +948,242 @@ mod tests {
         assert_eq!(me.state(), StargateReplicaState::Warming);
 
         let region = list.view(ListView::Region);
-        assert_eq!(ids(&region), ["sg-0", "sg-1"]);
+        assert_eq!(ids(&region), ["region-a/sg-0", "region-a/sg-1"]);
         let peer = &region.stargates[1];
         assert_eq!(peer.region, "region-a");
         assert_eq!(
             peer.sni_name, "sg-1.a.example",
-            "rendered from the template"
+            "rendered from the pod name, not the list ID"
         );
         assert_eq!(peer.ingress_address, "quic.region-a.example:50072");
         assert_eq!(peer.state(), StargateReplicaState::Unspecified);
         assert!(region.watch_stargate_urls.is_empty());
         assert!(region.remote_sources.is_empty());
+        assert_eq!(
+            region.local_source,
+            Some(WatchStargatesSourceStatus {
+                region: "region-a".to_owned(),
+                since_unix_ms: 7,
+                state: WatchStargatesSourceState::Live as i32,
+            })
+        );
 
         let environment = list.view(ListView::Environment);
-        assert_eq!(ids(&environment), ["sg-0", "sg-1", "sg-b-0"]);
-        assert_eq!(environment.stargates[1].region, "region-a");
-        assert_eq!(environment.stargates[2].region, "region-b");
+        assert_eq!(
+            ids(&environment),
+            [
+                "region-a/sg-0",
+                "region-a/sg-1",
+                "region-b/sg-0",
+                "sg-legacy"
+            ]
+        );
+        assert_eq!(
+            environment.stargates[1].state(),
+            StargateReplicaState::Unspecified,
+            "the local entry, not the echo"
+        );
+        assert_eq!(environment.stargates[3].region, "region-b");
         assert!(environment.watch_stargate_urls.is_empty());
         assert_eq!(
             environment.remote_sources,
             [WatchStargatesSourceStatus {
                 region: "region-b".to_owned(),
-                stale: false,
                 since_unix_ms: 42,
+                state: WatchStargatesSourceState::Live as i32,
             }]
         );
+        assert!(list.duplicate_ids().is_empty());
         assert_eq!(
             list.coverage_targets(),
-            ["sg-0", "sg-1", "sg-b-0"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
+            [
+                "region-a/sg-0",
+                "region-a/sg-1",
+                "region-b/sg-0",
+                "sg-legacy"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
         );
+    }
+
+    // D-DSC-01 (SRD DSC-01): an ID listed for two regions is listed for both and reported,
+    // never dropped; a replica without a region keeps bare IDs.
+    #[test]
+    fn duplicate_ids_across_regions_are_kept_and_reported() {
+        let mut inputs = settled(inputs());
+        inputs.remotes.insert(
+            "https://region-b.example:443".to_owned(),
+            source(
+                "region-b",
+                vec![remote(
+                    "region-a/sg-1",
+                    "region-b",
+                    StargateReplicaState::Ready,
+                )],
+                SourceState::Live,
+            ),
+        );
+        let list = builder().build(&inputs);
+        let environment = list.view(ListView::Environment);
+        let regions: Vec<(&str, &str)> = environment
+            .stargates
+            .iter()
+            .map(|info| (info.stargate_id.as_str(), info.region.as_str()))
+            .collect();
+        assert_eq!(
+            regions,
+            [
+                ("region-a/sg-0", "region-a"),
+                ("region-a/sg-1", "region-a"),
+                ("region-a/sg-1", "region-b"),
+            ]
+        );
+        assert_eq!(list.duplicate_ids(), ["region-a/sg-1"]);
+
+        let unregioned = ListBuilder {
+            description: ReplicaDescription::default(),
+            ..builder()
+        };
+        let mut bare = settled(self::inputs());
+        bare.remotes.insert(
+            "https://region-b.example:443".to_owned(),
+            source(
+                "region-b",
+                vec![info("sg-0", "sg-0.b.example:50071")],
+                SourceState::Live,
+            ),
+        );
+        let list = unregioned.build(&bare);
+        assert_eq!(
+            list.self_entry().stargate_id,
+            "sg-0",
+            "no region, no prefix"
+        );
+        assert_eq!(list.duplicate_ids(), ["sg-0"]);
+        assert_eq!(list.view(ListView::Environment).stargates.len(), 3);
+    }
+
+    // D-DSC-04 (SRD DSC-09): for a region with a live source only live sources count, so a
+    // stale seed cannot keep a replica a readable seed dropped; with no live source the
+    // stale sets stay.
+    #[test]
+    fn live_sources_decide_their_region() {
+        let mut inputs = settled(inputs());
+        let b0 = remote("region-b/sg-0", "region-b", StargateReplicaState::Ready);
+        let b1 = remote("region-b/sg-1", "region-b", StargateReplicaState::Ready);
+        inputs.remotes.insert(
+            "https://b-1.example:443".to_owned(),
+            source("region-b", vec![b0.clone(), b1.clone()], SourceState::Stale),
+        );
+        inputs.remotes.insert(
+            "https://b-2.example:443".to_owned(),
+            source("region-b", vec![b0.clone()], SourceState::Live),
+        );
+        let environment = builder().build(&inputs).view(ListView::Environment);
+        assert!(
+            environment
+                .stargates
+                .iter()
+                .any(|info| info.stargate_id == "region-b/sg-0")
+        );
+        assert!(
+            !environment
+                .stargates
+                .iter()
+                .any(|info| info.stargate_id == "region-b/sg-1"),
+            "the live seed dropped it"
+        );
+
+        inputs
+            .remotes
+            .get_mut("https://b-2.example:443")
+            .unwrap()
+            .state = SourceState::Stale;
+        let environment = builder().build(&inputs).view(ListView::Environment);
+        assert!(
+            environment
+                .stargates
+                .iter()
+                .any(|info| info.stargate_id == "region-b/sg-1"),
+            "no live seed: the stale sets stay"
+        );
+    }
+
+    // D-DSC-04 (SRD DSC-09): no environment list before every remote source was read once
+    // (or the bound passed); then an unread source is listed as pending with its configured
+    // region and no entry.
+    #[test]
+    fn environment_list_waits_for_remote_sources() {
+        let mut inputs = inputs();
+        inputs.remotes.insert(
+            "https://region-b.example:443".to_owned(),
+            RemoteSource::pending(Some("region-b".to_owned())),
+        );
+        let list = builder().build(&inputs);
+        assert_eq!(
+            list.view(ListView::Environment),
+            WatchStargatesResponse::default()
+        );
+        assert_eq!(
+            ids(&list.view(ListView::Region)).len(),
+            2,
+            "region is not held"
+        );
+
+        inputs.remotes_settled = true;
+        let environment = builder().build(&inputs).view(ListView::Environment);
+        assert_eq!(ids(&environment), ["region-a/sg-0", "region-a/sg-1"]);
+        assert_eq!(
+            environment.remote_sources,
+            [WatchStargatesSourceStatus {
+                region: "region-b".to_owned(),
+                since_unix_ms: 0,
+                state: WatchStargatesSourceState::Pending as i32,
+            }]
+        );
+    }
+
+    // D-DSC-01 (SRD DSC-01): a source answering for this replica's own region is left out of
+    // the lists and their source statuses.
+    #[test]
+    fn own_region_source_is_left_out() {
+        let mut inputs = settled(inputs());
+        let mut echo = source(
+            "region-a",
+            vec![remote(
+                "region-a/sg-9",
+                "region-a",
+                StargateReplicaState::Ready,
+            )],
+            SourceState::Stale,
+        );
+        echo.own_region = true;
+        inputs
+            .remotes
+            .insert("https://region-a.example:443".to_owned(), echo);
+        let list = builder().build(&inputs);
+        let environment = list.view(ListView::Environment);
+        assert_eq!(ids(&environment), ["region-a/sg-0", "region-a/sg-1"]);
+        assert!(environment.remote_sources.is_empty());
+        assert_eq!(list.stale_remote_sources(), 0);
+    }
+
+    // D-DSC-01 (SRD DSC-01): IDs are qualified by region once, and only with a region.
+    #[test]
+    fn ids_are_qualified_by_region() {
+        assert_eq!(qualify_id("us-east", "sg-0"), "us-east/sg-0");
+        assert_eq!(qualify_id("us-east", "us-east/sg-0"), "us-east/sg-0");
+        assert_eq!(qualify_id("", "sg-0"), "sg-0");
+        assert_eq!(qualify_id("us-east", ""), "");
     }
 
     // D-DSC-01 (SRD DSC-01, DSC-03): a followed peer's own report replaces its DNS entry, ID
     // included.
     #[test]
     fn peer_report_is_authoritative() {
-        let mut inputs = inputs();
+        let mut inputs = settled(inputs());
         inputs.peer_reports.insert(
             "sg-1".to_owned(),
             StargateInfo {
@@ -786,16 +1191,17 @@ mod tests {
                 sni_name: "sg-1.own.example".to_owned(),
                 ingress_address: "10.0.0.2:50072".to_owned(),
                 state: StargateReplicaState::Draining as i32,
-                ..info("sg-1", "sg-1.a.example:50071")
+                ..info("region-a/sg-1", "sg-1.a.example:50071")
             },
         );
         let list = builder().build(&inputs);
         let region = list.view(ListView::Region);
+        assert_eq!(region.stargates[1].stargate_id, "region-a/sg-1");
         assert_eq!(region.stargates[1].sni_name, "sg-1.own.example");
         assert_eq!(region.stargates[1].state(), StargateReplicaState::Draining);
         assert_eq!(
             list.coverage_targets(),
-            ["sg-0".to_owned()].into_iter().collect(),
+            ["region-a/sg-0".to_owned()].into_iter().collect(),
             "a draining replica is not a coverage target"
         );
     }

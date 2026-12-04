@@ -153,6 +153,8 @@ define_stargate_metrics! {
         watch_stargates_active_streams("watch_stargates_active_streams", "Open WatchStargates streams, by list view", ["view"]);
         // D-DSC-04 (SRD DSC-09): remote region sources serving their last known list.
         watch_stargates_stale_remote_sources("watch_stargates_stale_remote_sources", "Remote region WatchStargates sources that cannot be read; their replicas stay listed as last returned", []);
+        // D-DSC-01 (SRD DSC-01): replica IDs must be unique across the environment.
+        watch_stargates_duplicate_replica_ids("watch_stargates_duplicate_replica_ids", "Stargate replica IDs listed for more than one region in the environment list", []);
     }
 }
 
@@ -215,6 +217,7 @@ impl StargateMetrics {
             metrics.watch_stargates_refusals_total(reason).inc_by(0);
         }
         metrics.set_watch_stargates_stale_remote_sources(0);
+        metrics.set_watch_stargates_duplicate_replica_ids(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
                 metrics
@@ -340,6 +343,13 @@ impl StargateMetrics {
     pub(crate) fn watch_stargates_active_streams(&self, view: &str) -> prometheus::IntGauge {
         self.watch_stargates_active_streams
             .with_label_values(&[view])
+    }
+
+    // D-DSC-01 (SRD DSC-01): IDs listed for more than one region.
+    pub(crate) fn set_watch_stargates_duplicate_replica_ids(&self, duplicates: usize) {
+        self.watch_stargates_duplicate_replica_ids
+            .with_label_values::<&str>(&[])
+            .set(duplicates.try_into().unwrap_or(i64::MAX));
     }
 
     // D-DSC-04 (SRD DSC-09): remote sources serving their last known list.

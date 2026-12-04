@@ -42,7 +42,7 @@ use stargate_proto::pb::stargate_control_plane_server::{
 };
 use stargate_proto::pb::{
     InferenceServerAck, InferenceServerRegistration, StargateInfo, StargateReplicaState,
-    WatchStargatesRequest, WatchStargatesResponse, WatchStargatesScope,
+    WatchStargatesRequest, WatchStargatesResponse, WatchStargatesScope, WatchStargatesSourceState,
 };
 use tokio::sync::watch;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -51,6 +51,7 @@ use tonic::{Code, Request, Response, Status};
 
 use crate::common::{
     init_crypto, make_stargate_runtime_configured,
+    make_stargate_runtime_with_flaky_shared_discovery,
     make_stargate_runtime_with_shared_discovery_configured, start_and_register_backend, wait_until,
 };
 
@@ -466,15 +467,16 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     let mut stream = open(grpc_addr, &v2(WatchStargatesScope::Environment), None)
         .await
         .unwrap();
-    let list = next_matching(&mut stream, "both regions", |list| {
-        entry(list, "sg-b-1").is_some()
-    })
-    .await;
+    let list = next(&mut stream).await;
+    assert!(
+        entry(&list, "sg-b-1").is_some(),
+        "the first environment list already has the other region"
+    );
     assert_eq!(list.version, 2);
     assert_eq!(list.region, "region-a");
-    assert_eq!(ids(&list), ["sg-a", "sg-b-0", "sg-b-1"]);
+    assert_eq!(ids(&list), ["region-a/sg-a", "sg-b-0", "sg-b-1"]);
     assert!(list.watch_stargate_urls.is_empty(), "a v2 list is complete");
-    let me = entry(&list, "sg-a").unwrap();
+    let me = entry(&list, "region-a/sg-a").unwrap();
     assert_eq!(me.region, "region-a");
     assert_eq!(me.sni_name, "sg-a.region-a.example");
     assert_eq!(me.ingress_address, "quic.region-a.example:50072");
@@ -485,8 +487,15 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     assert_eq!(remote.state(), StargateReplicaState::Ready);
     assert_eq!(list.remote_sources.len(), 1);
     assert_eq!(list.remote_sources[0].region, "region-b");
-    assert!(!list.remote_sources[0].stale);
+    assert_eq!(
+        list.remote_sources[0].state(),
+        WatchStargatesSourceState::Live
+    );
     assert!(list.remote_sources[0].since_unix_ms > 0);
+    assert_eq!(
+        list.local_source.as_ref().map(|local| local.state()),
+        Some(WatchStargatesSourceState::Live)
+    );
 
     let (request, authorization) = region.requests.lock().unwrap()[0].clone();
     assert_eq!(request, v2(WatchStargatesScope::Region));
@@ -496,7 +505,7 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     let mut region_view = open(grpc_addr, &v2(WatchStargatesScope::Region), None)
         .await
         .unwrap();
-    assert_eq!(ids(&next(&mut region_view).await), ["sg-a"]);
+    assert_eq!(ids(&next(&mut region_view).await), ["region-a/sg-a"]);
 
     // D-DSC-01, D-DSC-05 (SRD OBS-11): the operator view shows the list and its sources.
     let debug: serde_json::Value = reqwest::get(format!("http://{http_addr}/debug/state"))
@@ -507,7 +516,10 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
         .expect("debug state JSON");
     let discovery = &debug["replica_discovery"];
     assert_eq!(discovery["list"]["region"], "region-a");
-    assert_eq!(discovery["list"]["replicas"][0]["stargate_id"], "sg-a");
+    assert_eq!(
+        discovery["list"]["replicas"][0]["stargate_id"],
+        "region-a/sg-a"
+    );
     assert_eq!(discovery["list"]["replicas"][0]["state"], "warming");
     assert_eq!(
         discovery["list"]["replicas"][1]["source"],
@@ -553,12 +565,12 @@ async fn remote_outage_keeps_the_last_set() {
     let list = next_matching(&mut stream, "region b stale", |list| {
         list.remote_sources
             .first()
-            .is_some_and(|source| source.stale)
+            .is_some_and(|source| source.state() == WatchStargatesSourceState::Stale)
     })
     .await;
     assert_eq!(
         ids(&list),
-        ["sg-a", "sg-b-0", "sg-b-1"],
+        ["region-a/sg-a", "sg-b-0", "sg-b-1"],
         "the last set stays"
     );
     assert_eq!(
@@ -577,12 +589,12 @@ async fn remote_outage_keeps_the_last_set() {
     let list = next_matching(&mut stream, "region b readable again", |list| {
         list.remote_sources
             .first()
-            .is_some_and(|source| !source.stale)
+            .is_some_and(|source| source.state() == WatchStargatesSourceState::Live)
     })
     .await;
     assert_eq!(
         ids(&list),
-        ["sg-a", "sg-b-0"],
+        ["region-a/sg-a", "sg-b-0"],
         "removed only by a readable list"
     );
     assert_eq!(
@@ -682,8 +694,8 @@ async fn pool_token_is_required_with_the_issuer_registry() {
     shutdown([handle]).await;
 }
 
-// D-DSC-01 (SRD PSA-13): the migration flag lets a released Pylon (no token) read the v1 list
-// only; a v2 list still needs a pool token.
+// D-DSC-01 (SRD DSC-10): the migration flag lets a released Pylon (no token) read the v1 list
+// only, the PSA-13 exception; a v2 list still needs a pool token.
 #[tokio::test]
 async fn unauthenticated_v1_watch_is_an_explicit_migration_mode() {
     init_crypto();
@@ -896,22 +908,315 @@ async fn a_peers_own_state_reaches_the_region() {
         .await
         .unwrap();
     let list = next_matching(&mut stream, "b's own report", |list| {
-        entry(list, "sg-b").is_some_and(|b| b.state() == StargateReplicaState::Warming)
+        entry(list, "region-a/sg-b").is_some_and(|b| b.state() == StargateReplicaState::Warming)
     })
     .await;
     assert_eq!(
-        entry(&list, "sg-b").unwrap().sni_name,
+        entry(&list, "region-a/sg-b").unwrap().sni_name,
         "sg-b.own.example",
         "the peer's own fields"
     );
 
     handle_b.begin_shutdown();
     next_matching(&mut stream, "b draining", |list| {
-        entry(list, "sg-b").is_some_and(|b| b.state() == StargateReplicaState::Draining)
+        entry(list, "region-a/sg-b").is_some_and(|b| b.state() == StargateReplicaState::Draining)
     })
     .await;
     handle_b.wait_for_shutdown(TEST_TIMEOUT).await;
 
     drop(stream);
     shutdown([handle_a]).await;
+}
+
+// D-DSC-04 on the server side (SRD DSC-09, RES-03): a DNS lookup error never shrinks the
+// list. The local peers stay listed (the source is marked stale), their followers keep
+// running, so a peer's later shutdown still reaches the list, and a successful lookup
+// applies again.
+#[tokio::test]
+async fn a_dns_error_keeps_the_region_and_its_followers() {
+    init_crypto();
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let region = |config: &mut stargate::runtime::StargateRuntimeConfig| {
+        config.watch_stargates.list.region = "region-a".to_owned();
+    };
+    let (grpc_a, _http_a, runtime_a) = make_stargate_runtime_with_flaky_shared_discovery(
+        "sg-a",
+        peers.clone(),
+        fail.clone(),
+        region,
+    );
+    let (_grpc_b, _http_b, runtime_b) = make_stargate_runtime_with_flaky_shared_discovery(
+        "sg-b",
+        peers.clone(),
+        Arc::new(AtomicBool::new(false)),
+        region,
+    );
+    let handle_a = runtime_a.start().await.expect("stargate a failed to start");
+    let handle_b = runtime_b.start().await.expect("stargate b failed to start");
+    let mut stream = open(grpc_a, &v2(WatchStargatesScope::Region), None)
+        .await
+        .unwrap();
+    next_matching(&mut stream, "b's own report", |list| {
+        entry(list, "region-a/sg-b").is_some_and(|b| b.state() == StargateReplicaState::Warming)
+    })
+    .await;
+
+    fail.store(true, Ordering::SeqCst);
+    let list = next_matching(&mut stream, "the local source stale", |list| {
+        list.local_source
+            .as_ref()
+            .is_some_and(|local| local.state() == WatchStargatesSourceState::Stale)
+    })
+    .await;
+    assert_eq!(
+        ids(&list),
+        ["region-a/sg-a", "region-a/sg-b"],
+        "a lookup error never shrinks the list"
+    );
+
+    handle_b.begin_shutdown();
+    let list = next_matching(&mut stream, "b draining while DNS fails", |list| {
+        entry(list, "region-a/sg-b").is_some_and(|b| b.state() == StargateReplicaState::Draining)
+    })
+    .await;
+    assert_eq!(
+        list.local_source.as_ref().unwrap().state(),
+        WatchStargatesSourceState::Stale,
+        "the follower kept running through the DNS error"
+    );
+    handle_b.wait_for_shutdown(TEST_TIMEOUT).await;
+
+    peers
+        .lock()
+        .unwrap()
+        .retain(|info| info.stargate_id != "sg-b");
+    fail.store(false, Ordering::SeqCst);
+    let list = next_matching(&mut stream, "a successful lookup", |list| {
+        list.local_source
+            .as_ref()
+            .is_some_and(|local| local.state() == WatchStargatesSourceState::Live)
+    })
+    .await;
+    assert_eq!(
+        ids(&list),
+        ["region-a/sg-a"],
+        "an answer removes the departed peer"
+    );
+
+    drop(stream);
+    shutdown([handle_a]).await;
+}
+
+/// Applies lists as `docs/replica-discovery.md` tells a reader to: for each region with a
+/// live source, the listed entries replace the region's; every other region keeps its
+/// previous entries, with the listed ones added.
+#[derive(Default)]
+struct ReferenceReader {
+    entries: BTreeMap<(String, String), StargateInfo>,
+}
+
+impl ReferenceReader {
+    fn apply(&mut self, list: &WatchStargatesResponse) {
+        let mut live = BTreeSet::new();
+        for source in list.local_source.iter().chain(&list.remote_sources) {
+            if source.state() == WatchStargatesSourceState::Live {
+                live.insert(source.region.clone());
+            }
+        }
+        self.entries.retain(|(region, _), _| !live.contains(region));
+        for info in &list.stargates {
+            self.entries.insert(
+                (info.region.clone(), info.stargate_id.clone()),
+                info.clone(),
+            );
+        }
+    }
+
+    fn has(&self, region: &str, id: &str) -> bool {
+        self.entries
+            .contains_key(&(region.to_owned(), id.to_owned()))
+    }
+}
+
+fn configured_region_a(url: &str) -> impl FnOnce(&mut stargate::runtime::StargateRuntimeConfig) {
+    let url = url.to_owned();
+    move |config| {
+        config.dns_poll_interval = Duration::from_millis(100);
+        config.remote_watch_stargate_urls = vec![url.clone()];
+        config
+            .watch_stargates
+            .remote_regions
+            .insert(url, "region-b".to_owned());
+        config.watch_stargates.remote_startup_wait = Duration::from_millis(800);
+        config.watch_stargates.list.region = "region-a".to_owned();
+    }
+}
+
+// D-DSC-04 on the server side (SRD DSC-09): a fresh replica sends no environment list until
+// every other region was read once, or the startup bound passed; then an unread region is
+// listed as pending, with its configured region and no entry.
+#[tokio::test]
+async fn a_fresh_replica_waits_for_the_other_regions() {
+    init_crypto();
+    let region = start_fake_region(RegionState::Down).await;
+    let (grpc_addr, _http_addr, runtime) =
+        make_stargate_runtime_configured("sg-a", configured_region_a(&region.url));
+    let started = tokio::time::Instant::now();
+    let handle = runtime.start().await.expect("stargate failed to start");
+    let mut stream = open(grpc_addr, &v2(WatchStargatesScope::Environment), None)
+        .await
+        .unwrap();
+    let list = next(&mut stream).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(700),
+        "held until the startup bound: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(ids(&list), ["region-a/sg-a"]);
+    assert_eq!(list.remote_sources.len(), 1);
+    assert_eq!(
+        list.remote_sources[0].region, "region-b",
+        "configured region"
+    );
+    assert_eq!(
+        list.remote_sources[0].state(),
+        WatchStargatesSourceState::Pending
+    );
+
+    region
+        .state
+        .send(RegionState::Serving(region_b(&["region-b/sg-0"])))
+        .unwrap();
+    let list = next_matching(&mut stream, "region b read", |list| {
+        entry(list, "region-b/sg-0").is_some()
+    })
+    .await;
+    assert_eq!(
+        list.remote_sources[0].state(),
+        WatchStargatesSourceState::Live
+    );
+
+    // A readable region at startup: the first environment list already has it.
+    let (grpc_2, _http_2, runtime_2) =
+        make_stargate_runtime_configured("sg-a2", configured_region_a(&region.url));
+    let handle_2 = runtime_2.start().await.expect("stargate 2 failed to start");
+    let mut stream_2 = open(grpc_2, &v2(WatchStargatesScope::Environment), None)
+        .await
+        .unwrap();
+    let first = next(&mut stream_2).await;
+    assert!(entry(&first, "region-b/sg-0").is_some());
+
+    drop(stream);
+    drop(stream_2);
+    shutdown([handle, handle_2]).await;
+}
+
+// D-DSC-01, D-DSC-04 (SRD DSC-08, DSC-09): a rolling restart of the replica a v2 reader
+// watches never makes another region's replicas disappear from the reader's view, even
+// when the restarted replica cannot read that region yet.
+#[tokio::test]
+async fn a_rolling_restart_never_drops_another_region() {
+    init_crypto();
+    let region = start_fake_region(RegionState::Serving(region_b(&[
+        "region-b/sg-0",
+        "region-b/sg-1",
+    ])))
+    .await;
+    let mut reader = ReferenceReader::default();
+    let check = |reader: &ReferenceReader| {
+        assert!(
+            reader.has("region-b", "region-b/sg-0") && reader.has("region-b", "region-b/sg-1"),
+            "region b disappeared: {:?}",
+            reader.entries.keys().collect::<Vec<_>>()
+        );
+    };
+
+    let (grpc_1, _http_1, runtime_1) =
+        make_stargate_runtime_configured("sg-a-0", configured_region_a(&region.url));
+    let handle_1 = runtime_1.start().await.expect("replica 1 failed to start");
+    let mut stream = open(grpc_1, &v2(WatchStargatesScope::Environment), None)
+        .await
+        .unwrap();
+    reader.apply(&next(&mut stream).await);
+    check(&reader);
+
+    // The replica restarts while region b is unreachable from it.
+    region.state.send(RegionState::Down).unwrap();
+    handle_1.begin_shutdown();
+    while let Ok(Ok(Some(list))) = tokio::time::timeout(TEST_TIMEOUT, stream.message()).await {
+        reader.apply(&list);
+        check(&reader);
+    }
+    handle_1.wait_for_shutdown(TEST_TIMEOUT).await;
+
+    let (grpc_2, _http_2, runtime_2) =
+        make_stargate_runtime_configured("sg-a-0", configured_region_a(&region.url));
+    let handle_2 = runtime_2.start().await.expect("replica 2 failed to start");
+    let mut stream = open(grpc_2, &v2(WatchStargatesScope::Environment), None)
+        .await
+        .unwrap();
+    let list = next(&mut stream).await;
+    assert_eq!(
+        list.remote_sources[0].state(),
+        WatchStargatesSourceState::Pending
+    );
+    reader.apply(&list);
+    check(&reader);
+
+    region
+        .state
+        .send(RegionState::Serving(region_b(&[
+            "region-b/sg-0",
+            "region-b/sg-1",
+        ])))
+        .unwrap();
+    let list = next_matching(&mut stream, "region b read again", |list| {
+        list.remote_sources
+            .first()
+            .is_some_and(|source| source.state() == WatchStargatesSourceState::Live)
+    })
+    .await;
+    reader.apply(&list);
+    check(&reader);
+
+    drop(stream);
+    shutdown([handle_2]).await;
+}
+
+// D-SG-17 (SRD OVL-06): unauthenticated streams share one global cap.
+#[tokio::test]
+async fn unauthenticated_watches_have_a_global_cap() {
+    init_crypto();
+    let (grpc_addr, _http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
+        config.dns_poll_interval = Duration::from_millis(100);
+        config.watch_stargates.max_unauthenticated_watches = 2;
+    });
+    let handle = runtime.start().await.expect("stargate failed to start");
+    let mut first = open(grpc_addr, &WatchStargatesRequest::default(), None)
+        .await
+        .unwrap();
+    next(&mut first).await;
+    let mut second = open(grpc_addr, &v2(WatchStargatesScope::Environment), None)
+        .await
+        .unwrap();
+    next(&mut second).await;
+    assert_eq!(
+        open(grpc_addr, &WatchStargatesRequest::default(), None)
+            .await
+            .err()
+            .map(|status| status.code()),
+        Some(Code::ResourceExhausted)
+    );
+    assert_eq!(
+        metric(
+            &handle,
+            "stargate_watch_stargates_refusals_total",
+            &[("reason", "unauthenticated_limit")]
+        ),
+        1.0
+    );
+    drop(first);
+    drop(second);
+    shutdown([handle]).await;
 }

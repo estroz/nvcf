@@ -26,8 +26,11 @@
 //!   as unavailable on any error, end of stream or silence longer than the idle timeout;
 //!   the list keeps the source's last set. Only a list the source returns replaces it.
 //!
-//! Each follower retries with jittered exponential backoff (1 s doubling to 30 s), reset by
-//! every list received. It presents `--watch-client-token-path` as a bearer token when set,
+//! Each follower retries with jittered exponential backoff (1 s doubling to 30 s), reset once
+//! a stream has stayed up for a heartbeat, so a source that answers once and closes (a
+//! draining pod) is not redialled every second. Opening a stream (connection, token,
+//! response headers) has its own deadline (5 s), so a seed that accepts but never answers is
+//! retried. A source that keeps flapping is logged at `debug` after its first flip. It presents `--watch-client-token-path` as a bearer token when set,
 //! re-read on every connection so a rotated projected token is picked up, and verifies
 //! `https` seeds against the platform roots or `--watch-client-ca-cert-path`.
 //!
@@ -60,6 +63,8 @@ pub(crate) const FOLLOW_RETRY_INITIAL: Duration = Duration::from_secs(1);
 pub(crate) const FOLLOW_RETRY_MAX: Duration = Duration::from_secs(30);
 /// TCP and TLS connect timeout of one attempt.
 const FOLLOW_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for opening a stream: connection, token and response headers.
+pub(crate) const FOLLOW_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Largest list accepted from a source, before decoding (SRD SEC-L2-08).
 const FOLLOW_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -70,9 +75,13 @@ pub(crate) struct WatchClient {
     pub(crate) token: Option<AuthTokenProvider>,
     /// Extra trust roots for `https` seeds; `None` uses the platform roots.
     pub(crate) tls_ca_pem: Option<Vec<u8>>,
-    /// A source that sends nothing for this long is treated as unavailable. Servers send at
-    /// least every `--watch-heartbeat-ms`; this is three of them.
+    /// Servers send at least every `--watch-heartbeat-ms`. A stream that stayed up this long
+    /// resets the backoff.
+    pub(crate) heartbeat: Duration,
+    /// A source that sends nothing for this long is treated as unavailable: three heartbeats.
     pub(crate) idle_timeout: Duration,
+    /// Deadline for opening a stream ([`FOLLOW_OPEN_TIMEOUT`]).
+    pub(crate) open_timeout: Duration,
 }
 
 /// What a follower reports.
@@ -152,25 +161,42 @@ pub(crate) async fn follow<Id: Clone + Send + 'static>(
 ) {
     let mut backoff = Backoff::new();
     let mut reachable = None::<bool>;
+    // Set while streams end within a heartbeat of delivering a list; flips are then logged at
+    // debug.
+    let mut flapping = false;
     let send = |update| {
         let updates = updates.clone();
         let id = id.clone();
         async move { updates.send((id, update)).await.is_ok() }
     };
     loop {
+        let opened_at = tokio::time::Instant::now();
+        let mut delivered = false;
         let failure = tokio::select! {
             _ = stop.cancelled() => return,
             failure = async {
-                let mut stream = match client.open(&url, request).await {
-                    Ok(stream) => stream,
-                    Err(error) => return Some(format!("{error:#}")),
-                };
+                let mut stream =
+                    match tokio::time::timeout(client.open_timeout, client.open(&url, request))
+                        .await
+                    {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(error)) => return Some(format!("{error:#}")),
+                        Err(_) => return Some("no answer within the open timeout".to_owned()),
+                    };
                 loop {
                     match tokio::time::timeout(client.idle_timeout, stream.message()).await {
                         Ok(Ok(Some(list))) => {
-                            backoff.reset();
+                            delivered = true;
+                            if opened_at.elapsed() >= client.heartbeat {
+                                backoff.reset();
+                                flapping = false;
+                            }
                             if reachable != Some(true) {
-                                info!(source = %url, "WatchStargates source is reachable");
+                                if flapping {
+                                    debug!(source = %url, "WatchStargates source is reachable");
+                                } else {
+                                    info!(source = %url, "WatchStargates source is reachable");
+                                }
                                 reachable = Some(true);
                             }
                             if !send(FollowUpdate::List(list)).await {
@@ -188,17 +214,28 @@ pub(crate) async fn follow<Id: Clone + Send + 'static>(
             return;
         };
         if reachable != Some(false) {
-            warn!(
-                source = %url,
-                reason = %reason,
-                "WatchStargates source is unavailable; keeping its last list"
-            );
+            if flapping {
+                debug!(
+                    source = %url,
+                    reason = %reason,
+                    "WatchStargates source is unavailable; keeping its last list"
+                );
+            } else {
+                warn!(
+                    source = %url,
+                    reason = %reason,
+                    "WatchStargates source is unavailable; keeping its last list"
+                );
+            }
             reachable = Some(false);
             if !send(FollowUpdate::Unavailable).await {
                 return;
             }
         } else {
             debug!(source = %url, reason = %reason, "WatchStargates source still unavailable");
+        }
+        if delivered && opened_at.elapsed() < client.heartbeat {
+            flapping = true;
         }
         tokio::select! {
             _ = stop.cancelled() => return,
@@ -225,5 +262,136 @@ mod tests {
         assert!(delays[7] >= FOLLOW_RETRY_MAX.mul_f64(0.8));
         backoff.reset();
         assert!(backoff.next_delay() <= Duration::from_millis(1200));
+    }
+
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::Stream;
+    use stargate_proto::pb::stargate_control_plane_server::{
+        StargateControlPlane, StargateControlPlaneServer,
+    };
+    use stargate_proto::pb::{InferenceServerAck, InferenceServerRegistration};
+    use tonic::{Request, Response, Status};
+
+    type Boxed<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
+
+    /// A source that never answers, or answers one list and closes at once.
+    #[derive(Clone)]
+    struct Seed {
+        never_answer: bool,
+        opened: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl StargateControlPlane for Seed {
+        type WatchStargatesStream = Boxed<WatchStargatesResponse>;
+        type RegisterInferenceServerStream = Boxed<InferenceServerAck>;
+
+        async fn watch_stargates(
+            &self,
+            _request: Request<WatchStargatesRequest>,
+        ) -> Result<Response<Self::WatchStargatesStream>, Status> {
+            self.opened.fetch_add(1, Ordering::SeqCst);
+            if self.never_answer {
+                std::future::pending::<()>().await;
+            }
+            Ok(Response::new(Box::pin(futures::stream::iter([Ok(
+                WatchStargatesResponse::default(),
+            )]))))
+        }
+
+        async fn register_inference_server(
+            &self,
+            _request: Request<tonic::Streaming<InferenceServerRegistration>>,
+        ) -> Result<Response<Self::RegisterInferenceServerStream>, Status> {
+            Err(Status::unimplemented("seed"))
+        }
+    }
+
+    async fn start_seed(never_answer: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let opened = Arc::new(AtomicUsize::new(0));
+        let seed = Seed {
+            never_answer,
+            opened: opened.clone(),
+        };
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(StargateControlPlaneServer::new(seed))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        (url, opened)
+    }
+
+    fn client(open_timeout: Duration, heartbeat: Duration) -> Arc<WatchClient> {
+        Arc::new(WatchClient {
+            token: None,
+            tls_ca_pem: None,
+            heartbeat,
+            idle_timeout: heartbeat * 3,
+            open_timeout,
+        })
+    }
+
+    // D-DSC-04 (SRD DSC-09): a seed that accepts but never answers is reported unavailable
+    // after the open deadline, and retried.
+    #[tokio::test]
+    async fn a_seed_that_never_answers_is_unavailable_and_retried() {
+        let (url, opened) = start_seed(true).await;
+        let (updates, mut received) = mpsc::channel(8);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(follow(
+            client(Duration::from_millis(200), Duration::from_secs(5)),
+            url,
+            WatchStargatesRequest::default(),
+            (),
+            updates,
+            stop.clone(),
+        ));
+        let (_, update) = tokio::time::timeout(Duration::from_secs(3), received.recv())
+            .await
+            .expect("an update within the open deadline")
+            .expect("the follower runs");
+        assert_eq!(update, FollowUpdate::Unavailable);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while opened.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("retried after the backoff");
+        stop.cancel();
+        task.await.unwrap();
+    }
+
+    // D-DSC-01 (SRD DSC-01): a seed that answers once and closes is not redialled every
+    // second: a stream shorter than a heartbeat does not reset the backoff.
+    #[tokio::test]
+    async fn a_seed_that_closes_at_once_backs_off() {
+        let (url, opened) = start_seed(false).await;
+        let (updates, mut received) = mpsc::channel(64);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(follow(
+            client(Duration::from_secs(5), Duration::from_secs(10)),
+            url,
+            WatchStargatesRequest::default(),
+            (),
+            updates,
+            stop.clone(),
+        ));
+        let drain = tokio::spawn(async move { while received.recv().await.is_some() {} });
+        // Attempts at 0 s, about 1 s and about 3 s (jitter 0.8 to 1.2): three by 4.5 s. A
+        // backoff reset by every list would have dialled about five times.
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        stop.cancel();
+        task.await.unwrap();
+        drain.abort();
+        let attempts = opened.load(Ordering::SeqCst);
+        assert!(
+            (2..=3).contains(&attempts),
+            "the backoff grows: {attempts} attempts"
+        );
     }
 }

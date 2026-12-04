@@ -258,6 +258,16 @@ llmRequestRouter:
     # scheme. HTTPS is required unless the development-only opt-in is enabled.
     remoteWatchUrls: []
     allowInsecureRemoteWatchHttp: false
+    # Region of this Stargate deployment (SDD D-DSC-01). When set, Stargate
+    # runs with --region and --stargate-id=<region>/<pod name>, and lists itself
+    # and its local peers in WatchStargates v2 as "<region>/<pod name>", which
+    # is unique across the environment. Set it in every region of a
+    # multi-region environment. Must not contain "/".
+    region: ""
+    # Region of each remote Watch URL, as region: URL (SDD D-DSC-04). A fresh
+    # replica then lists a region it has not read yet as pending instead of
+    # omitting it. The URLs are followed like remoteWatchUrls entries.
+    remoteRegions: {}
 
   transport:
     quicConnectTimeoutMs: 2000

@@ -105,6 +105,15 @@ struct Args {
     /// Maximum interval between unchanged WatchStargates snapshots.
     #[arg(long, default_value_t = DEFAULT_WATCH_HEARTBEAT_MS, value_name = "MS")]
     watch_heartbeat_ms: u64,
+    /// Most concurrent WatchStargates v2 streams forwarded to Stargate pods; more are refused
+    /// with RESOURCE_EXHAUSTED (SDD D-SG-17).
+    #[arg(
+        long,
+        default_value_t = stargate_k8s_router::grpc::DEFAULT_MAX_FORWARDED_WATCHES,
+        env = "STARGATE_ROUTER_MAX_FORWARDED_WATCHES",
+        value_name = "N"
+    )]
+    max_forwarded_watches: usize,
     /// QUIC idle timeout for both legs of a relayed reverse tunnel. A leg that
     /// stays silent this long closes, and the router then closes the other leg.
     /// Defaults to 15000, or three keep-alive intervals when that is longer.
@@ -213,6 +222,7 @@ impl RouterStartupConfig {
             target_namespace: args.target_namespace.clone(),
             connect_timeout: Duration::from_millis(args.connect_timeout_ms),
             watch_heartbeat_interval: Duration::from_millis(args.watch_heartbeat_ms),
+            max_forwarded_watches: args.max_forwarded_watches,
         };
         let tunnel = match args.tunnel_protocol {
             RouterTunnelProtocol::RawQuic => RouterTunnelConfig::RawQuic(QuicRouterConfig {

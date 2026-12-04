@@ -84,6 +84,18 @@ fn parse_remote_watch_url(value: &str) -> std::result::Result<String, String> {
         .map_err(|_| "remote Watch URL must be an explicit http:// or https:// URI".to_string())
 }
 
+fn parse_remote_region(value: &str) -> std::result::Result<(String, String), String> {
+    let (region, url) = value
+        .trim()
+        .split_once('=')
+        .ok_or_else(|| "expected REGION=URL".to_string())?;
+    let region = region.trim();
+    if region.is_empty() || region.contains('/') {
+        return Err("the region must be non-empty and contain no '/'".to_string());
+    }
+    Ok((region.to_string(), parse_remote_watch_url(url)?))
+}
+
 fn parse_host_port(value: &str) -> std::result::Result<String, String> {
     let value = value.trim();
     match value.rsplit_once(':') {
@@ -505,6 +517,38 @@ struct Args {
         value_name = "BOOL"
     )]
     follow_remote_regions: bool,
+    /// Region of a remote Watch URL, as `REGION=URL` (repeatable). The URL is followed like a
+    /// `--remote-stargate-url`; the region attributes its replicas and its status before it
+    /// was ever read (SDD D-DSC-04).
+    #[arg(
+        long,
+        env = "STARGATE_REMOTE_REGIONS",
+        value_delimiter = ',',
+        value_parser = parse_remote_region,
+        value_name = "REGION=URL"
+    )]
+    remote_region: Vec<(String, String)>,
+    /// Longest wait after startup for every remote Watch URL to be read once before the
+    /// WatchStargates v2 environment list is served anyway; unread regions are then listed as
+    /// pending (SDD D-DSC-04, Proposed 10 s). 0 serves it at once.
+    #[arg(
+        long,
+        default_value_t = stargate::replica_discovery::DEFAULT_REMOTE_STARTUP_WAIT.as_millis() as u64,
+        env = "STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS",
+        value_name = "MS"
+    )]
+    remote_regions_startup_wait_ms: u64,
+    /// Most concurrent unauthenticated WatchStargates streams, all callers together (no
+    /// issuer registry, or `--allow-unauthenticated-v1-watch`); more are refused with
+    /// RESOURCE_EXHAUSTED (SDD D-SG-17).
+    #[arg(
+        long,
+        default_value_t = stargate::replica_discovery::DEFAULT_MAX_UNAUTHENTICATED_WATCHES,
+        value_parser = parse_nonzero_usize,
+        env = "STARGATE_MAX_UNAUTHENTICATED_WATCHES",
+        value_name = "N"
+    )]
+    max_unauthenticated_watches: usize,
     /// How long a listed Stargate replica may stay unreached by a pool with a control-stream
     /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s).
     #[arg(
@@ -780,6 +824,9 @@ mod tests {
         assert!(config.follow_peer_replica_state && config.follow_remote_regions);
         assert_eq!(config.pool_coverage_grace, Duration::from_secs(30));
         assert!(config.client_token.is_none() && config.client_tls_ca_pem.is_none());
+        assert!(config.remote_regions.is_empty());
+        assert_eq!(config.remote_startup_wait, Duration::from_secs(10));
+        assert_eq!(config.max_unauthenticated_watches, 1024);
 
         let config = watch_stargates_config_from_args(&parse_args(
             "--region us-east-1 --replica-sni-name sg-0.a.example \
@@ -816,6 +863,36 @@ mod tests {
             "--max-watches-per-principal",
         );
         assert_parse_error("--pool-coverage-grace-ms 0", "--pool-coverage-grace-ms");
+        assert_parse_error(
+            "--max-unauthenticated-watches 0",
+            "--max-unauthenticated-watches",
+        );
+        assert_parse_error("--remote-region https://b.example:443", "--remote-region");
+        assert_parse_error(
+            "--remote-region a/b=https://b.example:443",
+            "--remote-region",
+        );
+
+        // D-DSC-04 (SRD DSC-09): a remote seed's region, and its URL as a remote Watch URL.
+        let args = parse_args(
+            "--remote-region region-b=https://b.example:443 --remote-regions-startup-wait-ms 0 \
+             --max-unauthenticated-watches 7",
+        );
+        let config = watch_stargates_config_from_args(&args).expect("remote regions");
+        assert_eq!(
+            config
+                .remote_regions
+                .get("https://b.example:443")
+                .map(String::as_str),
+            Some("region-b")
+        );
+        assert_eq!(config.remote_startup_wait, Duration::ZERO);
+        assert_eq!(config.max_unauthenticated_watches, 7);
+        let runtime = runtime_config_from_args(&args, proxy_transport(&args)).expect("config");
+        assert_eq!(
+            runtime.remote_watch_stargate_urls,
+            ["https://b.example:443"]
+        );
         let error = watch_stargates_config_from_args(&parse_args(
             "--watch-client-ca-cert-path /nonexistent/ca.pem",
         ))

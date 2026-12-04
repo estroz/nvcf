@@ -2098,8 +2098,8 @@ def scenario_replica_shutdown(args) -> None:
     stream completes, including one that was on the victim at the delete; every
     Stargate replica's `stargate_pool_members` for the pool dips from 2 to 1 and
     recovers to 2 when the replacement joins; and from 3 s after the delete until the
-    replacement is back no request is served by the victim (new requests land on
-    the sibling), while the sibling does serve.
+    first Stargate replica counts the replacement again no request is served by the
+    victim (new requests land on the sibling), while the sibling does serve.
     """
     require_l2_path("replica-shutdown")
     pool = BY_NAME["pool-pylon"]
@@ -2124,8 +2124,20 @@ def scenario_replica_shutdown(args) -> None:
             attempts += 1
         if not streams.on_victim.is_set():
             raise L2Error(f"replica-shutdown: no long stream landed on {victim_id} in {attempts} tries")
+        victim_metrics = stack.enter_context(forward(pool.context, victim_pod, [9089]))
         t_del = time.monotonic()
         kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", victim_pod, "--wait=false")
+        # Pylon turns /ready to 503 on SIGTERM (docs/pylon-pool-path.md, Readiness).
+        ready_503 = None
+        while ready_503 is None and time.monotonic() < t_del + 10:
+            try:
+                http_get(f"http://127.0.0.1:{victim_metrics[9089]}/ready", timeout=2)
+            except urllib.error.HTTPError as e:
+                if e.code == 503:
+                    ready_503 = time.monotonic() - t_del
+            except Exception:  # noqa: BLE001 - the forward may already be gone
+                pass
+            time.sleep(0.2)
         dip = recovered = None
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline:
@@ -2140,7 +2152,12 @@ def scenario_replica_shutdown(args) -> None:
         settled = [snap for _, snap in watcher.samples[-3:]]
         new_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod, "-o",
                           "jsonpath={.metadata.uid}", check=False).stdout.strip()
-    window_end = recovered if recovered is not None else time.monotonic()
+    # The window ends when the first replica counts the replacement again: from then on the
+    # restarted replica (same replica ID) may legitimately serve.
+    rejoin_start = watcher.first(lambda snap: any(v == pool.backends for v in snap.values()), dip) if dip else None
+    # 1.5 s of slack for the sampling (a sweep of the three replicas takes about 0.5 s and the
+    # replacement can serve on one replica before another has been sampled).
+    window_end = rejoin_start - 1.5 if rejoin_start is not None else time.monotonic()
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     in_window = [r for r in results if t_del + 3 <= r[0] < window_end and r[1] and r[5] == pool_id]
@@ -2153,6 +2170,9 @@ def scenario_replica_shutdown(args) -> None:
     print(f"  members of {pool_id}: 2 -> 1 on every replica at "
           f"{(dip - t_del) if dip else float('nan'):.1f}s, back to 2 at "
           f"{(recovered - t_del) if recovered else float('nan'):.1f}s after the delete")
+    late = sorted(round(r[0] - t_del, 1) for r in on_victim)
+    print(f"  victim /ready turned 503 {ready_503 if ready_503 is not None else float('nan'):.1f}s after the delete")
+    print(f"  victim-served requests in the window (s after the delete): {late}")
     print(f"  last request served by {victim_id}: "
           f"{(last_victim - t_del) if last_victim else float('nan'):.1f}s after the delete; in the window "
           f"{len(on_victim)} on the victim, {len(on_sibling)} on {sibling_id}")
@@ -2167,6 +2187,8 @@ def scenario_replica_shutdown(args) -> None:
         problems.append(f"{len(streams.results) - len(long_ok)} long stream(s) did not complete")
     if any(t_del - r["started"] > 0.9 * stream_seconds for r in victim_long):
         problems.append("the victim's stream was nearly done before the delete")
+    if ready_503 is None:
+        problems.append("the victim's /ready never turned 503 within 10 s of the delete")
     if dip is None:
         problems.append(f"stargate_pool_members for {pool_id} never dropped to {pool.backends - 1} on every replica")
     if recovered is None:
@@ -2236,8 +2258,9 @@ def scenario_pool_withdraw(args) -> None:
             while time.monotonic() < deadline and dropped is None:
                 dropped = watcher.first(watcher.all_equal(-1), t_del)
                 time.sleep(1)
-            time.sleep(3)
+            time.sleep(10)  # keep the load running with the pool gone
         finally:
+            t_restore = time.monotonic()  # the load keeps running while the pool is restored
             helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
                  "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
             kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
@@ -2249,19 +2272,20 @@ def scenario_pool_withdraw(args) -> None:
             restored = rejoined is not None
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    after = [r for r in results if dropped is not None and r[0] > dropped + 1 and r[1]]
+    after = [r for r in results if dropped is not None and dropped + 1 < r[0] < t_restore and r[1]]
     stray = [r for r in after if r[5] != other_id]
     print(f"  pool.json removed from the ConfigMap at 0s; Pylon /ready -> 503 at "
           f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
           f"every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s "
-          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):.1f}s after Pylon withdrew)")
+          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):+.1f}s relative to Pylon's /ready turning 503, "
+          "sampling resolution about 1 s)")
     print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
           f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
     if t_unready is None:
         problems.append("Pylon never turned unready after the declaration was removed (240 s)")
     if dropped is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
-    elif t_unready is not None and dropped - t_unready > 30:
+    elif t_unready is not None and dropped - t_unready > 30:  # withdraw is immediate; the lease is the bound
         problems.append(f"the pool stayed {dropped - t_unready:.0f}s after Pylon withdrew (lease 30 s)")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")

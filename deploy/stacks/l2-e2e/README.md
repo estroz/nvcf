@@ -346,7 +346,42 @@ but no gateway token.
   lands; the router `remoteWatchUrls` wiring in `deploy_l2()` goes away.
 - `.state/issuer-registry.json` feeds the auth slice.
 
-## Measured (2026-12-03/04, MacBook, Colima 8 CPU / 12 GiB, arm64)
+## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU / 12 GiB, arm64)
+
+Images built from `nvcf-l2` (l2-sdd-poc `8e91b6b1d`) and `dynamo-l2` (`5ce6c652c7`);
+`up --auth projected --prune-build-cache`; `up` took about 4 min (build about 95 s,
+clusters about 102 s, deploy and convergence about 45 s). Times are from the watcher
+samples (resolution about 0.5 s).
+
+| Check or scenario | Result |
+|---|---|
+| `smoke` | PASSED in 7 s. Every replica counts 3 servers; the pools served as `pool-dyn/l2-e2e/pool-proxy` and `pool-pylon/l2-e2e/pool-proxy`; every replica lists all three replicas of both regions (`a/<pod>` twice, `b/<pod>`): the regions federate |
+| `conversation` | PASSED. 16 conversations, 32 requests in 11.0 s; 8 per pool; 10 conversations had turn 2 in another region than turn 1; both turns always on the same pool |
+| `stateful` | PASSED on all 3 replicas: 400 `stateful_request_unsupported` in 4 to 11 ms for `previous_response_id` and for `conversation`, error object with `origin` l2, `request_id`, `model`; `previous_response_id: null` gives 200 |
+| `replica-shutdown` | PASSED. About 200 load requests, 0 failed; all long streams completed (one on the victim); the victim's `/ready` turned 503 at once; `stargate_pool_members` 2 to 1 on every replica at 13.0 s (when the victim's in-flight stream ended), back to 2 at 31.1 s; no request served by the victim between 3 s after the delete and the replacement rejoining, 77 served by the sibling |
+| `pool-withdraw` | PASSED. Pylon's `/ready` turned 503 about 57 to 60 s after the ConfigMap key was removed (kubelet volume sync), and every replica dropped the pool in the same sampling interval; 0 of 540 requests failed; every request after the drop went to the other pool; the pool rejoined after the restore |
+| `coverage` | PASSED. Gauge 0 at 10 s, 1 on every region-a replica at 30.8 s after the pool joined; `/debug/state` names `b/<pod>` as missing (reached 2 of 3); cleared when the seeds were restored |
+| `drain` | PASSED. 213 requests, 0 failed, long stream on the victim completed; `active_inference_servers` 2 at 0.3 s, 3 again at 31.9 s |
+| `pool-join` | PASSED. Pod Ready 2.4 s, counted by all replicas 1.1 s (from the start of the upgrade), baseline restored 2.0 s after removal started |
+| legacy `up`, `smoke`, `drain` | PASSED unchanged: `smoke` 7 s; `drain` 205 requests, 0 failed, 2 backends at 0.2 s, 3 again at 31.3 s |
+
+Harness assumptions checked against the live system: `/debug/state` has
+`replica_discovery.list.replicas[].stargate_id` and `replica_discovery.coverage.pools[]`;
+`active_inference_servers` still counts replicas on the L2 path; the kubelet needs about a
+minute to remove a deleted key from a mounted ConfigMap; Pylon's `/ready` turns 503 on
+SIGTERM.
+
+Observations about the product code (not fixed here):
+
+- A deleted pool Pod takes the whole 30 s grace period to go away on both paths, although
+  Stargate stops offering it within 0.3 s (`active_inference_servers`) and the control stream
+  ends when its in-flight stream finishes (`stargate_pool_members` drops at about 13 s with a
+  12 s stream). So the replacement joins about 31 s after the delete.
+- Pool seeds are static in this harness: pool-side discovery landed in pool-link, but
+  Pylon's flags still take `--l2-seed` per replica; refresh them with `l2.py deploy` after a
+  Stargate Pod is replaced.
+
+## Measured on the gRPC path (2026-12-03/04)
 
 Images built from the merged POC checkout `nvcf-l2` (l2-sdd-poc, `ea2688ab0`, with
 projected-token auth, placement and the pool-link shim) and `dynamo-l2`

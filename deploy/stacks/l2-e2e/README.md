@@ -300,29 +300,38 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   a follow-up) through a different replica, crossing regions. Asserts every request
   succeeds, both turns of a conversation land on the same pool (`x-stargate-cluster-id`)
   and on a replica of it, some conversation crosses regions, and more than one pool is
-  used.
+  used. Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
+  at least the number of requests Stargate's headers attributed to that pool.
 - `replica-shutdown`: deletes `pool-pylon-0` (one of two replicas) under load with
   long streams pinned on it. Asserts at least 50 load requests and 0 failed, every
   long stream completes including the one on the victim, every Stargate replica's
   `stargate_pool_members` for the pool dips 2 to 1 and recovers to 2, no request
-  started 3 s or more after the delete is served by the victim until the replacement
-  is back, and the sibling serves.
+  started 3 s or more after the delete is served by the victim until a replica counts
+  the replacement again (less 1.5 s of sampling slack), and the sibling serves at least
+  10 requests in that window.
 - `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
   withdraws once the file is missing on two reads (the kubelet takes up to about a
   minute to drop it from the volume); asserts `/ready` turns 503, every Stargate
-  replica drops the pool's `stargate_pool_members` series within the 30 s lease of
-  that, at least 50 requests with 0 failed, and every request after the drop goes to
+  replica drops the pool's `stargate_pool_members` series within 10 s of that (a
+  withdraw is immediate, so a 30 s lease expiry fails the scenario), at least 50
+  requests with 0 failed, and every request after the drop goes to
   the other pool. Restores the pool (declaration back, replica restarted, since Pylon
   rejoins only on restart) in a `finally`.
 - `stateful`: on every replica a `/v1/responses` request with `previous_response_id`
   (and one with `conversation`) gets 400 `stateful_request_unsupported` with an OpenAI
-  error object; `previous_response_id: null` succeeds.
+  error object, and none of them reaches a pool: the sum of Pylon's request counters
+  does not move across the refused requests (the pool must be quiet while idle first).
+  `previous_response_id: null` gets 200 with a completed stream and moves the counters.
 - `coverage`: redeploys pool-dyn with its region-b seed pointed at 192.0.2.1; asserts
   `stargate_pool_coverage_missing_stargates` stays 0 inside the grace (10 s after the
   join), becomes 1 on every region-a replica within 75 s (about 30 s), `/debug/state`
-  names the missing replica, and clears after the seeds are restored.
+  names the missing replica, and clears after the seeds are restored: the gauge is
+  present at exactly 0 on every region-a replica, the pool is a member on the
+  region-b replica again, and `/debug/state` shows every listed replica reached (a
+  missing series does not count as cleared).
 
-`drain` and `pool-join` run in both modes (the load and the long streams use
+`drain` and `pool-join` run in both modes (on the L2 path the drain precondition is that
+every Stargate replica counts all of the pool's replicas in `stargate_pool_members`) (the load and the long streams use
 distinct first messages on the L2 path, since placement is by conversation key).
 
 Skeletons that print the intended assertion and exit 1: `drain-deadline`,

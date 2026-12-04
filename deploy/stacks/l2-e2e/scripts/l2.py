@@ -1759,13 +1759,114 @@ def scenario_pool_join(args) -> None:
     log("scenario pool-join PASSED")
 
 
+PYLON_COUNT_RE = re.compile(r"^pylon_request_duration_seconds_count\{[^}]*\}\s+([0-9.]+)", re.M)
+
+
+def pylon_request_count(metrics_body: str) -> int:
+    """Requests a Pylon completed (all models and statuses) from its /metrics text."""
+    return int(sum(float(m.group(1)) for m in PYLON_COUNT_RE.finditer(metrics_body)))
+
+
+def pylon_pool_requests() -> dict:
+    """Requests completed so far by each pool's Pylon replicas, keyed by pool cluster name.
+    Pylon's own counters are a second witness next to Stargate's response headers."""
+    out = {}
+    for c in POOL_CLUSTERS:
+        total = 0
+        for i in range(c.backends):
+            with forward(c.context, f"{c.name}-{i}-0", [9089]) as ports:
+                total += pylon_request_count(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))
+        out[c.name] = total
+    return out
+
+
+def fleet_metric_on(c: Cluster, extract) -> int:
+    """`extract(metrics_port)` on the first ready Stargate replica of cluster `c`."""
+    with forward(c.context, expect_replicas(c)[0], [9090]) as ports:
+        return extract(ports[9090])
+
+
+def fleet_metric(extract) -> dict:
+    """`extract(metrics_port)` on every ready Stargate replica, keyed `cluster/pod`."""
+    out = {}
+    for c in L2_CLUSTERS:
+        for pod in expect_replicas(c):
+            with forward(c.context, pod, [9090]) as ports:
+                out[f"{c.name}/{pod}"] = extract(ports[9090])
+    return out
+
+
+# Window logic of the scenarios, as pure functions over load results
+# (t, ok, status, x-inference-server-id, error, x-stargate-cluster-id) so they are unit-tested.
+WITHDRAW_BOUND_S = 10.0   # a withdraw removes the pool at once; the 30 s lease must not be what does it
+SHUTDOWN_GRACE_S = 3.0    # after the delete, Stargate has had time to see the draining report
+SAMPLING_SLACK_S = 1.5    # a sweep of three replicas takes about 0.5 s; a replacement can serve first
+MIN_SIBLING_REQUESTS = 10
+
+
+def shutdown_window(results: list, t_del: float, rejoin_start: float | None, pool_id: str, now: float) -> list:
+    """Successful requests to the pool that started after the grace and before the
+    replacement can legitimately serve (the first replica counting it, less the slack)."""
+    end = rejoin_start - SAMPLING_SLACK_S if rejoin_start is not None else now
+    return [r for r in results if t_del + SHUTDOWN_GRACE_S <= r[0] < end and r[1] and r[5] == pool_id]
+
+
+def requests_after_drop(results: list, dropped: float | None, t_restore: float, margin: float = 1.0) -> list:
+    """Successful requests started after the pool was dropped everywhere and before the restore."""
+    if dropped is None:
+        return []
+    return [r for r in results if dropped + margin < r[0] < t_restore and r[1]]
+
+
+def withdraw_lag_problem(t_unready: float | None, dropped: float | None, bound: float = WITHDRAW_BOUND_S) -> str | None:
+    """None when the pool was dropped within `bound` seconds of Pylon withdrawing."""
+    if t_unready is None or dropped is None:
+        return None  # reported separately
+    if dropped - t_unready > bound:
+        return (f"the pool stayed {dropped - t_unready:.0f}s after Pylon withdrew (bound {bound:.0f}s: "
+                "a withdraw removes it at once, the 30 s lease must not be what drops it)")
+    return None
+
+
+def pylon_cross_check(before: dict, after: dict, seen: dict) -> list:
+    """Problems when a pool's Pylon replicas completed fewer requests than Stargate's
+    headers attributed to that pool (a mislabelled pool ID would show here)."""
+    return [f"{pool}: Pylon completed {after.get(pool, 0) - before.get(pool, 0)} requests but Stargate "
+            f"attributed {n} to the pool" for pool, n in sorted(seen.items())
+            if after.get(pool, 0) - before.get(pool, 0) < n]
+
+
+def coverage_entry(state: dict, pool_id: str) -> dict:
+    """The pool's entry of `/debug/state` `replica_discovery.coverage.pools`, {} if absent."""
+    pools = ((state.get("replica_discovery") or {}).get("coverage") or {}).get("pools") or []
+    return next((p_ for p_ in pools if p_.get("pool_id") == pool_id), {})
+
+
+def coverage_clear(entry: dict) -> bool:
+    """A pool is fully covered: present, every listed replica reached, none missing or pending."""
+    return bool(entry) and not entry.get("missing") and not entry.get("pending") and not entry.get("truncated") \
+        and entry.get("reached") == entry.get("listed") and bool(entry.get("listed"))
+
+
+def settled_at(snapshots: list, expected: int, replicas: int) -> bool:
+    """The last snapshots (per-replica counts, None for a missed read) show `expected` on
+    every replica, and every replica was read at least once."""
+    seen = {}
+    for snap in snapshots:
+        for name, v in snap.items():
+            if v is not None:
+                seen[name] = v
+                if v != expected:
+                    return False
+    return len(seen) == replicas
+
+
 def pylon_proof(c: Cluster, pod: str) -> dict:
     """Pylon's own view of itself: requests it completed and Stargate
     registration streams it holds (one per Stargate replica)."""
     with forward(c.context, pod, [9089]) as ports:
         body = http_get(f"http://127.0.0.1:{ports[9089]}/metrics")
-    requests = sum(float(m.group(1)) for m in
-                   re.finditer(r"^pylon_request_duration_seconds_count\{[^}]*\}\s+([0-9.]+)", body, re.M))
+    requests = pylon_request_count(body)
     streams = sum(float(m.group(1)) for m in
                   re.finditer(r"^pylon_registration_stream_connected\{[^}]*\}\s+([0-9.]+)", body, re.M))
     proof = {"requests_completed": int(requests), "registration_streams": int(streams)}
@@ -1863,6 +1964,14 @@ def scenario_drain(args) -> None:
         member = proof.get("ready") if l2_path() else proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
         if proof["requests_completed"] < 1 or not member:
             raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
+        if l2_path():
+            # As the gRPC path's "one registration stream per Stargate replica": every Stargate
+            # replica counts all of the pool's replicas as members of the control stream.
+            members = fleet_metric(metric_extractor("pool_members", pool_identity(pool)))
+            print(f"  stargate_pool_members for the pool on each Stargate replica: {members}")
+            if any(v != pool.backends for v in members.values()):
+                raise L2Error(f"drain: not every Stargate replica counts {pool.backends} members of "
+                              f"{pool_identity(pool)}: {members}")
         # 2. Pin long streams on the victim (round-robin lands on it eventually).
         attempts = 0
         while not long_on_victim.is_set() and attempts < 16:
@@ -1894,9 +2003,7 @@ def scenario_drain(args) -> None:
             t.join(timeout=60)
         time.sleep(5)
         last = [snap for _, snap in watcher.samples[-3:]]
-        settled = {name: v for snap in last for name, v in snap.items() if v is not None}
-        settled_ok = bool(last) and len(settled) == TOTAL_STARGATE_REPLICAS and all(v == base for v in settled.values()) \
-            and all(v in (base, None) for snap in last for v in snap.values())
+        settled_ok = settled_at(last, base, TOTAL_STARGATE_REPLICAS)
         dipped = watcher.every_replica_reached(base - 1, t_del)
         dip_t = watcher.first(lambda snap: all(v == base - 1 for v in snap.values() if v is not None)
                               and len(snap) == TOTAL_STARGATE_REPLICAS, t_del)
@@ -2052,6 +2159,8 @@ def scenario_conversation(args) -> None:
     n = args.conversations
     t0 = time.monotonic()
     problems, per_pool, cross_region = [], {}, 0
+    seen_requests = {}  # pool cluster name -> successful requests Stargate attributed to it
+    before = pylon_pool_requests()
     with Replicas() as reps:
         entries = reps.entries
         for i in range(n):
@@ -2071,11 +2180,20 @@ def scenario_conversation(args) -> None:
             if p1 != p2:
                 problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
             per_pool[p1] = per_pool.get(p1, 0) + 1
+            for pid in (p1, p2):
+                owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
+                if owner:
+                    seen_requests[owner] = seen_requests.get(owner, 0) + 1
             pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
             if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
                 problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
             cross_region += first[0].region != second[0].region
+    time.sleep(1)
+    after = pylon_pool_requests()
+    problems += pylon_cross_check(before, after, seen_requests)
     elapsed = time.monotonic() - t0
+    print(f"  Pylon-side requests per pool during the run: "
+          f"{ {k: after[k] - before[k] for k in after} } (Stargate attributed {seen_requests})")
     print(f"  {n} conversations, 2 turns each, in {elapsed:.1f}s; conversations per pool: {per_pool}; "
           f"{cross_region} with turns in different regions")
     if len(per_pool) < 2:
@@ -2155,12 +2273,12 @@ def scenario_replica_shutdown(args) -> None:
     # The window ends when the first replica counts the replacement again: from then on the
     # restarted replica (same replica ID) may legitimately serve.
     rejoin_start = watcher.first(lambda snap: any(v == pool.backends for v in snap.values()), dip) if dip else None
-    # 1.5 s of slack for the sampling (a sweep of the three replicas takes about 0.5 s and the
-    # replacement can serve on one replica before another has been sampled).
-    window_end = rejoin_start - 1.5 if rejoin_start is not None else time.monotonic()
+    # SAMPLING_SLACK_S of slack for the sampling (the replacement can serve on one replica
+    # before another has been sampled).
+    now = time.monotonic()
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    in_window = [r for r in results if t_del + 3 <= r[0] < window_end and r[1] and r[5] == pool_id]
+    in_window = shutdown_window(results, t_del, rejoin_start, pool_id, now)
     on_victim = [r for r in in_window if r[3] == victim_id]
     on_sibling = [r for r in in_window if r[3] == sibling_id]
     last_victim = max((r[0] for r in results if r[1] and r[3] == victim_id and r[0] >= t_del), default=None)
@@ -2195,11 +2313,12 @@ def scenario_replica_shutdown(args) -> None:
         problems.append("the replacement did not join every Stargate replica within 150 s")
     if on_victim:
         problems.append(f"{len(on_victim)} request(s) started after the delete were served by the victim")
-    if not on_sibling:
-        problems.append(f"no request in the window was served by the sibling {sibling_id}")
+    if len(on_sibling) < MIN_SIBLING_REQUESTS:
+        problems.append(f"only {len(on_sibling)} request(s) in the window were served by the sibling "
+                        f"{sibling_id} (need {MIN_SIBLING_REQUESTS})")
     if new_uid == old_uid or not new_uid:
         problems.append("the victim Pod was not replaced")
-    if not all(v == pool.backends for snap in settled for v in snap.values() if v is not None):
+    if not settled_at(settled, pool.backends, TOTAL_STARGATE_REPLICAS):
         problems.append(f"members did not settle at {pool.backends}: {settled}")
     if problems:
         for p_ in problems:
@@ -2217,7 +2336,8 @@ def scenario_pool_withdraw(args) -> None:
     Asserts: the replica's /ready turns 503 (Pylon saw the file go; the kubelet
     needs up to about a minute to remove it from the volume); then every Stargate
     replica drops the pool (its `stargate_pool_members` series disappears) within
-    the pool lease (30 s) of that; at least 50 load requests, 0 failed, and after the
+    WITHDRAW_BOUND_S (10 s) of that, well inside the 30 s lease, so a lease expiry
+    cannot pass for a withdraw; at least 50 load requests, 0 failed, and after the
     drop every request is served by the other pool. The pool is restored in a
     `finally` (declaration back, replica restarted: Pylon rejoins only on restart).
     """
@@ -2272,7 +2392,7 @@ def scenario_pool_withdraw(args) -> None:
             restored = rejoined is not None
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    after = [r for r in results if dropped is not None and dropped + 1 < r[0] < t_restore and r[1]]
+    after = requests_after_drop(results, dropped, t_restore)
     stray = [r for r in after if r[5] != other_id]
     print(f"  pool.json removed from the ConfigMap at 0s; Pylon /ready -> 503 at "
           f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
@@ -2285,8 +2405,9 @@ def scenario_pool_withdraw(args) -> None:
         problems.append("Pylon never turned unready after the declaration was removed (240 s)")
     if dropped is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
-    elif t_unready is not None and dropped - t_unready > 30:  # withdraw is immediate; the lease is the bound
-        problems.append(f"the pool stayed {dropped - t_unready:.0f}s after Pylon withdrew (lease 30 s)")
+    lag = withdraw_lag_problem(t_unready, dropped)
+    if lag:
+        problems.append(lag)
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
     if failed:
@@ -2307,11 +2428,20 @@ def scenario_stateful(args) -> None:
 
     On every Stargate replica a /v1/responses request with `previous_response_id`
     (and one with `conversation`) must get 400 `stateful_request_unsupported` with an
-    OpenAI error object (origin, request_id, model), before any pool sees it; the same
-    request with `previous_response_id: null` is an ordinary request and succeeds.
+    OpenAI error object (origin, request_id, model), and no pool sees it: the sum of
+    Pylon's `pylon_request_duration_seconds_count` over all pool replicas does not move
+    across the refused requests. The same request with `previous_response_id: null` is
+    an ordinary request: 200, a completed stream, and the counters move by at least one
+    per request.
     """
     require_l2_path("stateful")
     problems = []
+    idle = pylon_pool_requests()
+    time.sleep(2)
+    before = pylon_pool_requests()
+    if before != idle:
+        raise L2Error(f"stateful: Pylon's request counters move while idle ({idle} -> {before}); "
+                      "the no-pool-saw-it check needs a quiet pool")
     with Replicas() as reps:
         for c, pod, port in reps.entries:
             for label, extra in (("previous_response_id", {"previous_response_id": "resp_l2e2e_1"}),
@@ -2332,11 +2462,28 @@ def scenario_stateful(args) -> None:
                     problems.append(f"{c.name}/{pod} {label}: status {r['status']}, code {code}, body {r['body'][:120]}")
                 elif err.get("request_id") != rid or err.get("model") != MODEL or not err.get("origin"):
                     problems.append(f"{c.name}/{pod} {label}: error object lacks origin/request_id/model: {err}")
+        time.sleep(1)
+        refused = pylon_pool_requests()
+        if refused != before:
+            problems.append(f"Pylon's request counters moved during the refused requests: {before} -> {refused}")
+        controls = 0
+        for c, pod, port in reps.entries:
             r = post_json(port, "/v1/responses", {"model": MODEL, "input": "hello", "stream": True,
                                                   "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
-            print(f"  {c.name}/{pod}: previous_response_id null: {r['status']}")
-            if r["status"] != 200:
-                problems.append(f"{c.name}/{pod}: previous_response_id null gave {r['status']}: {r['body'][:120]}")
+            done = "data: [DONE]" in r["body"]
+            print(f"  {c.name}/{pod}: previous_response_id null: {r['status']}, stream completed: {done}")
+            controls += 1
+            if r["status"] != 200 or not done:
+                problems.append(f"{c.name}/{pod}: previous_response_id null gave {r['status']}, "
+                                f"[DONE] {done}: {r['body'][:120]}")
+        time.sleep(1)
+        after = pylon_pool_requests()
+        moved = sum(after.values()) - sum(refused.values())
+        print(f"  Pylon request counters: {sum(before.values())} before, {sum(refused.values())} after the "
+              f"{2 * len(reps.entries)} refused requests (unchanged: none reached a pool), {sum(after.values())} "
+              f"after the {controls} control requests")
+        if moved < controls:
+            problems.append(f"the {controls} control requests moved Pylon's counters by only {moved}")
     if problems:
         for p_ in problems:
             print("FAIL", p_)
@@ -2421,14 +2568,30 @@ def scenario_coverage(args) -> None:
              "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip, seeds=good)))
     t1 = time.monotonic()
     cleared = None
-    while time.monotonic() < t1 + 60 and cleared is None:
-        if all(gauge(pod) in (0, -1) for pod in a_pods):
-            cleared = time.monotonic() - t1
-        else:
+    b_cluster = BY_NAME["l2-b"]
+    members_of_pool = metric_extractor("pool_members", pool_id)
+
+    def b_members():
+        return fleet_metric_on(b_cluster, members_of_pool)
+
+    while time.monotonic() < t1 + 90 and cleared is None:
+        # Cleared means the pool is back and covered: a present series at exactly 0 on every
+        # region-a replica (a missing series is also what a pool that has not rejoined looks
+        # like), the pool is a member on the region-b replica again, and /debug/state shows
+        # every listed replica reached.
+        try:
+            if (all(gauge(pod) == 0 for pod in a_pods) and b_members() == pool.backends
+                    and coverage_clear(coverage_entry(debug_state(a_cluster, a_pods[0]), pool_id))):
+                cleared = time.monotonic() - t1
+        except Exception:  # noqa: BLE001 - a probe failing while the pool restarts is not a result
+            pass
+        if cleared is None:
             time.sleep(2)
-    print(f"  seeds restored: gauge back to 0 on every region-a replica {cleared if cleared is not None else float('nan'):.1f}s after the helm upgrade returned")
+    print(f"  seeds restored: gauge back to 0 (series present), pool a member on the region-b replica again and "
+          f"every listed replica reached, {cleared if cleared is not None else float('nan'):.1f}s after the helm upgrade returned")
     if cleared is None:
-        problems.append("the gauge did not clear after the seeds were restored")
+        problems.append("coverage did not clear after the seeds were restored (gauge 0 present, member on region b, "
+                        "/debug/state reached == listed)")
     if problems:
         for p_ in problems:
             print("FAIL", p_)

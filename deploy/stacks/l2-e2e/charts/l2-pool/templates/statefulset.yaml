@@ -13,6 +13,16 @@
 {{- if and (eq .Values.path "l2") (not .Values.l2.seeds) }}
 {{- fail "path l2 needs l2.seeds (one HOST:PORT=SNI per Stargate replica)" }}
 {{- end }}
+{{- if and (eq .Values.path "l2") (not .Values.declaration.models) }}
+{{- fail "path l2 needs declaration.models: a pool declaration lists at least one model (docs/pylon-pool-path.md)" }}
+{{- end }}
+{{- if eq .Values.path "l2" }}
+{{- range $seed := .Values.l2.seeds }}
+{{- if not (regexMatch "^[^=:]+:[0-9]+=[^=]+$" (toString $seed)) }}
+{{- fail (printf "l2.seeds entry %q must be HOST:PORT=SNI" (toString $seed)) }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if ne .Values.proxy.kind "pylon" }}
 {{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
 {{- end }}

@@ -399,6 +399,88 @@ class BuildLayoutTest(unittest.TestCase):
             self.assertIn("L2_POOL_LINK_SRC", str(cm.exception))
 
 
+class ScenarioWindowTest(unittest.TestCase):
+    """D-TST-03 (SRD RES-05): the scenarios' window and bound logic, on synthetic results.
+    Results are (t, ok, status, x-inference-server-id, error, x-stargate-cluster-id)."""
+
+    POOL = "pool-pylon/l2-e2e/pool-proxy"
+    OTHER = "pool-dyn/l2-e2e/pool-proxy"
+
+    def r(self, t, server="pool-pylon-1", pool=None, ok=True):
+        return (t, ok, 200 if ok else 503, server, None if ok else "x", pool or self.POOL)
+
+    def test_window_excludes_the_grace_before_and_the_rejoin_after(self):
+        res = [self.r(100.5), self.r(102.9), self.r(103.0), self.r(110.0), self.r(129.4), self.r(129.5)]
+        # delete at 100, replacement counted from 131: window [103, 129.5)
+        got = l2.shutdown_window(res, 100.0, 131.0, self.POOL, now=500.0)
+        self.assertEqual([x[0] for x in got], [103.0, 110.0, 129.4])
+
+    def test_window_keeps_only_successful_requests_of_the_pool(self):
+        res = [self.r(110.0, ok=False), self.r(111.0, pool=self.OTHER), self.r(112.0)]
+        self.assertEqual([x[0] for x in l2.shutdown_window(res, 100.0, 140.0, self.POOL, now=500.0)], [112.0])
+
+    def test_without_a_rejoin_the_window_runs_to_now(self):
+        res = [self.r(150.0)]
+        self.assertEqual(len(l2.shutdown_window(res, 100.0, None, self.POOL, now=200.0)), 1)
+        self.assertEqual(len(l2.shutdown_window(res, 100.0, None, self.POOL, now=149.0)), 0)
+
+    def test_empty_window_has_too_few_sibling_requests(self):
+        window = l2.shutdown_window([self.r(101.0)], 100.0, 120.0, self.POOL, now=500.0)
+        on_sibling = [r for r in window if r[3] == "pool-pylon-1"]
+        self.assertTrue(len(on_sibling) < l2.MIN_SIBLING_REQUESTS)
+
+    def test_a_victim_request_in_the_window_is_found(self):
+        res = [self.r(105.0, server="pool-pylon-0"), self.r(106.0)]
+        window = l2.shutdown_window(res, 100.0, 140.0, self.POOL, now=500.0)
+        self.assertEqual([r[3] for r in window if r[3] == "pool-pylon-0"], ["pool-pylon-0"])
+
+    def test_requests_after_the_drop_stop_at_the_restore(self):
+        res = [self.r(50.0), self.r(60.5), self.r(61.5), self.r(70.0), self.r(80.0), self.r(75.0, ok=False)]
+        got = l2.requests_after_drop(res, dropped=60.0, t_restore=75.0)
+        self.assertEqual([x[0] for x in got], [61.5, 70.0])
+        self.assertEqual(l2.requests_after_drop(res, None, 75.0), [])
+
+    def test_withdraw_lag_is_bounded_well_inside_the_lease(self):
+        self.assertIsNone(l2.withdraw_lag_problem(100.0, 100.4))
+        self.assertIsNone(l2.withdraw_lag_problem(100.0, 99.5))  # sampled before the 503
+        self.assertIsNone(l2.withdraw_lag_problem(100.0, 110.0))
+        self.assertIn("lease", l2.withdraw_lag_problem(100.0, 125.0))  # a 30 s lease expiry fails
+        self.assertIsNone(l2.withdraw_lag_problem(None, 125.0))  # reported separately
+
+    def test_pylon_cross_check_catches_a_mislabelled_pool(self):
+        before = {"pool-dyn": 10, "pool-pylon": 20}
+        self.assertEqual(l2.pylon_cross_check(before, {"pool-dyn": 18, "pool-pylon": 36}, {"pool-dyn": 8, "pool-pylon": 16}), [])
+        bad = l2.pylon_cross_check(before, {"pool-dyn": 12, "pool-pylon": 40}, {"pool-dyn": 8, "pool-pylon": 16})
+        self.assertEqual(len(bad), 1)
+        self.assertIn("pool-dyn", bad[0])
+
+    def test_coverage_clear_needs_a_present_fully_reached_entry(self):
+        ok = {"pool_id": "p", "listed": 3, "reached": 3, "pending": 0, "missing": [], "truncated": False}
+        self.assertTrue(l2.coverage_clear(ok))
+        self.assertFalse(l2.coverage_clear({}))  # absent entry is not "cleared"
+        self.assertFalse(l2.coverage_clear({**ok, "reached": 2}))
+        self.assertFalse(l2.coverage_clear({**ok, "missing": [{"stargate_id": "b/x", "missing_for_ms": 1}]}))
+        self.assertFalse(l2.coverage_clear({**ok, "pending": 1}))
+        state = {"replica_discovery": {"coverage": {"pools": [ok]}}}
+        self.assertEqual(l2.coverage_entry(state, "p"), ok)
+        self.assertEqual(l2.coverage_entry(state, "q"), {})
+        self.assertEqual(l2.coverage_entry({}, "p"), {})
+
+    def test_settled_needs_every_replica_read_at_the_expected_count(self):
+        full = {"a/1": 2, "a/2": 2, "b/1": 2}
+        self.assertTrue(l2.settled_at([full, full, full], 2, 3))
+        self.assertTrue(l2.settled_at([{"a/1": 2, "a/2": None, "b/1": 2}, full], 2, 3))  # a missed read
+        self.assertFalse(l2.settled_at([{"a/1": 2, "a/2": None, "b/1": 2}], 2, 3))  # a replica never read
+        self.assertFalse(l2.settled_at([full, {"a/1": 1, "a/2": 2, "b/1": 2}], 2, 3))
+        self.assertFalse(l2.settled_at([], 2, 3))
+
+    def test_pylon_request_count_sums_all_series(self):
+        body = ('pylon_request_duration_seconds_count{model="m",status="complete"} 5\n'
+                'pylon_request_duration_seconds_count{model="m",status="error"} 2\n'
+                'pylon_request_duration_seconds_bucket{le="1"} 99\n')
+        self.assertEqual(l2.pylon_request_count(body), 7)
+
+
 class L2PathTest(unittest.TestCase):
     """The L2 pool path (D-PXY-01, D-DSC-01, D-SG-11): modes, registry, patch, chart."""
 
@@ -526,6 +608,19 @@ class L2PathTest(unittest.TestCase):
     def test_chart_refuses_the_pool_path_without_seeds_or_projected_auth(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.helm_l2(seeds=None)
+        no_models = subprocess.run(
+            ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+             "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+             "--set", "auth.mode=projected", "--set", "l2.seeds={1.2.3.4:50072=a.test}"], capture_output=True, text=True)
+        self.assertNotEqual(no_models.returncode, 0)
+        self.assertIn("declaration.models", no_models.stderr)
+        bad_seed = subprocess.run(
+            ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+             "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+             "--set", "auth.mode=projected", "--set", "l2.seeds={nonsense}",
+             "--set", "declaration.models[0].name=m"], capture_output=True, text=True)
+        self.assertNotEqual(bad_seed.returncode, 0)
+        self.assertIn("HOST:PORT=SNI", bad_seed.stderr)
         bad = subprocess.run(
             ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b",

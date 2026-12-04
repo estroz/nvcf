@@ -17,9 +17,9 @@
 //! Pylon's forwarding as the handler, and the replica's lifecycle (readiness, declaration
 //! changes, withdraw, SIGTERM drain). See the parent module for the SDD items.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,11 +29,13 @@ use dynamo_pool_link::client::{
     TunnelHandler,
 };
 use dynamo_pool_link::control::{
-    MemberState, PoolDeclaration, RelayError, RelayRole, RelayTiming, RolePhase,
+    DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayError, RelayRole,
+    RelayTiming, RolePhase, read_declaration,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryError, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
 };
+use dynamo_pool_link::names::BackendKind;
 use parking_lot::Mutex;
 use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
 use tokio::sync::watch;
@@ -48,7 +50,6 @@ use crate::registration::REVERSE_TUNNEL_ACCEPT_WINDOW;
 use crate::runtime_state::PylonRuntimeState;
 use crate::stats::StartupReadiness;
 
-use super::declaration::{DeclarationError, read_declaration, warn_unknown_features};
 use super::load::RuntimeLoadSource;
 
 /// How often the declaration file is read for changes (1 s).
@@ -60,6 +61,46 @@ pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
 const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
 /// The `withdraw` reason sent when the declaration file is deleted.
 const WITHDRAW_REASON: &str = "pool declaration deleted";
+
+/// The backend kind a Pylon pool declares: one OpenAI-compatible HTTP engine. A declaration
+/// file may omit it; any other kind is refused.
+pub const PYLON_BACKEND_KIND: BackendKind = BackendKind::OpenAiHttp;
+
+// D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one reader for both pool proxies, pool-link's.
+/// Reads the pool declaration file at `path` for this replica with pool-link's shared reader
+/// (`control::read_declaration`, also the Dynamo frontend's): at most the control-frame cap
+/// (256 KiB), strictly UTF-8, parsed for [`PYLON_BACKEND_KIND`] (unknown fields refused,
+/// unknown feature names dropped and returned) and checked to fit one `poolHello` from
+/// `replica_id`. Startup and the watcher both use it, so the watcher never announces what
+/// startup would refuse. Blocking.
+pub fn read_pool_declaration(
+    path: &Path,
+    replica_id: &str,
+) -> Result<ReadDeclaration, DeclarationFileError> {
+    read_declaration(path, PYLON_BACKEND_KIND, replica_id)
+}
+
+/// Reads the declaration file at startup ([`read_pool_declaration`]) and logs the feature names
+/// this build does not know (they are not announced). An invalid file fails startup.
+pub fn load_pool_declaration(
+    path: &Path,
+    replica_id: &str,
+) -> Result<PoolDeclaration, DeclarationFileError> {
+    let read = read_pool_declaration(path, replica_id)?;
+    warn_unknown_features(path, &read.unknown_features);
+    Ok(read.declaration)
+}
+
+/// Logs declared feature names this build does not know.
+fn warn_unknown_features(path: &Path, unknown: &[String]) {
+    if !unknown.is_empty() {
+        warn!(
+            path = %path.display(),
+            unknown = ?unknown,
+            "L2 pool declaration names features this build does not know; they are not announced"
+        );
+    }
+}
 
 // D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07): where the replicas to dial come from.
 /// The Stargate replicas the pool proxy dials.
@@ -154,34 +195,112 @@ impl PoolProxyConfig {
     }
 }
 
-// D-PXY-05 (SRD PXY-08, MDL-02): readiness follows membership.
-/// `GET /ready` on the pool path: ready while some Stargate replica counts this replica a
-/// member, the relay role is serving (not draining, not withdrawn) and shutdown has not begun.
+// D-PXY-05 (SRD PXY-08, MDL-02): readiness gates a rollout on the first join, then follows
+// Pylon's own state.
+/// `GET /ready` on the pool path.
+///
+/// Until this replica is first a member of a Stargate replica, it is ready only while it is
+/// one, so a rollout waits for each new replica to join. From the first join on, readiness
+/// follows Pylon's own state only: the engine serves a model, the relay role is serving (not
+/// draining, not withdrawn) and shutdown has not begun. Losing every Stargate replica, or the
+/// replica list, after that changes nothing, so a Stargate or discovery outage never takes a
+/// pool's replicas out of their Services. Membership stays visible per Stargate replica in
+/// `pylon_l2_stargate_member`.
 #[derive(Debug)]
-struct MembershipReadiness {
+struct PoolReadiness {
     role: RelayRole,
+    runtime_state: PylonRuntimeState,
     readiness: StartupReadiness,
-    /// Set once by shutdown or withdraw; readiness stays false from then on. The lock also
-    /// orders a refresh against the close, so a late refresh cannot turn readiness back on.
-    closed: Mutex<bool>,
+    /// The lock also orders a refresh against the close, so a late refresh cannot turn
+    /// readiness back on.
+    state: Mutex<ReadinessState>,
 }
 
-impl MembershipReadiness {
+#[derive(Debug, Default)]
+struct ReadinessState {
+    /// Set once by shutdown or withdraw; readiness stays false from then on.
+    closed: bool,
+    /// Set once this replica was first a member of a Stargate replica.
+    joined: bool,
+    /// The Stargate IDs `pylon_l2_stargate_member` has a series for.
+    exported: BTreeSet<String>,
+}
+
+impl ReadinessState {
+    /// Takes in whether some Stargate replica counts this replica a member now (`member`) and
+    /// whether Pylon's own state allows serving (`own_ready`); returns the readiness.
+    fn update(&mut self, member: bool, own_ready: bool) -> bool {
+        self.joined |= member;
+        !self.closed && own_ready && self.joined
+    }
+}
+
+impl PoolReadiness {
+    fn new(role: RelayRole, runtime_state: PylonRuntimeState, readiness: StartupReadiness) -> Self {
+        Self {
+            role,
+            runtime_state,
+            readiness,
+            state: Mutex::new(ReadinessState::default()),
+        }
+    }
+
     fn refresh(&self) {
-        let closed = self.closed.lock();
-        let member = self
-            .role
-            .status()
-            .values()
-            .any(|state| *state == MemberState::Member);
-        let ready = !*closed && member && self.role.phase() == RolePhase::Serving;
+        let status = self.role.status();
+        let member = status.values().any(|state| *state == MemberState::Member);
+        let serving = self.role.phase() == RolePhase::Serving;
+        let engine_serves = self.runtime_state.serves_any_model();
+        let mut state = self.state.lock();
+        let joined_before = state.joined;
+        let was_ready = self.readiness.is_ready();
+        let ready = state.update(member, serving && engine_serves);
+        if let Some(metrics) = self.runtime_state.metrics() {
+            export_membership(metrics, &status, &mut state.exported);
+            metrics.observe_l2_joined(state.joined);
+        }
+        if state.joined && !joined_before {
+            info!(
+                "first member of a Stargate replica; readiness now follows Pylon's own state \
+                 (D-PXY-05)"
+            );
+        }
+        if ready != was_ready && !state.closed {
+            info!(
+                ready,
+                member, engine_serves, serving, "L2 pool proxy readiness changed"
+            );
+        }
         self.readiness.set_ready(ready);
     }
 
     fn close(&self) {
-        let mut closed = self.closed.lock();
-        *closed = true;
+        let mut state = self.state.lock();
+        state.closed = true;
         self.readiness.set_ready(false);
+    }
+
+    fn joined(&self) -> bool {
+        self.state.lock().joined
+    }
+}
+
+/// Sets `pylon_l2_stargate_member` for every Stargate replica in `status` and drops the series
+/// of those no longer in it; `exported` tracks the series.
+fn export_membership(
+    metrics: &crate::PylonMetrics,
+    status: &BTreeMap<String, MemberState>,
+    exported: &mut BTreeSet<String>,
+) {
+    exported.retain(|stargate| {
+        let listed = status.contains_key(stargate);
+        if !listed {
+            metrics.forget_l2_stargate(stargate);
+        }
+        listed
+    });
+    for (stargate, state) in status {
+        metrics.observe_l2_stargate_member(stargate, *state == MemberState::Member);
+        exported.insert(stargate.clone());
     }
 }
 
@@ -202,7 +321,7 @@ enum TunnelOwner {
 /// [`Self::shutdown`] for the graceful drain.
 pub struct PoolProxyHandle {
     role: RelayRole,
-    readiness: Arc<MembershipReadiness>,
+    readiness: Arc<PoolReadiness>,
     tunnels: CancellationToken,
     tunnels_stopped: watch::Receiver<bool>,
     owner: TunnelOwner,
@@ -226,7 +345,8 @@ impl std::fmt::Debug for PoolProxyHandle {
 /// Starts the projected-token pool path: dials every Stargate replica in `config.replicas`
 /// over raw QUIC with handshake v2, runs the relay role on each tunnel's control stream, and
 /// serves request streams with Pylon's forwarding (`forwarding`, whose runtime state is also the
-/// relay role's load source). `readiness` backs `GET /ready` and follows membership.
+/// relay role's load source). `readiness` backs `GET /ready`: it waits for the first membership,
+/// then follows Pylon's own state (D-PXY-05, [`PoolProxyHandle::is_ready`]).
 ///
 /// With [`StargateReplicas::Static`] each listed replica is dialed until shutdown by Pylon's
 /// supervisor. With [`StargateReplicas::Discovery`] pool-link's follower watches the
@@ -292,11 +412,11 @@ pub fn start_pool_proxy(
         .with_control_hook(role.hook())
         .with_connected_stargates(connected);
 
-    let readiness = Arc::new(MembershipReadiness {
-        role: role.clone(),
+    let readiness = Arc::new(PoolReadiness::new(
+        role.clone(),
+        runtime_state.clone(),
         readiness,
-        closed: Mutex::new(false),
-    });
+    ));
     readiness.refresh();
     let tunnels = CancellationToken::new();
     let (tunnels_stopped_tx, tunnels_stopped) = watch::channel(false);
@@ -388,9 +508,17 @@ impl PoolProxyHandle {
         &self.role
     }
 
-    /// Whether `GET /ready` currently answers 200 (D-PXY-05).
+    /// Whether `GET /ready` currently answers 200 (D-PXY-05): before the first membership only
+    /// while a Stargate replica counts this replica a member, from then on while the engine
+    /// serves a model and the replica is neither shutting down nor withdrawn.
     pub fn is_ready(&self) -> bool {
         self.readiness.readiness.is_ready()
+    }
+
+    /// Whether a Stargate replica has counted this replica a member at least once, so that
+    /// readiness follows Pylon's own state (D-PXY-05).
+    pub fn has_joined(&self) -> bool {
+        self.readiness.joined()
     }
 
     /// The status of the tunnel to each Stargate replica being dialed. With discovery, the
@@ -756,14 +884,18 @@ async fn forward_load_changes(
     }
 }
 
-// D-PXY-05 (SRD PXY-08, MDL-02): readiness changes as soon as membership does.
-async fn follow_membership(readiness: Arc<MembershipReadiness>, stop: CancellationToken) {
+// D-PXY-05 (SRD PXY-08, MDL-02): readiness changes as soon as membership or the engine's state
+// does.
+async fn follow_membership(readiness: Arc<PoolReadiness>, stop: CancellationToken) {
     let mut status = readiness.role.status_watch();
+    let mut engine = readiness.runtime_state.subscribe_registration_changes();
     readiness.refresh();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = status.changed() => readiness.refresh(),
+            // The runtime state, which holds the sender, lives as long as `readiness`.
+            Ok(()) = engine.changed() => readiness.refresh(),
         }
     }
 }
@@ -787,7 +919,7 @@ struct DeclarationWatch {
 async fn watch_declaration(
     watch: DeclarationWatch,
     role: RelayRole,
-    readiness: Arc<MembershipReadiness>,
+    readiness: Arc<PoolReadiness>,
     tunnels: CancellationToken,
     stop: CancellationToken,
 ) {
@@ -805,12 +937,12 @@ async fn watch_declaration(
         let read = {
             let path = watch.path.clone();
             let replica_id = watch.replica_id.clone();
-            tokio::task::spawn_blocking(move || read_declaration(&path, &replica_id)).await
+            tokio::task::spawn_blocking(move || read_pool_declaration(&path, &replica_id)).await
         };
         let read = match read {
             Ok(read) => read,
-            Err(error) => Err(DeclarationError::Read {
-                path: watch.path.display().to_string(),
+            Err(error) => Err(DeclarationFileError::Read {
+                path: watch.path.clone(),
                 source: std::io::Error::other(error),
             }),
         };
@@ -882,7 +1014,6 @@ mod tests {
     use stargate_proto::pb::InferenceServerStatus;
 
     use super::*;
-    use crate::l2::parse_pool_declaration;
 
     /// Starts tunnels that panic on their first `panics` starts and otherwise run until their
     /// shutdown token is cancelled; records every start.
@@ -1012,7 +1143,7 @@ mod tests {
     struct Watched {
         dir: tempfile::TempDir,
         role: RelayRole,
-        readiness: Arc<MembershipReadiness>,
+        readiness: Arc<PoolReadiness>,
         tunnels: CancellationToken,
         stop: CancellationToken,
         task: tokio::task::JoinHandle<()>,
@@ -1024,22 +1155,22 @@ mod tests {
         fn start(announced: &str, file: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("pool.json"), file).unwrap();
-            let (declaration, _) = parse_pool_declaration(announced).unwrap();
+            let declaration = PoolDeclaration::parse(announced, PYLON_BACKEND_KIND)
+                .unwrap()
+                .declaration;
+            let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
             let role = RelayRole::builder(
                 declaration,
-                Arc::new(RuntimeLoadSource::new(PylonRuntimeState::new(
-                    InferenceServerStatus::Active,
-                    &[],
-                ))),
+                Arc::new(RuntimeLoadSource::new(runtime_state.clone())),
                 ConnectedStargates::new(),
             )
             .build()
             .unwrap();
-            let readiness = Arc::new(MembershipReadiness {
-                role: role.clone(),
-                readiness: StartupReadiness::default(),
-                closed: Mutex::new(false),
-            });
+            let readiness = Arc::new(PoolReadiness::new(
+                role.clone(),
+                runtime_state,
+                StartupReadiness::default(),
+            ));
             let tunnels = CancellationToken::new();
             let stop = CancellationToken::new();
             let task = tokio::spawn(watch_declaration(
@@ -1104,7 +1235,7 @@ mod tests {
 
         watched.write(format!(
             "{POOL_B}{}",
-            " ".repeat(crate::l2::MAX_POOL_DECLARATION_BYTES as usize)
+            " ".repeat(crate::l2::MAX_DECLARATION_FILE_BYTES as usize)
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(watched.announced_model(), "model-a");
@@ -1126,8 +1257,273 @@ mod tests {
         std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
         wait_for("the withdraw", || watched.tunnels.is_cancelled()).await;
         assert!(matches!(watched.role.phase(), RolePhase::Withdrawn { .. }));
-        assert!(*watched.readiness.closed.lock());
+        assert!(watched.readiness.state.lock().closed);
         assert!(!watched.readiness.readiness.is_ready());
         watched.finish().await;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The declaration file, read with pool-link's shared reader. These are the tests of Pylon's
+    // former copy of the parser, unchanged in what they expect: the shared reader keeps every
+    // rule for Pylon's backend kind.
+    // ---------------------------------------------------------------------------------------
+
+    fn parse(json: &str) -> Result<dynamo_pool_link::control::ParsedDeclaration, String> {
+        PoolDeclaration::parse(json, PYLON_BACKEND_KIND)
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): every field of the shared format,
+    // and `openai_http` as the default kind.
+    #[test]
+    fn pylon_reads_every_field_of_the_shared_format() {
+        use dynamo_pool_link::names::Feature;
+        use dynamo_pool_link::wire::control::DesiredState;
+
+        let parsed = parse(
+            r#"{
+                "backend_kind": "openai_http",
+                "features": ["stateful_responses", "kv_aware_selection", "from_the_future"],
+                "routing_key": "team-a",
+                "models": [
+                    {"name": "model-a", "metadata": {"z": "1", "a": "2"}},
+                    {"name": "model-b"}
+                ],
+                "desired_state": "draining",
+                "drain_started_unix_ms": 1000,
+                "weight": 40
+            }"#,
+        )
+        .unwrap();
+        let declaration = parsed.declaration;
+        assert_eq!(declaration.backend_kind, BackendKind::OpenAiHttp);
+        assert_eq!(
+            declaration.features,
+            [Feature::KvAwareSelection, Feature::StatefulResponses]
+        );
+        assert_eq!(parsed.unknown_features, ["from_the_future"]);
+        assert_eq!(declaration.routing_key.as_deref(), Some("team-a"));
+        assert_eq!(declaration.models.len(), 2);
+        assert_eq!(
+            declaration.models[0].metadata,
+            [
+                ("a".to_owned(), "2".to_owned()),
+                ("z".to_owned(), "1".to_owned())
+            ]
+        );
+        assert_eq!(declaration.desired_state, DesiredState::Draining);
+        assert_eq!(declaration.drain_deadline_unix_ms, Some(1000 + 300_000));
+        assert_eq!(declaration.weight, Some(40));
+
+        let minimal = parse(POOL_A).unwrap().declaration;
+        assert_eq!(minimal.backend_kind, BackendKind::OpenAiHttp);
+        assert_eq!(minimal.desired_state, DesiredState::Active);
+        assert_eq!(minimal.drain_deadline_unix_ms, None);
+        assert!(minimal.features.is_empty());
+        assert_eq!(minimal.routing_key, None);
+    }
+
+    // D-PRL-06 (SRD DSC-11): each broken rule is refused, a Dynamo declaration included.
+    #[test]
+    fn pylon_refuses_each_broken_rule() {
+        for (json, expected) in [
+            (r#"{"models": []}"#, "at least one model"),
+            (r#"{"models": [{"name": ""}]}"#, "must not be empty"),
+            (
+                r#"{"models": [{"name": "a"}, {"name": "a"}]}"#,
+                "declared twice",
+            ),
+            (
+                r#"{"backend_kind": "dynamo", "models": [{"name": "a"}]}"#,
+                "expected openai_http",
+            ),
+            (
+                r#"{"backend_kind": "triton", "models": [{"name": "a"}]}"#,
+                "unknown backend kind",
+            ),
+            (
+                r#"{"routing_key": "", "models": [{"name": "a"}]}"#,
+                "routing_key",
+            ),
+            (
+                r#"{"desired_state": "draining", "models": [{"name": "a"}]}"#,
+                "draining pool needs",
+            ),
+            (
+                r#"{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}"#,
+                "need desired_state draining",
+            ),
+            (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
+            (
+                r#"{"models": [{"name": "a"}], "extra": 1}"#,
+                "unknown field",
+            ),
+            (
+                r#"{"models": [{"name": "a", "metadata": {"k": 1}}]}"#,
+                "invalid type",
+            ),
+        ] {
+            let error = parse(json).unwrap_err();
+            assert!(error.contains(expected), "{json}: {error}");
+        }
+    }
+
+    #[test]
+    fn declaration_file_errors_name_the_path() {
+        let missing =
+            load_pool_declaration(Path::new("/nonexistent/l2/pool.json"), "pod-1").unwrap_err();
+        assert!(matches!(missing, DeclarationFileError::Read { .. }));
+        assert!(missing.is_not_found());
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("pool.json");
+        std::fs::write(&bad, "{").unwrap();
+        let error = load_pool_declaration(&bad, "pod-1").unwrap_err();
+        assert!(!error.is_not_found());
+        assert!(error.to_string().contains(bad.to_str().unwrap()), "{error}");
+        std::fs::write(&bad, POOL_A).unwrap();
+        assert_eq!(
+            load_pool_declaration(&bad, "pod-1").unwrap().models[0].name,
+            "model-a"
+        );
+    }
+
+    // D-PRL-06 (SRD DSC-11): the reader is bounded and strict, so the watcher can never announce
+    // what startup would refuse.
+    #[test]
+    fn the_reader_refuses_oversize_and_non_utf8_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        let oversize = format!(
+            "{POOL_A}{}",
+            " ".repeat(crate::l2::MAX_DECLARATION_FILE_BYTES as usize)
+        );
+        std::fs::write(&path, oversize).unwrap();
+        let error = read_pool_declaration(&path, "pod-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("larger than 262144 bytes"), "{error}");
+
+        let mut non_utf8 = br#"{"models": [{"name": "model-"#.to_vec();
+        non_utf8.extend([0xff, b'"', b'}', b']', b'}']);
+        std::fs::write(&path, non_utf8).unwrap();
+        let error = read_pool_declaration(&path, "pod-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not UTF-8"), "{error}");
+
+        std::fs::write(&path, POOL_A).unwrap();
+        let read = read_pool_declaration(&path, "pod-1").unwrap();
+        assert_eq!(read.text, POOL_A);
+        assert_eq!(read.declaration.models[0].name, "model-a");
+    }
+
+    // D-PRL-01 (SRD PRL-01, DSC-04): a declaration that cannot be announced in one poolHello is
+    // refused when it is read.
+    #[test]
+    fn a_declaration_that_does_not_fit_one_pool_hello_is_refused() {
+        let small = parse(POOL_A).unwrap().declaration;
+        small.check_announcement_size("pod-uid-1").unwrap();
+
+        // Every rule passes, but the hello would be about 290 KiB.
+        let models: Vec<serde_json::Value> = (0..256)
+            .map(|index| {
+                let metadata: serde_json::Map<String, serde_json::Value> = (0..16)
+                    .map(|entry| (format!("key-{entry}"), "v".repeat(40).into()))
+                    .collect();
+                serde_json::json!({"name": format!("model-{index}"), "metadata": metadata})
+            })
+            .collect();
+        let json = serde_json::json!({"models": models}).to_string();
+        assert!(
+            json.len() as u64 <= crate::l2::MAX_DECLARATION_FILE_BYTES,
+            "{}",
+            json.len()
+        );
+        let large = parse(&json).unwrap().declaration;
+        let error = large.check_announcement_size("pod-uid-1").unwrap_err();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pool.json");
+        std::fs::write(&path, json).unwrap();
+        let error = read_pool_declaration(&path, "pod-uid-1")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not fit one poolHello"), "{error}");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Readiness (D-PXY-05)
+    // ---------------------------------------------------------------------------------------
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): not ready before the first join (a rollout waits for it);
+    // from then on only Pylon's own state counts, so losing every Stargate replica changes
+    // nothing; a close is final.
+    #[test]
+    fn readiness_waits_for_the_first_join_then_follows_pylon_state() {
+        let mut state = ReadinessState::default();
+        // Rollout: the engine serves, but no Stargate replica counts the replica yet.
+        assert!(!state.update(false, true));
+        assert!(!state.joined);
+        // A member while the engine does not serve: joined, not ready.
+        assert!(!state.update(true, false));
+        assert!(state.joined);
+        assert!(state.update(true, true));
+        // Every Stargate replica, or the replica list, is lost: still ready.
+        assert!(state.update(false, true));
+        // Pylon's own state: the engine stops serving, then serves again.
+        assert!(!state.update(false, false));
+        assert!(state.update(false, true));
+        // Shutdown or withdraw.
+        state.closed = true;
+        assert!(!state.update(true, true));
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): the engine part of readiness: some admitted model is
+    // advertised active.
+    #[test]
+    fn the_engine_serves_while_an_admitted_model_is_active() {
+        let state = PylonRuntimeState::new(InferenceServerStatus::Active, &["model-a".to_owned()]);
+        assert!(state.serves_any_model());
+        state.set_model_bringup_ready("model-a", false);
+        assert!(!state.serves_any_model(), "a demoted model does not serve");
+        state.set_model_bringup_ready("model-a", true);
+        assert!(state.serves_any_model());
+        state.set_status(InferenceServerStatus::Inactive);
+        assert!(!state.serves_any_model());
+        let empty = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
+        assert!(!empty.serves_any_model(), "no model admitted yet");
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02): membership stays visible per Stargate replica; a replica
+    // the relay role forgets loses its series.
+    #[test]
+    fn membership_is_exported_per_stargate_replica() {
+        let metrics = crate::PylonMetrics::new().unwrap();
+        let mut exported = BTreeSet::new();
+        let status = BTreeMap::from([
+            ("region-a/sg-0".to_owned(), MemberState::Member),
+            ("region-a/sg-1".to_owned(), MemberState::Joining),
+        ]);
+        export_membership(&metrics, &status, &mut exported);
+        metrics.observe_l2_joined(true);
+        let text = metrics.gather_text().unwrap();
+        assert!(
+            text.contains(r#"pylon_l2_stargate_member{stargate="region-a/sg-0"} 1"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"pylon_l2_stargate_member{stargate="region-a/sg-1"} 0"#));
+        assert!(text.contains("pylon_l2_joined 1"), "{text}");
+
+        let status = BTreeMap::from([(
+            "region-a/sg-0".to_owned(),
+            MemberState::NotMember {
+                reason: "the control stream ended".to_owned(),
+            },
+        )]);
+        export_membership(&metrics, &status, &mut exported);
+        let text = metrics.gather_text().unwrap();
+        assert!(text.contains(r#"pylon_l2_stargate_member{stargate="region-a/sg-0"} 0"#));
+        assert!(!text.contains("region-a/sg-1"), "{text}");
+        assert_eq!(exported, BTreeSet::from(["region-a/sg-0".to_owned()]));
     }
 }

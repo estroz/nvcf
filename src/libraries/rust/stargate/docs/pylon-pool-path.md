@@ -16,7 +16,8 @@ SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
 ## Source Checked
 
 - `crates/pylon-lib/src/l2.rs` and `l2/`: `start_pool_proxy`,
-  `PoolProxyHandle`, the declaration file (`declaration.rs`), the load source
+  `PoolProxyHandle`, readiness (`PoolReadiness`), the declaration file
+  (`read_pool_declaration`, over pool-link's shared reader), the load source
   (`load.rs`)
 - `crates/pylon-lib/src/quic_http_tunnel/pool_link.rs`: `PylonTunnelHandler`,
   pool-link's handler over `forward_tunnel_request`
@@ -27,7 +28,8 @@ SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
   (`install_crypto_provider`)
 - `crates/stargate/tests/suite/pylon_pool_path.rs`: real Stargate against real
   Pylon on this path
-- pool-link (ai-dynamo/dynamo `lib/global/pool-link`): `client`, `control`,
+- pool-link (ai-dynamo/dynamo `lib/global/pool-link`): `client`, `control`
+  (with `control::declaration`, the declaration reader both pool proxies use),
   `auth`, `headers`, `refusal`, `state`, and `discovery` (feature
   `discovery`: `Discovery`, `DiscoveryConfig`, `SeedTrust`, `TunnelSet`)
 
@@ -123,7 +125,10 @@ open TLS installs aws-lc-rs first (`stargate_tls::install_default_crypto_provide
 
 ## Pool Declaration File
 
-JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`:
+JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`. Pylon
+reads it with pool-link's shared reader (`control::read_declaration`), the one
+the Dynamo frontend uses, so both pool proxies parse it identically (D-PRL-06,
+D-DEP-01):
 
 ```json
 {
@@ -195,11 +200,31 @@ coalescing window; a heartbeat follows the ack's `heartbeatMs`.
 
 ## Readiness
 
-`GET /ready` on the metrics port answers 200 only while at least one Stargate
-replica counts this replica a member and the replica is neither shutting down
-nor withdrawn. It turns back to 503 when that stops. A `poolHello` that
-Stargate refuses permanently (routing key, identity, declaration, stale
-incarnation) keeps the replica unready until the declaration changes.
+`GET /ready` on the metrics port (D-PXY-05):
+
+- Until a Stargate replica first counts this replica a member, it answers 503,
+  so a rollout waits for each new replica to join. A `poolHello` that Stargate
+  refuses permanently (routing key, identity, declaration, stale incarnation)
+  therefore keeps a new replica unready until the declaration changes.
+- From the first join on, readiness follows Pylon's own state only: 200 while
+  the engine serves a model (an admitted model advertised active: the engine's
+  health check and canaries pass) and the replica is neither shutting down nor
+  withdrawn, else 503.
+- Losing every Stargate replica, or the replica list, after the first join
+  changes nothing: a Stargate or discovery outage never makes the pool's
+  replicas unready at once (D-DSC-04). The tunnels and the list keep
+  reconnecting in the background.
+
+Membership stays visible to operators per Stargate replica:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `pylon_l2_stargate_member` | `stargate` (the Stargate replica ID) | 1 while that Stargate replica counts this replica a member, else 0; the series goes when the relay role forgets the replica |
+| `pylon_l2_joined` | none | 1 once this replica was first a member; from then readiness follows Pylon's own state |
+
+A withdrawn Pylon closes its tunnels and has no other ingress on this path,
+so it turns unready; the SDD keeps a withdrawn Dynamo frontend ready only
+because it still serves direct clients.
 
 ## Shutdown
 

@@ -41,6 +41,9 @@
 //!   CA's bundle refuses it.
 //! - D-PXY-06, D-PRL-02 on the discovery path: SIGTERM reports draining to every Stargate before
 //!   the tunnel set drains, within the budget; after a withdraw the follower stops.
+//! - D-PXY-05 (PXY-08, MDL-02): a replica is not ready before its first join (a rollout waits
+//!   for it); once joined, a Stargate and replica-list outage leaves it ready, readiness follows
+//!   the engine, and membership stays visible per Stargate replica as a metric.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -74,7 +77,8 @@ use pylon_lib::l2::{
     load_pool_declaration, start_pool_proxy,
 };
 use pylon_lib::{
-    CurrentModelStats, DrainSummary, PylonRuntimeState, StartupReadiness, TunnelForwardingConfig,
+    CurrentModelStats, DrainSummary, PylonMetrics, PylonRuntimeState, StartupReadiness,
+    TunnelForwardingConfig,
 };
 use serde_json::json;
 use stargate::auth::PoolAuthenticator;
@@ -595,6 +599,8 @@ struct Replica {
     engine: Engine,
     runtime_state: PylonRuntimeState,
     handle: Option<PoolProxyHandle>,
+    /// With metrics, the runtime state's request-observation receiver, kept open.
+    _observations: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// What a test may change about a replica before it starts.
@@ -603,6 +609,8 @@ struct ReplicaOptions {
     token_lifetime: Duration,
     service_account: &'static str,
     token_delay: Duration,
+    /// Pylon's metrics, for a replica whose metric series a test reads.
+    metrics: Option<Arc<PylonMetrics>>,
     configure: Box<dyn FnOnce(&mut PoolProxyConfig)>,
 }
 
@@ -613,6 +621,7 @@ impl Default for ReplicaOptions {
             token_lifetime: TOKEN_LIFETIME,
             service_account: POOL_A_SA,
             token_delay: Duration::from_millis(5),
+            metrics: None,
             configure: Box::new(|_| {}),
         }
     }
@@ -642,7 +651,22 @@ impl Replica {
         options: ReplicaOptions,
     ) -> Self {
         let engine = Engine::start(options.token_delay).await;
-        let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[MODEL.into()]);
+        let (runtime_state, observations) = match options.metrics {
+            Some(metrics) => {
+                let (state, observations) = PylonRuntimeState::observed(
+                    InferenceServerStatus::Active,
+                    &[MODEL.into()],
+                    1024,
+                    Some(metrics),
+                );
+                let observations: Box<dyn std::any::Any + Send + Sync> = Box::new(observations);
+                (state, Some(observations))
+            }
+            None => (
+                PylonRuntimeState::new(InferenceServerStatus::Active, &[MODEL.into()]),
+                None,
+            ),
+        };
         runtime_state.set_model_stats(MODEL, model_stats(0, 0));
         let token = fixture.token_file(
             &format!("{name}.token"),
@@ -686,6 +710,7 @@ impl Replica {
             engine,
             runtime_state,
             handle: Some(handle),
+            _observations: observations,
         }
     }
 
@@ -1015,20 +1040,33 @@ async fn a_stalled_replica_is_dropped_and_rejoins_when_it_resumes() {
         result.assert_complete();
         assert_eq!(result.served_by.as_deref(), Some("replica-b"));
     }
-    // The stalled replica sees its tunnel go too (QUIC uses the smaller idle timeout) and is no
-    // longer ready while it is a member of no Stargate replica.
-    eventually("the stalled replica unready", || async {
-        if a.handle().is_ready() {
-            Err(format!("{:?}", a.member_states()))
-        } else {
-            Ok(())
-        }
-    })
+    // The stalled replica sees its tunnel go too (QUIC uses the smaller idle timeout): a member
+    // of no Stargate replica. It joined before, so it stays ready (D-PXY-05): a lost path never
+    // takes a pool's replicas out of their Services.
+    eventually(
+        "the stalled replica a member of no Stargate replica",
+        || async {
+            if a.member_states().contains(&MemberState::Member) {
+                Err(format!("{:?}", a.member_states()))
+            } else {
+                Ok(())
+            }
+        },
+    )
     .await;
+    assert!(a.handle().has_joined());
+    assert!(a.handle().is_ready());
     assert!(b.handle().is_ready());
 
     relay.set_stalled(false);
-    a.wait_ready().await;
+    eventually("the resumed replica a member again", || async {
+        if a.member_states().contains(&MemberState::Member) {
+            Ok(())
+        } else {
+            Err(format!("{:?}", a.member_states()))
+        }
+    })
+    .await;
     fixture
         .wait_offered("the resumed replica rejoined", &["replica-a", "replica-b"])
         .await;
@@ -1108,7 +1146,10 @@ async fn token_refresh_keeps_the_tunnel_past_the_first_token_expiry() {
         "the refreshed replica kept its first tunnel and control stream"
     );
     assert!(a.handle().is_ready());
-    assert!(!b.handle().is_ready());
+    // Replica b is a member of no Stargate replica now, but it joined before, so its readiness
+    // follows its own state (D-PXY-05).
+    assert!(!b.member_states().contains(&MemberState::Member));
+    assert!(b.handle().is_ready());
     fixture.shutdown().await;
 }
 
@@ -1427,6 +1468,7 @@ async fn a_permanently_refused_hello_leaves_the_replica_unready() {
     )
     .await;
 
+    assert!(!a.handle().has_joined());
     eventually("the hello refused", || async {
         let refused = a.member_states().into_iter().any(|state| {
             matches!(state, MemberState::NotMember { ref reason }
@@ -1934,6 +1976,138 @@ async fn discovery_shutdown_reports_draining_before_the_tunnel_set_drains() {
 
     drop(b);
     regions.shutdown().await;
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02), D-DSC-02 (SRD DSC-02): a rollout waits for the first join. A
+// replica that follows a seed whose Stargate is not up yet stays unready although its engine
+// serves; once that Stargate starts and counts the replica a member, the replica is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_is_not_ready_before_its_first_join() {
+    let fixture = Fixture::start("sg-a", &[""]).await;
+    let stargate_c = build_l2_stargate("sg-c", &fixture.issuer, |config| {
+        list_region(config, "region-c", true);
+    });
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let seed = format!("http://{}", stargate_c.grpc_addr);
+    let mut replica = Replica::start(&fixture, "replica-a", &declaration, follow_seed(seed)).await;
+
+    eventually("the seed unavailable", || async {
+        match replica.handle().discovery_status() {
+            Some(DiscoveryStatus::Unavailable { .. }) => Ok(()),
+            status => Err(format!("{status:?}")),
+        }
+    })
+    .await;
+    for _ in 0..10 {
+        assert_eq!(
+            replica.runtime_state.advertised_model_ids(),
+            [MODEL],
+            "the engine serves"
+        );
+        assert!(
+            !replica.handle().is_ready(),
+            "not ready before the first join"
+        );
+        assert!(!replica.handle().has_joined());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let c = stargate_c
+        .runtime
+        .start()
+        .await
+        .expect("stargate c should start");
+    replica.wait_ready().await;
+    assert!(replica.handle().has_joined());
+    wait_offered_by(&c, "replica-a", true).await;
+    fixture
+        .chat_at(stargate_c.http_addr, "after-join")
+        .await
+        .assert_complete();
+
+    replica.shutdown().await;
+    c.begin_shutdown();
+    assert!(c.wait_for_shutdown(Duration::from_secs(10)).await);
+    fixture.shutdown().await;
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02), D-DSC-04 (SRD DSC-09, RES-03): once joined, readiness follows
+// Pylon's own state. The replica follows Stargate C's list and joins. C then shuts down: the
+// replica is a member of no Stargate replica and its list is unavailable, yet it stays ready,
+// and `pylon_l2_stargate_member` shows C no longer counting it. Readiness still follows the
+// engine: an engine that serves nothing makes the replica unready, a recovered one ready again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_replica_stays_ready_through_a_stargate_and_list_outage() {
+    let fixture = Fixture::start("sg-a", &[""]).await;
+    let stargate_c = build_l2_stargate("sg-c", &fixture.issuer, |config| {
+        list_region(config, "region-c", true);
+    });
+    let c = stargate_c
+        .runtime
+        .start()
+        .await
+        .expect("stargate c should start");
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let metrics = PylonMetrics::new().unwrap();
+    let mut replica = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            metrics: Some(metrics.clone()),
+            ..follow_seed(format!("http://{}", stargate_c.grpc_addr))
+        },
+    )
+    .await;
+    replica.wait_ready().await;
+    wait_offered_by(&c, "replica-a", true).await;
+    let member_series = r#"pylon_l2_stargate_member{stargate="region-c/sg-c"}"#;
+    let text = metrics.gather_text().unwrap();
+    assert!(text.contains(&format!("{member_series} 1")), "{text}");
+    assert!(text.contains("pylon_l2_joined 1"), "{text}");
+
+    // Stargate C, the only Stargate replica and the seed, goes away.
+    c.begin_shutdown();
+    assert!(c.wait_for_shutdown(Duration::from_secs(10)).await);
+    eventually(
+        "a member of no Stargate replica, the list unavailable",
+        || async {
+            let member = replica.member_states().contains(&MemberState::Member);
+            let status = replica.handle().discovery_status();
+            if !member && matches!(status, Some(DiscoveryStatus::Unavailable { .. })) {
+                Ok(())
+            } else {
+                Err(format!("{:?}, {status:?}", replica.member_states()))
+            }
+        },
+    )
+    .await;
+    for _ in 0..20 {
+        assert!(replica.handle().is_ready(), "ready through the outage");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let text = metrics.gather_text().unwrap();
+    assert!(!text.contains(&format!("{member_series} 1")), "{text}");
+
+    // Pylon's own state still counts.
+    replica
+        .runtime_state
+        .set_status(InferenceServerStatus::Inactive);
+    eventually("unready while the engine serves nothing", || async {
+        if replica.handle().is_ready() {
+            Err("ready".to_owned())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    replica
+        .runtime_state
+        .set_status(InferenceServerStatus::Active);
+    replica.wait_ready().await;
+
+    replica.shutdown().await;
+    fixture.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------

@@ -401,8 +401,10 @@ class BuildLayoutTest(unittest.TestCase):
 
 class PruneTest(unittest.TestCase):
     def test_prunes_only_records_with_the_harness_marker(self):
+        cmd = "exec /bin/sh -c set -eux; cargo build"
         du = ("ID: aaa\nDescription: cached mount /usr/src/stargate/target from exec cargo build --release\n\n"
-              f"ID: bbb\nDescription: cached mount /b/d0/target from exec set -eux; {l2.BUILD_MARK}; cargo build\n")
+              f"ID: ccc\nDescription: cached mount /usr/local/cargo/registry from {cmd} with id \"l2e2e-registry\"\n\n"
+              f"ID: bbb\nDescription: cached mount /b/d0/target from {cmd} {l2.BUILD_MARK}\n")
         calls = []
 
         def fake_run(cmd, **k):

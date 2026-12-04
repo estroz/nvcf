@@ -645,7 +645,9 @@ def build_images() -> dict:
     return digests
 
 
-BUILD_MARK = "touch crates/proto/proto/*.proto crates/protocol/quic.capnp 2>/dev/null || true"
+# The cargo `target` cache mount id in docker/Dockerfile. Matching the id, not the RUN command,
+# keeps the shared cargo registry and git cache mounts of the same RUN out of the prune.
+BUILD_MARK = 'with id "l2e2e-target"'
 
 
 def prune_build_cache() -> None:

@@ -104,12 +104,14 @@ platform roots. `--quic-insecure` does not apply to the seed: use an `http://`
 seed for a plaintext development listener. Pylon warns at startup that an
 `http://` seed receives the pool token without TLS.
 
-A tunnel task that panics counts as stopped, and `TunnelSet` dials the replica
-again at its next reconciliation, without a backoff of its own. Pylon does not
-wrap `TunnelSet` with its own supervisor: Pylon's request handler and the relay
-role run in their own tasks inside pool-link, so a panic there never ends a
-tunnel, and only a pool-link fault can. With `--l2-seed`, Pylon's supervisor
-restarts a panicked tunnel task after a backoff that doubles from 1 s to 30 s.
+A tunnel task that panics, or ends while its replica is still listed, is
+restarted by `TunnelSet` after a per-replica jittered backoff from 1 s to
+30 s, reset once a tunnel ran for 60 s; it is never redialed in a tight loop.
+Pylon does not wrap `TunnelSet` with its own supervisor: Pylon's request
+handler and the relay role run in their own tasks inside pool-link, so a panic
+there never ends a tunnel, and only a pool-link fault can. With `--l2-seed`,
+Pylon's supervisor restarts a panicked tunnel task after a backoff that
+doubles from 1 s to 30 s.
 
 Every TLS client in Pylon uses aws-lc-rs: the `pylon` binary installs it as
 the process's rustls provider before anything connects. Without that,
@@ -238,8 +240,6 @@ stopped. Rejoining needs a restart with a declaration file present.
   configured regional ingress (`DiscoveryConfig::v1_ingress_address`), which
   Pylon does not expose as an option. Released Stargates accept no handshake
   v2 anyway. Pylon's own WatchStargates v1 follower is not used on this path.
-- A restart backoff for a panicked tunnel task inside pool-link's
-  `TunnelSet` (pool-link follow-up).
 - Several engine endpoints per Pylon and replica selection by conversation key
   (D-PXY-08, P1).
 - HTTP/3 and WebTransport, which stay on the legacy path.

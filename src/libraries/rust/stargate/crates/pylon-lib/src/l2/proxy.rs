@@ -432,7 +432,7 @@ impl PoolProxyHandle {
     }
 
     /// With discovery, what the tunnel set does about each listed replica (running, stopping,
-    /// gone away, not dialed). `None` for static seeds.
+    /// gone away, restarting after an abnormal end, not dialed). `None` for static seeds.
     pub fn tunnel_states(&self) -> Option<BTreeMap<ReplicaKey, TunnelState>> {
         match &self.owner {
             TunnelOwner::Discovery { tunnel_set, .. } => Some(tunnel_set.status()),

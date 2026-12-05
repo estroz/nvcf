@@ -518,6 +518,7 @@ impl Replica {
             desired_state: Some(DesiredState::Active),
             drain_deadline_unix_ms: None,
             weight: None,
+            declaration_generation: None,
             connected_stargates: vec![STARGATE_ID.to_string()],
         }
     }
@@ -983,6 +984,7 @@ async fn withdraw_removes_the_pool_at_once() {
     let ack = r1
         .send(ControlFrame::Withdraw(Withdraw {
             reason: "declaration deleted".to_string(),
+            declaration_generation: None,
         }))
         .await;
     assert_eq!(ack.rejected_reason, None);
@@ -1837,6 +1839,7 @@ async fn stale_incarnation_stays_refused_after_withdraw() {
     let ack = replica
         .send(ControlFrame::Withdraw(Withdraw {
             reason: "declaration deleted".to_string(),
+            declaration_generation: None,
         }))
         .await;
     assert_eq!(ack.rejected_reason, None);

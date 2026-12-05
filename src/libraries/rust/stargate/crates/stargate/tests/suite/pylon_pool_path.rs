@@ -46,7 +46,8 @@
 //!   the engine, and membership stays visible per Stargate replica as a metric.
 //! - D-PRL-02 (PRL-02, DSC-07), the withdraw fence on Pylon's side: after a withdraw, a
 //!   declaration recreated at a higher generation rejoins without a restart (fixed seeds and
-//!   discovery); an equal or missing generation stays withdrawn.
+//!   discovery); an equal or missing generation stays withdrawn; a recreation while the
+//!   withdrawn tunnels still drain a stream waits for them.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -1573,6 +1574,129 @@ async fn a_withdrawn_pool_rejoins_at_a_higher_generation_with_discovery() {
     .await;
     let seed = format!("http://{}", fixture.grpc_addr);
     withdraw_fence_rejoins_at_a_higher_generation(&fixture, follow_seed(seed)).await;
+    fixture.shutdown().await;
+}
+
+/// A long stream in flight across a withdraw and an immediate recreation at N + 1, for
+/// `options` (fixed seeds or discovery): the rejoin waits until the withdrawn run's tunnels
+/// have drained the stream, so the pool is not announced on a dying tunnel.
+async fn a_rejoin_waits_for_the_withdrawn_tunnels(fixture: &Fixture, options: ReplicaOptions) {
+    const N: u64 = 1_796_083_200_000;
+    let declared = |generation: u64| pool_declaration(json!({"generation": generation}));
+    let declaration = fixture.declaration("pool.json", declared(N));
+    // Streams of about 4 s.
+    let mut replica = Replica::start(
+        fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            token_delay: Duration::from_secs(1),
+            ..options
+        },
+    )
+    .await;
+    replica.wait_ready().await;
+    fixture
+        .wait_offered("replica-a offered", &["replica-a"])
+        .await;
+    let hellos = || {
+        fixture.metric(
+            "pool_control_frames_total",
+            &[("frame", "pool_hello"), ("result", "applied")],
+        )
+    };
+    let draining_retries = || {
+        fixture.metric(
+            "proxy_retries_total",
+            &[("model", MODEL), ("reason", "draining")],
+        )
+    };
+    let in_flight = {
+        let client = fixture.client.clone();
+        let http_addr = fixture.http_addr;
+        tokio::spawn(async move { chat_with(&client, http_addr, "across-the-withdraw").await })
+    };
+    eventually("the stream in flight", || async {
+        match replica.engine.in_flight() {
+            1 => Ok(()),
+            count => Err(format!("{count} in flight")),
+        }
+    })
+    .await;
+
+    // Withdraw, then recreate at N + 1 at once.
+    std::fs::remove_file(&declaration).unwrap();
+    eventually("withdrawn at N", || async {
+        match replica.handle().relay_role().phase() {
+            RolePhase::Withdrawn {
+                generation: Some(N),
+                ..
+            } => Ok(()),
+            phase => Err(format!("{phase:?}")),
+        }
+    })
+    .await;
+    let hellos_withdrawn = hellos();
+    std::fs::write(&declaration, declared(N + 1).to_string()).unwrap();
+    assert!(
+        fixture.metric(
+            "pool_control_frames_total",
+            &[("frame", "withdraw"), ("result", "applied")]
+        ) >= 1.0,
+        "the withdraw went out before the tunnels closed"
+    );
+
+    // While the withdrawn tunnel drains the stream, the rejoin waits: no poolHello, nothing
+    // offered, not ready.
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let handle = replica.handle();
+        assert!(
+            matches!(handle.relay_role().phase(), RolePhase::Withdrawn { .. }),
+            "the rejoin waits for the drain: {:?}",
+            handle.relay_role().phase()
+        );
+        assert!(!handle.is_ready());
+        assert_eq!(hellos(), hellos_withdrawn, "no hello on a dying tunnel");
+        assert!(fixture.offered_ids().await.is_empty());
+    }
+    assert_eq!(replica.engine.in_flight(), 1, "the stream still drains");
+    let result = in_flight.await.unwrap();
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+
+    // Then the pool rejoins: new tunnels, a new first join, served again.
+    replica.wait_ready().await;
+    assert_eq!(replica.handle().relay_role().phase(), RolePhase::Serving);
+    assert!(hellos() > hellos_withdrawn);
+    fixture
+        .wait_offered("replica-a offered again", &["replica-a"])
+        .await;
+    let result = fixture.chat("after-rejoin").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    assert_eq!(draining_retries(), 0.0, "no request met a draining tunnel");
+    replica.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): with fixed seeds, a recreation during the
+// withdrawn tunnel's drain rejoins only after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoin_waits_for_the_withdrawn_tunnels_with_fixed_seeds() {
+    let fixture = Fixture::start("sg-pool-fence-drain", &[""]).await;
+    a_rejoin_waits_for_the_withdrawn_tunnels(&fixture, ReplicaOptions::default()).await;
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05): the same with discovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejoin_waits_for_the_withdrawn_tunnels_with_discovery() {
+    let fixture = Fixture::start_with("sg-pool-fence-drain", &[""], |config| {
+        list_region(config, "region-a", true);
+    })
+    .await;
+    let seed = format!("http://{}", fixture.grpc_addr);
+    a_rejoin_waits_for_the_withdrawn_tunnels(&fixture, follow_seed(seed)).await;
     fixture.shutdown().await;
 }
 

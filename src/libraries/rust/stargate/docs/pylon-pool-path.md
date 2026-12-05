@@ -266,12 +266,20 @@ second:
 
 | The file comes back with | Pylon |
 | --- | --- |
-| a `generation` above the withdrawn one (the pool was recreated) | rejoins without a restart: announces the new declaration, dials its tunnels again (and follows the replica list again), and is unready until a Stargate replica counts it a member again (the first-join rule, [Readiness](#readiness)) |
+| a `generation` above the withdrawn one (the pool was recreated) | rejoins without a restart, once the withdrawn tunnels have drained: announces the new declaration, dials its tunnels again (and follows the replica list again), and is unready until a Stargate replica counts it a member again (the first-join rule, [Readiness](#readiness)) |
 | the same or a lower `generation`, or none | stays withdrawn, and logs it once: Stargate would refuse the announcement (it fences the withdrawn generation) |
 | anything, after a withdrawal without a `generation` | stays withdrawn until a restart |
 
-A later deletion withdraws again, at the new generation. A replica that
-restarts reads the file at startup and announces whatever it finds.
+A recreation that arrives while the withdrawn tunnels still finish in-flight
+requests waits for them to close; announcing on them again would let Stargate
+route new requests to tunnels that refuse them with `draining`. A later
+deletion withdraws again, at the new generation. A replica that restarts reads
+the file at startup and announces whatever it finds.
+
+The same applies whatever withdrew the replica: when pool-link takes a
+Stargate's refusal of a withdrawn pool as a withdraw, the relay role is
+withdrawn as after a deletion, and Pylon closes its tunnels and waits for a
+higher generation the same way.
 
 ## Not Covered Yet
 

@@ -522,7 +522,6 @@ impl Replica {
             desired_state: Some(DesiredState::Active),
             drain_deadline_unix_ms: None,
             weight: None,
-            declaration_generation: None,
             connected_stargates: vec![STARGATE_ID.to_string()],
             declaration_generation: self.generation,
         }

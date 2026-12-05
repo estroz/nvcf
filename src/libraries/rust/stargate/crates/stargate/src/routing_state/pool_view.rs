@@ -52,6 +52,17 @@
 //! or a lease expiry. The pool's incarnation memory is therefore kept for one more lease after
 //! the pool leaves ([`PoolView::withdraw`], [`PoolView::expire_lease`]).
 //!
+//! Withdrawal fence (SDD 3.6, D-PRL-02; SDD 3.3, D-SG-08; SRD PRL-02, DSC-07): a `withdraw`
+//! leaves a tombstone for the pool, keyed by the withdrawn declaration's generation, for a
+//! bounded time ([`PoolView::withdraw`]). While it is held, admissions of the pool at that
+//! generation or lower are refused, so a sibling replica that has not yet seen the deletion
+//! cannot bring the pool back; a declaration without a generation falls back to the replica's
+//! incarnation (refused if the process started before the withdrawal). A higher generation
+//! clears the tombstone. Tombstones are per Stargate replica and not shared: a `withdraw` reaches
+//! every replica the pool's proxies connect to, because every proxy replica sends it on every
+//! control stream, so each Stargate replica fences itself. The table holds one tombstone per
+//! pool, so its size is bounded by the pools the issuer registry admits.
+//!
 //! Admissions of one replica are serialized ([`PoolView::lock_admission`]): a replica that
 //! reconnects with the same incarnation (the same process) always replaces the older control
 //! stream, in the order the hellos arrive, and never races it for the registration key.
@@ -179,6 +190,8 @@ pub(crate) struct MemberAdmission<'a> {
     pub(crate) incarnation: u64,
     /// Routing key the connection is bound to.
     pub(crate) routing_key: Option<&'a str>,
+    /// Generation of the declaration the replica announces (D-PRL-02); `None` when it has none.
+    pub(crate) declaration_generation: Option<u64>,
 }
 
 /// A member's announced desired state (D-SG-23, from `poolHello`).
@@ -220,6 +233,79 @@ pub(crate) enum AdmitRefusal {
     RegistrationPath,
     #[error("pool is a member under another routing key")]
     RoutingKeyConflict,
+    // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal fence. Both messages start with
+    // `WITHDRAWN_REFUSAL_PREFIX`, which pool proxies treat as a permanent refusal (only a higher
+    // declaration generation, or a new process when there are no generations, can rejoin).
+    #[error("pool withdrawn at generation {generation}")]
+    WithdrawnAtGeneration { generation: u64 },
+    #[error("pool withdrawn without a generation after this replica started")]
+    WithdrawnAfterStart,
+}
+
+/// The prefix of every refusal the withdrawal fence gives (D-PRL-02), on the control stream and
+/// on the registration stream. Pool proxies treat a `poolHello` refusal with this prefix as
+/// permanent for the declaration they announced.
+pub(crate) const WITHDRAWN_REFUSAL_PREFIX: &str = "pool withdrawn";
+
+impl AdmitRefusal {
+    /// The `reason` label of `pool_withdraw_refusals_total` for a fence refusal.
+    fn fence_label(&self) -> Option<&'static str> {
+        match self {
+            Self::WithdrawnAtGeneration { .. } => Some("generation"),
+            Self::WithdrawnAfterStart => Some("incarnation"),
+            Self::StaleIncarnation { .. } | Self::RegistrationPath | Self::RoutingKeyConflict => {
+                None
+            }
+        }
+    }
+}
+
+/// The process start time (Unix milliseconds) an incarnation encodes: incarnations are
+/// `(start_unix_ms << 16) | 16 random bits` (pool-link `incarnation_from_parts`).
+fn incarnation_start_unix_ms(incarnation: u64) -> u64 {
+    incarnation >> 16
+}
+
+/// What a `withdraw` fences (D-PRL-02).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WithdrawFence {
+    /// Generation of the withdrawn declaration; `None` when it had none.
+    pub(crate) generation: Option<u64>,
+    /// When Stargate applied the withdrawal, Unix milliseconds (compared with incarnations).
+    pub(crate) withdrawn_at_unix_ms: u64,
+    /// How long the tombstone is held.
+    pub(crate) hold: Duration,
+}
+
+/// Identifies one tombstone; a newer withdrawal or a rejoin invalidates it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TombstoneTicket(u64);
+
+/// A withdrawal's outcome.
+pub(crate) struct Withdrawn {
+    /// The pool's members, for the caller to end.
+    pub(crate) members: Vec<Arc<PoolMember>>,
+    /// The tombstone now held; the caller drops it with [`PoolView::expire_tombstone`] after
+    /// its hold.
+    pub(crate) tombstone: TombstoneTicket,
+    /// The generation the tombstone fences (the highest withdrawn within its hold).
+    pub(crate) generation: Option<u64>,
+}
+
+/// Why the registration stream may not register a pool now (D-SG-30, D-PRL-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RegistrationBlock {
+    /// The pool is a member through the control stream, or its lease runs.
+    InView,
+    /// The pool was withdrawn and its tombstone is held, at this generation.
+    Withdrawn(Option<u64>),
+}
+
+struct Tombstone {
+    generation: Option<u64>,
+    withdrawn_at_unix_ms: u64,
+    until: Instant,
+    ticket: TombstoneTicket,
 }
 
 /// Outcome of a member leaving.
@@ -346,9 +432,55 @@ struct Departed {
 struct PoolTable {
     pools: HashMap<String, PoolEntry>,
     departed: HashMap<String, Departed>,
+    /// One per withdrawn pool, while held (D-PRL-02).
+    tombstones: HashMap<String, Tombstone>,
 }
 
 impl PoolTable {
+    /// The live tombstone of `pool_id`; an expired one is dropped.
+    fn tombstone(&mut self, pool_id: &str, now: Instant) -> Option<&Tombstone> {
+        if self
+            .tombstones
+            .get(pool_id)
+            .is_some_and(|tombstone| now >= tombstone.until)
+        {
+            self.tombstones.remove(pool_id);
+        }
+        self.tombstones.get(pool_id)
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07): the withdrawal fence.
+    /// Checks an admission against the pool's tombstone. A higher generation (or any generation
+    /// after a withdrawal without one) clears the tombstone and is admitted; a generation at
+    /// or below the withdrawn one, or none after a withdrawal with one, is refused; without
+    /// generations on either side, a replica whose process started before the withdrawal is
+    /// refused and a newer one admitted (the tombstone stays for the older ones).
+    fn fence(&mut self, admission: &MemberAdmission<'_>, now: Instant) -> Result<(), AdmitRefusal> {
+        let Some(tombstone) = self.tombstone(admission.pool_id, now) else {
+            return Ok(());
+        };
+        match (tombstone.generation, admission.declaration_generation) {
+            (Some(withdrawn), Some(generation)) if generation > withdrawn => {}
+            (Some(withdrawn), _) => {
+                return Err(AdmitRefusal::WithdrawnAtGeneration {
+                    generation: withdrawn,
+                });
+            }
+            (None, Some(_)) => {}
+            (None, None) => {
+                return if incarnation_start_unix_ms(admission.incarnation)
+                    < tombstone.withdrawn_at_unix_ms
+                {
+                    Err(AdmitRefusal::WithdrawnAfterStart)
+                } else {
+                    Ok(())
+                };
+            }
+        }
+        self.tombstones.remove(admission.pool_id);
+        Ok(())
+    }
+
     /// Highest incarnation seen for `replica_id` of `pool_id`, in the view or remembered after
     /// it left.
     fn highest_incarnation(&self, pool_id: &str, replica_id: &str, now: Instant) -> Option<u64> {
@@ -523,6 +655,17 @@ impl PoolView {
         if uses_registration_path(admission.pool_id) {
             return Err(AdmitRefusal::RegistrationPath);
         }
+        let tombstones = table.tombstones.len();
+        let fenced = table.fence(&admission, now);
+        if table.tombstones.len() != tombstones {
+            self.publish_tombstones(&table);
+        }
+        if let Err(refusal) = fenced {
+            if let (Some(metrics), Some(label)) = (&self.metrics, refusal.fence_label()) {
+                metrics.pool_withdraw_refusals_total(label).inc();
+            }
+            return Err(refusal);
+        }
         if let Some(highest) =
             table.highest_incarnation(admission.pool_id, admission.replica_id, now)
             && highest > admission.incarnation
@@ -690,27 +833,115 @@ impl PoolView {
         expired
     }
 
-    // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends membership at once.
-    /// Removes the pool from the view and returns its members for the caller to end. The pool's
-    /// incarnations are remembered for `remember_for`.
-    pub(crate) fn withdraw(&self, pool_id: &str, remember_for: Duration) -> Vec<Arc<PoolMember>> {
+    // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends membership at once and fences
+    // the withdrawn declaration.
+    /// Removes the pool from the view, remembering its incarnations for `remember_for`, and
+    /// holds a tombstone for it as `fence` says (one per pool: a newer withdrawal replaces it,
+    /// keeping the higher generation). Returns the pool's members for the caller to end.
+    pub(crate) fn withdraw(
+        &self,
+        pool_id: &str,
+        remember_for: Duration,
+        fence: WithdrawFence,
+    ) -> Withdrawn {
+        let now = Instant::now();
         let mut table = self.table.lock();
-        let Some(pool) = table.remove(pool_id, remember_for, Instant::now()) else {
-            return Vec::new();
+        let members = match table.remove(pool_id, remember_for, now) {
+            Some(pool) => {
+                self.publish_members(pool_id, None);
+                pool.members
+                    .into_values()
+                    .map(|record| record.member)
+                    .collect()
+            }
+            None => Vec::new(),
         };
-        self.publish_members(pool_id, None);
-        pool.members
-            .into_values()
-            .map(|record| record.member)
-            .collect()
+        let previous = table
+            .tombstone(pool_id, now)
+            .map(|tombstone| tombstone.generation);
+        let generation = match previous {
+            Some(previous) => previous.max(fence.generation),
+            None => fence.generation,
+        };
+        let ticket = TombstoneTicket(self.next_id());
+        table.tombstones.insert(
+            pool_id.to_owned(),
+            Tombstone {
+                generation,
+                withdrawn_at_unix_ms: fence.withdrawn_at_unix_ms,
+                until: now + fence.hold,
+                ticket,
+            },
+        );
+        self.publish_tombstones(&table);
+        Withdrawn {
+            members,
+            tombstone: ticket,
+            generation,
+        }
     }
 
-    // D-SG-30 (SRD PSA-13, MDL-06): the registration path's side of the exclusivity check.
+    // D-PRL-02 (SRD PRL-02): tombstones are held for a bounded time.
+    /// Drops the tombstone of `pool_id` if `ticket` is still the one held. Returns whether it
+    /// was dropped.
+    pub(crate) fn expire_tombstone(&self, pool_id: &str, ticket: TombstoneTicket) -> bool {
+        let mut table = self.table.lock();
+        let held = table
+            .tombstones
+            .get(pool_id)
+            .is_some_and(|tombstone| tombstone.ticket == ticket);
+        if held {
+            table.tombstones.remove(pool_id);
+            self.publish_tombstones(&table);
+        }
+        held
+    }
+
+    fn publish_tombstones(&self, table: &PoolTable) {
+        if let Some(metrics) = &self.metrics {
+            metrics.set_pool_withdraw_tombstones(table.tombstones.len());
+        }
+    }
+
+    // D-SG-30 (SRD PSA-13, MDL-06): the registration path's side of the exclusivity check;
+    // D-PRL-02 (SRD PRL-02): a withdrawn pool stays out of the registration path too.
     /// Runs `begin` with this table locked, unless `pool_id` is in the view (a member or
-    /// leased). Returns `None` without running it when the pool is in the view.
-    pub(crate) fn while_absent<T>(&self, pool_id: &str, begin: impl FnOnce() -> T) -> Option<T> {
-        let table = self.table.lock();
-        (!table.pools.contains_key(pool_id)).then(begin)
+    /// leased) or holds a withdrawal tombstone. The registration stream carries no declaration
+    /// generation or incarnation, so any tombstone of the pool refuses it.
+    pub(crate) fn begin_unless_blocked<T>(
+        &self,
+        pool_id: &str,
+        begin: impl FnOnce() -> T,
+    ) -> Result<T, RegistrationBlock> {
+        let mut table = self.table.lock();
+        if table.pools.contains_key(pool_id) {
+            return Err(RegistrationBlock::InView);
+        }
+        let tombstones = table.tombstones.len();
+        let withdrawn = table
+            .tombstone(pool_id, Instant::now())
+            .map(|tombstone| tombstone.generation);
+        if table.tombstones.len() != tombstones {
+            self.publish_tombstones(&table);
+        }
+        if let Some(generation) = withdrawn {
+            if let Some(metrics) = &self.metrics {
+                metrics
+                    .pool_withdraw_refusals_total("registration_stream")
+                    .inc();
+            }
+            return Err(RegistrationBlock::Withdrawn(generation));
+        }
+        Ok(begin())
+    }
+
+    /// Whether `pool_id` holds a live withdrawal tombstone.
+    #[cfg(test)]
+    pub(crate) fn is_tombstoned(&self, pool_id: &str) -> bool {
+        self.table
+            .lock()
+            .tombstone(pool_id, Instant::now())
+            .is_some()
     }
 
     /// Whether `pool_id` is in the view, as a member or within its lease.
@@ -757,7 +988,137 @@ mod tests {
             replica_id,
             incarnation,
             routing_key: None,
+            declaration_generation: None,
         }
+    }
+
+    /// A withdrawal at `generation`, at Unix time 0 (so no incarnation started before it).
+    fn fence(generation: Option<u64>) -> WithdrawFence {
+        WithdrawFence {
+            generation,
+            withdrawn_at_unix_ms: 0,
+            hold: Duration::from_secs(600),
+        }
+    }
+
+    fn announcing<'a>(
+        replica_id: &'a str,
+        incarnation: u64,
+        generation: Option<u64>,
+    ) -> MemberAdmission<'a> {
+        MemberAdmission {
+            declaration_generation: generation,
+            ..admission("p", replica_id, incarnation)
+        }
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): a withdrawal at generation N refuses announcements at N or
+    // lower (and without a generation), from any replica and on the registration path; a higher
+    // generation rejoins and clears the tombstone.
+    #[test]
+    fn tombstone_fences_the_withdrawn_generation() {
+        let view = PoolView::default();
+        view.admit(announcing("a", 1, Some(5)), |_| false).unwrap();
+        view.admit(announcing("b", 1, Some(5)), |_| false).unwrap();
+        let withdrawn = view.withdraw("p", LEASE, fence(Some(5)));
+        assert_eq!(withdrawn.members.len(), 2);
+        assert_eq!(withdrawn.generation, Some(5));
+        assert!(view.is_tombstoned("p"));
+        for generation in [Some(5), Some(4), None] {
+            let refusal = view
+                .admit(announcing("b", 2, generation), |_| false)
+                .err()
+                .expect("fenced");
+            assert_eq!(
+                refusal,
+                AdmitRefusal::WithdrawnAtGeneration { generation: 5 }
+            );
+            assert_eq!(refusal.to_string(), "pool withdrawn at generation 5");
+            assert!(refusal.to_string().starts_with(WITHDRAWN_REFUSAL_PREFIX));
+        }
+        assert!(!view.contains("p"), "the pool stays gone");
+        assert_eq!(
+            view.begin_unless_blocked("p", || ()),
+            Err(RegistrationBlock::Withdrawn(Some(5)))
+        );
+        view.admit(announcing("a", 2, Some(6)), |_| false)
+            .expect("a recreated declaration rejoins");
+        assert!(!view.is_tombstoned("p"));
+        view.admit(announcing("b", 3, Some(6)), |_| false).unwrap();
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): without generations the tombstone refuses replicas whose
+    // process started before the withdrawal and admits newer ones, keeping the fence for the
+    // older ones; a declaration with a generation clears it.
+    #[test]
+    fn without_generations_the_tombstone_fences_older_processes() {
+        let view = PoolView::default();
+        let withdrawn_at: u64 = 1_764_720_000_000;
+        let started = |unix_ms: u64| (unix_ms << 16) | 7;
+        view.admit(
+            announcing("a", started(withdrawn_at - 60_000), None),
+            |_| false,
+        )
+        .unwrap();
+        view.withdraw(
+            "p",
+            LEASE,
+            WithdrawFence {
+                generation: None,
+                withdrawn_at_unix_ms: withdrawn_at,
+                hold: Duration::from_secs(600),
+            },
+        );
+        let older = view
+            .admit(announcing("b", started(withdrawn_at - 1), None), |_| false)
+            .err()
+            .expect("started before the withdrawal");
+        assert_eq!(older, AdmitRefusal::WithdrawnAfterStart);
+        assert_eq!(
+            older.to_string(),
+            "pool withdrawn without a generation after this replica started"
+        );
+        view.admit(announcing("c", started(withdrawn_at + 1), None), |_| false)
+            .expect("a process started after the withdrawal");
+        assert!(
+            view.is_tombstoned("p"),
+            "the fence stays for older processes"
+        );
+        assert_eq!(
+            view.admit(announcing("d", started(withdrawn_at - 5), None), |_| false)
+                .err(),
+            Some(AdmitRefusal::WithdrawnAfterStart)
+        );
+        view.admit(announcing("d", started(withdrawn_at - 5), Some(1)), |_| {
+            false
+        })
+        .expect("a declaration with a generation is newer than one without");
+        assert!(!view.is_tombstoned("p"));
+    }
+
+    // D-PRL-02 (SRD PRL-02): one tombstone per pool, the highest generation kept; held for a
+    // bounded time.
+    #[test]
+    fn tombstones_are_bounded_per_pool_and_in_time() {
+        let view = PoolView::default();
+        let first = view.withdraw("p", LEASE, fence(Some(5)));
+        let second = view.withdraw("p", LEASE, fence(Some(3)));
+        assert_eq!(second.generation, Some(5), "the higher generation is kept");
+        assert_eq!(view.table.lock().tombstones.len(), 1);
+        assert!(!view.expire_tombstone("p", first.tombstone), "replaced");
+        assert!(view.expire_tombstone("p", second.tombstone));
+        assert!(!view.is_tombstoned("p"));
+
+        view.withdraw(
+            "p",
+            LEASE,
+            WithdrawFence {
+                hold: Duration::ZERO,
+                ..fence(Some(5))
+            },
+        );
+        view.admit(announcing("a", 1, Some(5)), |_| false)
+            .expect("an expired tombstone fences nothing");
     }
 
     // D-SG-08 (SRD DSC-07, PRL-02): a higher incarnation supersedes, a lower one is refused.
@@ -801,7 +1162,7 @@ mod tests {
     fn incarnation_memory_outlives_the_pool_for_a_lease() {
         let view = PoolView::default();
         view.admit(admission("p", "r", 20), |_| false).unwrap();
-        view.withdraw("p", LEASE);
+        view.withdraw("p", LEASE, fence(None));
         assert!(!view.contains("p"));
         assert_eq!(
             view.check_incarnation("p", "r", 10),
@@ -861,8 +1222,11 @@ mod tests {
         );
         assert!(!view.contains("p"), "a refused admission leaves no entry");
         view.admit(admission("p", "r", 1), |_| false).unwrap();
-        assert_eq!(view.while_absent("p", || ()), None);
-        assert_eq!(view.while_absent("q", || 7), Some(7));
+        assert_eq!(
+            view.begin_unless_blocked("p", || ()),
+            Err(RegistrationBlock::InView)
+        );
+        assert_eq!(view.begin_unless_blocked("q", || 7), Ok(7));
     }
 
     // D-SG-08 (SRD DSC-07): a member with another routing key is refused while the pool has

@@ -39,7 +39,8 @@ pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_view::{
     AdmitRefusal, AdmittedMember, AnnouncedDrain, CoverageReportInput, LeaseTicket,
-    MemberAdmission, MemberEnd, MemberSlot, PoolMember, PoolView,
+    MemberAdmission, MemberEnd, MemberSlot, PoolMember, PoolView, RegistrationBlock,
+    TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
@@ -90,7 +91,8 @@ impl StargateState {
     /// Begins a registration from the gRPC registration stream.
     ///
     /// A projected pool that is in the pool view (it has control-stream members, or its lease
-    /// runs) is refused: a pool uses one membership path at a time.
+    /// runs) is refused: a pool uses one membership path at a time. So is one whose withdrawal
+    /// tombstone is held (D-PRL-02). Legacy registrations carry no pool ID and are never fenced.
     pub(crate) fn begin_registration(
         &self,
         identity: &RegistrationIdentity,
@@ -100,12 +102,14 @@ impl StargateState {
             return self.registrations.begin_registration(identity, source);
         };
         // D-SG-30 (SRD PSA-13, MDL-06): one membership path per pool; checked and claimed
-        // under the pool view's lock.
-        self.pools
-            .while_absent(pool_id, || {
-                self.registrations.begin_registration(identity, source)
-            })
-            .unwrap_or_else(|| {
+        // under the pool view's lock. D-PRL-02 (SRD PRL-02): a withdrawn pool stays out of the
+        // registration path while its tombstone is held (the stream has no declaration
+        // generation to show a newer declaration).
+        match self.pools.begin_unless_blocked(pool_id, || {
+            self.registrations.begin_registration(identity, source)
+        }) {
+            Ok(begun) => begun,
+            Err(RegistrationBlock::InView) => {
                 warn!(
                     inference_server_id = %identity.inference_server_id,
                     pool_id = %pool_id,
@@ -114,7 +118,23 @@ impl StargateState {
                 Err(Status::failed_precondition(
                     "pool already registers over the control stream",
                 ))
-            })
+            }
+            Err(RegistrationBlock::Withdrawn(generation)) => {
+                let message = match generation {
+                    Some(generation) => {
+                        format!("{WITHDRAWN_REFUSAL_PREFIX} at generation {generation}")
+                    }
+                    None => format!("{WITHDRAWN_REFUSAL_PREFIX} without a generation"),
+                };
+                warn!(
+                    inference_server_id = %identity.inference_server_id,
+                    pool_id = %pool_id,
+                    generation = ?generation,
+                    "pool was withdrawn; denying registration while its tombstone is held"
+                );
+                Err(Status::failed_precondition(message))
+            }
+        }
     }
 
     /// The pool view's member table (D-SG-08).

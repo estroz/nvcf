@@ -404,6 +404,7 @@ mod tests {
                     replica_id: "r-1",
                     incarnation: 1,
                     routing_key: None,
+                    declaration_generation: None,
                 },
                 |_| false,
             )

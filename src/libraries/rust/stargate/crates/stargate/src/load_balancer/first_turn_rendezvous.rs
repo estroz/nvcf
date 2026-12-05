@@ -47,8 +47,9 @@
 //!      pool. Label `spill`.
 //!    - Labels `home` (rank 1 of the order) and `walk` (a later rank).
 //! 3. No key, or step 2 found no pool (every ranked pool is tried,
-//!    hard-full or draining, or none has a capacity weight): delegate to the
-//!    configured fallback algorithm, default `power-of-n`. Label `fallback`.
+//!    hard-full or draining, or every pool's ramp weight is zero): delegate to
+//!    the configured fallback algorithm, default `power-of-n`. Label
+//!    `fallback`.
 //!
 //! Retries exclude pools already tried (D-SG-04) at every step.
 //!
@@ -62,14 +63,26 @@
 //! The order depends only on the key, the routing key, the model, each pool's
 //! `cluster_id` and its weight, never on candidate order or replica-local
 //! state, so every Stargate replica computes the same order from the same pool
-//! set. Removing a pool moves only the keys whose home it was; adding one
-//! moves only keys to it. Load, admission and drain only gate pools while
-//! walking that order.
+//! set. While every pool reports a capacity, removing a pool moves only the
+//! keys whose home it was, and adding one moves only keys to it. While some
+//! pool is on the default weight (see the Design note on it below), that
+//! weight is the median of the other pools' capacities, so adding or
+//! removing a rated pool, or a replica momentarily missing one, also moves
+//! keys between the defaulted pools and the rest, in proportion to the
+//! median's shift. Such keys move only between the defaulted pools and the
+//! rated ones, never between two rated pools. Example: rated pools of 1000,
+//! 3000 and 5000 and one defaulted pool; without the 5000 pool, the
+//! defaulted pool's weight drops from 3000 to 2000, and about 6 percent of
+//! the keys that were never the 5000 pool's move from it to the others
+//! (tested). Load, admission and drain only gate pools while walking that
+//! order.
 //!
 //! The weight is the most stable capacity a pool reports: a declared pool
 //! capacity when one exists (seam `pool_declared_capacity`, none today),
 //! else `max_input_tps`, which Pylon keeps fixed for a model generation.
-//! Unlike `pulsar`, the `last-mean-input-tps` weight mode is not offered.
+//! Unlike `pulsar`, the `last-mean-input-tps` weight mode is not offered. A
+//! pool that reports no capacity at all gets the default weight (see the
+//! Design note on it below), so it is ranked like the others.
 //! Caveat: a pool that reports no `max_input_tps` (older Pylons and relays,
 //! or before the first max-eligible sample) falls back to
 //! `last_mean_input_tps`, a live measurement that replicas sample at
@@ -83,7 +96,15 @@
 //! One decision is O(N) in the candidate count: one pass for the load totals,
 //! one hashing pass, and one pass to compute the chosen rank. It allocates the
 //! scorer's hash buffer and one `Vec<Option<f64>>` of scores; the `top_d`
-//! spill sets are fixed stack arrays. Nothing is cached across requests.
+//! spill sets are fixed stack arrays. Every keyed decision makes one more
+//! non-allocating pass to check whether some pool lacks a capacity; when one
+//! does (with a pool that never reports a rate, on every keyed request),
+//! another pass collects the known capacities into a `Vec<f64>` and selects
+//! their median in O(N) (`select_nth_unstable_by`). Each weight lookup
+//! re-reads the pool's capacity (a seam call, then `pulsar_weight`), three to
+//! four times per candidate per decision. Nothing is cached across requests;
+//! the default could be computed once per routing snapshot instead if this
+//! ever shows up in the D-PERF-01 budget.
 //!
 //! # Deviations and seams
 //!
@@ -133,10 +154,34 @@
 //! new-full pools (coordinator decision), using the `top_d` least-loaded rule
 //! of SDD Appendix D.
 //!
-//! Design note: a pool without positive finite capacity has no rendezvous
-//! score, as in `pulsar`; it can still be the hint pool. When no pool in scope
-//! reports capacity, or total capacity is not finite, the keyed step cannot
-//! rank, so the fallback algorithm chooses (label `fallback`).
+//! Design note (D-SG-12, D-SG-13; SRD SEL-06, BKD-04, BKD-08): the default
+//! weight. A capacity signal is optional (a declared capacity, `max_input_tps`
+//! and `last_mean_input_tps` are all optional: the Dynamo frontend reports no
+//! input rate), and an optional signal must never decide eligibility. So a
+//! pool that reports none is not skipped, unlike in `pulsar`: it gets the
+//! median of the known capacities among the candidates, or `1.0` when no
+//! candidate reports one, and is ranked, bounded and spilled with that weight
+//! exactly like any other (the D-SG-25 ramp still multiplies it). The SDD
+//! does not say what a pool without a capacity weighs; the median keeps such
+//! a pool at a typical share instead of the smallest or the largest. The
+//! default comes only from the candidate set, never from load, so every
+//! replica that sees the same pools computes the same order. It does move
+//! with the known capacities: when they change, or a rated pool joins or
+//! leaves the set, a defaulted pool's weight follows their median and keys
+//! move between it and the other pools (see the Determinism section for the
+//! bound). When the only defaulted pool starts reporting a rate, only its own
+//! weight changes, so only keys to or from it move; with other pools still
+//! defaulted, their weights follow the new median too. When the total weight
+//! is not finite (absurd capacities), or every pool's ramp weight is zero,
+//! the keyed step cannot rank and the fallback algorithm chooses (label
+//! `fallback`).
+//!
+//! Design note (D-SG-12; SRD SEL-06): a declared capacity, once pools
+//! declare one, must be in the unit of `max_input_tps`, input tokens per
+//! second. It takes precedence over the measured capacity and enters the
+//! median beside measured ones, so a declared capacity in another unit would
+//! rank and default pools on incomparable numbers. Normalize it to input
+//! tokens per second where the seam (`pool_declared_capacity`) is wired.
 //!
 //! Design note: the fallback is built with its algorithm's default settings;
 //! D-SG-13's per-model tuning of the load policy is not available inside
@@ -237,8 +282,9 @@ fn pool_in_local_region(_candidate: &RoutedClusterSnapshot) -> bool {
 }
 
 /// D-SG-12 (SRD SEL-06) seam: a declared, stable pool capacity that takes
-/// precedence over measured throughput for the rendezvous weight. Pools do
-/// not declare one yet, so `None`.
+/// precedence over measured throughput for the rendezvous weight, in input
+/// tokens per second like `max_input_tps` (see the module's Design note on
+/// units). Pools do not declare one yet, so `None`.
 fn pool_declared_capacity(_candidate: &RoutedClusterSnapshot) -> Option<f64> {
     None
 }
@@ -247,6 +293,97 @@ fn pool_declared_capacity(_candidate: &RoutedClusterSnapshot) -> Option<f64> {
 /// `last_mean_input_tps` only when the maximum is absent (see the module's
 /// Determinism section).
 const MEASURED_CAPACITY: PulsarRendezvousWeight = PulsarRendezvousWeight::MaxInputTps;
+
+/// Weight of a pool that reports no capacity when no candidate reports one.
+const DEFAULT_WEIGHT_WITHOUT_KNOWN_CAPACITY: f64 = 1.0;
+
+/// Where a pool's rendezvous capacity comes from (D-SG-12). Recorded in the
+/// `selected_inst.pulsar_weight_source` span field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WeightSource {
+    /// A declared pool capacity (seam `pool_declared_capacity`, none today).
+    Declared,
+    /// `max_input_tps`.
+    MaxInputTps,
+    /// `last_mean_input_tps`, because the maximum is absent.
+    LastMeanInputTpsFallback,
+    /// No capacity reported: the default weight (the candidates' median).
+    Default,
+}
+
+impl WeightSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::MaxInputTps => "max-input-tps",
+            Self::LastMeanInputTpsFallback => "last-mean-input-tps-fallback",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// The capacity `candidate` reports, and where it comes from: a positive,
+/// finite declared capacity, else the measured one. `None` when it reports
+/// none.
+fn known_capacity(
+    declared_capacity: fn(&RoutedClusterSnapshot) -> Option<f64>,
+    candidate: &RoutedClusterSnapshot,
+) -> Option<(f64, WeightSource)> {
+    if let Some(capacity) =
+        declared_capacity(candidate).filter(|capacity| *capacity > 0.0 && capacity.is_finite())
+    {
+        return Some((capacity, WeightSource::Declared));
+    }
+    let capacity = pulsar_weight(MEASURED_CAPACITY, candidate)?;
+    let source = if candidate.stats.max_input_tps.is_some() {
+        WeightSource::MaxInputTps
+    } else {
+        WeightSource::LastMeanInputTpsFallback
+    };
+    Some((capacity, source))
+}
+
+/// D-SG-12 (SRD SEL-06): where the weight `first-turn-rendezvous` gives
+/// `candidate` comes from, with the production seams. For the trace.
+pub(crate) fn weight_source(candidate: &RoutedClusterSnapshot) -> WeightSource {
+    known_capacity(pool_declared_capacity, candidate)
+        .map_or(WeightSource::Default, |(_, source)| source)
+}
+
+// D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): a missing optional capacity signal never
+// decides eligibility; the pool weighs the candidates' median capacity.
+/// The weight of a pool that reports no capacity: the median of the known
+/// capacities among `candidates`, or `1.0` when none is known. Computed from
+/// the candidate set only, never from load, so every replica agrees. For an
+/// even count, the mean of the two middle values.
+fn default_capacity(
+    declared_capacity: fn(&RoutedClusterSnapshot) -> Option<f64>,
+    candidates: &[RoutedClusterSnapshot],
+) -> f64 {
+    let mut known: Vec<f64> = candidates
+        .iter()
+        .filter_map(|candidate| known_capacity(declared_capacity, candidate))
+        .map(|(capacity, _)| capacity)
+        .collect();
+    if known.is_empty() {
+        return DEFAULT_WEIGHT_WITHOUT_KNOWN_CAPACITY;
+    }
+    let middle = known.len() / 2;
+    let odd = known.len() % 2 == 1;
+    let (lower, upper, _) = known.select_nth_unstable_by(middle, f64::total_cmp);
+    let upper = *upper;
+    if odd {
+        return upper;
+    }
+    let lower = lower
+        .iter()
+        .copied()
+        .max_by(f64::total_cmp)
+        .expect("an even, non-empty set has a lower half");
+    // The midpoint without overflow (two huge capacities) or underflow (two
+    // subnormal ones): `upper - lower` is finite and non-negative.
+    lower + (upper - lower) / 2.0
+}
 
 /// D-SG-25 (SRD MDL-03) seam: the declared ramp weight from 0.0 to 1.0 that
 /// multiplies the pool's rendezvous weight. Not declared yet, so `1.0`.
@@ -298,8 +435,8 @@ enum Keyed {
     /// Every ranked pool is tried, hard-full or (for new conversations)
     /// draining.
     NoEligiblePool,
-    /// No pool in scope has a rendezvous weight, or total weight is not
-    /// finite.
+    /// No pool in scope has a rendezvous weight (every ramp weight is zero),
+    /// or total weight is not finite.
     Unranked,
 }
 
@@ -340,13 +477,28 @@ impl FirstTurnRendezvousLoadBalancer {
 
     /// D-SG-12 (SRD SEL-06): rendezvous weight, the most stable capacity the
     /// pool reports (declared, else `max_input_tps`, else
-    /// `last_mean_input_tps`) times the D-SG-25 ramp weight.
-    fn weight(&self, candidate: &RoutedClusterSnapshot) -> Option<f64> {
-        let capacity = (self.signals.declared_capacity)(candidate)
-            .filter(|capacity| *capacity > 0.0 && capacity.is_finite())
-            .or_else(|| pulsar_weight(MEASURED_CAPACITY, candidate))?;
+    /// `last_mean_input_tps`), else `default_capacity` (the candidates'
+    /// median, see `default_capacity`), times the D-SG-25 ramp weight. `None`
+    /// only when the ramp weight is zero or the product is not finite.
+    fn weight(&self, candidate: &RoutedClusterSnapshot, default_capacity: f64) -> Option<f64> {
+        let capacity = known_capacity(self.signals.declared_capacity, candidate)
+            .map_or(default_capacity, |(capacity, _)| capacity);
         let weight = capacity * (self.signals.ramp_weight)(candidate).clamp(0.0, 1.0);
         (weight > 0.0 && weight.is_finite()).then_some(weight)
+    }
+
+    /// The default capacity for this decision's candidates; only computed
+    /// when some candidate reports no capacity.
+    fn default_capacity(&self, candidates: &[RoutedClusterSnapshot]) -> f64 {
+        let declared = self.signals.declared_capacity;
+        if candidates
+            .iter()
+            .all(|candidate| known_capacity(declared, candidate).is_some())
+        {
+            // Unused: every pool has its own capacity.
+            return DEFAULT_WEIGHT_WITHOUT_KNOWN_CAPACITY;
+        }
+        default_capacity(declared, candidates)
     }
 
     /// Whether a continuing turn may use `candidate`: not tried, not
@@ -386,6 +538,11 @@ impl FirstTurnRendezvousLoadBalancer {
         if candidates.is_empty() {
             return Placement::Refused;
         }
+        let default_capacity = request
+            .conversation_key
+            .map_or(DEFAULT_WEIGHT_WITHOUT_KNOWN_CAPACITY, |_| {
+                self.default_capacity(candidates)
+            });
 
         // D-SG-12 step 1, D-SG-32 (SRD SEL-05): the last-pool hint wins
         // while its pool can take the turn. It is advisory: without it only
@@ -403,7 +560,9 @@ impl FirstTurnRendezvousLoadBalancer {
         {
             let rank_depth = request
                 .conversation_key
-                .and_then(|key| self.rank_in_order(key, request, candidates, index))
+                .and_then(|key| {
+                    self.rank_in_order(key, request, candidates, index, default_capacity)
+                })
                 .unwrap_or(1);
             return Placement::Chosen(choice(index, rank_depth, PlacementLabel::Hint));
         }
@@ -415,7 +574,7 @@ impl FirstTurnRendezvousLoadBalancer {
 
         // D-SG-12 step 2 (SRD SEL-07): local pools first; all pools in scope
         // only when no local pool has headroom.
-        let local = self.place_by_key(key, request, candidates, Scope::Local);
+        let local = self.place_by_key(key, request, candidates, Scope::Local, default_capacity);
         if matches!(&local, Keyed::Chosen(choice) if has_headroom(choice))
             || candidates
                 .iter()
@@ -423,7 +582,7 @@ impl FirstTurnRendezvousLoadBalancer {
         {
             return local.into_placement();
         }
-        match self.place_by_key(key, request, candidates, Scope::All) {
+        match self.place_by_key(key, request, candidates, Scope::All, default_capacity) {
             Keyed::Chosen(choice) if has_headroom(&choice) => Placement::Chosen(choice),
             widened => match local {
                 Keyed::Chosen(choice) => Placement::Chosen(choice),
@@ -440,6 +599,7 @@ impl FirstTurnRendezvousLoadBalancer {
         request: &LoadBalancerRequest<'_>,
         candidates: &[RoutedClusterSnapshot],
         scope: Scope,
+        default_capacity: f64,
     ) -> Keyed {
         // Load bound inputs: total in-flight load and total weight of the
         // ranked pools in scope, tried and full pools included, since they
@@ -448,7 +608,7 @@ impl FirstTurnRendezvousLoadBalancer {
         let mut total_weight = 0.0;
         for candidate in candidates {
             if self.in_scope(scope, candidate)
-                && let Some(weight) = self.weight(candidate)
+                && let Some(weight) = self.weight(candidate, default_capacity)
             {
                 total_load += pool_load(candidate);
                 total_weight += weight;
@@ -471,7 +631,7 @@ impl FirstTurnRendezvousLoadBalancer {
         for (index, candidate) in candidates.iter().enumerate() {
             let weight = self
                 .in_scope(scope, candidate)
-                .then(|| self.weight(candidate))
+                .then(|| self.weight(candidate, default_capacity))
                 .flatten();
             let score = weight.and_then(|weight| scorer.score_with_weight(candidate, weight));
             scores.push(score);
@@ -520,7 +680,8 @@ impl FirstTurnRendezvousLoadBalancer {
         let chosen = if request.continuing_turn {
             continuing.map(|ranked| (ranked, None))
         } else {
-            let weight = |candidate: &RoutedClusterSnapshot| self.weight(candidate);
+            let weight =
+                |candidate: &RoutedClusterSnapshot| self.weight(candidate, default_capacity);
             bounded.map(|ranked| (ranked, None)).or_else(|| {
                 spill_open
                     .least_loaded(candidates, weight)
@@ -541,22 +702,25 @@ impl FirstTurnRendezvousLoadBalancer {
     }
 
     /// 1-based rank of `index` in the key's order over all candidates, or
-    /// `None` when it has no rendezvous weight. Used for the hint's rank depth.
+    /// `None` when it has no rendezvous weight (a zero ramp weight). Used for
+    /// the hint's rank depth.
     fn rank_in_order(
         &self,
         key: u64,
         request: &LoadBalancerRequest<'_>,
         candidates: &[RoutedClusterSnapshot],
         index: usize,
+        default_capacity: f64,
     ) -> Option<usize> {
         let hex = conversation_key_hex(key);
         let mut scorer = scorer_for_key(request, &hex);
         let target = &candidates[index];
-        let target_score = scorer.score_with_weight(target, self.weight(target)?)?;
+        let target_score =
+            scorer.score_with_weight(target, self.weight(target, default_capacity)?)?;
         let mut rank = 1;
         for candidate in candidates {
             if let Some(score) = self
-                .weight(candidate)
+                .weight(candidate, default_capacity)
                 .and_then(|weight| scorer.score_with_weight(candidate, weight))
                 && compare_ranked_candidate(score, candidate, target_score, target).is_lt()
             {
@@ -1348,13 +1512,15 @@ mod tests {
         }
         assert_eq!(seen.len(), 3, "round-robin visits every pool");
 
-        // Pools without capacity cannot be ranked: the fallback chooses.
-        let mut unranked = pools(&["a", "b"]);
-        for candidate in &mut unranked {
-            candidate.stats.last_mean_input_tps = 0.0;
-            candidate.stats.max_input_tps = None;
+        // Every ramp weight zero: nothing can be ranked, the fallback chooses.
+        fn no_ramp(_candidate: &RoutedClusterSnapshot) -> f64 {
+            0.0
         }
-        let picked = pick(&balancer(), &request(&target, Some(5)), &unranked).unwrap();
+        let unranked = balancer().with_signals(PoolSignals {
+            ramp_weight: no_ramp,
+            ..PoolSignals::default()
+        });
+        let picked = pick(&unranked, &request(&target, Some(5)), &pools(&["a", "b"])).unwrap();
         assert_eq!(picked.label, PlacementLabel::Fallback);
         assert_eq!(balancer().fallback.to_string(), "power-of-n");
     }
@@ -1588,6 +1754,220 @@ mod tests {
         let huge = vec![pool("a", 1e308), pool("b", 1e308)];
         let picked = pick(&balancer(), &request(&target, Some(9)), &huge).unwrap();
         assert_eq!(picked.label, PlacementLabel::Fallback);
+    }
+
+    /// A pool that reports no input rate (no declared capacity, no
+    /// `max_input_tps`, no `last_mean_input_tps`), as the Dynamo frontend.
+    fn no_rate(id: &str) -> RoutedClusterSnapshot {
+        let mut candidate = pool(id, 1000.0);
+        candidate.stats.last_mean_input_tps = 0.0;
+        candidate.stats.max_input_tps = None;
+        candidate
+    }
+
+    fn home_shares(
+        lb: &FirstTurnRendezvousLoadBalancer,
+        candidates: &[RoutedClusterSnapshot],
+        keys: u64,
+    ) -> std::collections::BTreeMap<String, f64> {
+        let mut shares = std::collections::BTreeMap::new();
+        for key in 0..keys {
+            *shares.entry(home(lb, key, candidates)).or_insert(0.0) += 1.0 / keys as f64;
+        }
+        shares
+    }
+
+    // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): the default weight is the median of the
+    // known capacities, else 1.0; declared capacities count as known.
+    #[test]
+    fn default_capacity_is_the_median_of_the_known_capacities() {
+        let declared = pool_declared_capacity;
+        assert_eq!(default_capacity(declared, &[]), 1.0);
+        assert_eq!(default_capacity(declared, &[no_rate("a")]), 1.0);
+        assert_eq!(
+            default_capacity(declared, &[pool("a", 1000.0), no_rate("b")]),
+            1000.0
+        );
+        assert_eq!(
+            default_capacity(
+                declared,
+                &[pool("a", 3000.0), no_rate("b"), pool("c", 1000.0)]
+            ),
+            2000.0
+        );
+        assert_eq!(
+            default_capacity(
+                declared,
+                &[
+                    pool("a", 7000.0),
+                    pool("b", 1000.0),
+                    pool("c", 2000.0),
+                    no_rate("d")
+                ]
+            ),
+            2000.0
+        );
+        assert_eq!(
+            default_capacity(declared, &[pool("a", f64::MAX), pool("b", f64::MAX)]),
+            f64::MAX,
+            "no overflow"
+        );
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            default_capacity(declared, &[pool("a", tiny), pool("b", tiny), no_rate("c")]),
+            tiny,
+            "no underflow to a zero weight"
+        );
+        fn declared_big(candidate: &RoutedClusterSnapshot) -> Option<f64> {
+            (candidate.cluster_id == "b").then_some(5000.0)
+        }
+        assert_eq!(
+            default_capacity(
+                declared_big,
+                &[pool("a", 1000.0), no_rate("b"), no_rate("c")]
+            ),
+            3000.0
+        );
+    }
+
+    // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): a pool that reports no rate is not
+    // skipped: it weighs the median of the others and is placed exactly like a pool of that
+    // capacity, for continuing turns and, through the bounded-load arithmetic, for new
+    // conversations; keys spread over every pool in proportion.
+    #[test]
+    fn a_pool_without_a_rate_is_placed_with_the_median_weight() {
+        let lb = balancer();
+        let target = target();
+        let defaulted = vec![pool("a", 1000.0), pool("b", 3000.0), no_rate("c")];
+        let as_median = vec![pool("a", 1000.0), pool("b", 3000.0), pool("c", 2000.0)];
+        for key in 0..2000 {
+            assert_eq!(
+                home(&lb, key, &defaulted),
+                home(&lb, key, &as_median),
+                "key {key}"
+            );
+        }
+        let shares = home_shares(&lb, &defaulted, 6000);
+        let expected = [("a", 1.0 / 6.0), ("b", 0.5), ("c", 1.0 / 3.0)];
+        for (id, share) in expected {
+            let got = shares.get(id).copied().unwrap_or(0.0);
+            assert!(
+                (got - share).abs() < 0.03,
+                "{id}: {got} for {share}: {shares:?}"
+            );
+        }
+
+        // New conversations under load: the default weight enters the load bound like any
+        // other, so every placement matches the one with the median capacity.
+        let mut rng = StdRng::seed_from_u64(0xdefa);
+        for _ in 0..50 {
+            let mut loaded = defaulted.clone();
+            let mut reference = as_median.clone();
+            for id in ["a", "b", "c"] {
+                let running = rng.random_range(0..CONCURRENCY + 5);
+                set_running(&mut loaded, id, running);
+                set_running(&mut reference, id, running);
+            }
+            for key in 0..40 {
+                assert_eq!(
+                    pick(&lb, &request(&target, Some(key)), &loaded),
+                    pick(&lb, &request(&target, Some(key)), &reference),
+                    "key {key}"
+                );
+            }
+        }
+    }
+
+    // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): with no pool reporting a rate,
+    // placement still ranks (no fallback), the same in any candidate order, and evenly.
+    #[test]
+    fn pools_without_any_rate_are_placed_deterministically_and_evenly() {
+        let lb = balancer();
+        let target = target();
+        let ids = ["a", "b", "c", "d"];
+        let unrated: Vec<_> = ids.iter().map(|id| no_rate(id)).collect();
+        let picked = pick(&lb, &request(&target, Some(1)), &unrated).unwrap();
+        assert_ne!(picked.label, PlacementLabel::Fallback);
+        let mut shuffled = unrated.clone();
+        shuffled.reverse();
+        let equal = pools(&ids);
+        for key in 0..2000 {
+            let home_unrated = home(&lb, key, &unrated);
+            assert_eq!(home_unrated, home(&lb, key, &shuffled), "key {key}");
+            assert_eq!(home_unrated, home(&lb, key, &equal), "key {key}");
+        }
+        let shares = home_shares(&lb, &unrated, 8000);
+        assert_eq!(shares.len(), 4, "{shares:?}");
+        for (id, share) in &shares {
+            assert!((share - 0.25).abs() < 0.03, "{id}: {share}");
+        }
+    }
+
+    // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): when the one defaulted pool starts
+    // reporting a rate, only its weight changes, so only keys to or from it move, about as many
+    // as its share changed.
+    #[test]
+    fn a_rate_appearing_moves_only_that_pools_keys() {
+        let lb = balancer();
+        let before = vec![
+            pool("a", 1000.0),
+            pool("b", 2000.0),
+            pool("c", 3000.0),
+            no_rate("d"),
+        ];
+        let mut after = before.clone();
+        after[3] = pool("d", 4000.0);
+        let keys = 8000;
+        let mut moved = 0;
+        for key in 0..keys {
+            let (was, is) = (home(&lb, key, &before), home(&lb, key, &after));
+            if was != is {
+                // d's weight rose from the median (2000) to 4000: keys only move to it.
+                assert_eq!(is, "d", "key {key} moved from {was} to {is}");
+                moved += 1;
+            }
+        }
+        // d's share goes from 2000 / 8000 to 4000 / 10000: 15 percent of the keys move.
+        let fraction = moved as f64 / keys as f64;
+        assert!((0.12..0.18).contains(&fraction), "{fraction}");
+    }
+
+    // D-SG-12 (SRD SEL-06): with a defaulted pool, removing a rated pool also moves keys that
+    // were never its own, between the defaulted pool and the rest, in proportion to the median's
+    // shift: here the defaulted pool's weight drops from 3000 to 2000, and about 6 percent of the
+    // other keys move, all away from it, none between two rated pools.
+    #[test]
+    fn removing_a_rated_pool_shifts_a_defaulted_pools_keys_by_the_median() {
+        let lb = balancer();
+        let all = vec![
+            pool("a", 1000.0),
+            pool("b", 3000.0),
+            no_rate("c"),
+            pool("d", 5000.0),
+        ];
+        let without_d: Vec<_> = all
+            .iter()
+            .filter(|candidate| candidate.cluster_id != "d")
+            .cloned()
+            .collect();
+        let (mut others, mut moved) = (0, 0);
+        for key in 0..8000 {
+            let before = home(&lb, key, &all);
+            if before == "d" {
+                continue;
+            }
+            others += 1;
+            let after = home(&lb, key, &without_d);
+            if after != before {
+                // c's weight fell from 3000 to 2000: keys only move away from it.
+                assert_eq!(before, "c", "key {key} moved from {before} to {after}");
+                moved += 1;
+            }
+        }
+        // About 6 percent (measured): c's weight fell by a third, and the keys it loses are
+        // those it held by a narrow margin.
+        let fraction = moved as f64 / others as f64;
+        assert!((0.04..0.09).contains(&fraction), "{fraction}");
     }
 
     // D-SG-12 (SRD SEL-06): a declared capacity outranks measured throughput.

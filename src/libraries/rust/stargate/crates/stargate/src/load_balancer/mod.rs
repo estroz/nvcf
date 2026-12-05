@@ -61,6 +61,7 @@ pub use config::{
     WaitAndWidenAlgorithmConfig,
 };
 pub use factory::create_load_balancer_with_config;
+pub(crate) use first_turn_rendezvous::weight_source as first_turn_weight_source;
 pub use request::{
     LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, PlacementLabel,
 };

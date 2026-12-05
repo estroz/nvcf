@@ -58,7 +58,8 @@ v2 path:
 6. Close the tunnel when no `poolHello` is accepted within
    `--quic-connect-timeout-ms` of opening it. A session that stops being a
    member because its pool was withdrawn gets one lease to send a new
-   `poolHello`.
+   `poolHello`. A `withdraw` from a session that is not a member does not
+   extend its deadline.
 
 A v2 tunnel needs no gRPC registration. It receives requests only while its
 replica is a member, that is after an accepted `poolHello`.
@@ -74,7 +75,7 @@ cap, per-list limits, unknown union member) ends the stream.
 | --- | --- | --- |
 | `poolHello` | validated, fenced by a withdrawal tombstone, then admitted | newer revision: replaces the announcement; otherwise acked without being applied |
 | `stateUpdate` | refused (`not a member: send poolHello first`) | needs the `publish` right; newer revision, or the same revision with no entries (a heartbeat): applied; otherwise acked without being applied |
-| `withdraw` | acked | the pool leaves the view at once, every replica included, and a tombstone fences the withdrawn declaration |
+| `withdraw` | needs the `publish` right; applied as for a member: records the tombstone, ends the members it covers, and removes a leased pool | needs the `publish` right; every member announcing the withdrawn generation or lower, or none, leaves at once (this one included); members announcing a higher generation stay; the pool leaves the view when none remain; a tombstone fences the withdrawn declaration |
 | `tokenRefresh` | verified | verified |
 | `ack`, `goAway` | refused | refused |
 
@@ -139,10 +140,11 @@ account>` (D-SEC-05); it never comes from a frame.
   share goes at once. When the last member of a pool goes, the pool stays in the
   view for `--pool-lease-ms`, keeping its incarnation memory; a reconnect within
   the lease resumes it. Then it expires (`pool_lease_expiries_total`).
-- **Withdraw.** Removes the pool from the view at once with no lease, ending
-  every member's registration, and leaves a tombstone (see
-  [Withdrawal fence](#withdrawal-fence-d-prl-02)). Replicas that are still
-  connected rejoin only with a new `poolHello` the tombstone admits.
+- **Withdraw.** Ends at once, with no lease, every member announcing the
+  withdrawn declaration (its generation or lower, or none), and leaves a
+  tombstone (see [Withdrawal fence](#withdrawal-fence-d-prl-02)). When no
+  member remains, the pool leaves the view. Replicas that are still connected
+  rejoin only with a new `poolHello` the tombstone admits.
 - **Drains (D-SG-23).** A member announcing `desiredState: draining` sets its
   drain deadline: `drainDeadlineUnixMs`, else the pool's default, 5 minutes
   after the pool's first drain announcement on this Stargate replica (the same
@@ -179,19 +181,36 @@ on the declaration generation, which the deployment mechanism stamps on every
 declaration and raises whenever it is created or replaced (the owning
 resource's creation time in milliseconds: opaque and rising).
 
-When a member sends `withdraw` for pool P, Stargate removes P from the view as
-before and keeps a tombstone (P, N, withdrawn at), where N is the higher of
-the generation in the `withdraw` and the one that member announced. While the
-tombstone is held:
+When a session of pool P sends `withdraw`, Stargate keeps a tombstone
+(P, N, withdrawn at), where N is the highest of the generation in the
+`withdraw`, the one the sending replica announced (if it is a member), and the
+generation of a tombstone P already holds. The pool is always the session's
+authenticated pool; the frame names none.
+
+Stargate records each member's announced generation on every `poolHello`. The
+withdrawal ends every member announcing N or lower, or no generation (a
+withdrawal without a generation ends only the members announcing none). A
+member that already announces a higher generation stays: it read a recreated
+declaration before a slower sibling read the deletion of the old one. When no
+member remains, P leaves the view (incarnations remembered for one lease).
+
+While the tombstone is held:
 
 | `poolHello` for P announces | Tombstone generation N | Result |
 | --- | --- | --- |
 | generation N or lower | N | refused: `pool withdrawn at generation N` |
 | no generation | N | refused: `pool withdrawn at generation N` |
-| generation higher than N | N | admitted; the tombstone is dropped |
-| a generation | none | admitted; the tombstone is dropped |
+| generation higher than N | N | admitted; the tombstone stays |
+| a generation | none | admitted; the tombstone stays |
 | no generation, process started before the withdrawal | none | refused: `pool withdrawn without a generation after this replica started` |
-| no generation, process started at or after the withdrawal | none | admitted; the tombstone stays for older processes |
+| no generation, process started at or after the withdrawal | none | admitted; the tombstone stays |
+
+The tombstone is a floor. Admitting a recreated declaration (a higher
+generation) does not drop it, so a sibling still at the withdrawn generation
+stays refused for the rest of the hold, also after the recreated pool rejoined.
+Admission only reads the tombstone: an admission that passes the fence but
+fails a later check (a stale incarnation, a routing key conflict) leaves the
+fence as it was.
 
 The process start time comes from the replica's incarnation (start time in
 Unix milliseconds, shifted left 16 bits) and is compared with Stargate's clock
@@ -209,15 +228,38 @@ Other rules:
   higher generation, so the table holds at most one tombstone per pool and its
   size is bounded by the pools the issuer registry admits.
 - A tombstone is held for `--pool-withdraw-tombstone-ms` (default 10 minutes,
-  longer than the slowest delivery of a deletion), then dropped.
-- Tombstones are per Stargate replica and not shared. Every pool proxy replica
-  sends `withdraw` on every control stream it holds, so the withdrawal reaches
-  every Stargate replica the pool connects to, and each fences itself.
+  longer than the slowest delivery of a deletion), then dropped. Each held
+  tombstone has one expiry task; a later `withdraw` of the pool aborts the
+  replaced tombstone's task, so a pool that cycles between a recreated
+  declaration and a `withdraw` never accumulates timers.
+- `withdraw` is applied whether or not the sending session is a member, as
+  long as its identity holds the `publish` right (otherwise it is refused with
+  `identity lacks the publish right`). A proxy replica whose stream to a
+  Stargate replica is not a member at that moment (it just redialed and its
+  declaration is already gone, or the pool is in its lease there) still fences
+  that replica.
+- Tombstones are in memory, per Stargate replica, and not shared. Every pool
+  proxy replica sends `withdraw` on every control stream it holds, so the
+  withdrawal reaches every Stargate replica the pool connects to, and each
+  fences itself. A restarted or newly scaled-out Stargate replica holds no
+  tombstone. What covers it is the relay-side rule that a `pool withdrawn`
+  refusal from any Stargate replica becomes a local withdraw, which the relay
+  sends on every control stream: a stale sibling admitted by the new replica
+  is refused by a replica that still holds the tombstone, and then withdraws
+  from the new one too. If every Stargate replica restarted within the hold,
+  nothing fences the pool until each sibling reads the deletion itself.
+- Generation-less declarations need a pod restart to come back within the
+  hold. Without a generation nothing orders a recreated declaration after the
+  deleted one, so processes that started before the withdrawal stay refused
+  for the whole hold (10 minutes by default); only a restarted process (a
+  newer incarnation) is admitted. Stamp declarations with a generation to
+  rejoin without a restart.
 - The registration stream cannot show a newer declaration: a projected pool
   (its pool ID comes from its token) is refused there while its tombstone is
   held (`pool withdrawn at generation N`, or `pool withdrawn without a
-  generation`). Legacy registrations (worker tokens) carry no pool ID and are
-  never fenced.
+  generation`), also after a recreated declaration rejoined over the control
+  stream. Legacy registrations (worker tokens) carry no pool ID and are never
+  fenced.
 - After a withdraw, the replica's incarnation memory is also kept for one lease
   (`stale incarnation`), independently of the tombstone.
 - A session whose pool was withdrawn stays open for one lease; if no
@@ -286,7 +328,7 @@ The default drain deadline (5 minutes) is a constant
 | `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
 | `stargate_pool_coverage_stargates` | Gauge | `pool_id` | Distinct Stargate replicas the pool's members report reaching |
 | `stargate_pool_coverage_missing_stargates` | Gauge | `pool_id` | Listed Stargate replicas the pool has not reached within the coverage grace |
-| `stargate_pool_withdraw_tombstones` | Gauge | none | Withdrawal tombstones held by this replica (one per pool withdrawn within the hold) |
+| `stargate_pool_withdraw_tombstones` | Gauge | none | Withdrawal tombstones held by this replica (one per pool withdrawn within the hold, also when a recreated declaration rejoined) |
 | `stargate_pool_withdraw_refusals_total` | Counter | `reason` | Announcements and registrations a tombstone refused: `generation` (at or below the withdrawn generation, or without one after a withdrawal with one), `incarnation` (no generation, process started before the withdrawal), `registration_stream` (gRPC registration of a withdrawn pool) |
 
 Pool IDs are bounded by the issuer registry. The per-pool gauges are removed
@@ -347,7 +389,8 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    and `desiredState: draining` stops new conversations for the whole pool.
 9. Send `withdraw` only when the pool declaration is deleted (every replica
    reads the same declaration and withdraws), with the deleted declaration's
-   `declarationGeneration`. Treat a `poolHello` refusal that starts with
+   `declarationGeneration`, on every control stream, member or not. Treat a
+   `poolHello` refusal that starts with
    `pool withdrawn` as permanent for that declaration: announce again only
    when a declaration with a higher generation arrives (without generations,
    only a restarted process is admitted while the tombstone is held).
@@ -357,13 +400,20 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
 
 ## Design Notes and Deviations
 
-- Withdrawal fence (D-PRL-02): a higher generation drops the tombstone, so
-  once a recreated declaration has rejoined, a sibling still at the old
-  generation is admitted again. The pool legitimately exists then, and the
-  sibling re-announces when it reads the new declaration. Without generations
-  the tombstone is not dropped by a newer process, because nothing orders the
-  declarations: processes that started before the withdrawal stay refused for
-  the whole hold.
+- Withdrawal fence (D-PRL-02): the tombstone is a floor for its whole hold. A
+  recreated declaration (a higher generation) rejoins at once, but a sibling
+  still at the withdrawn generation stays refused, so it cannot rejoin and then
+  knock the recreated pool out when it later reads the deletion. This extends
+  the SDD's "however late its copy of the declaration changes" across a
+  recreate. Without generations, processes that started before the withdrawal
+  stay refused for the whole hold, also after a declaration with a generation
+  rejoined.
+- Withdrawal by generation (D-SG-08, D-PRL-02): the SDD says a `withdraw` ends
+  the whole pool. Here it ends the members announcing the withdrawn generation
+  or lower (or none), and members that already announce a newer declaration
+  stay, because replicas see declaration changes at different times. When
+  every member announces the same declaration, as in a plain deletion, this is
+  the whole pool.
 
 - Revisions are compared per control stream; across streams of one replica the
   newest accepted `poolHello` supersedes (same or higher incarnation). The
@@ -375,8 +425,9 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
 - Stale or unknown load counters make the replica not offered for the model
   rather than offered with zeros, because `ModelStats` has no "unknown" for
   counters and no policy has a fallback for an unknown in-flight count.
-- `withdraw` ends the whole pool's membership, as SDD D-SG-08 and pool-link's
-  `Withdraw` say, not only the sending replica's.
+- `withdraw` ends the pool's membership, as SDD D-SG-08 and pool-link's
+  `Withdraw` say, not only the sending replica's (every member announcing the
+  withdrawn declaration).
 - A leased pool has no backend (its tunnels are gone), so the lease keeps its
   place in the view and its incarnation memory, not its routes.
 - The handshake still binds one routing key per namespace, so a `poolHello`

@@ -415,6 +415,7 @@ mod tests {
                 AnnouncedDrain::Active,
                 Duration::from_secs(300),
                 set(connected),
+                None,
             )
         };
         announce(&["sg-0"]);

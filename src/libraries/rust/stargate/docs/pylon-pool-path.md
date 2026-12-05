@@ -10,7 +10,7 @@ and [pool authentication](pool-authentication.md).
 Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
 to D-PRL-06 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
 D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2); D-DEP-01 (SDD 2.1). Requirements: SRD
-PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-09, RES-03, RES-07,
+PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-07, DSC-09, RES-03, RES-07,
 SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
 
 ## Source Checked
@@ -148,6 +148,10 @@ D-DEP-01):
 - `desired_state: draining` needs `drain_deadline_unix_ms`, or
   `drain_started_unix_ms` (deadline = start plus 5 minutes).
 - `weight` is 0 to 100.
+- `generation`: optional, at least 1, set by the automation that renders the
+  file (the owning resource's creation time in Unix milliseconds), never by
+  hand. Sent in every `poolHello` and in `withdraw`; it fences a withdrawal
+  ([Withdraw](#withdraw)).
 - The file is at most 256 KiB (the control-frame cap) and UTF-8, and the
   declaration must fit one `poolHello` frame, with room for 256 connected
   Stargate IDs (the Dynamo frontend's check).
@@ -223,8 +227,8 @@ Membership stays visible to operators per Stargate replica:
 | `pylon_l2_joined` | none | 1 once this replica was first a member; from then readiness follows Pylon's own state |
 
 A withdrawn Pylon closes its tunnels and has no other ingress on this path,
-so it turns unready; the SDD keeps a withdrawn Dynamo frontend ready only
-because it still serves direct clients.
+so it turns unready until it rejoins ([Withdraw](#withdraw)); the SDD keeps a
+withdrawn Dynamo frontend ready only because it still serves direct clients.
 
 ## Shutdown
 
@@ -253,11 +257,21 @@ on a sibling (`pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_ser
 
 ## Withdraw
 
-When the declaration file is deleted, every replica sends `withdraw`, which
-removes the whole pool from each Stargate replica at once. Pylon then closes
-its tunnels, stops following the replica list (it presents its token to the
-seed no more), and stays up, unready, announcing nothing, until it is
-stopped. Rejoining needs a restart with a declaration file present.
+When the declaration file is deleted, every replica sends `withdraw` with the
+declaration's `generation`, which removes the whole pool from each Stargate
+replica at once (D-PRL-02). Pylon then closes its tunnels, stops following the
+replica list (it presents its token to the seed no more), and stays up,
+unready, announcing nothing. It keeps reading the declaration file every
+second:
+
+| The file comes back with | Pylon |
+| --- | --- |
+| a `generation` above the withdrawn one (the pool was recreated) | rejoins without a restart: announces the new declaration, dials its tunnels again (and follows the replica list again), and is unready until a Stargate replica counts it a member again (the first-join rule, [Readiness](#readiness)) |
+| the same or a lower `generation`, or none | stays withdrawn, and logs it once: Stargate would refuse the announcement (it fences the withdrawn generation) |
+| anything, after a withdrawal without a `generation` | stays withdrawn until a restart |
+
+A later deletion withdraws again, at the new generation. A replica that
+restarts reads the file at startup and announces whatever it finds.
 
 ## Not Covered Yet
 

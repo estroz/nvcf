@@ -44,6 +44,9 @@
 //! - D-PXY-05 (PXY-08, MDL-02): a replica is not ready before its first join (a rollout waits
 //!   for it); once joined, a Stargate and replica-list outage leaves it ready, readiness follows
 //!   the engine, and membership stays visible per Stargate replica as a metric.
+//! - D-PRL-02 (PRL-02, DSC-07), the withdraw fence on Pylon's side: after a withdraw, a
+//!   declaration recreated at a higher generation rejoins without a restart (fixed seeds and
+//!   discovery); an equal or missing generation stays withdrawn.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -1447,6 +1450,129 @@ async fn deleting_the_declaration_withdraws_the_pool() {
     );
     let result = fixture.chat("after-withdraw").await;
     assert_ne!(result.status, 200, "{result:?}");
+    fixture.shutdown().await;
+}
+
+/// The withdraw fence against real Stargate, for `options` (fixed seeds or discovery): a
+/// declaration at generation N is deleted and the pool withdrawn; files at N and without a
+/// generation leave it withdrawn; a file at N + 1 rejoins without a restart.
+async fn withdraw_fence_rejoins_at_a_higher_generation(fixture: &Fixture, options: ReplicaOptions) {
+    const N: u64 = 1_796_083_200_000;
+    let declared = |generation: Option<u64>, model: &str| {
+        let mut json = pool_declaration(json!({}));
+        json["models"][0]["name"] = model.into();
+        if let Some(generation) = generation {
+            json["generation"] = generation.into();
+        }
+        json
+    };
+    let declaration = fixture.declaration("pool.json", declared(Some(N), MODEL));
+    let mut replica = Replica::start(fixture, "replica-a", &declaration, options).await;
+    replica.wait_ready().await;
+    fixture
+        .wait_offered("replica-a offered", &["replica-a"])
+        .await;
+    fixture.chat("before-withdraw").await.assert_complete();
+
+    std::fs::remove_file(&declaration).unwrap();
+    fixture.wait_offered("the pool withdrawn", &[]).await;
+    eventually("withdrawn at N, unready, the tunnels closed", || async {
+        let handle = replica.handle();
+        let withdrawn = matches!(
+            handle.relay_role().phase(),
+            RolePhase::Withdrawn {
+                generation: Some(N),
+                ..
+            }
+        );
+        let closed = handle
+            .replica_statuses()
+            .iter()
+            .all(|(_, status)| *status == ReplicaStatus::Stopped);
+        if withdrawn && closed && !handle.is_ready() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{:?}, {:?}",
+                handle.relay_role().phase(),
+                handle.replica_statuses()
+            ))
+        }
+    })
+    .await;
+    let sessions = replica.handle().relay_role().stats().sessions;
+    let hellos = || {
+        fixture.metric(
+            "pool_control_frames_total",
+            &[("frame", "pool_hello"), ("result", "applied")],
+        )
+    };
+    let hellos_withdrawn = hellos();
+
+    // The same generation, then none: Pylon stays withdrawn and dials nothing.
+    for generation in [Some(N), None] {
+        std::fs::write(&declaration, declared(generation, MODEL).to_string()).unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let handle = replica.handle();
+        assert!(
+            matches!(
+                handle.relay_role().phase(),
+                RolePhase::Withdrawn {
+                    generation: Some(N),
+                    ..
+                }
+            ),
+            "{generation:?}: {:?}",
+            handle.relay_role().phase()
+        );
+        assert!(!handle.is_ready());
+        assert_eq!(
+            handle.relay_role().stats().sessions,
+            sessions,
+            "nothing dialed"
+        );
+        assert!(fixture.offered_ids().await.is_empty());
+    }
+    assert_eq!(hellos(), hellos_withdrawn);
+
+    // N + 1: the pool rejoins without a restart; readiness waits for the new first join.
+    std::fs::write(&declaration, declared(Some(N + 1), MODEL).to_string()).unwrap();
+    replica.wait_ready().await;
+    assert!(replica.handle().has_joined());
+    assert_eq!(replica.handle().relay_role().phase(), RolePhase::Serving);
+    assert!(
+        replica.handle().relay_role().stats().sessions > sessions,
+        "dialed again"
+    );
+    assert!(hellos() > hellos_withdrawn);
+    fixture
+        .wait_offered("replica-a offered again", &["replica-a"])
+        .await;
+    let result = fixture.chat("after-rejoin").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    replica.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): the withdraw fence with fixed seeds
+// (`--l2-seed`): Pylon's supervisor dials again on the rejoin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_pool_rejoins_at_a_higher_generation_with_fixed_seeds() {
+    let fixture = Fixture::start("sg-pool-fence", &[""]).await;
+    withdraw_fence_rejoins_at_a_higher_generation(&fixture, ReplicaOptions::default()).await;
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05): the withdraw fence with discovery: the
+// follower and the tunnel set stop on the withdraw and run again on the rejoin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_pool_rejoins_at_a_higher_generation_with_discovery() {
+    let fixture = Fixture::start_with("sg-pool-fence", &[""], |config| {
+        list_region(config, "region-a", true);
+    })
+    .await;
+    let seed = format!("http://{}", fixture.grpc_addr);
+    withdraw_fence_rejoins_at_a_higher_generation(&fixture, follow_seed(seed)).await;
     fixture.shutdown().await;
 }
 

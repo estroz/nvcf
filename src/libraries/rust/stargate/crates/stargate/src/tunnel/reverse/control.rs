@@ -59,7 +59,7 @@
 //! |---|---|---|
 //! | `poolHello` | validated, fenced by a withdrawal tombstone, then admitted (joins the pool) | revision newer: replaces the announcement; else acked, not applied |
 //! | `stateUpdate` | rejected (`ack` with a reason) | needs `publish`; revision newer, or equal with no entries (a heartbeat): applied; else acked, not applied |
-//! | `withdraw` | acked | the pool leaves the view at once, every member included; a tombstone fences the withdrawn declaration generation (D-PRL-02) |
+//! | `withdraw` | needs `publish`; applied as for a member (a leased pool leaves the view) | needs `publish`; every member announcing the withdrawn declaration generation or lower, or none, leaves at once (this one included), members announcing a higher one stay, and the pool leaves the view when none remain; a tombstone fences the withdrawn generation (D-PRL-02) |
 //! | `tokenRefresh` | verified | verified |
 //! | `ack`, `goAway` | rejected | rejected |
 //!
@@ -67,7 +67,15 @@
 //! rejected frame, the reason. A frame that does not decode (including over-size frames and
 //! over-long lists) ends the stream. A session that is not a member is closed unless a
 //! `poolHello` is accepted within the connect timeout of the tunnel opening (or within one lease
-//! after its pool was withdrawn).
+//! after its membership was withdrawn); a `withdraw` from a session that is not a member does not
+//! extend that.
+//!
+//! Design note (D-PRL-02, D-SG-08): a `withdraw` is applied whether or not the session is a
+//! member. A proxy replica sends it on every control stream it holds, and one that is not a
+//! member on some Stargate replica at that moment (it just redialed and its declaration is
+//! already gone, or its pool is in its lease there) must still fence that replica. The pool is
+//! the stream's authenticated pool, never one named in a frame, and the principal must hold
+//! `publish` for it, so a `withdraw` cannot reach another pool.
 //!
 //! Design note (D-SG-08): revisions are compared per control stream. Across streams of one
 //! replica the newest accepted `poolHello` wins: it supersedes the older stream's membership
@@ -748,11 +756,14 @@ impl ControlSession {
         });
         let connected: BTreeSet<String> = hello.connected_stargates.iter().cloned().collect();
         if let Some(membership) = &self.membership {
+            // D-PRL-02 (SRD PRL-02, DSC-07): the member's announced generation, recorded on
+            // every hello, decides whether a later withdrawal ends it.
             self.runtime.state.pools().announce(
                 &membership.member,
                 drain,
                 self.runtime.proxy.pool_control.default_drain_deadline,
                 connected,
+                hello.declaration_generation,
             );
         }
         info!(
@@ -938,16 +949,24 @@ impl ControlSession {
         FrameOutcome::Applied
     }
 
-    // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends the pool's membership at once
-    // and fences the withdrawn declaration with a tombstone.
+    // D-SG-08 (SRD DSC-07, PRL-02), D-PRL-02 (SRD PRL-02, DSC-07): withdraw ends the withdrawn
+    // declaration's membership at once and fences it with a tombstone, whether or not this
+    // session is a member (see the module docs).
     async fn on_withdraw(&mut self, withdraw: Withdraw) -> FrameOutcome {
-        if self.membership.is_none() {
-            return FrameOutcome::Applied;
+        // D-SEC-05 (SRD PSA-10): a withdrawal changes the pool's state, so it needs the publish
+        // right, as an announcement does. The pool is the principal's, never the frame's.
+        if !self.principal.has_right(PoolRight::Publish) {
+            self.runtime.proxy.authenticator().record_refusal(
+                &AuthRefusal::new(AuthRefusalReason::MissingRight),
+                "withdraw",
+            );
+            return FrameOutcome::Rejected("identity lacks the publish right".to_string());
         }
         let state = self.runtime.state.clone();
         let lease = self.runtime.proxy.pool_control.lease;
         // The fence covers the declaration being withdrawn: the generation the withdraw names,
-        // and at least the one this replica announced.
+        // and at least the one this replica announced, so a member's withdrawal always ends its
+        // own membership.
         let announced = self.hello.as_ref().and_then(|hello| hello.generation);
         let generation = withdraw.declaration_generation.max(announced);
         let withdrawn = state.pools().withdraw(
@@ -966,31 +985,38 @@ impl ControlSession {
                 generation.tunnel_connections().retire();
             }
         }
-        self.membership = None;
+        let was_member = self.membership.take().is_some();
         self.hello = None;
         self.shares.clear();
-        self.hello_deadline = Some(Instant::now() + lease);
+        // One lease to announce a newer declaration; a session that is not a member keeps its
+        // deadline, so repeated withdraws never keep it open.
+        self.hello_deadline
+            .get_or_insert_with(|| Instant::now() + lease);
         info!(
             pool_id = %self.principal.pool_id,
             issuer = %self.principal.issuer,
             namespace = %self.principal.identity.namespace,
             service_account = %self.principal.identity.service_account,
             replica_id = %self.replica_id,
+            from_member = was_member,
             members = members.len(),
+            remaining = withdrawn.remaining,
             reason = %withdraw.reason,
             declaration_generation = ?withdrawn.generation,
-            "pool withdrew from the pool view; holding its tombstone"
+            "pool declaration withdrawn; holding its tombstone"
         );
         FrameOutcome::Applied
     }
 
-    // D-PRL-02 (SRD PRL-02): a tombstone is held for a bounded time, then dropped.
+    // D-PRL-02 (SRD PRL-02): a tombstone is held for a bounded time, then dropped. One task per
+    // tombstone: a newer withdrawal of the pool aborts it, so a pool cycling between a higher
+    // generation and a withdraw never accumulates timers.
     fn spawn_tombstone_expiry(&self, ticket: TombstoneTicket) {
         let state = self.runtime.state.clone();
         let shutdown = self.runtime.shutdown.clone();
         let hold = self.runtime.proxy.pool_control.withdraw_tombstone;
         let pool_id = self.principal.pool_id.clone();
-        self.runtime.task_tracker.spawn(async move {
+        let task = self.runtime.task_tracker.spawn(async move {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = tokio::time::sleep(hold) => {}
@@ -1003,6 +1029,11 @@ impl ControlSession {
                 );
             }
         });
+        self.runtime.state.pools().arm_tombstone_expiry(
+            &self.principal.pool_id,
+            ticket,
+            task.abort_handle(),
+        );
     }
 
     // D-SEC-03 (SRD PSA-02, PSA-06), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-06 (SRD PSA-12):

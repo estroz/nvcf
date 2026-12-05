@@ -425,6 +425,18 @@ struct Args {
         value_name = "MS"
     )]
     pool_go_away_drain_ms: Option<u64>,
+    /// How long a pool's `withdraw` tombstone is held (SDD D-PRL-02). While it is held,
+    /// announcements of the withdrawn declaration (its generation or lower, or, without
+    /// generations, from processes started before the withdrawal) are refused. Longer than the
+    /// slowest delivery of a declaration's deletion to the pool's replicas.
+    #[arg(
+        long,
+        default_value_t = PoolControlConfig::DEFAULT_WITHDRAW_TOMBSTONE.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_POOL_WITHDRAW_TOMBSTONE_MS",
+        value_name = "MS"
+    )]
+    pool_withdraw_tombstone_ms: u64,
     /// Development only: accept pool connections without a credential when no
     /// pool authenticator is configured. Without it such pools are refused.
     /// Rejected by `--production-config-check`.
@@ -763,6 +775,15 @@ mod tests {
             config.go_away_drain,
             Duration::from_secs(25),
             "the goAway drain stays under the 30 s shutdown budget"
+        );
+        assert_eq!(config.withdraw_tombstone, Duration::from_secs(600));
+        let config =
+            pool_control_config_from_args(&parse_args("--pool-withdraw-tombstone-ms 1500"))
+                .expect("custom tombstone hold");
+        assert_eq!(config.withdraw_tombstone, Duration::from_millis(1500));
+        assert_parse_error(
+            "--pool-withdraw-tombstone-ms 0",
+            "--pool-withdraw-tombstone-ms",
         );
 
         let config = pool_control_config_from_args(&parse_args(

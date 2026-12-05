@@ -57,9 +57,9 @@
 //!
 //! | Frame | Not a member | Member |
 //! |---|---|---|
-//! | `poolHello` | validated, then admitted (joins the pool) | revision newer: replaces the announcement; else acked, not applied |
+//! | `poolHello` | validated, fenced by a withdrawal tombstone, then admitted (joins the pool) | revision newer: replaces the announcement; else acked, not applied |
 //! | `stateUpdate` | rejected (`ack` with a reason) | needs `publish`; revision newer, or equal with no entries (a heartbeat): applied; else acked, not applied |
-//! | `withdraw` | acked | the pool leaves the view at once, every member included |
+//! | `withdraw` | acked | the pool leaves the view at once, every member included; a tombstone fences the withdrawn declaration generation (D-PRL-02) |
 //! | `tokenRefresh` | verified | verified |
 //! | `ack`, `goAway` | rejected | rejected |
 //!
@@ -114,7 +114,7 @@ use crate::auth::{AuthPurpose, AuthRefusal, AuthRefusalReason, PoolPrincipal, Po
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
     AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd, MemberSlot, PoolMember,
-    RegistrationIdentity, StargateState,
+    RegistrationIdentity, StargateState, TombstoneTicket, WithdrawFence,
 };
 
 use super::super::QuicHttpProxy;
@@ -151,6 +151,9 @@ pub struct PoolControlConfig {
     /// shutdown budget (`--shutdown-drain-timeout-ms`), so every tunnel closes with
     /// `StreamStopCode::GoAway` before the process exits.
     pub go_away_drain: Duration,
+    /// How long a `withdraw` tombstone fences the withdrawn declaration (D-PRL-02): longer than
+    /// the slowest delivery of a declaration's deletion to the pool's replicas.
+    pub withdraw_tombstone: Duration,
 }
 
 impl PoolControlConfig {
@@ -162,6 +165,8 @@ impl PoolControlConfig {
     pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(1);
     /// SDD D-SG-23: default drain deadline (Proposed 5 min).
     pub const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(5 * 60);
+    /// SDD D-PRL-02: how long a withdrawal tombstone is held (Proposed 10 min).
+    pub const DEFAULT_WITHDRAW_TOMBSTONE: Duration = Duration::from_secs(10 * 60);
     /// Default goAway drain: 25 s, under Stargate's default 30 s `--shutdown-drain-timeout-ms`.
     pub const DEFAULT_GO_AWAY_DRAIN: Duration = Duration::from_secs(25);
 
@@ -213,6 +218,7 @@ impl PoolControlConfig {
             ("pool heartbeat", self.heartbeat),
             ("pool default drain deadline", self.default_drain_deadline),
             ("pool goAway drain", self.go_away_drain),
+            ("pool withdraw tombstone", self.withdraw_tombstone),
         ] {
             if value.is_zero() {
                 return Err(format!("{name} must be greater than zero"));
@@ -249,6 +255,7 @@ impl Default for PoolControlConfig {
             heartbeat: Self::DEFAULT_HEARTBEAT,
             default_drain_deadline: Self::DEFAULT_DRAIN_DEADLINE,
             go_away_drain: Self::DEFAULT_GO_AWAY_DRAIN,
+            withdraw_tombstone: Self::DEFAULT_WITHDRAW_TOMBSTONE,
         }
     }
 }
@@ -317,6 +324,8 @@ struct AcceptedHello {
     models: BTreeSet<String>,
     /// This replica's announced desired state.
     drain: AnnouncedDrain,
+    /// Generation of the announced declaration (D-PRL-02); `None` when it has none.
+    generation: Option<u64>,
 }
 
 struct Membership {
@@ -725,7 +734,7 @@ impl ControlSession {
         let models = self.declared_models(&announced);
         let drain = self.member_drain(&hello, receipt);
         if self.membership.is_none()
-            && let Err(reason) = self.join().await
+            && let Err(reason) = self.join(hello.declaration_generation).await
         {
             return FrameOutcome::Rejected(reason);
         }
@@ -735,6 +744,7 @@ impl ControlSession {
             announced,
             models,
             drain,
+            generation: hello.declaration_generation,
         });
         let connected: BTreeSet<String> = hello.connected_stargates.iter().cloned().collect();
         if let Some(membership) = &self.membership {
@@ -756,6 +766,7 @@ impl ControlSession {
             draining = matches!(drain, AnnouncedDrain::Draining(_)),
             weight = ?hello.weight,
             connected_stargates = hello.connected_stargates.len(),
+            declaration_generation = ?hello.declaration_generation,
             "pool announcement applied"
         );
         self.reapply().await;
@@ -763,8 +774,12 @@ impl ControlSession {
     }
 
     // D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-SG-19 (SRD SEL-13), D-PRL-04 (SRD PRL-04): join
-    // the pool view as one backend of the pool's cluster.
-    async fn join(&mut self) -> std::result::Result<(), String> {
+    // the pool view as one backend of the pool's cluster. D-PRL-02 (SRD PRL-02): a withdrawn
+    // pool's tombstone fences announcements of the withdrawn declaration.
+    async fn join(
+        &mut self,
+        declaration_generation: Option<u64>,
+    ) -> std::result::Result<(), String> {
         let state = self.runtime.state.clone();
         // D-SG-08 (SRD DSC-07): the replica's admissions run one at a time, so a newer hello
         // supersedes a finished older one instead of racing it for the registration key.
@@ -778,6 +793,7 @@ impl ControlSession {
                 replica_id: &self.replica_id,
                 incarnation: self.incarnation,
                 routing_key: self.principal.routing_key.as_deref(),
+                declaration_generation,
             })
             .map_err(|refusal| refusal.to_string())?;
         if let Some(previous) = &admitted.superseded {
@@ -922,14 +938,29 @@ impl ControlSession {
         FrameOutcome::Applied
     }
 
-    // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends the pool's membership at once.
+    // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends the pool's membership at once
+    // and fences the withdrawn declaration with a tombstone.
     async fn on_withdraw(&mut self, withdraw: Withdraw) -> FrameOutcome {
         if self.membership.is_none() {
             return FrameOutcome::Applied;
         }
         let state = self.runtime.state.clone();
         let lease = self.runtime.proxy.pool_control.lease;
-        let members = state.pools().withdraw(&self.principal.pool_id, lease);
+        // The fence covers the declaration being withdrawn: the generation the withdraw names,
+        // and at least the one this replica announced.
+        let announced = self.hello.as_ref().and_then(|hello| hello.generation);
+        let generation = withdraw.declaration_generation.max(announced);
+        let withdrawn = state.pools().withdraw(
+            &self.principal.pool_id,
+            lease,
+            WithdrawFence {
+                generation,
+                withdrawn_at_unix_ms: share::unix_ms(std::time::SystemTime::now()),
+                hold: self.runtime.proxy.pool_control.withdraw_tombstone,
+            },
+        );
+        self.spawn_tombstone_expiry(withdrawn.tombstone);
+        let members = withdrawn.members;
         for member in &members {
             if let Some(generation) = state.end_pool_member(member, MemberEnd::Withdrawn).await {
                 generation.tunnel_connections().retire();
@@ -947,9 +978,31 @@ impl ControlSession {
             replica_id = %self.replica_id,
             members = members.len(),
             reason = %withdraw.reason,
-            "pool withdrew from the pool view"
+            declaration_generation = ?withdrawn.generation,
+            "pool withdrew from the pool view; holding its tombstone"
         );
         FrameOutcome::Applied
+    }
+
+    // D-PRL-02 (SRD PRL-02): a tombstone is held for a bounded time, then dropped.
+    fn spawn_tombstone_expiry(&self, ticket: TombstoneTicket) {
+        let state = self.runtime.state.clone();
+        let shutdown = self.runtime.shutdown.clone();
+        let hold = self.runtime.proxy.pool_control.withdraw_tombstone;
+        let pool_id = self.principal.pool_id.clone();
+        self.runtime.task_tracker.spawn(async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(hold) => {}
+            }
+            if state.pools().expire_tombstone(&pool_id, ticket) {
+                info!(
+                    pool_id = %pool_id,
+                    hold_ms = hold.as_millis() as u64,
+                    "pool withdrawal tombstone dropped"
+                );
+            }
+        });
     }
 
     // D-SEC-03 (SRD PSA-02, PSA-06), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-06 (SRD PSA-12):

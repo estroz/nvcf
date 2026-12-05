@@ -23,7 +23,7 @@ PSA-08 to PSA-11, OBS-11.
 - `crates/stargate/src/tunnel/reverse/control/share.rs`: `ReplicaShares`
   (replace-per-model state, freshness, mapping to `ModelStats`)
 - `crates/stargate/src/routing_state/pool_view.rs`: `PoolView` (members,
-  incarnations, leases, withdraw, drains, coverage)
+  incarnations, leases, withdraw and its tombstones, drains, coverage)
 - `crates/stargate/src/routing_state/registration.rs`: `RegistrationSource`
   (one membership path per pool), `PoolDrainDeadline`
 - `crates/stargate/src/load_balancer/first_turn_rendezvous.rs`:
@@ -72,9 +72,9 @@ cap, per-list limits, unknown union member) ends the stream.
 
 | Frame | Not a member | Member |
 | --- | --- | --- |
-| `poolHello` | validated, then admitted | newer revision: replaces the announcement; otherwise acked without being applied |
+| `poolHello` | validated, fenced by a withdrawal tombstone, then admitted | newer revision: replaces the announcement; otherwise acked without being applied |
 | `stateUpdate` | refused (`not a member: send poolHello first`) | needs the `publish` right; newer revision, or the same revision with no entries (a heartbeat): applied; otherwise acked without being applied |
-| `withdraw` | acked | the pool leaves the view at once, every replica included |
+| `withdraw` | acked | the pool leaves the view at once, every replica included, and a tombstone fences the withdrawn declaration |
 | `tokenRefresh` | verified | verified |
 | `ack`, `goAway` | refused | refused |
 
@@ -140,8 +140,9 @@ account>` (D-SEC-05); it never comes from a frame.
   view for `--pool-lease-ms`, keeping its incarnation memory; a reconnect within
   the lease resumes it. Then it expires (`pool_lease_expiries_total`).
 - **Withdraw.** Removes the pool from the view at once with no lease, ending
-  every member's registration. Replicas that are still connected rejoin only
-  with a new `poolHello`.
+  every member's registration, and leaves a tombstone (see
+  [Withdrawal fence](#withdrawal-fence-d-prl-02)). Replicas that are still
+  connected rejoin only with a new `poolHello` the tombstone admits.
 - **Drains (D-SG-23).** A member announcing `desiredState: draining` sets its
   drain deadline: `drainDeadlineUnixMs`, else the pool's default, 5 minutes
   after the pool's first drain announcement on this Stargate replica (the same
@@ -166,6 +167,61 @@ account>` (D-SEC-05); it never comes from a frame.
   (WatchStargates v2) a pool has not reached within `--pool-coverage-grace-ms`
   are reported as `pool_coverage_missing_stargates` and in `/debug/state`
   ([replica discovery](replica-discovery.md#coverage-d-dsc-05)).
+
+## Withdrawal Fence (D-PRL-02)
+
+A pool declaration is deleted once, but its replicas see the deletion at
+different times (a mounted file updates per pod). Without a fence, the first
+replica's `withdraw` removes the pool and a sibling that still sees the old
+declaration announces it again within a heartbeat, so the pool serves until
+the slowest replica sees the deletion. The fence (SDD D-PRL-02, D-SG-08) keys
+on the declaration generation, which the deployment mechanism stamps on every
+declaration and raises whenever it is created or replaced (the owning
+resource's creation time in milliseconds: opaque and rising).
+
+When a member sends `withdraw` for pool P, Stargate removes P from the view as
+before and keeps a tombstone (P, N, withdrawn at), where N is the higher of
+the generation in the `withdraw` and the one that member announced. While the
+tombstone is held:
+
+| `poolHello` for P announces | Tombstone generation N | Result |
+| --- | --- | --- |
+| generation N or lower | N | refused: `pool withdrawn at generation N` |
+| no generation | N | refused: `pool withdrawn at generation N` |
+| generation higher than N | N | admitted; the tombstone is dropped |
+| a generation | none | admitted; the tombstone is dropped |
+| no generation, process started before the withdrawal | none | refused: `pool withdrawn without a generation after this replica started` |
+| no generation, process started at or after the withdrawal | none | admitted; the tombstone stays for older processes |
+
+The process start time comes from the replica's incarnation (start time in
+Unix milliseconds, shifted left 16 bits) and is compared with Stargate's clock
+at the withdrawal, so clock skew between a pod and Stargate shifts the line by
+the skew.
+
+Every fence refusal starts with `pool withdrawn`. A pool proxy treats it as
+permanent for the declaration it announced: it stops announcing that
+declaration and announces again when it reads a declaration with a higher
+generation (or, without generations, after a restart).
+
+Other rules:
+
+- A later `withdraw` of the same pool replaces its tombstone, keeping the
+  higher generation, so the table holds at most one tombstone per pool and its
+  size is bounded by the pools the issuer registry admits.
+- A tombstone is held for `--pool-withdraw-tombstone-ms` (default 10 minutes,
+  longer than the slowest delivery of a deletion), then dropped.
+- Tombstones are per Stargate replica and not shared. Every pool proxy replica
+  sends `withdraw` on every control stream it holds, so the withdrawal reaches
+  every Stargate replica the pool connects to, and each fences itself.
+- The registration stream cannot show a newer declaration: a projected pool
+  (its pool ID comes from its token) is refused there while its tombstone is
+  held (`pool withdrawn at generation N`, or `pool withdrawn without a
+  generation`). Legacy registrations (worker tokens) carry no pool ID and are
+  never fenced.
+- After a withdraw, the replica's incarnation memory is also kept for one lease
+  (`stale incarnation`), independently of the tombstone.
+- A session whose pool was withdrawn stays open for one lease; if no
+  `poolHello` is accepted by then, Stargate closes the tunnel.
 
 ## Token Refresh and Revalidation (D-SEC-03)
 
@@ -215,6 +271,7 @@ it closes the remaining (v1) tunnels.
 | `--pool-state-freshness-ms` | `STARGATE_POOL_STATE_FRESHNESS_MS` | `5000` | Freshness window per reported value; must exceed the heartbeat |
 | `--pool-heartbeat-ms` | `STARGATE_POOL_HEARTBEAT_MS` | `1000` | `stateUpdate` heartbeat interval announced as `heartbeatMs`; `1` to `4294967295` |
 | `--pool-go-away-drain-ms` | `STARGATE_POOL_GO_AWAY_DRAIN_MS` | five sixths of `--shutdown-drain-timeout-ms`, capped at that budget less 250 ms | Drain announced in `goAway` and the longest time a v2 tunnel keeps in-flight requests on shutdown; must be at least 250 ms (the listener's slack) below `--shutdown-drain-timeout-ms` |
+| `--pool-withdraw-tombstone-ms` | `STARGATE_POOL_WITHDRAW_TOMBSTONE_MS` | `600000` | How long a withdrawal tombstone fences the withdrawn declaration |
 
 The default drain deadline (5 minutes) is a constant
 (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
@@ -229,6 +286,8 @@ The default drain deadline (5 minutes) is a constant
 | `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
 | `stargate_pool_coverage_stargates` | Gauge | `pool_id` | Distinct Stargate replicas the pool's members report reaching |
 | `stargate_pool_coverage_missing_stargates` | Gauge | `pool_id` | Listed Stargate replicas the pool has not reached within the coverage grace |
+| `stargate_pool_withdraw_tombstones` | Gauge | none | Withdrawal tombstones held by this replica (one per pool withdrawn within the hold) |
+| `stargate_pool_withdraw_refusals_total` | Counter | `reason` | Announcements and registrations a tombstone refused: `generation` (at or below the withdrawn generation, or without one after a withdrawal with one), `incarnation` (no generation, process started before the withdrawal), `registration_stream` (gRPC registration of a withdrawn pool) |
 
 Pool IDs are bounded by the issuer registry. The per-pool gauges are removed
 when a pool leaves the view; the per-pool counters keep their totals for the
@@ -252,7 +311,9 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    (default 2 s): the handshake's `replicaId` and `incarnation`, a revision,
    `backendKind` (`dynamo` or `openai_http`), declared `features`, the bound
    `routingKey` (none for unscoped), `models`, `desiredState`, optional
-   `weight`, and `connectedStargates`. `desiredState` is the pool's declared
+   `weight`, `connectedStargates`, and `declarationGeneration`, the generation
+   stamped on the pool declaration (D-PRL-02; leave it unset only when the
+   declaration has none). `desiredState` is the pool's declared
    state, never the replica's own. When it is `draining`, always send
    `drainDeadlineUnixMs`, computed once from the declaration (its deadline, or
    the declaration's drain start plus the default 5 minutes), so every Stargate
@@ -285,12 +346,24 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    whole pool's membership on that Stargate replica, every replica included,
    and `desiredState: draining` stops new conversations for the whole pool.
 9. Send `withdraw` only when the pool declaration is deleted (every replica
-   reads the same declaration and withdraws).
+   reads the same declaration and withdraws), with the deleted declaration's
+   `declarationGeneration`. Treat a `poolHello` refusal that starts with
+   `pool withdrawn` as permanent for that declaration: announce again only
+   when a declaration with a higher generation arrives (without generations,
+   only a restarted process is admitted while the tombstone is held).
 10. On `goAway`, keep serving in-flight request streams until the deadline,
     open no new work on that tunnel, and dial the other discovered replicas.
 11. After a restart, use the new incarnation; a lower one is refused.
 
 ## Design Notes and Deviations
+
+- Withdrawal fence (D-PRL-02): a higher generation drops the tombstone, so
+  once a recreated declaration has rejoined, a sibling still at the old
+  generation is admitted again. The pool legitimately exists then, and the
+  sibling re-announces when it reads the new declaration. Without generations
+  the tombstone is not dropped by a newer process, because nothing orders the
+  declarations: processes that started before the withdrawal stay refused for
+  the whole hold.
 
 - Revisions are compared per control stream; across streams of one replica the
   newest accepted `poolHello` supersedes (same or higher incarnation). The

@@ -265,6 +265,7 @@ fn test_config() -> PoolControlConfig {
         heartbeat: Duration::from_millis(100),
         default_drain_deadline: Duration::from_secs(60),
         go_away_drain: Duration::from_millis(500),
+        withdraw_tombstone: Duration::from_secs(600),
     }
 }
 
@@ -398,6 +399,8 @@ struct Replica {
     replica_id: String,
     incarnation: u64,
     revision: u64,
+    /// Declaration generation sent in `poolHello` (D-PRL-02); `None` by default.
+    generation: Option<u64>,
 }
 
 async fn handshake(
@@ -487,6 +490,7 @@ impl Replica {
             replica_id: replica_id.to_string(),
             incarnation,
             revision: 0,
+            generation: None,
         })
     }
 
@@ -519,6 +523,7 @@ impl Replica {
             drain_deadline_unix_ms: None,
             weight: None,
             connected_stargates: vec![STARGATE_ID.to_string()],
+            declaration_generation: self.generation,
         }
     }
 
@@ -983,6 +988,7 @@ async fn withdraw_removes_the_pool_at_once() {
     let ack = r1
         .send(ControlFrame::Withdraw(Withdraw {
             reason: "declaration deleted".to_string(),
+            declaration_generation: None,
         }))
         .await;
     assert_eq!(ack.rejected_reason, None);
@@ -998,6 +1004,9 @@ async fn withdraw_removes_the_pool_at_once() {
     let ack = r2.update(vec![share(MODEL, 3, 3, 100.0)]).await;
     assert!(ack.rejected_reason.is_some(), "no longer a member");
 
+    // A recreated declaration rejoins with a new hello (D-PRL-02: a declaration with a
+    // generation is newer than the withdrawn one, which had none).
+    r2.generation = Some(1);
     assert_eq!(r2.hello(&[MODEL]).await.rejected_reason, None);
     r2.update(vec![share(MODEL, 3, 3, 100.0)]).await;
     server
@@ -1837,6 +1846,7 @@ async fn stale_incarnation_stays_refused_after_withdraw() {
     let ack = replica
         .send(ControlFrame::Withdraw(Withdraw {
             reason: "declaration deleted".to_string(),
+            declaration_generation: None,
         }))
         .await;
     assert_eq!(ack.rejected_reason, None);
@@ -1942,5 +1952,219 @@ async fn default_drain_deadline_survives_a_reconnect_of_the_draining_member() {
         deadline,
         "the default deadline counts from the pool's first drain announcement"
     );
+    server.shutdown();
+}
+
+async fn withdraw_at(replica: &mut Replica, generation: Option<u64>) -> Ack {
+    replica
+        .send(ControlFrame::Withdraw(Withdraw {
+            reason: "declaration deleted".to_string(),
+            declaration_generation: generation,
+        }))
+        .await
+}
+
+fn refused_with(ack: &Ack, expected: &str) {
+    assert_eq!(
+        ack.rejected_reason.as_deref(),
+        Some(expected),
+        "expected the refusal {expected:?}"
+    );
+}
+
+/// A replica of `pool_id` announcing declaration generation `generation`.
+async fn join_at(
+    server: &Server,
+    pool_id: &str,
+    replica_id: &str,
+    incarnation: u64,
+    generation: Option<u64>,
+) -> Replica {
+    let mut replica = Replica::connect(
+        server.addr,
+        &format!("pool:{pool_id}"),
+        replica_id,
+        incarnation,
+    )
+    .await
+    .expect("v2 handshake accepted");
+    replica.generation = generation;
+    let ack = replica.hello(&[MODEL]).await;
+    assert_eq!(ack.rejected_reason, None, "{replica_id} joins");
+    replica
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07): the live-run scenario. In a two-replica
+// pool whose declaration (generation 7) is deleted, replica A withdraws; replica B has not seen
+// the deletion and keeps announcing generation 7, on its stream and on a new connection. The
+// tombstone refuses it every time and the pool never returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sibling_still_at_the_withdrawn_generation_cannot_bring_the_pool_back() {
+    // A lease long enough that B's session outlives the loop below (a session that is not a
+    // member is closed one lease after its pool was withdrawn).
+    let server = Server::start_with(PoolControlConfig {
+        lease: Duration::from_secs(3),
+        ..test_config()
+    })
+    .await;
+    let mut a = join_at(&server, POOL_A, "a", 100, Some(7)).await;
+    let mut b = join_at(&server, POOL_A, "b", 100, Some(7)).await;
+    a.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "both routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        })
+        .await;
+
+    assert_eq!(withdraw_at(&mut a, Some(7)).await.rejected_reason, None);
+    assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 1.0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(400) {
+        // B re-announces as its relay does after "not a member".
+        let ack = b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+        assert!(ack.rejected_reason.is_some());
+        refused_with(&b.hello(&[MODEL]).await, "pool withdrawn at generation 7");
+        assert!(
+            server.cluster(MODEL).await.is_none(),
+            "the pool never returns"
+        );
+        assert!(!server.state.pools().contains(POOL_A));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // B redials (same process) and announces 7 again: still refused.
+    let mut redialed = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "b", 100)
+        .await
+        .unwrap();
+    redialed.generation = Some(7);
+    refused_with(
+        &redialed.hello(&[MODEL]).await,
+        "pool withdrawn at generation 7",
+    );
+    // An older declaration is refused too.
+    redialed.generation = Some(6);
+    refused_with(
+        &redialed.hello(&[MODEL]).await,
+        "pool withdrawn at generation 7",
+    );
+    assert!(server.cluster(MODEL).await.is_none());
+    assert!(server.metric("pool_withdraw_refusals_total", &[("reason", "generation")]) >= 3.0);
+    server.shutdown();
+}
+
+// D-PRL-02 (SRD PRL-02): a recreated declaration (generation N+1) rejoins at once and clears the
+// tombstone; the registration stream stays fenced while the tombstone is held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_higher_generation_rejoins_and_clears_the_tombstone() {
+    let server = Server::start().await;
+    let mut a = join_at(&server, POOL_A, "a", 100, Some(7)).await;
+    assert_eq!(withdraw_at(&mut a, Some(7)).await.rejected_reason, None);
+
+    let registered = RegistrationIdentity {
+        inference_server_id: "grpc-1".to_string(),
+        cluster_id: POOL_A.to_string(),
+        inference_server_url: "http://127.0.0.1:1".to_string(),
+        routing_key: None,
+        reverse_tunnel: true,
+        pool_id: Some(POOL_A.to_string()),
+    };
+    let status = server
+        .state
+        .begin_registration(&registered)
+        .err()
+        .expect("the registration stream is fenced too");
+    assert_eq!(status.message(), "pool withdrawn at generation 7");
+    assert_eq!(
+        server.metric(
+            "pool_withdraw_refusals_total",
+            &[("reason", "registration_stream")]
+        ),
+        1.0
+    );
+
+    a.generation = Some(8);
+    assert_eq!(a.hello(&[MODEL]).await.rejected_reason, None);
+    a.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    server
+        .wait_for(MODEL, "the recreated pool routable", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    assert!(!server.state.pools().is_tombstoned(POOL_A));
+    assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 0.0);
+    server.shutdown();
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): a declaration without a generation falls back to the replica
+// incarnation: a process that started before the withdrawal is refused, a newer one admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_generations_processes_started_before_the_withdrawal_are_refused() {
+    let server = Server::start().await;
+    let now = now_unix_ms();
+    let started = |unix_ms: u64| stargate_protocol::protocol::incarnation_from_parts(unix_ms, 1);
+    let mut a = join_at(&server, POOL_A, "a", started(now - 60_000), None).await;
+    assert_eq!(withdraw_at(&mut a, None).await.rejected_reason, None);
+
+    let mut older = Replica::connect(
+        server.addr,
+        &format!("pool:{POOL_A}"),
+        "b",
+        started(now - 30_000),
+    )
+    .await
+    .unwrap();
+    refused_with(
+        &older.hello(&[MODEL]).await,
+        "pool withdrawn without a generation after this replica started",
+    );
+    assert_eq!(
+        server.metric("pool_withdraw_refusals_total", &[("reason", "incarnation")]),
+        1.0
+    );
+
+    let mut newer = Replica::connect(
+        server.addr,
+        &format!("pool:{POOL_A}"),
+        "c",
+        started(now_unix_ms() + 1_000),
+    )
+    .await
+    .unwrap();
+    assert_eq!(newer.hello(&[MODEL]).await.rejected_reason, None);
+    newer.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "the newer process serves", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    refused_with(
+        &older.hello(&[MODEL]).await,
+        "pool withdrawn without a generation after this replica started",
+    );
+    server.shutdown();
+}
+
+// D-PRL-02 (SRD PRL-02): the tombstone is held for a bounded time, then dropped; the withdrawn
+// generation is admitted again afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_withdraw_tombstone_expires() {
+    let server = Server::start_with(PoolControlConfig {
+        withdraw_tombstone: Duration::from_millis(300),
+        lease: Duration::from_secs(3),
+        ..test_config()
+    })
+    .await;
+    let mut a = join_at(&server, POOL_A, "a", 100, Some(5)).await;
+    assert_eq!(withdraw_at(&mut a, Some(5)).await.rejected_reason, None);
+    refused_with(&a.hello(&[MODEL]).await, "pool withdrawn at generation 5");
+    let withdrawn_at = Instant::now();
+    let started = Instant::now();
+    while server.metric("pool_withdraw_tombstones", &[]) != 0.0 {
+        assert!(started.elapsed() < WAIT, "the tombstone expires");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(withdrawn_at.elapsed() >= Duration::from_millis(250));
+    assert!(!server.state.pools().is_tombstoned(POOL_A));
+    assert_eq!(a.hello(&[MODEL]).await.rejected_reason, None);
     server.shutdown();
 }

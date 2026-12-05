@@ -42,6 +42,12 @@ const POOL_CONTROL_FRAMES: [&str; 6] = [
 ];
 /// `result` label values of `pool_control_frames_total` for proxy frames.
 const POOL_CONTROL_RESULTS: [&str; 4] = ["applied", "stale", "rejected", "error"];
+/// `reason` label values of `pool_withdraw_refusals_total`: a `poolHello` at or below the
+/// withdrawn generation (or without one after a withdrawal with one); a `poolHello` without a
+/// generation from a process that started before a withdrawal without one; a registration-stream
+/// registration of a withdrawn pool.
+const POOL_WITHDRAW_REFUSAL_REASONS: [&str; 3] =
+    ["generation", "incarnation", "registration_stream"];
 
 macro_rules! define_stargate_metrics {
     (
@@ -125,6 +131,8 @@ define_stargate_metrics! {
         pool_control_frames_total("pool_control_frames_total", "Pool control-stream frames by frame type and result", ["frame", "result"]);
         pool_control_ignored_models_total("pool_control_ignored_models_total", "Model entries ignored on pool control streams, by pool and reason", ["pool_id", "reason"]);
         pool_lease_expiries_total("pool_lease_expiries_total", "Pools removed from the pool view because their membership lease expired", ["pool_id"]);
+        // D-PRL-02 (SRD PRL-02, DSC-07): announcements and registrations the withdrawal fence refused.
+        pool_withdraw_refusals_total("pool_withdraw_refusals_total", "Pool announcements and registrations refused by a withdrawal tombstone, by reason", ["reason"]);
         // D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): bounded labels only, see body_inspection.
         conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source, ck1 result and turn", ["routing_key", "model", "source", "result", "turn"]);
         // D-SG-06 (SRD ING-12): stateful Responses requests by member and action.
@@ -146,6 +154,8 @@ define_stargate_metrics! {
         routing_reservations_active("routing_reservations_active", "Routing reservations not yet released or pruned; a reservation counts until its backend reports at or after the soft TTL, or until the backend is removed", ["routing_key", "model"]);
         tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
         pool_members("pool_members", "Pool proxy replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
+        // D-PRL-02 (SRD PRL-02, DSC-07): withdrawal tombstones held by this replica.
+        pool_withdraw_tombstones("pool_withdraw_tombstones", "Withdrawal tombstones held by this replica: one per pool withdrawn within the tombstone hold", []);
         pool_coverage_stargates("pool_coverage_stargates", "Distinct Stargate replicas a pool's members report being connected to", ["pool_id"]);
         // D-DSC-05 (SRD DSC-05, OBS-11): listed replicas a pool has not reached within the grace.
         pool_coverage_missing_stargates("pool_coverage_missing_stargates", "Listed Stargate replicas a pool with a member here has not reached for longer than the coverage grace", ["pool_id"]);
@@ -203,6 +213,11 @@ impl StargateMetrics {
                 .pool_control_frames_total("go_away", result)
                 .inc_by(0);
         }
+        // D-PRL-02 (SRD PRL-02, DSC-07): every fence refusal reason starts at zero.
+        for reason in POOL_WITHDRAW_REFUSAL_REASONS {
+            metrics.pool_withdraw_refusals_total(reason).inc_by(0);
+        }
+        metrics.set_pool_withdraw_tombstones(0);
         // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): every view, auth mode and refusal
         // reason starts at zero.
         for view in crate::control_plane::ListView::ALL {
@@ -280,6 +295,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, pool_control_frames_total(frame: &str, result: &str) => [frame, result];
         GenericCounter<AtomicU64>, pool_control_ignored_models_total(pool_id: &str, reason: &str) => [pool_id, reason];
         GenericCounter<AtomicU64>, pool_lease_expiries_total(pool_id: &str) => [pool_id];
+        GenericCounter<AtomicU64>, pool_withdraw_refusals_total(reason: &str) => [reason];
         GenericCounter<AtomicU64>, conversation_keys_total(routing_key: Option<&str>, model: &str, source: &str, result: &str, turn: &str) => [routing_key.unwrap_or(""), model, source, result, turn];
         GenericCounter<AtomicU64>, stateful_requests_total(routing_key: Option<&str>, model: &str, member: &str, action: &str) => [routing_key.unwrap_or(""), model, member, action];
         GenericCounter<AtomicU64>, watch_stargates_streams_total(view: &str, auth: &str) => [view, auth];
@@ -301,6 +317,13 @@ impl StargateMetrics {
         self.routing_reservations_active
             .with_label_values(&[routing_key.unwrap_or(""), model])
             .dec();
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): tombstones held.
+    pub(crate) fn set_pool_withdraw_tombstones(&self, tombstones: usize) {
+        self.pool_withdraw_tombstones
+            .with_label_values::<&str>(&[])
+            .set(tombstones.try_into().unwrap_or(i64::MAX));
     }
 
     // D-SG-08 (SRD DSC-06, DSC-07): members per pool.

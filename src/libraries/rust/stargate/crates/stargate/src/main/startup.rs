@@ -371,6 +371,7 @@ pub(super) fn pool_control_config_from_args(args: &Args) -> Result<PoolControlCo
         freshness: Duration::from_millis(args.pool_state_freshness_ms),
         heartbeat: Duration::from_millis(args.pool_heartbeat_ms),
         go_away_drain,
+        withdraw_tombstone: Duration::from_millis(args.pool_withdraw_tombstone_ms),
         ..PoolControlConfig::default()
     };
     config.validate().map_err(|error| {

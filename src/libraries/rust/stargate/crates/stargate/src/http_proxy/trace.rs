@@ -187,9 +187,14 @@ fn pulsar_weight_source(
     match config.algorithm() {
         LoadBalancerAlgorithm::Pulsar | LoadBalancerAlgorithm::PulsarWaitAndWiden => {}
         // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): first-turn placement weighs a pool
-        // without a capacity signal with the default (`default`), never skips it.
+        // without a capacity signal with the default (`default`), never skips it. Only the
+        // keyed steps choose by weight; a hint pick used none.
         LoadBalancerAlgorithm::FirstTurnRendezvous => {
-            return Some(first_turn_weight_source(cluster).as_str());
+            return matches!(
+                placement,
+                Some(PlacementLabel::Home | PlacementLabel::Walk | PlacementLabel::Spill)
+            )
+            .then(|| first_turn_weight_source(cluster).as_str());
         }
         _ => return None,
     }
@@ -274,6 +279,9 @@ mod tests {
             LoadBalancerAlgorithm::PulsarWaitAndWiden,
             LoadBalancerAlgorithm::FirstTurnRendezvous,
         ] {
+            // First-turn placement reports the weight of its keyed steps only.
+            let placement = (algorithm == LoadBalancerAlgorithm::FirstTurnRendezvous)
+                .then_some(PlacementLabel::Home);
             let mut config = LoadBalancerAlgorithmConfig::from(algorithm);
             let mut stats = ModelStats {
                 max_input_tps: Some(2000.0),
@@ -281,12 +289,12 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                pulsar_weight_source(&config, None, &cluster(stats.clone())),
+                pulsar_weight_source(&config, placement, &cluster(stats.clone())),
                 Some("max-input-tps")
             );
             stats.max_input_tps = None;
             assert_eq!(
-                pulsar_weight_source(&config, None, &cluster(stats.clone())),
+                pulsar_weight_source(&config, placement, &cluster(stats.clone())),
                 Some("last-mean-input-tps-fallback")
             );
             if algorithm != LoadBalancerAlgorithm::FirstTurnRendezvous {
@@ -306,14 +314,21 @@ mod tests {
             ),
             None
         );
-        assert_eq!(
-            pulsar_weight_source(
-                &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous),
-                Some(PlacementLabel::Fallback),
-                &cluster(ModelStats::default()),
-            ),
-            None
-        );
+        for no_weight in [
+            None,
+            Some(PlacementLabel::Fallback),
+            Some(PlacementLabel::Hint),
+        ] {
+            assert_eq!(
+                pulsar_weight_source(
+                    &LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous),
+                    no_weight,
+                    &cluster(ModelStats::default()),
+                ),
+                None,
+                "{no_weight:?}: no weight chose the pool"
+            );
+        }
     }
 
     // D-SG-12 (SRD SEL-06), D-SG-13 (SRD BKD-04, BKD-08): a pool that reports no capacity is
@@ -337,7 +352,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            pulsar_weight_source(&config, None, &cluster(invalid)),
+            pulsar_weight_source(&config, Some(PlacementLabel::Spill), &cluster(invalid)),
             Some("default"),
             "an invalid maximum is no capacity, as in the weight"
         );

@@ -63,9 +63,19 @@
 //! The order depends only on the key, the routing key, the model, each pool's
 //! `cluster_id` and its weight, never on candidate order or replica-local
 //! state, so every Stargate replica computes the same order from the same pool
-//! set. Removing a pool moves only the keys whose home it was; adding one
-//! moves only keys to it. Load, admission and drain only gate pools while
-//! walking that order.
+//! set. While every pool reports a capacity, removing a pool moves only the
+//! keys whose home it was, and adding one moves only keys to it. While some
+//! pool is on the default weight (see the Design note on it below), that
+//! weight is the median of the other pools' capacities, so adding or
+//! removing a rated pool, or a replica momentarily missing one, also moves
+//! keys between the defaulted pools and the rest, in proportion to the
+//! median's shift. Such keys move only between the defaulted pools and the
+//! rated ones, never between two rated pools. Example: rated pools of 1000,
+//! 3000 and 5000 and one defaulted pool; without the 5000 pool, the
+//! defaulted pool's weight drops from 3000 to 2000, and about 6 percent of
+//! the keys that were never the 5000 pool's move from it to the others
+//! (tested). Load, admission and drain only gate pools while walking that
+//! order.
 //!
 //! The weight is the most stable capacity a pool reports: a declared pool
 //! capacity when one exists (seam `pool_declared_capacity`, none today),
@@ -86,10 +96,15 @@
 //! One decision is O(N) in the candidate count: one pass for the load totals,
 //! one hashing pass, and one pass to compute the chosen rank. It allocates the
 //! scorer's hash buffer and one `Vec<Option<f64>>` of scores; the `top_d`
-//! spill sets are fixed stack arrays. When a pool reports no capacity, one
-//! more pass collects the known capacities into a `Vec<f64>` and selects
-//! their median in O(N) (`select_nth_unstable_by`). Nothing is cached across
-//! requests.
+//! spill sets are fixed stack arrays. Every keyed decision makes one more
+//! non-allocating pass to check whether some pool lacks a capacity; when one
+//! does (with a pool that never reports a rate, on every keyed request),
+//! another pass collects the known capacities into a `Vec<f64>` and selects
+//! their median in O(N) (`select_nth_unstable_by`). Each weight lookup
+//! re-reads the pool's capacity (a seam call, then `pulsar_weight`), three to
+//! four times per candidate per decision. Nothing is cached across requests;
+//! the default could be computed once per routing snapshot instead if this
+//! ever shows up in the D-PERF-01 budget.
 //!
 //! # Deviations and seams
 //!
@@ -151,12 +166,22 @@
 //! a pool at a typical share instead of the smallest or the largest. The
 //! default comes only from the candidate set, never from load, so every
 //! replica that sees the same pools computes the same order. It does move
-//! with the known capacities: when they change, a defaulted pool's share
-//! follows their median. When a defaulted pool starts reporting a rate, only
-//! its own weight changes (unless other pools are still defaulted), so only
-//! keys to or from it move. When the total weight is not finite (absurd
-//! capacities), or every pool's ramp weight is zero, the keyed step cannot
-//! rank and the fallback algorithm chooses (label `fallback`).
+//! with the known capacities: when they change, or a rated pool joins or
+//! leaves the set, a defaulted pool's weight follows their median and keys
+//! move between it and the other pools (see the Determinism section for the
+//! bound). When the only defaulted pool starts reporting a rate, only its own
+//! weight changes, so only keys to or from it move; with other pools still
+//! defaulted, their weights follow the new median too. When the total weight
+//! is not finite (absurd capacities), or every pool's ramp weight is zero,
+//! the keyed step cannot rank and the fallback algorithm chooses (label
+//! `fallback`).
+//!
+//! Design note (D-SG-12; SRD SEL-06): a declared capacity, once pools
+//! declare one, must be in the unit of `max_input_tps`, input tokens per
+//! second. It takes precedence over the measured capacity and enters the
+//! median beside measured ones, so a declared capacity in another unit would
+//! rank and default pools on incomparable numbers. Normalize it to input
+//! tokens per second where the seam (`pool_declared_capacity`) is wired.
 //!
 //! Design note: the fallback is built with its algorithm's default settings;
 //! D-SG-13's per-model tuning of the load policy is not available inside
@@ -257,8 +282,9 @@ fn pool_in_local_region(_candidate: &RoutedClusterSnapshot) -> bool {
 }
 
 /// D-SG-12 (SRD SEL-06) seam: a declared, stable pool capacity that takes
-/// precedence over measured throughput for the rendezvous weight. Pools do
-/// not declare one yet, so `None`.
+/// precedence over measured throughput for the rendezvous weight, in input
+/// tokens per second like `max_input_tps` (see the module's Design note on
+/// units). Pools do not declare one yet, so `None`.
 fn pool_declared_capacity(_candidate: &RoutedClusterSnapshot) -> Option<f64> {
     None
 }
@@ -354,8 +380,9 @@ fn default_capacity(
         .copied()
         .max_by(f64::total_cmp)
         .expect("an even, non-empty set has a lower half");
-    // Halve first: the sum of two huge finite capacities could overflow.
-    lower / 2.0 + upper / 2.0
+    // The midpoint without overflow (two huge capacities) or underflow (two
+    // subnormal ones): `upper - lower` is finite and non-negative.
+    lower + (upper - lower) / 2.0
 }
 
 /// D-SG-25 (SRD MDL-03) seam: the declared ramp weight from 0.0 to 1.0 that
@@ -1785,6 +1812,12 @@ mod tests {
             f64::MAX,
             "no overflow"
         );
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            default_capacity(declared, &[pool("a", tiny), pool("b", tiny), no_rate("c")]),
+            tiny,
+            "no underflow to a zero weight"
+        );
         fn declared_big(candidate: &RoutedClusterSnapshot) -> Option<f64> {
             (candidate.cluster_id == "b").then_some(5000.0)
         }
@@ -1897,6 +1930,44 @@ mod tests {
         // d's share goes from 2000 / 8000 to 4000 / 10000: 15 percent of the keys move.
         let fraction = moved as f64 / keys as f64;
         assert!((0.12..0.18).contains(&fraction), "{fraction}");
+    }
+
+    // D-SG-12 (SRD SEL-06): with a defaulted pool, removing a rated pool also moves keys that
+    // were never its own, between the defaulted pool and the rest, in proportion to the median's
+    // shift: here the defaulted pool's weight drops from 3000 to 2000, and about 6 percent of the
+    // other keys move, all away from it, none between two rated pools.
+    #[test]
+    fn removing_a_rated_pool_shifts_a_defaulted_pools_keys_by_the_median() {
+        let lb = balancer();
+        let all = vec![
+            pool("a", 1000.0),
+            pool("b", 3000.0),
+            no_rate("c"),
+            pool("d", 5000.0),
+        ];
+        let without_d: Vec<_> = all
+            .iter()
+            .filter(|candidate| candidate.cluster_id != "d")
+            .cloned()
+            .collect();
+        let (mut others, mut moved) = (0, 0);
+        for key in 0..8000 {
+            let before = home(&lb, key, &all);
+            if before == "d" {
+                continue;
+            }
+            others += 1;
+            let after = home(&lb, key, &without_d);
+            if after != before {
+                // c's weight fell from 3000 to 2000: keys only move away from it.
+                assert_eq!(before, "c", "key {key} moved from {before} to {after}");
+                moved += 1;
+            }
+        }
+        // About 6 percent (measured): c's weight fell by a third, and the keys it loses are
+        // those it held by a narrow margin.
+        let fraction = moved as f64 / others as f64;
+        assert!((0.04..0.09).contains(&fraction), "{fraction}");
     }
 
     // D-SG-12 (SRD SEL-06): a declared capacity outranks measured throughput.

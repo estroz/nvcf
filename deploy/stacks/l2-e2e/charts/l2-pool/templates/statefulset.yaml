@@ -29,6 +29,8 @@
 {{- if not (has .Values.proxy.kind (list "pylon" "dynamo")) }}
 {{- fail "proxy.kind must be pylon or dynamo" }}
 {{- end }}
+{{- /* proxy.kind dynamo only (see below). */}}
+{{- $capacity := ternary .Values.pylon.initialInputTps .Values.dynamo.inputTpsCapacity (kindIs "invalid" .Values.dynamo.inputTpsCapacity) }}
 {{- if eq .Values.proxy.kind "dynamo" }}
 {{- /* D-PXY-01 (SRD PXY-12, BKD-04): the Dynamo frontend is the pool proxy; it has no gRPC
 registration path, so it needs the L2 path, and its model must be the one the mocker serves
@@ -49,6 +51,12 @@ and the declaration announces. */}}
 {{- end }}
 {{- if ne .Values.declaration.backend_kind "dynamo" }}
 {{- fail "proxy.kind dynamo needs declaration.backend_kind dynamo" }}
+{{- end }}
+{{- /* The capacity the frontend publishes as max_input_tps (Stargate's placement weight);
+defaults to the Pylon pool's seed so both kinds weigh the same. The frontend rejects a
+non-positive or non-finite value at start, so refuse it here. */}}
+{{- if not (and (or (kindIs "float64" $capacity) (kindIs "int" $capacity) (kindIs "int64" $capacity)) (gt (float64 $capacity) 0.0)) }}
+{{- fail (printf "dynamo.inputTpsCapacity (default pylon.initialInputTps) must be a positive number, got %v" $capacity) }}
 {{- end }}
 {{- if .Values.l2.seeds }}
 {{- fail "proxy.kind dynamo takes l2.discoverySeed only: the frontend's --l2-seed names one replica, not a list" }}
@@ -112,8 +120,11 @@ spec:
             - --l2-token-file=/var/run/l2/auth/token
             - --l2-replica-id={{ $backendId }}
             - --l2-tls-ca-path=/var/run/l2/tls/ca.crt
+            # Published as max_input_tps (and the initial mean): the placement weight.
+            - --l2-input-tps-capacity={{ $capacity | int }}
           env:
             - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: HOME, value: /home/dynamo}
             - {name: DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, value: "15"}
             - {name: RUST_LOG, value: info}
             - {name: NO_COLOR, value: "1"}
@@ -121,10 +132,10 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           ports:
             - {name: http, containerPort: 8000, protocol: TCP}
-          # 503 until the worker has registered and a Stargate replica counts this replica a
-          # member (the body names waiting_for: l2_membership). Whether it goes back to 503
-          # when Stargate is lost depends on the frontend build: older ones do, a later one
-          # follows Pylon's rule (503 only until the first join). Nothing here relies on either.
+          # 503 until the worker has registered and a Stargate replica first counts this replica
+          # a member (the body names waiting_for: l2_membership); from then on the gate is open
+          # for good, like Pylon's: a Stargate or list outage and a withdraw leave it 200. A
+          # SIGTERM drain still turns it 503 (stage: draining).
           readinessProbe:
             httpGet: {path: /health, port: http}
             periodSeconds: 3
@@ -140,7 +151,10 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
           volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/dynamo}
             - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
             - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
             - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
@@ -158,6 +172,7 @@ spec:
             - --max-num-seqs={{ $.Values.dynamo.maxNumSeqs }}
           env:
             - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: HOME, value: /home/dynamo}
             - {name: RUST_LOG, value: info}
             - {name: NO_COLOR, value: "1"}
           resources:
@@ -165,7 +180,10 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
           volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/dynamo}
             - {name: shared, mountPath: /shared}
             - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
         {{- else }}
@@ -264,6 +282,11 @@ spec:
       volumes:
         {{- if eq $.Values.proxy.kind "dynamo" }}
         - name: shared
+          emptyDir: {}
+        # /tmp and the home directory of the two containers (their root file systems are read-only)
+        - name: tmp
+          emptyDir: {}
+        - name: home
           emptyDir: {}
         - name: model
           configMap:

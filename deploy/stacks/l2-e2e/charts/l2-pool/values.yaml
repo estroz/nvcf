@@ -24,6 +24,11 @@ dynamo:
   # stream lasts about 12 s like mock-dynamo's long streams.
   speedupRatio: 0.3
   maxNumSeqs: 64
+  # --l2-input-tps-capacity: the input-token rate (tokens/s) the frontend publishes as its
+  # max_input_tps, which Stargate's first-turn placement weighs the pool by. Empty means
+  # pylon.initialInputTps (1000), the Pylon pool's seed, so the two kinds of pool weigh the
+  # same and placement spreads over both. Must be positive.
+  inputTpsCapacity: null
   model:
     # Served model name; must equal the one declaration.models announces.
     name: l2-model

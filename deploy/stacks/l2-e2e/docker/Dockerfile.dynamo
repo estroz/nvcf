@@ -18,10 +18,13 @@
 #  - only the dependencies the frontend and mocker import are installed (--no-deps, no numpy,
 #    transformers or kubernetes client).
 
-ARG RUST_IMAGE=rust:1.96.1-bookworm
+# Base images and Python packages are pinned to what the image was validated with (2026-12-04):
+# tags with the multi-arch index digests, and exact package versions, so two builds of the same
+# tree match and the only network use at build time is fetching these.
+ARG RUST_IMAGE=rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
 FROM ${RUST_IMAGE} AS rust
 
-FROM python:3.11-bookworm AS builder
+FROM python:3.11-bookworm@sha256:9884c17ef6d305098e3111a7d285941b247fadbd5e0292563b32f8c04bb8ebe0 AS builder
 COPY --from=rust /usr/local/rustup /usr/local/rustup
 COPY --from=rust /usr/local/cargo /usr/local/cargo
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:${PATH}
@@ -30,7 +33,7 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/ca
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang libclang-dev protobuf-compiler libprotobuf-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir maturin hatchling
+RUN pip install --no-cache-dir maturin==1.16.0 hatchling==1.33.0
 WORKDIR /src
 COPY --from=dynamo-src / /src/
 ARG CARGO_BUILD_JOBS=6
@@ -50,12 +53,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # The pure-Python ai-dynamo package (components/src/dynamo: frontend, mocker, common, ...).
 RUN pip wheel --no-deps --no-build-isolation -w /dist /src
 
-FROM python:3.11-slim-bookworm AS runtime
+FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
 # The wheels are installed from a bind mount, so they add no layer. Only what the frontend and
 # mocker import at startup (found by running them): aiohttp comes from dynamo.common.http.
 RUN --mount=type=bind,from=builder,source=/dist,target=/dist \
     pip install --no-cache-dir --no-deps /dist/*.whl \
-    && pip install --no-cache-dir uvloop "pydantic<=2.13.5" msgspec PyYAML jinja2 packaging typing_extensions aiohttp
+    && pip install --no-cache-dir uvloop==0.23.0 pydantic==2.13.5 msgspec==0.23.0 PyYAML==6.0.4 \
+        jinja2==3.1.6 packaging==26.4 typing_extensions==4.16.0 aiohttp==3.14.5 \
+        aiohappyeyeballs==2.7.1 aiosignal==1.4.0 annotated-types==0.8.0 attrs==26.1.0 frozenlist==1.8.0 \
+        idna==3.21 MarkupSafe==3.0.4 multidict==7.2.1 propcache==0.5.4 pydantic_core==2.46.5 \
+        typing-inspection==0.4.5 yarl==1.25.1
 RUN useradd --uid 1000 --create-home dynamo
 USER 1000:1000
 ENV PYTHONUNBUFFERED=1

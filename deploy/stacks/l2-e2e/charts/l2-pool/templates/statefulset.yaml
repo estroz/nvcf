@@ -26,8 +26,43 @@
 {{- if and (eq .Values.path "l2") (not .Values.declaration.models) }}
 {{- fail "path l2 needs declaration.models: a pool declaration lists at least one model (docs/pylon-pool-path.md)" }}
 {{- end }}
-{{- if ne .Values.proxy.kind "pylon" }}
-{{- fail "proxy.kind must be pylon; the Dynamo frontend pool proxy arrives in a later slice" }}
+{{- if not (has .Values.proxy.kind (list "pylon" "dynamo")) }}
+{{- fail "proxy.kind must be pylon or dynamo" }}
+{{- end }}
+{{- /* proxy.kind dynamo only (see below). */}}
+{{- $capacity := ternary .Values.pylon.initialInputTps .Values.dynamo.inputTpsCapacity (kindIs "invalid" .Values.dynamo.inputTpsCapacity) }}
+{{- if eq .Values.proxy.kind "dynamo" }}
+{{- /* D-PXY-01 (SRD PXY-12, BKD-04): the Dynamo frontend is the pool proxy; it has no gRPC
+registration path, so it needs the L2 path, and its model must be the one the mocker serves
+and the declaration announces. */}}
+{{- if ne .Values.path "l2" }}
+{{- fail "proxy.kind dynamo needs path l2: the Dynamo frontend only joins L2 through the pool path" }}
+{{- end }}
+{{- if not .Values.images.dynamo }}
+{{- fail "proxy.kind dynamo needs images.dynamo" }}
+{{- end }}
+{{- if not .Values.dynamo.model.configMap }}
+{{- fail "proxy.kind dynamo needs dynamo.model.configMap (the tokenizer files the mocker serves)" }}
+{{- end }}
+{{- $declared := list }}
+{{- range .Values.declaration.models }}{{- $declared = append $declared .name }}{{- end }}
+{{- if ne (toString $declared) (toString (list .Values.dynamo.model.name)) }}
+{{- fail "declaration.models must be exactly [dynamo.model.name]: the frontend announces the model its mocker serves" }}
+{{- end }}
+{{- if ne .Values.declaration.backend_kind "dynamo" }}
+{{- fail "proxy.kind dynamo needs declaration.backend_kind dynamo" }}
+{{- end }}
+{{- /* The capacity the frontend publishes as max_input_tps (Stargate's placement weight);
+defaults to the Pylon pool's seed so both kinds weigh the same. The frontend rejects a
+non-positive or non-finite value at start, so refuse it here. */}}
+{{- if not (and (or (kindIs "float64" $capacity) (kindIs "int" $capacity) (kindIs "int64" $capacity)) (gt (float64 $capacity) 0.0)) }}
+{{- fail (printf "dynamo.inputTpsCapacity (default pylon.initialInputTps) must be a positive number, got %v" $capacity) }}
+{{- end }}
+{{- if .Values.l2.seeds }}
+{{- fail "proxy.kind dynamo takes l2.discoverySeed only: the frontend's --l2-seed names one replica, not a list" }}
+{{- end }}
+{{- else if eq .Values.declaration.backend_kind "dynamo" }}
+{{- fail "declaration.backend_kind dynamo needs proxy.kind dynamo" }}
 {{- end }}
 {{- range $index := until (int .Values.backendCount) }}
 {{- $backendId := printf "%s-%d" $.Values.clusterId $index }}
@@ -69,6 +104,89 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
+        {{- if eq $.Values.proxy.kind "dynamo" }}
+        - name: frontend
+          image: {{ $.Values.images.dynamo | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, dynamo.frontend]
+          args:
+            - --http-port=8000
+            - --discovery-backend=file
+            - --router-mode=round-robin
+            # L2 pool proxy of the Dynamo frontend: follows the Stargate replica list from the
+            # regional seed and dials every listed replica. Never --l2-tls-insecure.
+            - --l2-discovery-seed={{ $.Values.l2.discoverySeed }}
+            - --l2-pool-config=/etc/l2/pool/pool.json
+            - --l2-token-file=/var/run/l2/auth/token
+            - --l2-replica-id={{ $backendId }}
+            - --l2-tls-ca-path=/var/run/l2/tls/ca.crt
+            # Published as max_input_tps (and the initial mean): the placement weight.
+            - --l2-input-tps-capacity={{ $capacity | int }}
+          env:
+            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: HOME, value: /home/dynamo}
+            - {name: DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, value: "15"}
+            - {name: RUST_LOG, value: info}
+            - {name: NO_COLOR, value: "1"}
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          ports:
+            - {name: http, containerPort: 8000, protocol: TCP}
+          # 503 until the worker has registered and a Stargate replica first counts this replica
+          # a member (the body names waiting_for: l2_membership); from then on the gate is open
+          # for good, like Pylon's: a Stargate or list outage and a withdraw leave it 200. A
+          # SIGTERM drain still turns it 503 (stage: draining).
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 3
+          startupProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml $.Values.resources.dynamoFrontend | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/dynamo}
+            - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
+            - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
+            - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
+            - {name: shared, mountPath: /shared}
+            - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
+        - name: mocker
+          image: {{ $.Values.images.dynamo | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, dynamo.mocker]
+          args:
+            - --model-path=/models/{{ $.Values.dynamo.model.name }}
+            - --model-name={{ $.Values.dynamo.model.name }}
+            - --discovery-backend=file
+            - --speedup-ratio={{ $.Values.dynamo.speedupRatio }}
+            - --max-num-seqs={{ $.Values.dynamo.maxNumSeqs }}
+          env:
+            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: HOME, value: /home/dynamo}
+            - {name: RUST_LOG, value: info}
+            - {name: NO_COLOR, value: "1"}
+          resources:
+            {{- toYaml $.Values.resources.dynamoMocker | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: home, mountPath: /home/dynamo}
+            - {name: shared, mountPath: /shared}
+            - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
+        {{- else }}
         - name: mock-dynamo
           image: {{ $.Values.images.mockDynamo | quote }}
           imagePullPolicy: IfNotPresent
@@ -136,7 +254,10 @@ spec:
             - {name: metrics, containerPort: 9089, protocol: TCP}
           readinessProbe:
             {{- if eq $.Values.path "l2" }}
-            # 200 only while a Stargate replica counts this replica a member.
+            # 503 only until the replica's first join; afterwards Pylon's own state: 200 while
+            # the engine serves a model, 503 on SIGTERM and after a withdraw. A Stargate or
+            # replica-list outage does not make it unready (docs/pylon-pool-path.md, Readiness).
+            # Per-Stargate membership is the metric pylon_l2_stargate_member{stargate}.
             httpGet: {path: /ready, port: metrics}
             {{- else }}
             httpGet: {path: /metrics, port: metrics}
@@ -157,7 +278,20 @@ spec:
             {{- if eq $.Values.path "l2" }}
             - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
             {{- end }}
+      {{- end }}
       volumes:
+        {{- if eq $.Values.proxy.kind "dynamo" }}
+        - name: shared
+          emptyDir: {}
+        # /tmp and the home directory of the two containers (their root file systems are read-only)
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+        - name: model
+          configMap:
+            name: {{ $.Values.dynamo.model.configMap }}
+        {{- end }}
         {{- if eq $.Values.path "l2" }}
         - name: pool-declaration
           configMap:

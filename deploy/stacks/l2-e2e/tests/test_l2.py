@@ -481,6 +481,313 @@ class ScenarioWindowTest(unittest.TestCase):
         self.assertEqual(l2.pylon_request_count(body), 7)
 
 
+class PylonMembershipTest(unittest.TestCase):
+    """D-TST-03 (SRD RES-05): the readiness and membership readings of l2/pylon-3 (offline)."""
+
+    BODY = (
+        "# TYPE pylon_l2_joined gauge\n"
+        "pylon_l2_joined 1\n"
+        'pylon_l2_stargate_member{stargate="a/stargate-0"} 1\n'
+        'pylon_l2_stargate_member{stargate="a/stargate-1"} 0\n'
+        'pylon_l2_stargate_member{stargate="b/stargate-0"} 1\n'
+        "pylon_request_duration_seconds_count{status=\"ok\"} 4\n"
+    )
+
+    def test_parses_joined_and_per_stargate_members(self):
+        joined, members = l2.pylon_membership(self.BODY)
+        self.assertTrue(joined)
+        self.assertEqual(members, {"a/stargate-0": 1.0, "a/stargate-1": 0.0, "b/stargate-0": 1.0})
+
+    def test_absent_metrics_read_as_unknown_not_member(self):
+        joined, members = l2.pylon_membership("pylon_request_duration_seconds_count 1\n")
+        self.assertIsNone(joined)
+        self.assertEqual(members, {})
+
+    def test_not_yet_joined(self):
+        self.assertFalse(l2.pylon_membership("pylon_l2_joined 0\n")[0])
+
+    def test_series_of_other_metrics_are_not_members(self):
+        _, members = l2.pylon_membership('pylon_l2_stargate_member_total{stargate="x"} 3\npylon_l2_joined_x 1\n')
+        self.assertEqual(members, {})
+
+    def test_withdraw_needs_a_pylon_503_and_a_frontend_that_stays_ready(self):
+        self.assertIsNotNone(l2.withdraw_unready_problem("pylon", None))
+        self.assertIsNone(l2.withdraw_unready_problem("pylon", 100.0))
+        self.assertIsNone(l2.withdraw_unready_problem("dynamo", None))
+        self.assertIn("sticky", l2.withdraw_unready_problem("dynamo", 100.0))
+
+    def test_proof_reads_the_pylon_side_membership_on_the_l2_path(self):
+        pool = l2.BY_NAME["pool-pylon"]
+
+        class Fwd:
+            def __enter__(self_):
+                return {9089: 1}
+
+            def __exit__(self_, *a):
+                return False
+
+        def fake_get(url, timeout=5):
+            return self.BODY if url.endswith("/metrics") else "ok"
+
+        with mock.patch.object(l2, "l2_path", return_value=True), \
+                mock.patch.object(l2, "forward", return_value=Fwd()), \
+                mock.patch.object(l2, "http_get", side_effect=fake_get):
+            proof = l2.pylon_proof(pool, "pool-pylon-0-0")
+        self.assertTrue(proof["ready"])
+        self.assertTrue(proof["joined"])
+        self.assertEqual(proof["stargate_members"]["b/stargate-0"], 1.0)
+        self.assertEqual(proof["requests_completed"], 4)
+
+    def test_members_of_reads_every_pylon_pod(self):
+        pool = l2.BY_NAME["pool-pylon"]
+
+        class Fwd:
+            def __enter__(self_):
+                return {9089: 1}
+
+            def __exit__(self_, *a):
+                return False
+
+        with mock.patch.object(l2, "forward", return_value=Fwd()), \
+                mock.patch.object(l2, "http_get", return_value=self.BODY):
+            got = l2.pylon_members_of([(pool, "pool-pylon-0-0"), (pool, "pool-pylon-1-0")], "a/stargate-1")
+            absent = l2.pylon_members_of([(pool, "pool-pylon-0-0")], "a/gone")
+        self.assertEqual(got, {"pool-pylon-0-0": 0.0, "pool-pylon-1-0": 0.0})
+        self.assertEqual(absent, {"pool-pylon-0-0": None})
+
+
+class DynamoPoolTest(unittest.TestCase):
+    """The Dynamo-frontend pool (proxy.kind dynamo): option, values, staging and chart (D-PXY-01, BKD-04)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+
+    def test_off_by_default_and_only_on_the_l2_path(self):
+        self.assertEqual(l2.get_dyn_pool(), "pylon")
+        l2.set_dyn_pool("dynamo")
+        self.assertEqual(l2.get_dyn_pool(), "pylon")  # legacy auth: the file is ignored
+        l2.set_auth_mode("projected")
+        self.assertEqual(l2.get_dyn_pool(), "dynamo")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-dyn"]), "dynamo")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-pylon"]), "pylon")  # only pool-dyn changes
+        l2.set_pool_path("grpc")
+        self.assertEqual(l2.pool_kind(l2.BY_NAME["pool-dyn"]), "pylon")
+
+    def test_up_refuses_the_option_without_the_l2_path(self):
+        args = mock.Mock(auth=None, pool_path=None, dyn_pool="dynamo", skip_images=True, prune_build_cache=False,
+                         no_deploy=True)
+        with mock.patch.object(l2, "require_tools", lambda *a: None), \
+                mock.patch.object(l2, "OPENSSL", "/bin/sh"):
+            with self.assertRaises(l2.L2Error) as cm:
+                l2.cmd_up(args)
+        self.assertIn("L2 pool path", str(cm.exception))
+
+    def test_values_select_the_dynamo_kind_declaration_and_model(self):
+        l2.set_auth_mode("projected")
+        l2.set_dyn_pool("dynamo")
+        imgs = {"mock-dynamo": "m", "pylon": "p", "dynamo": "reg/dynamo@sha256:abc"}
+        with mock.patch.object(l2, "credentials", lambda: {"workerToken": "t"}):
+            dyn = l2.pool_values(l2.BY_NAME["pool-dyn"], imgs, "172.21.0.4")
+            pyl = l2.pool_values(l2.BY_NAME["pool-pylon"], imgs, "172.21.0.7")
+        self.assertEqual(dyn["proxy"], {"kind": "dynamo"})
+        self.assertEqual(dyn["images"]["dynamo"], "reg/dynamo@sha256:abc")
+        self.assertEqual(dyn["declaration"]["backend_kind"], "dynamo")
+        self.assertEqual(dyn["dynamo"]["model"], {"name": l2.MODEL, "configMap": l2.MODEL_CONFIGMAP})
+        self.assertEqual(dyn["l2"], {"discoverySeed": "http://172.21.0.4:50071"})
+        self.assertNotIn("proxy", pyl)
+        self.assertEqual(pyl["declaration"]["backend_kind"], "openai_http")
+
+    def test_frontend_counter_sums_successes_only(self):
+        body = ('dynamo_frontend_requests_total{endpoint="chat_completions",error_type="",model="m",request_type="stream",status="success"} 4\n'
+                'dynamo_frontend_requests_total{endpoint="responses",error_type="",model="m",request_type="stream",status="success"} 2\n'
+                'dynamo_frontend_requests_total{endpoint="chat_completions",error_type="validation",model="m",request_type="stream",status="error"} 3\n'
+                'dynamo_frontend_other_total{status="success"} 9\n')
+        self.assertEqual(l2.frontend_request_count(body), 6)
+
+    def test_readiness_endpoint_per_proxy_kind(self):
+        l2.set_auth_mode("projected")
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-dyn"]), (9089, "/ready"))
+        l2.set_dyn_pool("dynamo")
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-dyn"]), (8000, "/health"))
+        self.assertEqual(l2.readiness_endpoint(l2.BY_NAME["pool-pylon"]), (9089, "/ready"))
+
+    def test_request_counters_come_from_the_right_proxy(self):
+        l2.set_auth_mode("projected")
+        l2.set_dyn_pool("dynamo")
+        seen = []
+
+        def fake_forward(ctx, pod, ports):
+            seen.append((pod, ports[0]))
+            import contextlib
+            return contextlib.nullcontext({ports[0]: 1})
+        bodies = {8000: 'dynamo_frontend_requests_total{status="success"} 5\n',
+                  9089: 'pylon_request_duration_seconds_count{status="complete"} 7\n'}
+        with mock.patch.object(l2, "forward", fake_forward), \
+                mock.patch.object(l2, "http_get", lambda url, timeout=5: bodies[8000] if ":1/" in url and seen[-1][1] == 8000 else bodies[9089]):
+            counts = l2.pylon_pool_requests()
+        self.assertEqual(counts, {"pool-dyn": 5, "pool-pylon": 14})
+        self.assertIn(("pool-dyn-0-0", 8000), seen)
+        self.assertIn(("pool-pylon-0-0", 9089), seen)
+
+    def make_checkout(self):
+        """A git checkout with tracked build inputs and untracked or out-of-tree extras."""
+        src = Path(self.tmp.name) / "dynamo"
+        tracked = ("lib/bindings/python/Cargo.toml", "lib/frontend/llm/src/x.rs",
+                   "components/src/dynamo/frontend/main.py", "Cargo.toml", "pyproject.toml", "hatch_build.py",
+                   "docs/big.md", "container/x")
+        for f in tracked:
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text("x")
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.com", "PATH": os.environ["PATH"], "HOME": self.tmp.name}
+        (src / "lib/frontend/llm/src/inside-link.rs").symlink_to("x.rs")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "t"]):
+            subprocess.run(["git", "-C", str(src), *cmd], check=True, env=env, capture_output=True)
+        # untracked extras after the commit: none of these may be staged
+        for f in ("lib/frontend/llm/target/junk", "lib/frontend/llm/.env", "lib/.cargo/config.toml",
+                  "lib/bindings/python/.venv/bin/python", "components/src/dynamo/__pycache__/a.pyc",
+                  "components/src/dynamo/_core.so", "lib/new_untracked.rs"):
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text("secret")
+        return src, env
+
+    def test_stage_copies_only_tracked_lib_components_and_build_files(self):
+        src, _ = self.make_checkout()
+        dest = Path(self.tmp.name) / "stage"
+        l2.stage_dynamo_src(dest, src)
+        files = sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file() or p.is_symlink())
+        self.assertEqual(files, ["Cargo.toml", "components/src/dynamo/frontend/main.py", "hatch_build.py",
+                                 "lib/bindings/python/Cargo.toml", "lib/frontend/llm/src/inside-link.rs",
+                                 "lib/frontend/llm/src/x.rs", "pyproject.toml"])
+
+    def test_stage_keeps_inside_symlinks_and_never_follows_one_out_of_the_tree(self):
+        src, env = self.make_checkout()
+        outside = Path(self.tmp.name) / "outside-secret.txt"
+        outside.write_text("do not copy")
+        (src / "lib/escape.rs").symlink_to(outside)
+        (src / "lib/escape-dir").symlink_to(Path(self.tmp.name))
+        subprocess.run(["git", "-C", str(src), "add", "-A"], check=True, env=env, capture_output=True)
+        dest = Path(self.tmp.name) / "stage"
+        l2.stage_dynamo_src(dest, src)
+        self.assertTrue((dest / "lib/frontend/llm/src/inside-link.rs").is_symlink())
+        self.assertEqual(os.readlink(dest / "lib/frontend/llm/src/inside-link.rs"), "x.rs")
+        self.assertFalse(os.path.lexists(dest / "lib/escape.rs"))
+        self.assertFalse(os.path.lexists(dest / "lib/escape-dir"))
+        self.assertNotIn("do not copy", "".join(p.read_text() for p in dest.rglob("*") if p.is_file()))
+
+    def test_stage_refuses_a_checkout_that_is_not_a_git_repository(self):
+        src = Path(self.tmp.name) / "plain"
+        for f in ("lib/bindings/python/Cargo.toml", "components/src/dynamo/a.py", "Cargo.toml", "pyproject.toml"):
+            (src / f).parent.mkdir(parents=True, exist_ok=True)
+            (src / f).write_text("x")
+        with self.assertRaises(l2.L2Error) as cm:
+            l2.stage_dynamo_src(Path(self.tmp.name) / "stage", src)
+        self.assertIn("git", str(cm.exception))
+
+    def test_stage_refuses_something_that_is_not_a_dynamo_checkout(self):
+        with self.assertRaises(l2.L2Error) as cm:
+            l2.stage_dynamo_src(Path(self.tmp.name) / "stage", Path(self.tmp.name))
+        self.assertIn("L2_DYNAMO_SRC", str(cm.exception))
+
+    def test_prune_marks_cover_the_dynamo_target_cache(self):
+        self.assertEqual(sorted(l2.BUILD_MARKS), sorted([l2.BUILD_MARK, 'with id "/l2e2e-dynamo-target"']))
+
+    def test_prune_leaves_the_shared_cargo_registry_and_git_mounts_of_the_dynamo_run(self):
+        run_text = "exec /bin/sh -c set -eux; cd /src/lib/bindings/python; maturin build --release"
+        du = (f'ID: reg\nDescription: cached mount /usr/local/cargo/registry from {run_text} with id "//usr/local/cargo/registry"\n\n'
+              f'ID: git\nDescription: cached mount /usr/local/cargo/git from {run_text} with id "//usr/local/cargo/git"\n\n'
+              f'ID: tgt\nDescription: cached mount /opt/dynamo-target from {run_text} with id "/l2e2e-dynamo-target"\n')
+        calls = []
+
+        def fake_run(cmd, **k):
+            calls.append(list(map(str, cmd)))
+            return subprocess.CompletedProcess(cmd, 0, du if cmd[2] == "du" else "", "")
+        with mock.patch.object(l2, "run", fake_run):
+            l2.prune_build_cache()
+        self.assertEqual([c for c in calls if c[2] == "prune"], [c for c in calls if c[2] == "prune" and "id=tgt" in c])
+        self.assertEqual(len([c for c in calls if c[2] == "prune"]), 1)
+
+    BASE = ["--set", "clusterId=pool-x", "--set", "modelName=l2-model", "--set", "workerToken=t",
+            "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+            "--set", "auth.mode=projected", "--set", "l2.discoverySeed=http://1.2.3.4:50071",
+            "--set", "declaration.models[0].name=l2-model"]
+    DYN = ["--set", "proxy.kind=dynamo", "--set", "images.dynamo=img", "--set", "dynamo.model.configMap=m",
+           "--set", "declaration.backend_kind=dynamo"]
+
+    def helm(self, *extra):
+        return subprocess.run(["helm", "template", "t", str(STACK / "charts/l2-pool"), *self.BASE, *extra],
+                              capture_output=True, text=True)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_renders_a_frontend_and_a_mocker_with_the_l2_flags(self):
+        r = self.helm(*self.DYN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        for needle in ("name: frontend", "name: mocker", "command: [python, -m, dynamo.frontend]",
+                       "command: [python, -m, dynamo.mocker]", "--l2-discovery-seed=http://1.2.3.4:50071",
+                       "--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
+                       "--l2-replica-id=pool-x-0", "--l2-tls-ca-path=/var/run/l2/tls/ca.crt",
+                       "--discovery-backend=file", "--model-path=/models/l2-model", "--model-name=l2-model",
+                       "httpGet: {path: /health, port: http}", "mountPath: /models/l2-model", "name: shared"):
+            self.assertIn(needle, out)
+        self.assertNotIn("- --l2-tls-insecure", out)
+        self.assertNotIn("name: pylon", out)
+        decl = json.loads(json.loads(re.search(r"pool\.json: (\".*\")", out).group(1)))
+        self.assertEqual(decl["backend_kind"], "dynamo")
+        self.assertEqual(decl["models"], [{"name": "l2-model"}])
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_gives_the_frontend_the_pylon_capacity_by_default(self):
+        out = self.helm(*self.DYN).stdout
+        self.assertIn("--l2-input-tps-capacity=1000", out)
+        self.assertIn("--initial-input-tps=1000", self.helm().stdout)  # the Pylon pool's seed
+        # follows pylon.initialInputTps unless dynamo.inputTpsCapacity says otherwise
+        self.assertIn("--l2-input-tps-capacity=2500", self.helm(*self.DYN, "--set", "pylon.initialInputTps=2500").stdout)
+        self.assertIn("--l2-input-tps-capacity=4000", self.helm(
+            *self.DYN, "--set", "pylon.initialInputTps=2500", "--set", "dynamo.inputTpsCapacity=4000").stdout)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_refuses_a_capacity_that_is_not_a_positive_number(self):
+        for bad in ("0", "-5", "abc"):
+            r = self.helm(*self.DYN, "--set", f"dynamo.inputTpsCapacity={bad}")
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("positive number", r.stderr)
+        self.assertNotIn("input-tps-capacity", self.helm().stdout)  # a Pylon pool takes no such flag
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_default_kind_is_still_pylon(self):
+        out = self.helm().stdout
+        self.assertIn("name: pylon", out)
+        self.assertNotIn("name: frontend", out)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_refuses_inconsistent_dynamo_settings(self):
+        def err(*extra, base=None):
+            r = subprocess.run(["helm", "template", "t", str(STACK / "charts/l2-pool"), *(base or self.BASE), *extra],
+                               capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, extra)
+            return r.stderr
+        self.assertIn("needs images.dynamo", err("--set", "proxy.kind=dynamo", "--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("dynamo.model.configMap", err("--set", "proxy.kind=dynamo", "--set", "images.dynamo=i",
+                                                     "--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("declaration.models must be exactly", err(*self.DYN, "--set", "dynamo.model.name=other"))
+        self.assertIn("backend_kind dynamo", err("--set", "proxy.kind=dynamo", "--set", "images.dynamo=i",
+                                                 "--set", "dynamo.model.configMap=m"))
+        self.assertIn("needs proxy.kind dynamo", err("--set", "declaration.backend_kind=dynamo"))
+        self.assertIn("proxy.kind must be pylon or dynamo", err("--set", "proxy.kind=other"))
+        self.assertIn("l2.discoverySeed only", err(*self.DYN, "--set", "l2.discoverySeed=", "--set",
+                                                    "l2.seeds={1.2.3.4:50072=a.test}"))
+        grpc = ["--set", "clusterId=x", "--set", "modelName=m", "--set", "workerToken=t",
+                "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "proxy.kind=dynamo",
+                "--set", "images.dynamo=i", "--set", "dynamo.model.configMap=m"]
+        self.assertIn("needs path l2", err(base=grpc))
+
+
 class L2PathTest(unittest.TestCase):
     """The L2 pool path (D-PXY-01, D-DSC-01, D-SG-11): modes, registry, patch, chart."""
 
@@ -661,6 +968,320 @@ class L2PathTest(unittest.TestCase):
              "--set", "path=l2", "--set", "l2.discoverySeed=http://1.2.3.4:50071"], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("projected", bad.stderr)
+
+
+SPAN_LOG = """2026-12-05T01:47:05.369Z\tinfo\tTracesExporter\t{"kind": "exporter", "data_type": "traces", "name": "debug", "resource spans": 1}
+Resource SchemaURL:
+Span #0
+    Trace ID       : aa
+    Parent ID      : 
+    ID             : b1
+    Name           : proxy_openai_request
+    Kind           : Server
+Attributes:
+     -> selected_cluster.id: Str(pool-dyn/l2-e2e/pool-proxy)
+     -> routing.placement: Str(home)
+     -> selected_inst.max_input_tps: Double(1000)
+     -> selected_inst.pulsar_weight_source: Str(max-input-tps)
+     -> request.input_tokens: Int(12)
+     -> request.cache_affinity_key_present: Bool(true)
+Span #1
+    Trace ID       : aa
+    Parent ID      : b1
+    ID             : c2
+    Name           : connect_upstream
+Attributes:
+     -> selected_cluster.id: Str(pool-dyn/l2-e2e/pool-proxy)
+Span #2
+    Name           : proxy_openai_request
+Attributes:
+     -> selected_cluster.id: Str(pool-pylon/l2-e2e/pool-proxy)
+     -> routing.placement: Str(walk)
+     -> selected_inst.max_input_tps: Double(1000)
+     -> selected_inst.pulsar_weight_source: Str(max-input-tps)
+Span #3
+    Name           : proxy_openai_request
+Attributes:
+     -> selected_cluster.id: Str(pool-pylon/l2-e2e/pool-proxy)
+     -> routing.placement: Str(hint)
+Span #4
+    Name           : proxy_openai_request
+Attributes:
+     -> selected_cluster.id: Str(pool-dyn/l2-e2e/pool-proxy)
+     -> routing.placement: Str(spill)
+     -> selected_inst.last_mean_input_tps: Double(310.5)
+     -> selected_inst.pulsar_weight_source: Str(default)
+"""
+DYN_ID = "pool-dyn/l2-e2e/pool-proxy"
+PYL_ID = "pool-pylon/l2-e2e/pool-proxy"
+
+
+class TraceWeightTest(unittest.TestCase):
+    """The weight and weight-source report from Stargate's request spans (offline, canned collector log)."""
+
+    def test_parses_spans_attributes_and_types(self):
+        spans = l2.parse_collector_spans(SPAN_LOG)
+        self.assertEqual(len(spans), 5)
+        a = spans[0]["attrs"]
+        self.assertEqual(spans[0]["name"], "proxy_openai_request")
+        self.assertEqual(a["selected_inst.max_input_tps"], 1000.0)
+        self.assertEqual(a["request.input_tokens"], 12)
+        self.assertIs(a["request.cache_affinity_key_present"], True)
+        self.assertEqual(a["selected_inst.pulsar_weight_source"], "max-input-tps")
+        self.assertEqual(spans[1]["name"], "connect_upstream")
+
+    def test_log_lines_before_the_first_span_are_ignored(self):
+        self.assertEqual(l2.parse_collector_spans("a log line\n     -> x: Str(1)\n"), [])
+
+    def test_weights_count_only_the_weighted_placement_steps_of_request_spans(self):
+        rep = l2.placement_weights(l2.parse_collector_spans(SPAN_LOG))
+        self.assertEqual(set(rep), {DYN_ID, PYL_ID})  # the connect_upstream span is not a request span
+        self.assertEqual(rep[PYL_ID]["placements"], {"walk": 1, "hint": 1})
+        self.assertEqual(rep[PYL_ID]["sources"], {"max-input-tps": 1})  # the hint step carries no source
+        self.assertEqual(rep[DYN_ID]["weights"], [1000.0, 310.5])
+
+    def test_a_pool_on_the_default_or_a_mean_weight_is_a_problem(self):
+        rep = l2.placement_weights(l2.parse_collector_spans(SPAN_LOG))
+        problems = l2.weight_problems(rep, [PYL_ID, DYN_ID])
+        self.assertEqual(len(problems), 1)
+        self.assertIn(DYN_ID, problems[0])
+        self.assertIn("default", problems[0])
+
+    def test_a_pool_never_placed_by_weight_is_a_problem(self):
+        rep = l2.placement_weights(l2.parse_collector_spans(SPAN_LOG))
+        self.assertIn("no request span placed by weight", l2.weight_problems(rep, ["pool-x"])[0])
+        hint_only = l2.placement_weights([{"name": l2.SPAN_NAME, "attrs": {"selected_cluster.id": "p", "routing.placement": "hint"}}])
+        self.assertTrue(l2.weight_problems(hint_only, ["p"]))
+
+    def test_clean_report_has_no_problems_and_prints_every_pool(self):
+        spans = [s for s in l2.parse_collector_spans(SPAN_LOG) if s["attrs"].get("routing.placement") != "spill"]
+        rep = l2.placement_weights(spans)
+        self.assertEqual(l2.weight_problems(rep, [PYL_ID, DYN_ID]), [])
+        lines = l2.weight_lines(rep, [PYL_ID, DYN_ID, "pool-x"])
+        self.assertIn("weight [1000.0]", lines[0])
+        self.assertIn("max-input-tps", lines[1])
+        self.assertIn("no request span", lines[2])
+
+    def test_collector_manifests_are_locked_down_and_export_to_the_debug_exporter(self):
+        objs = l2.collector_manifests("reg/otel-collector@sha256:abc")
+        self.assertEqual([o["kind"] for o in objs], ["ConfigMap", "Deployment", "Service"])
+        cfg = objs[0]["data"]["config.yaml"]
+        self.assertIn("0.0.0.0:4317", cfg)
+        self.assertIn("verbosity: detailed", cfg)
+        ctr = objs[1]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(ctr["image"], "reg/otel-collector@sha256:abc")
+        self.assertTrue(ctr["securityContext"]["readOnlyRootFilesystem"])
+        self.assertEqual(ctr["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        self.assertTrue(objs[1]["spec"]["template"]["spec"]["securityContext"]["runAsNonRoot"])
+        self.assertTrue(l2.OTEL_SOURCE.startswith("otel/opentelemetry-collector@sha256:"))
+
+    def test_stargate_exports_spans_to_the_collector_only_on_the_l2_path(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        written = {}
+
+        def fake_write(name, values):
+            written[name] = values
+            return Path(tmp.name) / "v.json"
+        imgs = {"stargate": "r/stargate@sha256:a", "stargate-dev-auth": "r/auth@sha256:b", "otel-collector": "r/o@sha256:c"}
+        a, b = l2.BY_NAME["l2-a"], l2.BY_NAME["l2-b"]
+        for path, tracing in (("l2", True), ("grpc", False)):
+            written.clear()
+            with mock.patch.object(l2, "l2_path", return_value=path == "l2"), \
+                    mock.patch.object(l2, "write_values", fake_write), \
+                    mock.patch.object(l2, "node_ip", lambda c: "172.21.0.4"), \
+                    mock.patch.object(l2, "credentials", lambda: {"serviceToken": "s", "workerToken": "w"}), \
+                    mock.patch.object(l2, "helm"), mock.patch.object(l2, "deploy_collector") as collector, \
+                    mock.patch.object(l2, "strip_registry_patch"):
+                l2.deploy_l2(a, imgs, b, None)
+            values = written[f"{a.name}-router"]["llmRequestRouter"]
+            self.assertEqual("observability" in values, tracing)
+            self.assertEqual(collector.called, tracing)
+            if tracing:
+                self.assertEqual(values["observability"]["tracing"],
+                                 {"enabled": True, "endpoint": l2.COLLECTOR_ENDPOINT})
+
+    def test_spread_problems_name_every_pool_without_a_placed_conversation(self):
+        self.assertEqual(l2.spread_problems({DYN_ID: 11, PYL_ID: 13}, [DYN_ID, PYL_ID]), [])
+        one_sided = l2.spread_problems({PYL_ID: 24}, [DYN_ID, PYL_ID])
+        self.assertEqual(len(one_sided), 1)
+        self.assertIn(DYN_ID, one_sided[0])
+        self.assertEqual(len(l2.spread_problems({}, [DYN_ID, PYL_ID])), 2)
+        self.assertEqual(len(l2.spread_problems({DYN_ID: 1, PYL_ID: 5}, [DYN_ID, PYL_ID], minimum=2)), 1)
+
+
+class WithdrawReferenceTest(unittest.TestCase):
+    def test_dynamo_lag_is_measured_from_the_file_disappearing_not_the_readiness(self):
+        t, what, bound = l2.withdraw_reference("dynamo", None, 100.0)
+        self.assertEqual((t, bound), (100.0, l2.WITHDRAW_BOUND_DYNAMO_S))
+        self.assertIn("file", what)
+        self.assertIsNone(l2.withdraw_lag_problem(t, 109.0, bound, what))
+        self.assertIsNone(l2.withdraw_lag_problem(t, 114.5, bound, what))
+        late = l2.withdraw_lag_problem(t, 131.0, bound, what)  # a 30 s lease expiry
+        self.assertIn("31s", late)
+        self.assertIn("file", late)
+
+    def test_pylon_lag_keeps_the_readiness_reference_and_the_ten_second_bound(self):
+        t, what, bound = l2.withdraw_reference("pylon", 100.0, None)
+        self.assertEqual((t, bound), (100.0, l2.WITHDRAW_BOUND_S))
+        self.assertIsNotNone(l2.withdraw_lag_problem(t, 111.0, bound, what))
+        self.assertIsNone(l2.withdraw_lag_problem(t, 109.0, bound, what))
+
+    def test_pool_withdraw_takes_a_pool_argument_defaulting_to_pool_dyn(self):
+        seen = []
+        with mock.patch.dict(l2.SCENARIOS, {"pool-withdraw": (lambda a: seen.append(a.pool), "x")}):
+            self.assertEqual(l2.main(["scenario", "pool-withdraw"]), 0)
+            self.assertEqual(l2.main(["scenario", "pool-withdraw", "--pool", "pool-pylon"]), 0)
+        self.assertEqual(seen, ["pool-dyn", "pool-pylon"])
+        with self.assertRaises(SystemExit):
+            l2.main(["scenario", "pool-withdraw", "--pool", "l2-a"])
+
+    def test_membership_changes_lists_only_the_changes_from_t0(self):
+        samples = [(99.0, {"a": 2, "b": 2}), (100.0, {"a": 2, "b": 2}), (100.3, {"a": 2, "b": 2}),
+                   (112.5, {"a": -1, "b": -1}), (112.8, {"a": -1, "b": -1}), (113.5, {"a": 1, "b": 1})]
+        self.assertEqual(l2.membership_changes(samples, 100.0),
+                         [(0.0, {"a": 2, "b": 2}), (12.5, {"a": -1, "b": -1}), (13.5, {"a": 1, "b": 1})])
+        self.assertEqual(l2.membership_changes(samples, 100.0, until=112.6)[-1][0], 12.5)
+
+    def test_withdraw_frames_reads_the_counters_by_result(self):
+        body = ('stargate_pool_control_frames_total{frame="withdraw",result="applied"} 3\n'
+                'stargate_pool_control_frames_total{frame="withdraw",result="stale"} 0\n'
+                'stargate_pool_control_frames_total{frame="pool_hello",result="applied"} 9\n')
+        self.assertEqual(l2.withdraw_frames(body), {"applied": 3, "stale": 0})
+
+    def test_the_dynamo_bound_stays_under_the_lease_and_over_two_declaration_polls(self):
+        self.assertGreaterEqual(l2.WITHDRAW_BOUND_DYNAMO_S, 10.0)
+        self.assertLess(l2.WITHDRAW_BOUND_DYNAMO_S, 30.0)
+
+    def test_http_status_reads_a_503_and_a_dead_port(self):
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self_):
+                self_.send_response(503 if self_.path == "/down" else 200)
+                self_.end_headers()
+
+            def log_message(self_, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+        self.assertEqual(l2.http_status(f"http://127.0.0.1:{port}/down"), 503)
+        self.assertEqual(l2.http_status(f"http://127.0.0.1:{port}/up"), 200)
+        srv.shutdown()
+        srv.server_close()
+        self.assertIsNone(l2.http_status(f"http://127.0.0.1:{port}/up", timeout=1))
+
+
+class ImageWorkflowTest(unittest.TestCase):
+    """`images`, `dynamo-image` and `deploy` agree on images.json (review finding 3)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+        l2.set_auth_mode("projected")
+
+    def four(self):
+        return {r: f"reg/{r}@sha256:{r}" for r in (*l2.IMAGES.values(), l2.OTEL_REPO)}
+
+    def test_record_images_merges_and_keeps_other_entries(self):
+        l2.record_images({"dynamo": "reg/dynamo@sha256:d"})
+        l2.record_images({"stargate": "reg/stargate@sha256:new"})
+        got = l2.load_images()
+        self.assertEqual(got["dynamo"], "reg/dynamo@sha256:d")
+        self.assertEqual(got["stargate"], "reg/stargate@sha256:new")
+
+    def test_images_builds_the_dynamo_image_too_when_pool_dyn_is_a_dynamo_pool(self):
+        l2.set_dyn_pool("dynamo")
+        with mock.patch.object(l2, "build_images", lambda: l2.record_images(self.four())), \
+                mock.patch.object(l2, "build_dynamo_image", return_value="reg/dynamo@sha256:d") as dyn:
+            l2.cmd_images(mock.Mock())
+        dyn.assert_called_once()
+        self.assertEqual(l2.load_images()["dynamo"], "reg/dynamo@sha256:d")
+        self.assertEqual(sorted(l2.load_images()), sorted([*self.four(), "dynamo"]))
+
+    def test_images_builds_no_dynamo_image_for_the_default_pool(self):
+        with mock.patch.object(l2, "build_images", lambda: l2.record_images(self.four())), \
+                mock.patch.object(l2, "build_dynamo_image") as dyn:
+            l2.cmd_images(mock.Mock())
+        dyn.assert_not_called()
+        self.assertNotIn("dynamo", l2.load_images())
+
+    def test_a_standalone_dynamo_image_records_its_digest_and_keeps_the_rest(self):
+        l2.record_images(self.four())
+        with mock.patch.object(l2, "build_dynamo_image", return_value="reg/dynamo@sha256:d"):
+            l2.cmd_dynamo_image(mock.Mock(no_push=False, features="", prune_build_cache=False))
+        got = l2.load_images()
+        self.assertEqual(got["dynamo"], "reg/dynamo@sha256:d")
+        self.assertIn("stargate", got)
+
+    def test_a_local_only_dynamo_image_is_not_recorded(self):
+        with mock.patch.object(l2, "build_dynamo_image", return_value="l2e2e-dynamo:local"):
+            l2.cmd_dynamo_image(mock.Mock(no_push=True, features="", prune_build_cache=False))
+        self.assertFalse(l2.images_file().exists())
+
+    def test_the_recorded_digest_is_the_one_the_registry_serves_not_the_local_index_digest(self):
+        """A pulled multi-arch image pushed from a single-platform store is stored under another
+        digest than `docker image inspect` reports; the pool Pod could not pull the recorded one."""
+        import http.server
+        import threading
+        served = "sha256:" + "6a" * 32
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self_):
+                self_.send_response(200)
+                self_.send_header("Docker-Content-Digest", served)
+                self_.end_headers()
+
+            def log_message(self_, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        port = str(srv.server_address[1])
+        calls = []
+        local_index = "sha256:" + "62" * 32
+        with mock.patch.object(l2, "run", lambda cmd, **k: calls.append(list(map(str, cmd))) or
+                               subprocess.CompletedProcess(cmd, 0, json.dumps([f"127.0.0.1:{port}/x@{local_index}"]), "")):
+            ref = l2.push_and_digest(f"127.0.0.1:{port}/x:l2e2e", "x", port)
+        self.assertEqual(ref, f"{l2.REGISTRY_CONTAINER}:{l2.REGISTRY_PORT_IN_NETWORK}/x@{served}")
+        self.assertEqual(calls, [["docker", "push", f"127.0.0.1:{port}/x:l2e2e"]])
+
+    def test_required_images_follow_the_mode_and_missing_names_unrecorded_ones(self):
+        self.assertEqual(sorted(l2.required_images()), sorted(self.four()))
+        l2.set_dyn_pool("dynamo")
+        self.assertIn("dynamo", l2.required_images())
+        l2.record_images(self.four())
+
+        class Resp:
+            def close(self_):
+                pass
+        with mock.patch.object(l2, "registry_host_port", return_value="5055"), \
+                mock.patch.object(l2.urllib.request, "urlopen", lambda *a, **k: Resp()):
+            self.assertEqual(l2.images_missing(), ["dynamo"])
+            l2.record_images({"dynamo": "reg/dynamo@sha256:d"})
+            self.assertEqual(l2.images_missing(), [])
+
+    def test_the_sequence_images_then_deploy_finds_every_image(self):
+        l2.set_dyn_pool("dynamo")
+        with mock.patch.object(l2, "build_images", lambda: l2.record_images(self.four())), \
+                mock.patch.object(l2, "build_dynamo_image", return_value="reg/dynamo@sha256:d"):
+            l2.cmd_images(mock.Mock())
+
+        class Resp:
+            def close(self_):
+                pass
+        with mock.patch.object(l2, "registry_host_port", return_value="5055"), \
+                mock.patch.object(l2.urllib.request, "urlopen", lambda *a, **k: Resp()), \
+                mock.patch.object(l2, "deploy_all") as deploy:
+            l2.cmd_deploy(mock.Mock(auth=None, pool_path=None))
+        deploy.assert_called_once()
 
 
 class PruneTest(unittest.TestCase):

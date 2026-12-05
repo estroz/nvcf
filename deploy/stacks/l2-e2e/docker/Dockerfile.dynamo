@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Dynamo frontend plus mocker image for the L2 e2e topology (D-TST-01 (SRD PRC-01)): a Dynamo
+# frontend with the L2 pool proxy and a CPU mock engine (`dynamo.mocker`) in one image, so a
+# pool of backend kind `dynamo` runs next to the Pylon pool. Harness-owned and native
+# architecture only; Dynamo's own wheel_builder.Dockerfile is multi-device and template driven
+# (CUDA manylinux, NIXL, ffmpeg), none of which a mock needs.
+#
+# Build context: a staging directory made by `l2.py dynamo-image` (the checkout's lib/,
+# components/src/dynamo, root Cargo.toml and the Python build files). Do not run docker build by
+# hand.
+#
+# Size and speed choices, all irrelevant to a mock's behaviour:
+#  - the release profile is overridden (no LTO, 16 codegen units, no debug info, stripped): the
+#    workspace default (1 codegen unit, thin LTO) is far slower and needs far more memory;
+#  - nixl-sys falls back to a stub API when libnixl is absent, so no NIXL or UCX is built;
+#  - only the dependencies the frontend and mocker import are installed (--no-deps, no numpy,
+#    transformers or kubernetes client).
+
+# Base images and Python packages are pinned to what the image was validated with (2026-12-04):
+# tags with the multi-arch index digests, and exact package versions, so two builds of the same
+# tree match and the only network use at build time is fetching these.
+ARG RUST_IMAGE=rust:1.96.1-bookworm@sha256:a339861ae23e9abb272cea45dfafde21760d2ce6577a70f8a926153677902663
+FROM ${RUST_IMAGE} AS rust
+
+FROM python:3.11-bookworm@sha256:9884c17ef6d305098e3111a7d285941b247fadbd5e0292563b32f8c04bb8ebe0 AS builder
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:${PATH}
+# cmake for the vendored libzmq and aws-lc, libclang for bindgen (nixl-sys), protoc and the
+# well-known protobuf includes (google/protobuf/struct.proto) for prost/tonic.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake clang libclang-dev protobuf-compiler libprotobuf-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir maturin==1.16.0 hatchling==1.33.0
+WORKDIR /src
+COPY --from=dynamo-src / /src/
+ARG CARGO_BUILD_JOBS=6
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} CARGO_INCREMENTAL=0 \
+    CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=true
+# The runtime wheel (dynamo._core, dynamo.runtime, dynamo.llm). Builder and runtime are both
+# bookworm, so the glibc matches and no auditwheel repair is needed. An optional feature list
+# (for example the L2 feature on branches where it is not a default) comes in WHEEL_FEATURES.
+ARG WHEEL_FEATURES=
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,id=l2e2e-dynamo-target,target=/opt/dynamo-target \
+    set -eux; cd /src/lib/bindings/python; \
+    CARGO_TARGET_DIR=/opt/dynamo-target maturin build --release --auditwheel skip --out /dist \
+        ${WHEEL_FEATURES:+--features "${WHEEL_FEATURES}"}
+# The pure-Python ai-dynamo package (components/src/dynamo: frontend, mocker, common, ...).
+RUN pip wheel --no-deps --no-build-isolation -w /dist /src
+
+FROM python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS runtime
+# The wheels are installed from a bind mount, so they add no layer. Only what the frontend and
+# mocker import at startup (found by running them): aiohttp comes from dynamo.common.http.
+RUN --mount=type=bind,from=builder,source=/dist,target=/dist \
+    pip install --no-cache-dir --no-deps /dist/*.whl \
+    && pip install --no-cache-dir uvloop==0.23.0 pydantic==2.13.5 msgspec==0.23.0 PyYAML==6.0.4 \
+        jinja2==3.1.6 packaging==26.4 typing_extensions==4.16.0 aiohttp==3.14.5 \
+        aiohappyeyeballs==2.7.1 aiosignal==1.4.0 annotated-types==0.8.0 attrs==26.1.0 frozenlist==1.8.0 \
+        idna==3.21 MarkupSafe==3.0.4 multidict==7.2.1 propcache==0.5.4 pydantic_core==2.46.5 \
+        typing-inspection==0.4.5 yarl==1.25.1
+RUN useradd --uid 1000 --create-home dynamo
+USER 1000:1000
+ENV PYTHONUNBUFFERED=1

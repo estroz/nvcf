@@ -152,8 +152,11 @@ What the L2 path changes:
   refreshing when a Stargate Pod is replaced. It drops `--stargate-address`,
   `--cluster-id`, `--backend-connectivity`, `--tunnel-protocol` and
   `--auth-token-file`, keeps `--tls-cert-path` and never passes `--quic-insecure`.
-  Readiness is `GET /ready` on the metrics port (200 only while a Stargate replica
-  counts the replica a member). The chart can instead take fixed `l2.seeds`
+  Readiness is `GET /ready` on the metrics port: 503 only until the replica's first
+  join, then Pylon's own state (a Stargate or list outage does not make it unready;
+  SIGTERM and a withdraw do). Membership is the metric
+  `pylon_l2_stargate_member{stargate="<region>/<pod>"}` (1 while that Stargate replica
+  counts the replica a member) with `pylon_l2_joined`. The chart can instead take fixed `l2.seeds`
   (`--l2-seed HOST:PORT=SNI`); only the coverage scenario uses that.
 - Stargate: `llmRequestRouter.discovery.region` is the region name (`a`, `b`), so
   replicas are `--stargate-id <region>/<pod>`; `discovery.remoteRegions` makes
@@ -264,7 +267,12 @@ kubectl --context k3d-l2-a -n l2-e2e get pods
    exercise both pools.
 
 On the L2 path check 3 uses distinct first messages instead (first-turn placement
-spreads them over both pools) and a fourth check asserts that every replica lists all
+spreads them over both pools by capacity weight: at least 24 conversations per replica, stopping
+once both pools served, so a pool of equal weight is missed with a chance of about 2^-23). With
+`--dyn-pool dynamo` the Dynamo pool must be placed too, not only reached through the
+gateway's pool hint, which is a separate sub-check (3 hinted requests per replica). The check ends
+by printing each pool's weight and weight source from Stargate's request spans (below) and fails
+when a pool's weight was not its published `max-input-tps`. A fourth check asserts that every replica lists all
 three replicas of both regions in its WatchStargates v2 list (`/debug/state`
 `replica_discovery.list`), i.e. the two regions federate.
 
@@ -296,12 +304,15 @@ so times are measured from the event, not upper bounds.
 
 L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
 
-- `conversation`: N (default 16, `--conversations`) conversations, each sends turn 1
+- `conversation`: N (default 24, `--conversations`) conversations, each sends turn 1
   through one Stargate replica and turn 2 (same first message, an assistant message,
   a follow-up) through a different replica, crossing regions. Asserts every request
   succeeds, both turns of a conversation land on the same pool (`x-stargate-cluster-id`)
-  and on a replica of it, some conversation crosses regions, and more than one pool is
-  used. Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
+  and on a replica of it, some conversation crosses regions, and every pool gets at
+  least one conversation by placement alone (no hint; both kinds of pool publish a
+  capacity of 1000, so the miss chance is about 2^-23). It prints the placement share and each
+  pool's weight and weight source, and fails when a source is not `max-input-tps`. A Dynamo
+  pool also gets 6 hinted conversations (the hint path, kept separate). Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
   at least the number of requests Stargate's headers attributed to that pool.
 - `replica-shutdown`: deletes `pool-pylon-0` (one of two replicas) under load with
   long streams pinned on it. Asserts at least 50 load requests and 0 failed, every
@@ -310,9 +321,16 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   started 3 s or more after the delete is served by the victim until a replica counts
   the replacement again (less 1.5 s of sampling slack), and the sibling serves at least
   10 requests in that window.
-- `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
+- `pool-withdraw` (`--pool pool-dyn`, the default, or `--pool pool-pylon`): removes `pool.json` from the pool's declaration ConfigMap.
+  With two replicas a withdrawn pool comes back until the last Pod sees the deletion, so the lag is
+  measured from the last replica (see the findings below). Pylon
   withdraws once the file is missing on two reads (the kubelet takes up to about a
-  minute to drop it from the volume); asserts `/ready` turns 503, every Stargate
+  minute to drop it from the volume); asserts Pylon's `/ready` turns 503. A Dynamo frontend
+  (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and 10 s after the drop: its
+  readiness gate is sticky and a withdrawn frontend still serves direct clients); its lag is
+  measured from the declaration file disappearing from the Pod (polled with `kubectl exec ... test -f`
+  once a second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses,
+  so up to 10 s by design), still half the 30 s lease. Every Stargate
   replica drops the pool's `stargate_pool_members` series within 10 s of that (a
   withdraw is immediate, so a 30 s lease expiry fails the scenario), at least 50
   requests with 0 failed, and every request after the drop goes to
@@ -341,9 +359,11 @@ distinct first messages on the L2 path, since placement is by conversation key).
   the other replicas. Nothing is redeployed: pools follow the replica list. Asserts at
   least 50 requests with 0 failed, `stargate_pool_members` on the surviving replicas
   never below target, the replacement Pod counts every pool's replicas (pool-dyn 1,
-  pool-pylon 2), the survivors list the replacement and no longer the old replica, and
-  no pool Pod was restarted or replaced (same UIDs). Reports the time to Ready and to
-  full membership. The list carries what pools dial without any harness patch: the
+  pool-pylon 2), every Pylon replica reads `pylon_l2_stargate_member` 1 for the
+  replacement and no longer 1 for the old replica (the Dynamo frontend, with no such
+  metric, is checked on the Stargate side only), the survivors list the replacement
+  and no longer the old replica, and no pool Pod was restarted or replaced (same UIDs).
+  Reports the time to Ready and to full membership. The list carries what pools dial without any harness patch: the
   chart passes `--replica-ingress-address` (the regional router's udp/50072, from
   `backendRouter.pylonReverseTunnelDialAddress`) when `discovery.region` is set, and
   Stargate defaults each replica's SNI to the advertised-hostname template.
@@ -358,16 +378,157 @@ LLM Gateway and presents a token. The smoke and scenario clients send the
 trusted headers (`x-request-id`, `x-model`, `x-input-tokens`, `x-routing-key`)
 but no gateway token.
 
-## Swapping in the new pool proxies later
+## Placement weights from Stargate's request spans
 
-- `charts/l2-pool` has `proxy.kind` (only `pylon` today). A Dynamo-frontend
-  pool proxy adds a second kind in `templates/` and is selected for `pool-dyn`
-  in `CLUSTERS` / `pool_values()` in `scripts/l2.py`.
-- A Pylon pool proxy keeps its role in `pool-pylon`; only the container args
-  change.
-- The seed (`stargate.seedAddress`) becomes the single seed name once D-DSC-02
-  lands; the router `remoteWatchUrls` wiring in `deploy_l2()` goes away.
-- `.state/issuer-registry.json` feeds the auth slice.
+Stargate shows a pool's placement weight and where it came from only in the request span
+(`selected_inst.max_input_tps`, `selected_inst.pulsar_weight_source`: `max-input-tps`,
+`last-mean-input-tps-fallback`, or `default`; `routing.placement`: hint, home, walk, spill),
+not in `/debug/state` or a metric. On the L2 path `up` therefore deploys an OpenTelemetry
+collector (`otel/opentelemetry-collector` 0.116.1, pinned by digest, mirrored into the harness
+registry, non-root with a read-only root file system) in each L2 cluster and points Stargate's
+`observability.tracing.endpoint` at it; its debug exporter prints every span to the Pod log. `smoke`
+and `conversation` read those logs and print, per pool, the weight(s), the weight source(s) and
+the placement steps, and fail when a pool was never placed by weight or its weight source is not
+`max-input-tps` (a pool placed with `default` published no input rate).
+
+## Dynamo-frontend pool (off by default)
+
+`up --auth projected --dyn-pool dynamo` makes pool-dyn a real Dynamo frontend (`python -m
+dynamo.frontend` with the L2 pool proxy, backend kind `dynamo`) with a CPU mock engine
+(`python -m dynamo.mocker`) behind it, so the topology covers both backend kinds. pool-pylon
+stays Pylon in front of mock-dynamo. Legacy auth always uses Pylon. Run it with `L2_DYNAMO_SRC` at a
+dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
+
+- Image: `l2.py dynamo-image [--no-push] [--prune-build-cache]` builds `docker/Dockerfile.dynamo`
+  from `L2_DYNAMO_SRC` (default: the `ai-dynamo/dynamo-l2` checkout; point it at the frontend
+  branch's worktree for the L2 flags). A staging directory with the checkout's tracked files only
+  (`git ls-files` under `lib/`, `components/src/dynamo` and the root build files; untracked files
+  such as `.env`, `.cargo/config.toml` or a `.venv` never enter the build context, and a symlink
+  is recreated only when its target stays inside the checkout, never followed out) is the named
+  context `dynamo-src`: new untracked source files are not built, `git add` them. The base images are
+  pinned by digest and the Python packages by version (`maturin 1.16.0`, `hatchling 1.33.0` and the
+  runtime set). `images` builds this image too when pool-dyn is a Dynamo pool, and
+  `dynamo-image` records its digest in `.state/images.json` (other entries are kept), so
+  `deploy` works after either. The wheel is built
+  with `maturin build --release` in a `python:3.11-bookworm` stage with Rust 1.96.1 and the release
+  profile overridden (no LTO, 16 codegen units, no debug info, stripped; `nixl-sys` falls back to its
+  stub, so no NIXL). The runtime stage is `python:3.11-slim-bookworm` with both wheels installed
+  `--no-deps` plus `uvloop pydantic msgspec PyYAML jinja2 packaging typing_extensions aiohttp`
+  (found by running the frontend: `aiohttp` is imported by `dynamo.common.http`; `numpy`,
+  `transformers` and the Kubernetes client are not needed).
+- Pod (chart `proxy.kind: dynamo`, needs `path: l2`): a `frontend` and a `mocker` container of one
+  image share an `emptyDir` with file-based discovery (`DYN_FILE_KV`, no etcd or NATS) and the
+  tokenizer files from a ConfigMap (`l2-model-files`, made by `l2.py` from the checkout's
+  `mock-llama-3.1-8b-instruct` sample model). The frontend gets `--l2-discovery-seed`,
+  `--l2-pool-config` (the same declaration ConfigMap as Pylon with `backend_kind: dynamo`),
+  `--l2-token-file`, `--l2-replica-id` and `--l2-tls-ca-path`, never `--l2-tls-insecure`;
+  readiness is `GET /health` (503 only until the worker registered and a Stargate replica first
+  counted the replica a member; then open for good, like Pylon's: a Stargate outage and a withdraw
+  leave it 200, only a SIGTERM drain turns it 503), liveness and startup `GET /live`.
+  `--l2-input-tps-capacity` is `dynamo.inputTpsCapacity`, default `pylon.initialInputTps` (1000):
+  the frontend publishes it as `max_input_tps`, Stargate's placement weight, so the two kinds of
+  pool weigh the same (the chart refuses a non-positive value). Both containers run with a
+  read-only root file system and `emptyDir`s for `/tmp` and the home directory. The chart refuses a dynamo pool without the
+  image or model ConfigMap, a declared model that is not the served one, a `backend_kind`
+  mismatch, `l2.seeds` (the frontend's `--l2-seed` names one replica), and the grpc path.
+
+Measured on the Colima VM (8 CPU, 12 GiB, arm64) in two stages.
+
+Stage 1, against `dynamo-l2` `l2-sdd-poc` `3fcc66264b`, which had no L2 frontend flags (this
+validated the build and the mock engine, not L2):
+
+| Item | Result |
+|---|---|
+| Cold build | about 9 min wall in two runs (a missing `libprotobuf-dev` stopped the first run in a build script after 3.5 min of compiling; the second finished in 3 min 30 s from the cached target), including pulling the Rust and Python base images |
+| Rebuild, nothing changed | 4 to 30 s (layer cache) |
+| Image size | 634 MB (the stripped `dynamo._core` extension is 195 MB, Python base 130 MB, dependencies about 150 MB); 875 MB with numpy and a wheel layer |
+| Disk | 4.9 GB used before, 16.8 GB peak (+11.8 GB: base images, cargo registry, 3.9 GB target cache), 13.0 GB after pruning the target cache mount (the 1.7 GB cargo registry cache is shared with the Stargate build and kept) |
+| `--help` of frontend and mocker | run with the short dependency list |
+| Frontend plus mocker, file discovery, one container | `/health` 200 about 4 s after start; `/v1/models` lists `l2-model`; 90 MiB memory idle |
+| Streaming chat completion | 200; usage `completion_tokens` equals `max_tokens` (16 and 600); a request without `max_tokens` gets an error event (the mocker requires it) |
+| Per-token pace, `--speedup-ratio 1.0` | 16 tokens in 0.13 s, 600 in 3.5 s (5.8 ms per token) |
+| Per-token pace, `--speedup-ratio 0.3` (chart default) | 16 tokens in 0.36 s, 600 in 11.6 s (19 ms per token), like mock-dynamo's 12 s long stream |
+| `/v1/responses` | works for the mocker model with `max_output_tokens` (terminal event `response.incomplete`); without it `response.failed` |
+| Frontend counter | `dynamo_frontend_requests_total{endpoint,status,...}`; validation errors are counted too, so cross-checks sum `status="success"` |
+
+The mocker emits no content deltas: a stream is a role chunk, then a finish chunk when the
+tokens are done (3 SSE events), so the connection is in flight for the whole generation but a
+stream shows no token-by-token progress.
+
+Stage 2, live against the `l2/frontend` head `45e5129b36` (now merged in `dynamo-l2`):
+`up --auth projected --dyn-pool dynamo --prune-build-cache`, then every scenario, then `down`.
+Image `638 MB`. Cold build 6 min 15 s (375 s in the build step, base images cached); a rebuild after
+a one-line Rust change in `dynamo-llm` (`l2/start.rs`) took 153 s; an unchanged rebuild 4 s.
+
+| Check or scenario | Result |
+|---|---|
+| `up` | 2 min 53 s with the image cached; pool-dyn Pod 2/2 Ready 10 s after the pool helm release; all 3 replicas count 3 backends at once |
+| `smoke` | PASSED in 9 s. Every replica lists all three replicas; the Dynamo pool served 3 of 3 hinted requests on every replica with `completion_tokens` 16 and replica ID `pool-dyn-0` |
+| `conversation` | PASSED. 16 placed conversations (all on pool-pylon, see the finding below) plus 6 hinted ones on pool-dyn, 0 failures, 14 crossing regions; the frontend's own counters (12) match Stargate's attribution (12) |
+| `stateful` | PASSED: 400 on all replicas, counters unchanged across the refused requests (sum of Pylon and frontend counters), control completed |
+| `replica-shutdown` (pool-pylon) | PASSED: 110 requests, 0 failed; members 2 to 1 at 12.9 s and back to 2 at 14.5 s |
+| `drain` (pool-pylon) | PASSED: 120 requests, 0 failed; Pod gone 14.6 s |
+| `pool-join` (pool-pylon) | PASSED: counted at 1.0 s |
+| `stargate-restart` | PASSED: 78 requests, 0 failed; the frontend's follower dialed the replacement at once (member of every pool 2.8 s after the delete); pool Pods untouched |
+| `pool-withdraw` (pool-dyn) | PASSED: the frontend's `/health` turned 503 (`waiting_for: l2_membership`) and every replica dropped the pool at 14.5 to 15.2 s after the ConfigMap key was removed (about 5 s declaration poll, two polls, plus the kubelet sync); 281 requests, 0 failed (a hinted load kept pool-dyn busy until the drop, 93 requests after it all on pool-pylon); rejoined after the restore with a Pod restart |
+| `coverage` (moved to pool-pylon) | PASSED: gauge 1 at 30.9 s, missing replica named, cleared after the discovery seed was restored |
+
+Extra checks on the frontend (not scenarios):
+
+- SIGTERM drain of pool-dyn with a 600-token stream in flight: `/health` 503 `stage: draining` at
+  0.1 s, new requests went to pool-pylon from 0.4 s, the in-flight stream finished (11.6 s), the
+  replacement was a member again at 11.8 s and the Pod was gone at 13.6 s.
+- A declaration restored after a withdraw does not rejoin without a restart (150 s observed);
+  the frontend logs `L2 pool declaration deleted; withdrawing the pool and closing the L2 tunnel`.
+- Metrics: `dynamo_frontend_l2_stargate_replicas{state="member"} 3`, `..._tunnels{state="connected"} 3`,
+  `..._discovery_status{status="live"} 1`, `..._discovery_listed_replicas 3`.
+- Only the expected warnings: plaintext discovery seed, and `self_host_metadata is ON but
+  DYN_SYSTEM_PORT is unset`.
+
+Finding of stage 2, since fixed elsewhere: the Dynamo pool was never chosen by first-turn placement,
+because the frontend published no input rate (0 of 36 first-turn requests per replica went to
+pool-dyn) and the harness reached it with the gateway's `x-stargate-last-cluster-id` hint. Stargate
+now gives a pool without a rate the median weight and the frontend publishes a Pylon-equivalent
+`last_mean_input_tps` and, from `--l2-input-tps-capacity`, `max_input_tps`; stage 3 below runs
+with the capacity set by the chart, so placement does not depend on either default.
+
+Stage 3, the final live run: Stargate from this worktree merged with `nvcf-l2` `l2-sdd-poc` `ad103f3f6` (placement default
+weight, shared declaration reader, sticky Pylon readiness) and the Dynamo frontend from `dynamo-l2`
+`l2-sdd-poc` `6355c7a29a` (configured capacity, Pylon-equivalent input rate, sticky readiness), both
+image sets rebuilt. `up --auth projected --dyn-pool dynamo --prune-build-cache`, then `smoke` and the
+scenarios, then `down`; then legacy `up --auth legacy`, `smoke`, `drain`, `down`. Cold build: Stargate
+images 79 s (the Docker cache kept the layers), Dynamo image 349 s; every image digest is the one the
+registry serves.
+
+| Check or scenario | Result |
+|---|---|
+| `smoke` (projected, pool-dyn a Dynamo pool) | PASSED in 18 s. Every replica placed conversations on both pools without a hint (clusters served: both), 3 of 3 hinted requests per replica served by the Dynamo pool; weights from Stargate's spans: pool-dyn 1000 and pool-pylon 1000, both source `max-input-tps` (13 and 4 weighted placements, all `home`, plus 9 `hint`) |
+| `conversation` | PASSED. 24 conversations in 22.7 s: placement share 9 on pool-dyn (38%) and 15 on pool-pylon (62%); 6 more hinted conversations on pool-dyn; 20 had turn 2 in another region; both turns always on the same pool; Pylon-side and Stargate-attributed counters equal (30 and 30); weights 1000 and 1000, source `max-input-tps` (spans: pool-dyn 21 home, pool-pylon 31 home) |
+| `stateful` | PASSED: 400 on all replicas, counters unchanged across the refused requests |
+| `replica-shutdown` (pool-pylon) | PASSED: 105 requests, 0 failed; members 2 to 1 at 12.8 s, back to 2 at 14.7 s; victim `/ready` 503 at 0.0 s |
+| `pool-withdraw` (pool-dyn, the Dynamo frontend) | PASSED: file gone from the Pod 3.3 s after the ConfigMap edit (48.7 s on another run), every replica dropped the pool 6.9 s (6.5 s) after that, bound 15 s; `/health` never 503 and 200 10 s after the drop; 333 requests, 0 failed, 193 after the drop all on pool-pylon; rejoined after the restore |
+| `pool-withdraw --pool pool-pylon` (two Pylon replicas) | PASSED: the two replicas turned unready 19.2 s apart (kubelet sync, 25.4 s and 44.6 s); the pool was first dropped at 24.8 s, came back (the second Pod still had its declaration) and dropped for good at 44.2 s, 0.4 s before the last 503 was seen; 322 requests, 0 failed, 42 after the final drop all on pool-dyn |
+| `coverage` (pool-pylon) | PASSED: gauge 1 at 26.8 s, missing replica named, cleared after the seed was restored |
+| `drain` (pool-pylon) | PASSED: 120 requests, 0 failed; `pylon_l2_joined` 1 and counted a member by all 3 Stargate replicas; Pod gone 14.6 s |
+| `pool-join` (pool-pylon) | PASSED: counted by all replicas at 1.8 s |
+| `stargate-restart` | PASSED: 77 requests, 0 failed; the replacement counted a member of every pool (Stargate side and `pylon_l2_stargate_member` on both Pylon replicas) at 1.4 s, Ready at 8.2 s; survivors never dipped; pool Pods untouched |
+| legacy `smoke` and `drain` | PASSED: both pools served from every replica; drain 121 requests, 0 failed, Pod gone 14.6 s |
+
+Findings of stage 3 (not fixed here):
+
+- `pool-withdraw` on a multi-replica pool is not "at once" for the pool as a whole. A replica
+  withdraws when its own mounted copy of the declaration disappears, and the kubelet updates each
+  Pod's volume on its own schedule (19 s apart on the run above, up to about a minute). The first
+  withdraw removes the pool from every Stargate replica (the series disappears) and Pylon closes its
+  tunnels, but a sibling that has not yet seen the deletion sends a new `poolHello` within about
+  0.4 s and the pool returns, serving traffic, until the last replica withdraws. Evidence from the
+  failed first attempt (before the harness took this into account): withdraw frames applied on
+  every Stargate replica, `pool-pylon-0-0` logged `L2 pool declaration deleted; withdrawing the pool`
+  at 02:23:20.4 and `pool-pylon-1-0` at 02:23:29.6, and `stargate_pool_members` went 2, absent
+  (29.3 s), 1 (29.7 s), absent (38.7 s). This matches docs/pool-control-stream.md (a connected
+  replica rejoins with a new `poolHello` after a withdraw), but not the "removes the whole pool at
+  once" wording of the SDD summary; an operator deleting the declaration sees the pool linger as long
+  as the slowest Pod takes to see it.
 
 ## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU, arm64, cold build)
 

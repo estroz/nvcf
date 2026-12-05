@@ -74,6 +74,9 @@ STARGATE_SRC = Path(os.environ.get("L2_STARGATE_SRC", default_stargate_src()))
 # ai-dynamo checkout that holds lib/global/pool-link, which the Stargate workspace
 # on the POC branches depends on by relative path. Override with L2_POOL_LINK_SRC.
 POOL_LINK_SRC = Path(os.environ.get("L2_POOL_LINK_SRC", REPO_ROOT.parents[1] / "ai-dynamo" / "dynamo-l2"))
+# ai-dynamo checkout the Dynamo frontend and mocker image is built from (read-only). Until the L2
+# frontend slice is merged into dynamo-l2, point it at the frontend worktree.
+DYNAMO_SRC = Path(os.environ.get("L2_DYNAMO_SRC", REPO_ROOT.parents[1] / "ai-dynamo" / "dynamo-l2"))
 ROUTER_CHART = REPO_ROOT / "deploy/helm/llm-request-router/llm-request-router"
 AUTH_CHART = REPO_ROOT / "deploy/stacks/stargate-dev/charts/stargate-dev-auth"
 POOL_CHART = STACK_DIR / "charts/l2-pool"
@@ -113,6 +116,8 @@ IMAGES = {
 }
 DEV_AUTH_REPO = "stargate-dev-auth"
 DOCKERFILE = STACK_DIR / "docker/Dockerfile"
+DYNAMO_DOCKERFILE = STACK_DIR / "docker/Dockerfile.dynamo"
+DYNAMO_REPO = "dynamo"
 
 
 class Cluster:
@@ -594,6 +599,144 @@ def stage_pool_link(dest: Path) -> None:
                     ignore=shutil.ignore_patterns("target", ".git"))
 
 
+# What the Dynamo image build needs from a checkout: the Rust workspace members under lib/ (the
+# root Cargo.toml supplies their workspace inheritance) and the pure-Python package.
+DYNAMO_STAGE_FILES = ("Cargo.toml", "pyproject.toml", "hatch_build.py", "README.md", "LICENSE",
+                      "rust-toolchain.toml")
+DYNAMO_STAGE_TREES = ("lib", "components/src/dynamo")
+
+
+def tracked_files(src: Path, paths: tuple) -> list:
+    """The files git tracks under `paths` (relative POSIX names), so untracked files (`.env`,
+    a local `.cargo/config.toml`, a `.venv`, built libraries) never reach the build context."""
+    r = run(["git", "-C", src, "ls-files", "-z", "--", *paths], check=False)
+    if r.returncode != 0:
+        raise L2Error(f"{src} is not a git checkout (git ls-files failed): the Dynamo build stages "
+                      f"tracked files only; {r.stderr.strip()[-200:]}")
+    return [n for n in r.stdout.split("\0") if n]
+
+
+def stage_dynamo_src(dest: Path, src: Path | None = None) -> None:
+    """Copy the tracked files of a dynamo checkout that the image build needs into `dest`.
+
+    Only `git ls-files` entries are copied (their working-tree content, so uncommitted edits
+    to tracked files are built, new untracked files are not). A symlink is recreated as a
+    symlink when its target stays inside the checkout and skipped otherwise: nothing is ever
+    dereferenced to a file outside the tree."""
+    src = (src or DYNAMO_SRC).resolve()
+    for need in ("lib/bindings/python/Cargo.toml", "components/src/dynamo", "Cargo.toml", "pyproject.toml"):
+        if not (src / need).exists():
+            raise L2Error(f"{src} is not a dynamo checkout (no {need}); set L2_DYNAMO_SRC")
+    names = tracked_files(src, (*DYNAMO_STAGE_TREES, *DYNAMO_STAGE_FILES))
+    if dest.exists():
+        shutil.rmtree(dest)
+    dest.mkdir(parents=True)
+    copied = skipped = 0
+    for name in names:
+        source = src / name
+        if source.is_symlink():
+            target = (source.parent / os.readlink(source)).resolve()
+            if not (target == src or src in target.parents):
+                skipped += 1
+                continue
+            out = dest / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.symlink_to(os.readlink(source))
+            copied += 1
+        elif source.is_file():
+            out = dest / name
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, out, follow_symlinks=False)
+            copied += 1
+        # a tracked file deleted in the working tree is simply absent
+    log(f"staged {copied} tracked file(s) of {src}" + (f"; skipped {skipped} symlink(s) leaving the tree" if skipped else ""))
+
+
+def build_dynamo_image(push: bool = True, wheel_features: str = "") -> str:
+    """Build the Dynamo frontend and mocker image from DYNAMO_SRC (docker/Dockerfile.dynamo).
+
+    Returns the local tag, or, with `push`, the registry reference by digest."""
+    require_tools("docker")
+    ensure_state_dir()
+    stage = STATE_DIR / "dynamo-src-ctx"
+    stage_dynamo_src(stage)
+    tag = f"l2e2e-{DYNAMO_REPO}:local"
+    t0 = time.time()
+    log(f"docker build {DYNAMO_REPO} from {DYNAMO_SRC} (cold cargo build: 10 to 20 minutes)")
+    run(["docker", "build", "-f", DYNAMO_DOCKERFILE, "--build-context", f"dynamo-src={stage}",
+         *(["--build-arg", f"WHEEL_FEATURES={wheel_features}"] if wheel_features else []),
+         "-t", tag, STACK_DIR / "docker"], capture=False)
+    log(f"  built {tag} in {time.time() - t0:.0f}s")
+    if not push:
+        return tag
+    host_port = registry_host_port()
+    ref = f"127.0.0.1:{host_port}/{DYNAMO_REPO}:{IMAGE_TAG}"
+    run(["docker", "tag", tag, ref])
+    return push_and_digest(ref, DYNAMO_REPO, host_port)
+
+
+MANIFEST_ACCEPT = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+                   "application/vnd.docker.distribution.manifest.v2+json, "
+                   "application/vnd.docker.distribution.manifest.list.v2+json")
+
+
+def registry_digest(host_port: str, repo: str, tag: str) -> str:
+    """The digest the registry itself serves for `repo:tag` (Docker-Content-Digest). Authoritative:
+    `docker image inspect` can report a multi-arch index digest for an image whose push stored
+    only this platform's manifest under another digest."""
+    req = urllib.request.Request(f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{tag}", method="HEAD",
+                                 headers={"Accept": MANIFEST_ACCEPT})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            digest = resp.headers.get("Docker-Content-Digest", "")
+    except OSError as e:
+        raise L2Error(f"cannot read the digest of {repo}:{tag} from the registry: {e}") from e
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise L2Error(f"the registry returned no digest for {repo}:{tag}: {digest!r}")
+    return digest
+
+
+def push_and_digest(ref: str, repo: str, host_port: str) -> str:
+    """Push the local image `ref` (127.0.0.1:PORT/REPO:TAG) and return the in-network
+    reference by the digest the registry serves for it."""
+    run(["docker", "push", ref], capture=False)
+    digest = registry_digest(host_port, repo, ref.rpartition(":")[2])
+    return f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}@{digest}"
+
+
+def record_images(update: dict) -> dict:
+    """Merge `update` into .state/images.json (other recorded images stay) and return the result."""
+    ensure_state_dir()
+    recorded = {}
+    if images_file().exists():
+        with contextlib.suppress(ValueError):
+            recorded = json.loads(images_file().read_text())
+    recorded.update(update)
+    images_file().write_text(json.dumps(recorded, indent=2) + "\n")
+    return recorded
+
+
+# The OpenTelemetry collector that receives Stargate's request spans (the debug exporter prints
+# them to its log), so a run can show each pool's placement weight and where it came from
+# (`selected_inst.pulsar_weight_source`), which Stargate exposes only in the request span.
+# Pinned by digest (0.116.1) and mirrored into the harness registry.
+OTEL_REPO = "otel-collector"
+OTEL_SOURCE = "otel/opentelemetry-collector@sha256:6260c3c942f6abcb45f255ac67835600cfd2fc6ce8be65e0ee3af6da2dfb98fb"
+
+
+def mirror_otel_image() -> str:
+    """Pull the pinned collector image and push it to the harness registry; returns the in-network
+    reference by digest."""
+    require_tools("docker")
+    host_port = registry_host_port()
+    if run(["docker", "image", "inspect", OTEL_SOURCE], check=False).returncode != 0:
+        log(f"docker pull {OTEL_SOURCE}")
+        run(["docker", "pull", OTEL_SOURCE], capture=False)
+    ref = f"127.0.0.1:{host_port}/{OTEL_REPO}:{IMAGE_TAG}"
+    run(["docker", "tag", OTEL_SOURCE, ref])
+    return push_and_digest(ref, OTEL_REPO, host_port)
+
+
 def registry_host_port() -> str:
     out = run(["docker", "port", REGISTRY_CONTAINER, f"{REGISTRY_PORT_IN_NETWORK}/tcp"]).stdout
     for line in out.splitlines():
@@ -638,22 +781,30 @@ def build_images() -> dict:
              "--build-context", f"dynamo={stage}",
              "--build-arg", f"STARGATE_DIR={stargate_dir}", "--build-arg", f"DYNAMO_ROOT={dynamo_root}",
              "-t", ref, STARGATE_SRC], capture=False)
-        run(["docker", "push", ref], capture=False)
-        info = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", ref]).stdout
-        prefix = f"127.0.0.1:{host_port}/{repo}@"
-        found = {d.removeprefix(prefix) for d in json.loads(info or "null") or []
-                 if d.startswith(prefix)}
-        if len(found) != 1:
-            raise L2Error(f"cannot read one registry digest for {ref}: {info}")
-        digests[repo] = f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}@{found.pop()}"
+        digests[repo] = push_and_digest(ref, repo, host_port)
         log(f"  {repo} -> {digests[repo]} ({time.time() - t0:.0f}s)")
-    images_file().write_text(json.dumps(digests, indent=2) + "\n")
-    return digests
+    digests[OTEL_REPO] = mirror_otel_image()
+    log(f"  {OTEL_REPO} -> {digests[OTEL_REPO]}")
+    return record_images(digests)
+
+
+def build_all_images(prune: bool = False) -> dict:
+    """Every image the topology needs: the four Stargate-side images, the collector and, with
+    `--dyn-pool dynamo`, the Dynamo image, all recorded in images.json."""
+    imgs = build_images()
+    if get_dyn_pool() == "dynamo":
+        imgs = record_images({DYNAMO_REPO: build_dynamo_image()})
+    if prune:
+        prune_build_cache()
+    return imgs
 
 
 # The cargo `target` cache mount id in docker/Dockerfile. Matching the id, not the RUN command,
 # keeps the shared cargo registry and git cache mounts of the same RUN out of the prune.
 BUILD_MARK = 'with id "/l2e2e-target"'
+# The Dynamo image's own target cache mount. Only the two target ids: the same RUNs' cargo registry
+# and git mounts use default ids that other Rust builds share, so they are never matched.
+BUILD_MARKS = (BUILD_MARK, 'with id "/l2e2e-dynamo-target"')
 
 
 def prune_build_cache() -> None:
@@ -668,7 +819,7 @@ def prune_build_cache() -> None:
     out = run(["docker", "buildx", "du", "--verbose", "--filter", "type=exec.cachemount"], check=False).stdout
     freed = 0
     for block in out.split("\n\n"):
-        if BUILD_MARK not in block:
+        if not any(mark in block for mark in BUILD_MARKS):
             continue
         m = re.search(r"^ID:\s+(\S+)", block, re.M)
         if m and run(["docker", "buildx", "prune", "-f", "--filter", f"id={m.group(1)}"], check=False).returncode == 0:
@@ -676,19 +827,24 @@ def prune_build_cache() -> None:
     log(f"pruned {freed} harness build cache record(s)")
 
 
+def required_images() -> list:
+    """The image repositories the current mode deploys."""
+    return [*IMAGES.values(), OTEL_REPO, *([DYNAMO_REPO] if get_dyn_pool() == "dynamo" else [])]
+
+
 def images_missing() -> list:
-    """Recorded images the registry no longer has (for example after `down`)."""
+    """Required images that are not recorded, and recorded ones the registry no longer has (for
+    example after `down`)."""
     if not images_file().exists():
-        return list(IMAGES.values())
+        return required_images()
     host_port = registry_host_port()
-    missing = []
-    for repo, ref in json.loads(images_file().read_text()).items():
+    recorded = json.loads(images_file().read_text())
+    missing = [repo for repo in required_images() if repo not in recorded]
+    for repo, ref in recorded.items():
         digest = ref.partition("@")[2]
         req = urllib.request.Request(
             f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{digest}", method="HEAD",
-            headers={"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
-                               "application/vnd.docker.distribution.manifest.v2+json, "
-                               "application/vnd.docker.distribution.manifest.list.v2+json"})
+            headers={"Accept": MANIFEST_ACCEPT})
         try:
             urllib.request.urlopen(req, timeout=10).close()
         except urllib.error.HTTPError as e:
@@ -717,6 +873,75 @@ def write_values(name: str, values: dict) -> Path:
     path = STATE_DIR / f"values-{name}.json"
     write_private(path, json.dumps(values, indent=2) + "\n")
     return path
+
+
+COLLECTOR_NAME = "otel-collector"
+COLLECTOR_ENDPOINT = f"http://{COLLECTOR_NAME}.{NAMESPACE}.svc.cluster.local:4317"
+COLLECTOR_CONFIG = """receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  debug:
+    verbosity: detailed
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug]
+"""
+
+
+def collector_manifests(image: str) -> list:
+    """The collector's ConfigMap, Deployment and Service (one per L2 cluster): an OTLP/gRPC
+    receiver on 4317 and the debug exporter, which prints every span with its attributes to the
+    log. Non-root, read-only root file system, no capabilities."""
+    labels = {"app.kubernetes.io/name": COLLECTOR_NAME, HARNESS_LABEL: "true"}
+    return [
+        {"apiVersion": "v1", "kind": "ConfigMap",
+         "metadata": {"name": f"{COLLECTOR_NAME}-config", "namespace": NAMESPACE, "labels": labels},
+         "data": {"config.yaml": COLLECTOR_CONFIG}},
+        {"apiVersion": "apps/v1", "kind": "Deployment",
+         "metadata": {"name": COLLECTOR_NAME, "namespace": NAMESPACE, "labels": labels},
+         "spec": {"replicas": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": COLLECTOR_NAME}},
+                  "template": {"metadata": {"labels": labels}, "spec": {
+                      "automountServiceAccountToken": False,
+                      "securityContext": {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
+                                          "seccompProfile": {"type": "RuntimeDefault"}},
+                      "containers": [{
+                          "name": "collector", "image": image, "imagePullPolicy": "IfNotPresent",
+                          "args": ["--config=/etc/otelcol/config.yaml"],
+                          "ports": [{"name": "otlp-grpc", "containerPort": 4317}],
+                          "readinessProbe": {"tcpSocket": {"port": 4317}, "periodSeconds": 2},
+                          "resources": {"requests": {"cpu": "20m", "memory": "64Mi"},
+                                        "limits": {"cpu": "500m", "memory": "256Mi"}},
+                          "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                              "capabilities": {"drop": ["ALL"]}},
+                          "volumeMounts": [{"name": "config", "mountPath": "/etc/otelcol", "readOnly": True}]}],
+                      "volumes": [{"name": "config", "configMap": {"name": f"{COLLECTOR_NAME}-config"}}]}}}},
+        {"apiVersion": "v1", "kind": "Service",
+         "metadata": {"name": COLLECTOR_NAME, "namespace": NAMESPACE, "labels": labels},
+         "spec": {"selector": {"app.kubernetes.io/name": COLLECTOR_NAME},
+                  "ports": [{"name": "otlp-grpc", "port": 4317, "targetPort": "otlp-grpc"}]}},
+    ]
+
+
+def deploy_collector(c: Cluster, imgs: dict) -> None:
+    """Install the span collector in an L2 cluster and wait for it, before Stargate exports to it."""
+    manifest = json.dumps({"apiVersion": "v1", "kind": "List", "items": collector_manifests(imgs[OTEL_REPO])})
+    for attempt in range(20):
+        r = kubectl(c.context, "apply", "-f", "-", input_text=manifest, check=False)
+        if r.returncode == 0:
+            break
+        if attempt == 19:
+            raise L2Error(f"kubectl apply of the collector failed in {c.context}: {r.stderr.strip()[-500:]}")
+        time.sleep(3)
+    kubectl(c.context, "-n", NAMESPACE, "rollout", "status", f"deployment/{COLLECTOR_NAME}",
+            "--timeout=180s", timeout=200)
 
 
 def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None = None) -> None:
@@ -767,6 +992,10 @@ def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None 
         values["llmRequestRouter"]["discovery"].update(
             {"region": c.region, "remoteRegions": {peer.region: f"http://{peer_ip}:50071"}})
         values["llmRequestRouter"]["loadBalancer"] = {"config": json.dumps(LB_MODEL_CONFIG) + "\n"}
+        # Request spans to the collector: they carry each placement's pool weight and its source.
+        deploy_collector(c, imgs)
+        values["llmRequestRouter"]["observability"] = {
+            "tracing": {"enabled": True, "endpoint": COLLECTOR_ENDPOINT}}
     router_values = write_values(f"{c.name}-router", values)
     if registry_path is None:
         # legacy: remove a registry patch left by an earlier projected deploy, then converge
@@ -826,6 +1055,37 @@ def set_pool_path(path: str) -> None:
     pool_path_file().write_text(path + "\n")
 
 
+DYN_POOL_KINDS = ("pylon", "dynamo")
+MODEL_CONFIGMAP = "l2-model-files"
+SAMPLE_MODEL_DIR = "lib/frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct"
+
+
+def dyn_pool_file() -> Path:
+    return STATE_DIR / "dyn-pool"
+
+
+def get_dyn_pool() -> str:
+    """Backend kind of pool-dyn recorded by `up`: pylon (mock-dynamo behind Pylon, the default)
+    or dynamo (the Dynamo frontend with a mocker). Only the L2 path can run the latter."""
+    if not l2_path():
+        return "pylon"
+    try:
+        kind = dyn_pool_file().read_text().strip()
+    except OSError:
+        return "pylon"
+    return kind if kind in DYN_POOL_KINDS else "pylon"
+
+
+def set_dyn_pool(kind: str) -> None:
+    ensure_state_dir()
+    dyn_pool_file().write_text(kind + "\n")
+
+
+def pool_kind(c: Cluster) -> str:
+    """The proxy kind of a pool: `dynamo` only for pool-dyn with `up --dyn-pool dynamo`."""
+    return "dynamo" if c.name == "pool-dyn" and get_dyn_pool() == "dynamo" else "pylon"
+
+
 def l2_path() -> bool:
     """True when pools run on the L2 pool path (projected tokens, control stream)."""
     return get_auth_mode() == "projected" and get_pool_path() == "l2"
@@ -848,6 +1108,7 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
                 path: str | None = None) -> dict:
     mode = mode or get_auth_mode()
     path = path or get_pool_path()
+    kind = pool_kind(c)
     values = {
         "clusterId": c.name,
         "modelName": MODEL,
@@ -860,20 +1121,38 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
                  "tokenAudience": POOL_TOKEN_AUDIENCE},
         "path": path,
     }
+    if kind == "dynamo":
+        values["proxy"] = {"kind": "dynamo"}
+        values["images"]["dynamo"] = imgs[DYNAMO_REPO]
+        values["dynamo"] = {"model": {"name": MODEL, "configMap": MODEL_CONFIGMAP}}
     if path == "l2":
         # D-DSC-02 (SRD DSC-02): one seed per pool, the regional router's gRPC ingress. The
         # list it serves spans both regions, so seeds never need refreshing.
         values["l2"] = {"discoverySeed": f"http://{seed_ip}:50071"}
         # D-PXY-04 (SRD PXY-04): the declaration; routing_key is the namespace's one key
         # in the issuer registry, models are covered by its `models` allowlist.
-        values["declaration"] = {"backend_kind": "openai_http", "models": [{"name": MODEL}],
+        values["declaration"] = {"backend_kind": "dynamo" if kind == "dynamo" else "openai_http",
+                                 "models": [{"name": MODEL}],
                                  "routing_key": ROUTING_KEY, "desired_state": "active"}
     return values
+
+
+def ensure_model_configmap(c: Cluster) -> None:
+    """The tokenizer files the mocker serves, from the dynamo checkout's sample model
+    (a few KiB), as the ConfigMap the dynamo pool mounts."""
+    model_dir = DYNAMO_SRC / SAMPLE_MODEL_DIR
+    files = sorted(p for p in model_dir.glob("*.json")) if model_dir.is_dir() else []
+    if not files:
+        raise L2Error(f"{model_dir} has no sample model files; set L2_DYNAMO_SRC to a dynamo checkout")
+    apply_manifest(c.context, ["-n", NAMESPACE, "create", "configmap", MODEL_CONFIGMAP,
+                               *[f"--from-file={p.name}={p}" for p in files]])
 
 
 def deploy_pool(c: Cluster, imgs: dict) -> None:
     seed = next(x for x in L2_CLUSTERS if x.region == c.seed_region)
     seed_ip = node_ip(seed)
+    if pool_kind(c) == "dynamo":
+        ensure_model_configmap(c)
     if l2_path():
         log(f"{c.name}: L2 pool path, {c.backends} replica(s), pool {pool_identity(c)}, "
             f"discovery seed http://{seed_ip}:50071")
@@ -1331,6 +1610,13 @@ def cmd_up(args) -> None:
         if get_auth_mode() == "legacy" and args.pool_path == "l2":
             raise L2Error("--pool-path l2 needs --auth projected: the pool path uses projected tokens")
         set_pool_path(args.pool_path)
+    if args.dyn_pool:
+        if args.dyn_pool == "dynamo" and not l2_path():
+            raise L2Error("--dyn-pool dynamo needs --auth projected on the L2 pool path: the Dynamo "
+                          "frontend has no gRPC registration")
+        set_dyn_pool(args.dyn_pool)
+    elif dyn_pool_file().exists() and not l2_path():
+        dyn_pool_file().unlink()
     log(f"pool authentication: {get_auth_mode()}, pool path: {get_pool_path()}")
     ensure_network()
     ensure_registry()
@@ -1343,9 +1629,7 @@ def cmd_up(args) -> None:
             args.skip_images = False
     t1 = time.time()
     if not args.skip_images:
-        build_images()
-        if args.prune_build_cache:
-            prune_build_cache()
+        build_all_images(prune=args.prune_build_cache)
     t2 = time.time()
     ensure_clusters()
     ensure_pki()
@@ -1376,7 +1660,17 @@ def print_endpoints() -> None:
 
 
 def cmd_images(_args) -> None:
-    build_images()
+    """Build every image the current mode needs (the Dynamo image too with --dyn-pool dynamo)."""
+    build_all_images()
+
+
+def cmd_dynamo_image(args) -> None:
+    ref = build_dynamo_image(push=not args.no_push, wheel_features=args.features)
+    if not args.no_push:
+        record_images({DYNAMO_REPO: ref})  # `deploy` finds it after a standalone build
+    print(ref)
+    if args.prune_build_cache:
+        prune_build_cache()
 
 
 def cmd_deploy(args) -> None:
@@ -1386,7 +1680,8 @@ def cmd_deploy(args) -> None:
         set_pool_path(args.pool_path)
     missing = images_missing()
     if missing:
-        raise L2Error(f"the registry has no {', '.join(missing)}; run `l2.py images` first")
+        raise L2Error(f"the registry has no {', '.join(missing)}; run `l2.py images` first "
+                      "(it builds the Dynamo image too when pool-dyn is a Dynamo pool)")
     deploy_all()
 
 
@@ -1445,6 +1740,7 @@ def cmd_down(args) -> None:
         images_file().unlink(missing_ok=True)
     auth_mode_file().unlink(missing_ok=True)
     pool_path_file().unlink(missing_ok=True)
+    dyn_pool_file().unlink(missing_ok=True)
     for what in left:
         log(f"left {what} alone: it was not created by this harness (no {HARNESS_LABEL} label)")
     if args.purge and STATE_DIR.exists():
@@ -1549,9 +1845,16 @@ def cmd_smoke(args) -> None:
         log("check 3/3: both pool clusters are routable from every Stargate replica (x-routing-method: round-robin)")
     # The legacy default power-of-n policy keeps choosing the larger pool-pylon when the
     # mocks are idle, so ask for round-robin across clusters to exercise both. On the
-    # L2 path placement is first-turn-rendezvous: distinct first messages spread.
+    # L2 path placement is first-turn-rendezvous: distinct first messages spread by capacity
+    # weight. Both kinds of pool publish the same capacity (the chart's `--initial-input-tps` for
+    # Pylon, `--l2-input-tps-capacity` for the Dynamo frontend, 1000), so every Stargate replica
+    # must place conversations on both pools; 24 distinct conversations leave a chance of about
+    # 2^-23 that a pool of equal weight gets none. A Dynamo pool is also reached through the
+    # gateway's pool hint, which is a separate path (a hint, not placement).
     want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS]
-    spread = args.spread_requests * (3 if l2_path() else 1)
+    hinted = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
+    spread = max(24, args.spread_requests * 2) if l2_path() else args.spread_requests
+    t_placement = time.monotonic()
     for c in L2_CLUSTERS:
         for pod in pods[c.name]:
             with forward(c.context, pod, [8000]) as ports:
@@ -1571,7 +1874,28 @@ def cmd_smoke(args) -> None:
                 for want in want_ids:
                     if want not in got:
                         failures.append(f"{c.name}/{pod}: never served from {want} in {spread} requests")
+                for dc in hinted:
+                    pid = pool_identity(dc, mode)
+                    unhinted = pid in got
+                    ok_hint = 0
+                    for i in range(3):
+                        r = chat(ports[8000], f"smoke-hint-{i}-{uuid.uuid4().hex[:6]}",
+                                 messages=first_turn(f"hinted {uuid.uuid4().hex}"),
+                                 headers={"x-stargate-last-cluster-id": pid})
+                        if chat_ok(r) and r["headers"].get("x-stargate-cluster-id") == pid \
+                                and (r["headers"].get("x-inference-server-id") or "").startswith(dc.name) \
+                                and (r["usage"] or {}).get("completion_tokens") == 16:
+                            ok_hint += 1
+                    print(f"  {c.name}/{pod}: Dynamo pool {pid}: {ok_hint}/3 hinted requests served by it; "
+                          f"placed by first-turn rendezvous without a hint: {unhinted}")
+                    if ok_hint != 3:
+                        failures.append(f"{c.name}/{pod}: only {ok_hint}/3 hinted requests were served by {pid}")
     if l2_path():
+        report, lines, weight_issues = trace_weight_report(t_placement, want_ids)
+        print("  placement weights (Stargate request spans):")
+        for line in lines:
+            print(f"    {line}")
+        failures += weight_issues
         log("check 4: every Stargate replica lists every replica of both regions (WatchStargates v2 federation)")
         want_replicas = sorted(stargate_replica_ids())
         for c in L2_CLUSTERS:
@@ -1658,13 +1982,14 @@ class FleetWatcher:
 class Load:
     """Background request workers through one Stargate pod; records outcomes."""
 
-    def __init__(self, context, pod, interval=0.05, routing_method="default"):
+    def __init__(self, context, pod, interval=0.05, routing_method="default", headers=None):
         # Legacy placement is spread with x-routing-method: round-robin. With
         # first-turn-rendezvous (L2 pool path) that override is not used: the first
         # message differs per request, so conversation keys spread over the pools.
         if routing_method == "default":
             routing_method = None if l2_path() else "round-robin"
         self.ctx, self.pod, self.interval, self.routing_method = context, pod, interval, routing_method
+        self.headers = headers
         self.results = []  # (monotonic time, ok, status, x-inference-server-id, error)
         self._stop = threading.Event()
         self._fwd = None
@@ -1681,7 +2006,8 @@ class Load:
         while not self._stop.is_set():
             t = time.monotonic()
             r = chat(port, f"load-{uuid.uuid4().hex[:8]}", routing_method=self.routing_method,
-                     affinity=f"load-{uuid.uuid4().hex}", messages=first_turn(f"load {uuid.uuid4().hex}"))
+                     affinity=f"load-{uuid.uuid4().hex}", messages=first_turn(f"load {uuid.uuid4().hex}"),
+                     headers=self.headers)
             self.results.append((t, chat_ok(r), r["status"], r["headers"].get("x-inference-server-id"), r["error"],
                                  r["headers"].get("x-stargate-cluster-id")))
             self._stop.wait(self.interval)
@@ -1760,17 +2086,40 @@ def pylon_request_count(metrics_body: str) -> int:
     return int(sum(float(m.group(1)) for m in PYLON_COUNT_RE.finditer(metrics_body)))
 
 
+FRONTEND_COUNT_RE = re.compile(r'^dynamo_frontend_requests_total\{[^}]*status="success"[^}]*\}\s+([0-9.]+)', re.M)
+
+
+def frontend_request_count(metrics_body: str) -> int:
+    """Successful requests a Dynamo frontend handled, from its /metrics text. Validation errors
+    are counted in the same family (status="error"), so only successes are summed."""
+    return int(sum(float(m.group(1)) for m in FRONTEND_COUNT_RE.finditer(metrics_body)))
+
+
+def readiness_endpoint(c: Cluster) -> tuple:
+    """(container port, path) whose HTTP status is the pool Pod's readiness: Pylon's /ready on
+    its metrics port, the Dynamo frontend's /health.
+
+    Both: 503 only until the replica's first join. Afterwards Pylon follows its own state (a
+    Stargate or list outage never makes it unready; SIGTERM and a withdraw do); the frontend's
+    gate is open for good (an outage and a withdraw leave it 200; only its SIGTERM drain, `stage:
+    draining`, turns it 503)."""
+    return (8000, "/health") if pool_kind(c) == "dynamo" else (9089, "/ready")
+
+
+def pool_pod_requests(c: Cluster, pod: str) -> int:
+    """Requests one pool Pod completed: Pylon's counter, or the Dynamo frontend's."""
+    if pool_kind(c) == "dynamo":
+        with forward(c.context, pod, [8000]) as ports:
+            return frontend_request_count(http_get(f"http://127.0.0.1:{ports[8000]}/metrics"))
+    with forward(c.context, pod, [9089]) as ports:
+        return pylon_request_count(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))
+
+
 def pylon_pool_requests() -> dict:
-    """Requests completed so far by each pool's Pylon replicas, keyed by pool cluster name.
-    Pylon's own counters are a second witness next to Stargate's response headers."""
-    out = {}
-    for c in POOL_CLUSTERS:
-        total = 0
-        for i in range(c.backends):
-            with forward(c.context, f"{c.name}-{i}-0", [9089]) as ports:
-                total += pylon_request_count(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))
-        out[c.name] = total
-    return out
+    """Requests completed so far by each pool's proxy replicas (Pylon or the Dynamo frontend),
+    keyed by pool cluster name: a second witness next to Stargate's response headers."""
+    return {c.name: sum(pool_pod_requests(c, f"{c.name}-{i}-0") for i in range(c.backends))
+            for c in POOL_CLUSTERS}
 
 
 def fleet_metric_pod(c: Cluster, pod: str, want: dict) -> dict:
@@ -1797,9 +2146,132 @@ def fleet_metric(extract) -> dict:
     return out
 
 
+# Placement weights from Stargate's request spans (the collector's log).
+SPAN_NAME = "proxy_openai_request"
+SPAN_ATTR_RE = re.compile(r"^\s+-> ([^:\s]+): (Str|Int|Double|Bool)\((.*)\)\s*$")
+SPAN_NAME_RE = re.compile(r"^\s+Name\s+: (.*?)\s*$")
+WEIGHTED_PLACEMENTS = ("home", "walk", "spill")  # the steps that chose by weight (not hint or fallback)
+EXPECTED_WEIGHT_SOURCE = "max-input-tps"
+
+
+def parse_collector_spans(text: str) -> list:
+    """Spans from an OpenTelemetry collector log with the debug exporter at `detailed`
+    verbosity: [{"name": ..., "attrs": {key: value}}], numbers and booleans converted."""
+    spans, cur = [], None
+    for line in text.splitlines():
+        if line.startswith("Span #"):
+            cur = {"name": None, "attrs": {}}
+            spans.append(cur)
+            continue
+        if cur is None:
+            continue
+        m = SPAN_NAME_RE.match(line)
+        if m and cur["name"] is None:
+            cur["name"] = m.group(1)
+            continue
+        m = SPAN_ATTR_RE.match(line)
+        if m:
+            key, kind, raw = m.groups()
+            if kind == "Int":
+                value = int(raw)
+            elif kind == "Double":
+                value = float(raw)
+            elif kind == "Bool":
+                value = raw == "true"
+            else:
+                value = raw
+            cur["attrs"][key] = value
+    return spans
+
+
+def placement_weights(spans: list) -> dict:
+    """Per pool (`selected_cluster.id`) over the request spans: how many were placed and by
+    which step, and the weights and weight sources seen on the steps that chose by weight
+    (home, walk, spill): {pool: {"spans", "placements": {step: n}, "weights": [..], "sources": {src: n}}}."""
+    out = {}
+    for sp in spans:
+        a = sp["attrs"]
+        pool = a.get("selected_cluster.id")
+        if sp.get("name") != SPAN_NAME or not pool:
+            continue
+        e = out.setdefault(pool, {"spans": 0, "placements": {}, "weights": [], "sources": {}})
+        e["spans"] += 1
+        step = a.get("routing.placement")
+        if step:
+            e["placements"][step] = e["placements"].get(step, 0) + 1
+        if step in WEIGHTED_PLACEMENTS:
+            w = a.get("selected_inst.max_input_tps")
+            if w is None:
+                w = a.get("selected_inst.last_mean_input_tps")
+            if w is not None and w not in e["weights"]:
+                e["weights"].append(w)
+            src = a.get("selected_inst.pulsar_weight_source")
+            if src:
+                e["sources"][src] = e["sources"].get(src, 0) + 1
+    return out
+
+
+def weight_lines(report: dict, pools: list) -> list:
+    """One printable line per pool: its weight(s), weight source(s) and placement steps."""
+    lines = []
+    for pool in pools:
+        e = report.get(pool)
+        if not e:
+            lines.append(f"{pool}: no request span")
+            continue
+        lines.append(f"{pool}: weight {sorted(e['weights']) or 'n/a'}, weight source {e['sources'] or 'n/a'}, "
+                     f"{e['spans']} spans, placement steps {e['placements']}")
+    return lines
+
+
+def weight_problems(report: dict, pools: list, source: str = EXPECTED_WEIGHT_SOURCE) -> list:
+    """Problems when a pool was never placed by weight, or when its weight did not come from the
+    capacity the pool publishes (`default` means Stargate saw no input rate for it; the
+    `-fallback` and mean sources mean no `max_input_tps`)."""
+    problems = []
+    for pool in pools:
+        e = report.get(pool) or {}
+        if not e.get("sources"):
+            problems.append(f"{pool}: no request span placed by weight (home, walk or spill) in the trace")
+        elif set(e["sources"]) != {source}:
+            problems.append(f"{pool}: weight source {e['sources']}, expected only {source} (a capacity the pool publishes)")
+    return problems
+
+
+def spread_problems(placed: dict, pool_ids: list, minimum: int = 1) -> list:
+    """Problems when a pool of `pool_ids` got fewer than `minimum` conversations by placement
+    alone: `placed` counts only unhinted conversations, so a hint cannot fill a pool in (a run in
+    which every conversation lands on one pool is not a spread, whatever the other asserts say)."""
+    return [f"{pid} got {placed.get(pid, 0)} conversation(s) by placement (need {minimum}): first-turn placement "
+            f"did not spread over every pool ({placed})" for pid in pool_ids if placed.get(pid, 0) < minimum]
+
+
+def collector_spans(since_s: float) -> list:
+    """Request spans the collectors of every L2 cluster logged in the last `since_s` seconds."""
+    spans = []
+    for c in L2_CLUSTERS:
+        r = kubectl(c.context, "-n", NAMESPACE, "logs", f"deployment/{COLLECTOR_NAME}",
+                    f"--since={max(1, int(since_s))}s", check=False, timeout=60)
+        if r.returncode != 0:
+            raise L2Error(f"cannot read the collector log in {c.context}: {r.stderr.strip()[-200:]}")
+        spans += parse_collector_spans(r.stdout)
+    return spans
+
+
+def trace_weight_report(since_monotonic: float, pools: list) -> tuple:
+    """(report, lines, problems) for the requests since `since_monotonic`. Waits for the SDK's
+    batch export (5 s) first."""
+    time.sleep(7)
+    report = placement_weights(collector_spans(time.monotonic() - since_monotonic + 10))
+    return report, weight_lines(report, pools), weight_problems(report, pools)
+
+
 # Window logic of the scenarios, as pure functions over load results
 # (t, ok, status, x-inference-server-id, error, x-stargate-cluster-id) so they are unit-tested.
 WITHDRAW_BOUND_S = 10.0   # a withdraw removes the pool at once; the 30 s lease must not be what does it
+# The Dynamo frontend reads its declaration every 5 s and withdraws after two misses in a row, so
+# up to 10 s by design, plus the harness's own 1 s polling and sampling; still half the 30 s lease.
+WITHDRAW_BOUND_DYNAMO_S = 15.0
 SHUTDOWN_GRACE_S = 3.0    # after the delete, Stargate has had time to see the draining report
 SAMPLING_SLACK_S = 1.5    # a sweep of three replicas takes about 0.5 s; a replacement can serve first
 MIN_SIBLING_REQUESTS = 10
@@ -1819,14 +2291,76 @@ def requests_after_drop(results: list, dropped: float | None, t_restore: float, 
     return [r for r in results if dropped + margin < r[0] < t_restore and r[1]]
 
 
-def withdraw_lag_problem(t_unready: float | None, dropped: float | None, bound: float = WITHDRAW_BOUND_S) -> str | None:
-    """None when the pool was dropped within `bound` seconds of Pylon withdrawing."""
+def withdraw_lag_problem(t_unready: float | None, dropped: float | None, bound: float = WITHDRAW_BOUND_S,
+                         what: str = "Pylon withdrew") -> str | None:
+    """None when the pool was dropped within `bound` seconds of the reference time (Pylon's
+    readiness turning 503, or for a Dynamo frontend the declaration file disappearing)."""
     if t_unready is None or dropped is None:
         return None  # reported separately
     if dropped - t_unready > bound:
-        return (f"the pool stayed {dropped - t_unready:.0f}s after Pylon withdrew (bound {bound:.0f}s: "
+        return (f"the pool stayed {dropped - t_unready:.0f}s after {what} (bound {bound:.0f}s: "
                 "a withdraw removes it at once, the 30 s lease must not be what drops it)")
     return None
+
+
+DECLARATION_PATH = "/etc/l2/pool/pool.json"  # where the pool chart mounts the declaration in the proxy
+
+
+def membership_changes(samples: list, t0: float, until: float | None = None) -> list:
+    """The changes of the per-replica member counts in FleetWatcher samples from `t0`:
+    [(seconds after t0, {replica: count})], one entry per change (and the first sample)."""
+    out, last = [], None
+    for t, snap in samples:
+        if t < t0 or (until is not None and t > until):
+            continue
+        key = tuple(sorted(snap.items()))
+        if key != last:
+            out.append((round(t - t0, 1), dict(snap)))
+            last = key
+    return out
+
+
+WITHDRAW_FRAME_RE = re.compile(r'^stargate_pool_control_frames_total\{frame="withdraw",result="(\w+)"\}\s+([0-9.]+)', re.M)
+
+
+def withdraw_frames(body: str) -> dict:
+    """`stargate_pool_control_frames_total{frame="withdraw"}` by result from a Stargate /metrics body."""
+    return {m.group(1): int(float(m.group(2))) for m in WITHDRAW_FRAME_RE.finditer(body)}
+
+
+def withdraw_evidence(pool: Cluster, pods: list) -> list:
+    """Best-effort lines for a withdraw run: the withdraw frames each Stargate replica has counted
+    and the proxies' own log lines about the withdraw."""
+    lines = []
+    for name, v in fleet_metric(lambda port: withdraw_frames(http_get(f"http://127.0.0.1:{port}/metrics"))).items():
+        lines.append(f"stargate {name}: withdraw frames {v}")
+    for pod in pods:
+        r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "--all-containers", "--tail=400", "--timestamps",
+                    check=False, timeout=60)
+        for line in r.stdout.splitlines():
+            if re.search(r"withdraw|declaration (deleted|missing)", line, re.I):
+                lines.append(f"{pod}: {line[:200]}")
+    return lines
+
+
+def withdraw_reference(kind: str, t_unready: float | None, t_file_gone: float | None) -> tuple:
+    """(reference time, what it marks, bound) for the withdraw lag. Pylon withdraws and turns
+    unready together, so its 503 is the reference. A withdrawn Dynamo frontend stays ready, so
+    the reference is the declaration file disappearing from the Pod."""
+    if kind == "dynamo":
+        return t_file_gone, "the declaration file disappeared from the Pod", WITHDRAW_BOUND_DYNAMO_S
+    return t_unready, "Pylon withdrew", WITHDRAW_BOUND_S
+
+
+def http_status(url: str, timeout: float = 3) -> int | None:
+    """HTTP status of a GET, None when it cannot connect."""
+    try:
+        urllib.request.urlopen(url, timeout=timeout).close()
+        return 200
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def pylon_cross_check(before: dict, after: dict, seen: dict) -> list:
@@ -1862,9 +2396,52 @@ def settled_at(snapshots: list, expected: int, replicas: int) -> bool:
     return len(seen) == replicas
 
 
+PYLON_MEMBER_RE = re.compile(r'^pylon_l2_stargate_member\{([^}]*)\}\s+([0-9.eE+-]+)', re.M)
+PYLON_JOINED_RE = re.compile(r'^pylon_l2_joined\s+([0-9.eE+-]+)', re.M)
+
+
+def pylon_membership(body: str) -> tuple:
+    """(joined, members) from a Pylon /metrics body: `pylon_l2_joined` (None while the metric is
+    absent) and `pylon_l2_stargate_member{stargate="<region>/<pod>"}` as {stargate: value}.
+    The value is 1 while that Stargate replica counts the Pylon replica a member and 0 after;
+    the series goes once Pylon forgets the replica."""
+    j = PYLON_JOINED_RE.search(body)
+    members = {}
+    for m in PYLON_MEMBER_RE.finditer(body):
+        sg = re.search(r'stargate="([^"]*)"', m.group(1))
+        if sg:
+            members[sg.group(1)] = float(m.group(2))
+    return (float(j.group(1)) == 1 if j else None), members
+
+
+def pylon_members_of(pods: list, stargate_id: str) -> dict:
+    """{pod: value of pylon_l2_stargate_member for `stargate_id` (None if no series)} for the
+    Pylon pool Pods in `pods`, a list of (cluster, pod)."""
+    out = {}
+    for c, pod in pods:
+        with forward(c.context, pod, [9089]) as ports:
+            out[pod] = pylon_membership(http_get(f"http://127.0.0.1:{ports[9089]}/metrics"))[1].get(stargate_id)
+    return out
+
+
+def withdraw_unready_problem(kind: str, t_unready: float | None) -> str | None:
+    """Pylon must turn unready after a withdraw (it closes its tunnels). A withdrawn Dynamo
+    frontend must stay ready: it still serves direct clients, and its readiness gate is sticky
+    (503 only until the first join; a withdraw opens it too)."""
+    if kind == "dynamo":
+        if t_unready is not None:
+            return ("the Dynamo frontend's /health turned 503 after the withdraw; its readiness is sticky "
+                    "(503 only until the first join) and a withdrawn frontend still serves direct clients")
+        return None
+    if t_unready is None:
+        return "Pylon never turned unready after the declaration was removed (240 s)"
+    return None
+
+
 def pylon_proof(c: Cluster, pod: str) -> dict:
-    """Pylon's own view of itself: requests it completed and Stargate
-    registration streams it holds (one per Stargate replica)."""
+    """Pylon's own view of itself: requests it completed and, on the gRPC path, the Stargate
+    registration streams it holds (one per Stargate replica). On the L2 path: `ready`,
+    `joined` (`pylon_l2_joined`) and `stargate_members` (`pylon_l2_stargate_member`)."""
     with forward(c.context, pod, [9089]) as ports:
         body = http_get(f"http://127.0.0.1:{ports[9089]}/metrics")
     requests = pylon_request_count(body)
@@ -1872,8 +2449,12 @@ def pylon_proof(c: Cluster, pod: str) -> dict:
                   re.finditer(r"^pylon_registration_stream_connected\{[^}]*\}\s+([0-9.]+)", body, re.M))
     proof = {"requests_completed": int(requests), "registration_streams": int(streams)}
     if l2_path():
-        # The L2 path has no gRPC registration streams: /ready is 200 only while at least one
-        # Stargate replica counts this replica a member (docs/pylon-pool-path.md).
+        # The L2 path has no gRPC registration streams. /ready is 503 only until the replica's
+        # first join; after that it is Pylon's own state (200 while the engine serves and the
+        # Pod is not shutting down or withdrawn), so a Stargate or list outage does not turn it
+        # unready (docs/pylon-pool-path.md). `ready` therefore no longer proves that a Stargate
+        # counts the replica a member: that is `pylon_l2_stargate_member{stargate}` per replica.
+        proof["joined"], proof["stargate_members"] = pylon_membership(body)
         try:
             with forward(c.context, pod, [9089]) as ports:
                 http_get(f"http://127.0.0.1:{ports[9089]}/ready", timeout=5)
@@ -1960,9 +2541,16 @@ def scenario_drain(args) -> None:
             raise L2Error(f"drain: victim {victim_id} served only {served} load requests in 30 s")
         proof = pylon_proof(pool, victim_pod)
         print(f"  victim {victim_id} served {served} load requests (Stargate view); Pylon's own metrics: "
-              f"{proof['requests_completed']} requests completed, {proof['registration_streams']} "
-              f"registration stream(s) (one per Stargate replica: {TOTAL_STARGATE_REPLICAS})")
-        member = proof.get("ready") if l2_path() else proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
+              f"{proof['requests_completed']} requests completed"
+              + ("" if l2_path() else f", {proof['registration_streams']} registration stream(s) "
+                                      f"(one per Stargate replica: {TOTAL_STARGATE_REPLICAS})"))
+        if l2_path():
+            counted = sorted(k for k, v in proof["stargate_members"].items() if v == 1)
+            print(f"  Pylon's pylon_l2_joined: {proof['joined']}, ready: {proof['ready']}, counted a member by "
+                  f"{len(counted)} Stargate replica(s): {counted}")
+            member = bool(proof["ready"] and proof["joined"] and len(counted) == TOTAL_STARGATE_REPLICAS)
+        else:
+            member = proof["registration_streams"] == TOTAL_STARGATE_REPLICAS
         if proof["requests_completed"] < 1 or not member:
             raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
         if l2_path():
@@ -2154,7 +2742,12 @@ def scenario_conversation(args) -> None:
     places both by the conversation key. Asserts: every request succeeds; both
     turns of every conversation land on the same pool (`x-stargate-cluster-id`, the
     pool ID) and on a replica of that pool; some conversation's turns cross
-    regions; the conversations use more than one pool.
+    regions; every pool gets at least one conversation by placement alone (no hint). Both kinds
+    of pool publish the same capacity, so the 24 default conversations land on both with a
+    chance of about 2^-23 of missing one; the placement share and each pool's weight and weight
+    source (`max-input-tps`, from Stargate's request spans) are printed and the source is
+    asserted, so a pool placed only by a default weight does not pass. A Dynamo pool is also
+    reached through the gateway's pool hint (6 more conversations), a separate path from placement.
     """
     require_l2_path("conversation")
     n = args.conversations
@@ -2162,33 +2755,49 @@ def scenario_conversation(args) -> None:
     problems, per_pool, cross_region = [], {}, 0
     seen_requests = {}  # pool cluster name -> successful requests Stargate attributed to it
     before = pylon_pool_requests()
+    hinted_pools = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
+    placed_per_pool = {}
+
+    def run_conversation(i, hint_pool, entries):
+        """One two-turn conversation across two replicas; with `hint_pool` both turns carry the
+        gateway's pool hint (the hinted path, separate from placement)."""
+        nonlocal cross_region
+        hdr = {"x-stargate-last-cluster-id": pool_identity(hint_pool)} if hint_pool else None
+        text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
+        first = entries[i % len(entries)]
+        second = entries[(i + 1 + (i // len(entries))) % len(entries)]
+        if second[1] == first[1]:
+            second = entries[(i + 1) % len(entries)]
+        r1 = chat(first[2], f"conv-{i}-t1-{uuid.uuid4().hex[:6]}", messages=first_turn(text), headers=hdr)
+        r2 = chat(second[2], f"conv-{i}-t2-{uuid.uuid4().hex[:6]}", messages=second_turn(text), headers=hdr)
+        if not (chat_ok(r1) and chat_ok(r2)):
+            problems.append(f"conversation {i}: turn statuses {r1['status']}/{r2['status']} "
+                            f"{r1['error'] or ''} {r2['error'] or ''}")
+            return
+        p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
+        s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
+        if p1 != p2:
+            problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
+        per_pool[p1] = per_pool.get(p1, 0) + 1
+        if not hint_pool:
+            placed_per_pool[p1] = placed_per_pool.get(p1, 0) + 1
+        for pid in (p1, p2):
+            owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
+            if owner:
+                seen_requests[owner] = seen_requests.get(owner, 0) + 1
+        pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
+        if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
+            problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
+        if hint_pool and p1 != pool_identity(hint_pool):
+            problems.append(f"conversation {i}: hinted to {pool_identity(hint_pool)} but served by {p1}")
+        cross_region += first[0].region != second[0].region
+
     with Replicas() as reps:
-        entries = reps.entries
         for i in range(n):
-            text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
-            first = entries[i % len(entries)]
-            second = entries[(i + 1 + (i // len(entries))) % len(entries)]
-            if second[1] == first[1]:
-                second = entries[(i + 1) % len(entries)]
-            r1 = chat(first[2], f"conv-{i}-t1-{uuid.uuid4().hex[:6]}", messages=first_turn(text))
-            r2 = chat(second[2], f"conv-{i}-t2-{uuid.uuid4().hex[:6]}", messages=second_turn(text))
-            if not (chat_ok(r1) and chat_ok(r2)):
-                problems.append(f"conversation {i}: turn statuses {r1['status']}/{r2['status']} "
-                                f"{r1['error'] or ''} {r2['error'] or ''}")
-                continue
-            p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
-            s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
-            if p1 != p2:
-                problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
-            per_pool[p1] = per_pool.get(p1, 0) + 1
-            for pid in (p1, p2):
-                owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
-                if owner:
-                    seen_requests[owner] = seen_requests.get(owner, 0) + 1
-            pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
-            if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
-                problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
-            cross_region += first[0].region != second[0].region
+            run_conversation(i, None, reps.entries)
+        for j, hc in enumerate(hinted_pools):
+            for i in range(6):
+                run_conversation(1000 * (j + 1) + i, hc, reps.entries)
     time.sleep(1)
     after = pylon_pool_requests()
     problems += pylon_cross_check(before, after, seen_requests)
@@ -2197,8 +2806,19 @@ def scenario_conversation(args) -> None:
           f"{ {k: after[k] - before[k] for k in after} } (Stargate attributed {seen_requests})")
     print(f"  {n} conversations, 2 turns each, in {elapsed:.1f}s; conversations per pool: {per_pool}; "
           f"{cross_region} with turns in different regions")
-    if len(per_pool) < 2:
-        problems.append(f"all conversations landed on one pool: {per_pool}")
+    pool_ids = [pool_identity(c) for c in POOL_CLUSTERS]
+    shares = {pid: f"{placed_per_pool.get(pid, 0)}/{n} ({100 * placed_per_pool.get(pid, 0) / max(1, n):.0f}%)"
+              for pid in pool_ids}
+    print(f"  placement share of the {n} unhinted conversations: {shares}")
+    problems += spread_problems(placed_per_pool, pool_ids)
+    if hinted_pools:
+        print(f"  hinted conversations on the Dynamo pool(s) {[pool_identity(c) for c in hinted_pools]}: "
+              f"{ {k: v - placed_per_pool.get(k, 0) for k, v in per_pool.items()} }")
+    report, lines, weight_issues = trace_weight_report(t0, pool_ids)
+    print("  placement weights (Stargate request spans):")
+    for line in lines:
+        print(f"    {line}")
+    problems += weight_issues
     if cross_region == 0:
         problems.append("no conversation had its turns in different regions")
     if problems:
@@ -2331,32 +2951,45 @@ def scenario_replica_shutdown(args) -> None:
 def scenario_pool_withdraw(args) -> None:
     """D-TST-03 (SRD RES-05): pool withdraw, exercising D-SG-08 (SRD DSC-06).
 
-    Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
-    Pylon reads the file every second; once it is missing on two reads it sends
-    `withdraw`, which removes the whole pool from every Stargate replica at once.
-    Asserts: the replica's /ready turns 503 (Pylon saw the file go; the kubelet
-    needs up to about a minute to remove it from the volume); then every Stargate
-    replica drops the pool (its `stargate_pool_members` series disappears) within
-    WITHDRAW_BOUND_S (10 s) of that, well inside the 30 s lease, so a lease expiry
-    cannot pass for a withdraw; at least 50 load requests, 0 failed, and after the
-    drop every request is served by the other pool. The pool is restored in a
-    `finally` (declaration back, replica restarted: Pylon rejoins only on restart).
+    Removes pool.json from a pool's declaration ConfigMap (`--pool pool-dyn`, the default, or
+    `--pool pool-pylon`, two replicas). Pylon reads the file every second, the Dynamo frontend
+    every 5 s; once it is missing on two reads a replica sends `withdraw`, which removes the
+    whole pool from every Stargate replica at once.
+    Asserts: for a Pylon pool, /ready turns 503 (the kubelet needs up to about a minute to remove
+    the file from the volume) and every Stargate replica drops the pool (its
+    `stargate_pool_members` series disappears) within WITHDRAW_BOUND_S (10 s) of the first 503.
+    For a Dynamo frontend, /health stays 200 (its readiness gate is sticky and it still serves
+    direct clients), so the reference is the declaration file disappearing from the Pod
+    (polled with `kubectl exec`) and the bound is WITHDRAW_BOUND_DYNAMO_S (15 s: two 5 s
+    reads). Both are well inside the 30 s lease, so a lease expiry cannot pass for a withdraw;
+    at least 50 load requests, 0 failed, and after the drop every request is served by the other
+    pool. The pool is restored in a `finally` (declaration back, replicas restarted: a proxy
+    rejoins only on restart).
     """
     require_l2_path("pool-withdraw")
-    pool = BY_NAME["pool-dyn"]
-    other = BY_NAME["pool-pylon"]
+    pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
+    other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
     pool_id, other_id = pool_identity(pool), pool_identity(other)
-    pod = f"{pool.name}-0-0"
+    pods = [f"{pool.name}-{i}-0" for i in range(pool.backends)]
     cm = f"{pool.name}-declaration"
     wait_fleet(TOTAL_BACKENDS, 60)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
     problems = []
     restored = False
+    evidence = []
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
-        pylon = stack.enter_context(forward(pool.context, pod, [9089]))
+        if pool_kind(pool) == "dynamo":
+            # placement now spreads over the Dynamo pool too (same published capacity), and a
+            # load with the gateway's pool hint additionally keeps traffic on it until it is
+            # withdrawn, so the drop happens under load whatever the placement draws
+            hint_cluster = L2_CLUSTERS[0]
+            loads.append(stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
+                                                  headers={"x-stargate-last-cluster-id": pool_id})))
+        ready_port, ready_path = readiness_endpoint(pool)
+        fwds = {pod: stack.enter_context(forward(pool.context, pod, [ready_port])) for pod in pods}
         try:
             time.sleep(4)
             if not any(r[5] == pool_id for l in loads for r in l.results):
@@ -2364,29 +2997,55 @@ def scenario_pool_withdraw(args) -> None:
             t_del = time.monotonic()
             kubectl(pool.context, "-n", NAMESPACE, "patch", "configmap", cm, "--type", "json",
                     "-p", json.dumps([{"op": "remove", "path": "/data/pool.json"}]))
-            t_unready = None
+            # Poll the readiness and the pool's drop together: a Pylon replica turns unready, a
+            # Dynamo frontend may not (see withdraw_unready_problem), so the drop must not wait
+            # for the 503. A frontend that has not turned unready within 15 s of the drop stays ready.
+            # A replica withdraws when its own mounted copy of the declaration disappears, and the
+            # kubelet updates each Pod's volume on its own schedule. A Pylon replica that has not yet
+            # seen the deletion re-announces after the first withdraw closes its tunnels, so the pool
+            # comes back until the LAST replica withdraws. The reference is therefore the last
+            # replica's 503 (or, for a frontend, the file gone from the last Pod) and the drop that
+            # counts is the first one at or after it; the first drop and the comeback are reported.
+            unready_at, gone_at = {}, {}
+            dropped = first_drop = None
+            frontend = pool_kind(pool) == "dynamo"
             deadline = time.monotonic() + 240
-            while time.monotonic() < deadline and t_unready is None:
-                try:
-                    http_get(f"http://127.0.0.1:{pylon[9089]}/ready", timeout=3)
-                except urllib.error.HTTPError as e:
-                    if e.code == 503:
-                        t_unready = time.monotonic()
-                except Exception:  # noqa: BLE001
-                    pass
+            while time.monotonic() < deadline:
+                for pod in pods:
+                    if pod not in unready_at and http_status(
+                            f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") == 503:
+                        unready_at[pod] = time.monotonic()
+                    if frontend and pod not in gone_at:
+                        # the frontend stays ready, so its readiness marks nothing: watch the file itself
+                        r = kubectl(pool.context, "-n", NAMESPACE, "exec", pod, "-c", "frontend", "--", "sh", "-c",
+                                    f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
+                        if r.returncode == 0 and r.stdout.strip() == "gone":
+                            gone_at[pod] = time.monotonic()
+                marks = gone_at if frontend else unready_at
+                if first_drop is None:
+                    first_drop = watcher.first(watcher.all_equal(-1), t_del)
+                if dropped is None and len(marks) == len(pods):
+                    dropped = watcher.first(watcher.all_equal(-1), max(marks.values()) - 2.0)
+                if dropped is not None and (not frontend or time.monotonic() > dropped + 15):
+                    break
                 time.sleep(1)
-            dropped = None
-            while time.monotonic() < deadline and dropped is None:
-                dropped = watcher.first(watcher.all_equal(-1), t_del)
-                time.sleep(1)
+            t_file_gone = max(gone_at.values()) if len(gone_at) == len(pods) else None
+            if frontend:
+                t_unready = min(unready_at.values()) if unready_at else None  # any 503 is a problem
+            else:
+                t_unready = max(unready_at.values()) if len(unready_at) == len(pods) else None
             time.sleep(10)  # keep the load running with the pool gone
+            status_after = {pod: http_status(f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") for pod in pods}
         finally:
+            with contextlib.suppress(Exception):
+                evidence = withdraw_evidence(pool, pods)
             t_restore = time.monotonic()  # the load keeps running while the pool is restored
             # No --wait: the withdrawn replica stays unready until it is restarted, so helm
             # would wait for a Pod that only the restart below brings back.
             helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE,
                  "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
-            kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
+            for pod in pods:
+                kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
             t_back = time.monotonic()
             rejoined = None
             while time.monotonic() < t_back + 90 and rejoined is None:
@@ -2397,26 +3056,52 @@ def scenario_pool_withdraw(args) -> None:
     failed = [r for r in results if not r[1]]
     after = requests_after_drop(results, dropped, t_restore)
     stray = [r for r in after if r[5] != other_id]
-    print(f"  pool.json removed from the ConfigMap at 0s; Pylon /ready -> 503 at "
-          f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads); "
-          f"every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s "
-          f"({(dropped - t_unready) if dropped and t_unready else float('nan'):+.1f}s relative to Pylon's /ready turning 503, "
-          "sampling resolution about 1 s)")
+    ref_time, ref_what, ref_bound = withdraw_reference(pool_kind(pool), t_unready, t_file_gone)
+    if frontend:
+        print(f"  pool.json removed from the ConfigMap at 0s; gone from the Pod at "
+              f"{(t_file_gone - t_del) if t_file_gone else float('nan'):.1f}s (kubelet volume sync); the frontend's "
+              f"/health: first 503 {'never' if t_unready is None else f'at {t_unready - t_del:.1f}s'}, "
+              f"status {list(status_after.values())} 10 s after the drop (a withdrawn frontend stays ready)")
+    else:
+        print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 per replica at "
+              f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s (kubelet volume sync + Pylon's 2 reads)")
+    if first_drop is not None and dropped is not None and first_drop < dropped - 2.0:
+        print(f"  first dropped at {first_drop - t_del:.1f}s, then back until the last replica withdrew: a replica "
+              f"whose Pod had not yet seen the deletion re-announced (declaration reached the replicas "
+              f"{(max(marks.values()) - min(marks.values())):.1f}s apart)")
+    print(f"  every replica dropped {pool_id} (for good) at {(dropped - t_del) if dropped else float('nan'):.1f}s, "
+          f"{(dropped - ref_time) if dropped and ref_time else float('nan'):+.1f}s after {ref_what} "
+          f"(bound {ref_bound:.0f}s, sampling resolution about 1 s)")
     print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
           f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
-    if t_unready is None:
-        problems.append("Pylon never turned unready after the declaration was removed (240 s)")
+    unready = withdraw_unready_problem(pool_kind(pool), t_unready)
+    if unready:
+        problems.append(unready)
     if dropped is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
-    lag = withdraw_lag_problem(t_unready, dropped)
+    if ref_time is None and dropped is not None:
+        problems.append(f"no reference time for the withdraw lag: {ref_what} was never observed")
+    lag = withdraw_lag_problem(ref_time, dropped, ref_bound, ref_what)
     if lag:
         problems.append(lag)
+    if frontend and any(v != 200 for v in status_after.values()):
+        problems.append(f"the Dynamo frontend's /health was {status_after} after the withdraw, expected 200 (sticky readiness)")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
     if failed:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if stray or not after:
         problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+        # evidence: where the stray requests went and what each Stargate replica counted meanwhile
+        by = {}
+        for r in stray:
+            by.setdefault((r[5], r[3]), []).append(round(r[0] - t_del, 1))
+        for (pid, srv), ts in sorted(by.items(), key=lambda kv: str(kv[0])):
+            print(f"  stray: {len(ts)} request(s) on pool {pid} server {srv}, at {ts[0]}..{ts[-1]}s after the edit")
+        for line in evidence:
+            print(f"  evidence: {line}")
+        for rel, snap in membership_changes(watcher.samples, t_del):
+            print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
     if not restored:
         problems.append("the pool did not rejoin after the restore")
     if problems:
@@ -2472,9 +3157,11 @@ def scenario_stateful(args) -> None:
         controls = 0
         for c, pod, port in reps.entries:
             r = post_json(port, "/v1/responses", {"model": MODEL, "input": "hello", "stream": True,
-                                                  "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
+                                                  "max_output_tokens": 16, "previous_response_id": None}, f"stateful-null-{uuid.uuid4().hex[:6]}")
             # A Responses stream ends with a `response.completed` event (chat streams with [DONE]).
-            done = "event: response.completed" in r["body"] or "data: [DONE]" in r["body"]
+            # (the Dynamo mocker ends a stream cut by max_output_tokens with response.incomplete)
+            done = any(m in r["body"] for m in ("event: response.completed", "event: response.incomplete",
+                                                 "data: [DONE]"))
             print(f"  {c.name}/{pod}: previous_response_id null: {r['status']}, stream completed: {done}")
             controls += 1
             if r["status"] != 200 or not done:
@@ -2538,8 +3225,12 @@ def scenario_stargate_restart(args) -> None:
     surviving replicas); the pools' `stargate_pool_members` on the surviving replicas never
     dips; the replacement Pod counts every pool's replicas (pool-dyn 1, pool-pylon 2);
     the surviving replicas list the replacement and no longer list the old replica; no
-    pool Pod was replaced and no container in one restarted (same UIDs and restart counts). Reports the time from the delete to
-    the replacement being Ready and to full membership.
+    pool Pod was replaced and no container in one restarted (same UIDs and restart counts).
+    Membership is read on both sides: Stargate's `stargate_pool_members` on the replacement,
+    and on every Pylon pool replica `pylon_l2_stargate_member{stargate="a/<pod>"}` is 1 for the
+    replacement and no longer 1 for the old replica (the Dynamo frontend, which has no such
+    metric, is covered by the Stargate side only). Reports the time from the delete to the
+    replacement being Ready, counted by Stargate and seen as a member by the Pylon replicas.
     """
     require_l2_path("stargate-restart")
     a, b = BY_NAME["l2-a"], BY_NAME["l2-b"]
@@ -2550,6 +3241,8 @@ def scenario_stargate_restart(args) -> None:
     want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}
     uids = pool_pod_state()
     survivors = [f"{a.name}/{survivor}", f"{b.name}/{b_pod}"]
+    pylon_pods = [(c, f"{c.name}-{i}-0") for c in POOL_CLUSTERS if pool_kind(c) != "dynamo" for i in range(c.backends)]
+    old_id = f"{a.region}/{victim}"
     problems = []
     with contextlib.ExitStack() as stack:
         watchers = {pid: stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pid)))
@@ -2558,7 +3251,7 @@ def scenario_stargate_restart(args) -> None:
         time.sleep(3)
         t_del = time.monotonic()
         kubectl(a.context, "-n", NAMESPACE, "delete", "pod", victim, "--wait=false")
-        new_pod, t_ready, t_full, members = None, None, None, {}
+        new_pod, t_ready, t_full, t_pylon, members, pylon_seen = None, None, None, None, {}, {}
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline and (t_full is None or t_ready is None):
             if new_pod is None:
@@ -2571,11 +3264,26 @@ def scenario_stargate_restart(args) -> None:
             if new_pod is not None and t_full is None:
                 try:
                     members = fleet_metric_pod(a, new_pod, want)
+                    pylon_seen = pylon_members_of(pylon_pods, f"{a.region}/{new_pod}")
                 except Exception:  # noqa: BLE001 - the Pod is still starting
-                    members = {}
-                if members == want:
+                    members, pylon_seen = {}, {}
+                pylon_ok = bool(pylon_seen) and all(v == 1 for v in pylon_seen.values())
+                if pylon_ok and t_pylon is None:
+                    t_pylon = time.monotonic()
+                if members == want and pylon_ok:
                     t_full = time.monotonic()
             time.sleep(1)
+        # the old replica must stop counting the pool's replicas members once Pylon forgets it
+        old_seen = {}
+        end = time.monotonic() + 30
+        while time.monotonic() < end:
+            try:
+                old_seen = pylon_members_of(pylon_pods, old_id)
+            except Exception:  # noqa: BLE001
+                old_seen = {}
+            if old_seen and all(v != 1 for v in old_seen.values()):
+                break
+            time.sleep(2)
         listed_new = listed_old = None
         if new_pod:
             end = time.monotonic() + 90
@@ -2594,7 +3302,9 @@ def scenario_stargate_restart(args) -> None:
     after_uids = pool_pod_state()
     print(f"  deleted {victim}; replacement {new_pod}: Ready at "
           f"{(t_ready - t_del) if t_ready else float('nan'):.1f}s, counted as a member of every pool "
-          f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members})")
+          f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members}); every Pylon replica saw it "
+          f"as a member (pylon_l2_stargate_member) at {(t_pylon - t_del) if t_pylon else float('nan'):.1f}s "
+          f"({pylon_seen}); the old replica {old_id} on the Pylon replicas: {old_seen}")
     print(f"  load through the surviving replicas: {len(results)} requests, {len(failed)} failed; "
           f"pool members on the survivors never below target: {all(v is None for v in dips.values())}; "
           f"survivors list the replacement: {listed_new}, still list the old replica: {listed_old}; "
@@ -2606,7 +3316,10 @@ def scenario_stargate_restart(args) -> None:
     if new_pod is None:
         problems.append("no replacement Stargate Pod became Ready within 150 s")
     elif t_full is None:
-        problems.append(f"the replacement did not count every pool's replicas ({want}) within 150 s: {members}")
+        problems.append(f"the replacement was not counted a member of every pool replica within 150 s: "
+                        f"Stargate side {members} (want {want}), Pylon side {pylon_seen} (want 1 each)")
+    if not old_seen or any(v == 1 for v in old_seen.values()):
+        problems.append(f"the Pylon replicas still count the old replica {old_id} a member (or could not be read): {old_seen}")
     for pid, dip in dips.items():
         if dip and dip[1].startswith("blind:"):
             problems.append(f"{pid}: the metrics probe of {dip[1][6:]} was blind: {dip[2]} valid reads "
@@ -2637,7 +3350,8 @@ def region_a_seeds() -> list:
 def scenario_coverage(args) -> None:
     """D-TST-03 (SRD RES-05): pool coverage of the Stargate replicas, exercising D-DSC-05 (SRD DSC-05, OBS-11).
 
-    Redeploys pool-dyn with fixed `--l2-seed`s for the region-a replicas only instead of
+    Redeploys pool-pylon (always the Pylon-backed pool: the Dynamo frontend's --l2-seed names one
+    replica, not a list) with fixed `--l2-seed`s for the region-a replicas only instead of
     the discovery seed, so the pool never reaches the region-b replica although
     WatchStargates lists it. (A NetworkPolicy does not cut this traffic: k3s does not
     enforce an egress ipBlock here.) Asserts on the region-a replicas, where the pool has a
@@ -2648,7 +3362,7 @@ def scenario_coverage(args) -> None:
     present at 0, the pool a member on the region-b replica, and `reached == listed`.
     """
     require_l2_path("coverage")
-    pool = BY_NAME["pool-dyn"]
+    pool = BY_NAME["pool-pylon"]
     pool_id = pool_identity(pool)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
@@ -2780,6 +3494,11 @@ def main(argv=None) -> int:
                     help="how pools reach Stargate: l2 (default with --auth projected: Pylon as an L2 pool proxy, "
                          "handshake v2 and the control stream, first-turn placement) or grpc (the older "
                          "registration with projected tokens)")
+    up.add_argument("--dyn-pool", choices=DYN_POOL_KINDS, default=None,
+                    help="backend kind of pool-dyn: pylon (default, mock-dynamo behind Pylon) or dynamo (the "
+                         "Dynamo frontend with a mocker; needs the L2 path and builds docker/Dockerfile.dynamo "
+                         "from L2_DYNAMO_SRC). The chart gives it the same input-rate capacity as the Pylon pool "
+                         "(--l2-input-tps-capacity), so first-turn placement spreads over both kinds of pool.")
     up.add_argument("--prune-build-cache", action="store_true",
                     help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
                          "Docker VM disk; the next changed build recompiles from scratch")
@@ -2789,6 +3508,10 @@ def main(argv=None) -> int:
                          "projected (issuer registry + projected service-account tokens; needs a "
                          "Stargate with D-SEC-04, see README)")
     sub.add_parser("images", help="build from this worktree and push images to the registry")
+    di = sub.add_parser("dynamo-image", help="build the Dynamo frontend and mocker image (docker/Dockerfile.dynamo)")
+    di.add_argument("--no-push", action="store_true", help="keep the image local (no registry needed)")
+    di.add_argument("--features", default="", help="extra maturin cargo features for the wheel")
+    di.add_argument("--prune-build-cache", action="store_true", help="delete the harness's cargo cache mounts afterwards")
     dp = sub.add_parser("deploy", help="helm install auth, Stargate+router, and the pools")
     dp.add_argument("--auth", choices=AUTH_MODES, default=None)
     dp.add_argument("--pool-path", choices=POOL_PATHS, default=None)
@@ -2802,11 +3525,14 @@ def main(argv=None) -> int:
     sm.add_argument("--spread-requests", type=int, default=12)
     sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
     sc.add_argument("name")
-    sc.add_argument("--conversations", type=int, default=16, help="conversation scenario: number of conversations")
+    sc.add_argument("--conversations", type=int, default=24, help="conversation scenario: number of conversations")
+    sc.add_argument("--pool", choices=[c.name for c in POOL_CLUSTERS], default="pool-dyn",
+                    help="pool-withdraw scenario: which pool's declaration to remove (pool-dyn: Pylon or, with "
+                         "--dyn-pool dynamo, the Dynamo frontend; pool-pylon: two Pylon replicas)")
     dn = sub.add_parser("down", help="delete clusters, registry, network")
     dn.add_argument("--purge", action="store_true", help="also delete .state")
     args = p.parse_args(argv)
-    handlers = {"up": cmd_up, "images": cmd_images, "deploy": cmd_deploy, "issuers": cmd_issuers,
+    handlers = {"up": cmd_up, "images": cmd_images, "dynamo-image": cmd_dynamo_image, "deploy": cmd_deploy, "issuers": cmd_issuers,
                 "status": cmd_status, "smoke": cmd_smoke, "scenario": cmd_scenario, "down": cmd_down}
     try:
         handlers[args.command](args)

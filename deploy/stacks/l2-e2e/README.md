@@ -267,7 +267,12 @@ kubectl --context k3d-l2-a -n l2-e2e get pods
    exercise both pools.
 
 On the L2 path check 3 uses distinct first messages instead (first-turn placement
-spreads them over both pools) and a fourth check asserts that every replica lists all
+spreads them over both pools by capacity weight: at least 24 conversations per replica, stopping
+once both pools served, so a pool of equal weight is missed with a chance of about 2^-23). With
+`--dyn-pool dynamo` the Dynamo pool must be placed too, not only reached through the
+gateway's pool hint, which is a separate sub-check (3 hinted requests per replica). The check ends
+by printing each pool's weight and weight source from Stargate's request spans (below) and fails
+when a pool's weight was not its published `max-input-tps`. A fourth check asserts that every replica lists all
 three replicas of both regions in its WatchStargates v2 list (`/debug/state`
 `replica_discovery.list`), i.e. the two regions federate.
 
@@ -299,12 +304,15 @@ so times are measured from the event, not upper bounds.
 
 L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
 
-- `conversation`: N (default 16, `--conversations`) conversations, each sends turn 1
+- `conversation`: N (default 24, `--conversations`) conversations, each sends turn 1
   through one Stargate replica and turn 2 (same first message, an assistant message,
   a follow-up) through a different replica, crossing regions. Asserts every request
   succeeds, both turns of a conversation land on the same pool (`x-stargate-cluster-id`)
-  and on a replica of it, some conversation crosses regions, and more than one pool is
-  used. Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
+  and on a replica of it, some conversation crosses regions, and every pool gets at
+  least one conversation by placement alone (no hint; both kinds of pool publish a
+  capacity of 1000, so the miss chance is about 2^-23). It prints the placement share and each
+  pool's weight and weight source, and fails when a source is not `max-input-tps`. A Dynamo
+  pool also gets 6 hinted conversations (the hint path, kept separate). Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
   at least the number of requests Stargate's headers attributed to that pool.
 - `replica-shutdown`: deletes `pool-pylon-0` (one of two replicas) under load with
   long streams pinned on it. Asserts at least 50 load requests and 0 failed, every
@@ -315,9 +323,12 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   10 requests in that window.
 - `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
   withdraws once the file is missing on two reads (the kubelet takes up to about a
-  minute to drop it from the volume); asserts Pylon's `/ready` turns 503 (a Dynamo
-  frontend's `/health` may turn 503 or stay 200: it does today, and a follow-up gives it
-  Pylon's rule, so the scenario accepts both), every Stargate
+  minute to drop it from the volume); asserts Pylon's `/ready` turns 503. A Dynamo frontend
+  (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and 10 s after the drop: its
+  readiness gate is sticky and a withdrawn frontend still serves direct clients); its lag is
+  measured from the declaration file disappearing from the Pod (polled with `kubectl exec ... test -f`
+  once a second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses,
+  so up to 10 s by design), still half the 30 s lease. Every Stargate
   replica drops the pool's `stargate_pool_members` series within 10 s of that (a
   withdraw is immediate, so a 30 s lease expiry fails the scenario), at least 50
   requests with 0 failed, and every request after the drop goes to
@@ -365,6 +376,19 @@ LLM Gateway and presents a token. The smoke and scenario clients send the
 trusted headers (`x-request-id`, `x-model`, `x-input-tokens`, `x-routing-key`)
 but no gateway token.
 
+## Placement weights from Stargate's request spans
+
+Stargate shows a pool's placement weight and where it came from only in the request span
+(`selected_inst.max_input_tps`, `selected_inst.pulsar_weight_source`: `max-input-tps`,
+`last-mean-input-tps-fallback`, or `default`; `routing.placement`: hint, home, walk, spill),
+not in `/debug/state` or a metric. On the L2 path `up` therefore deploys an OpenTelemetry
+collector (`otel/opentelemetry-collector` 0.116.1, pinned by digest, mirrored into the harness
+registry, non-root with a read-only root file system) in each L2 cluster and points Stargate's
+`observability.tracing.endpoint` at it; its debug exporter prints every span to the Pod log. `smoke`
+and `conversation` read those logs and print, per pool, the weight(s), the weight source(s) and
+the placement steps, and fail when a pool was never placed by weight or its weight source is not
+`max-input-tps` (a pool placed with `default` published no input rate).
+
 ## Dynamo-frontend pool (off by default)
 
 `up --auth projected --dyn-pool dynamo` makes pool-dyn a real Dynamo frontend (`python -m
@@ -375,8 +399,15 @@ dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
 
 - Image: `l2.py dynamo-image [--no-push] [--prune-build-cache]` builds `docker/Dockerfile.dynamo`
   from `L2_DYNAMO_SRC` (default: the `ai-dynamo/dynamo-l2` checkout; point it at the frontend
-  branch's worktree for the L2 flags). A staging directory with the checkout's `lib/`,
-  `components/src/dynamo` and root build files is the named context `dynamo-src`. The wheel is built
+  branch's worktree for the L2 flags). A staging directory with the checkout's tracked files only
+  (`git ls-files` under `lib/`, `components/src/dynamo` and the root build files; untracked files
+  such as `.env`, `.cargo/config.toml` or a `.venv` never enter the build context, and a symlink
+  is recreated only when its target stays inside the checkout, never followed out) is the named
+  context `dynamo-src`: new untracked source files are not built, `git add` them. The base images are
+  pinned by digest and the Python packages by version (`maturin 1.16.0`, `hatchling 1.33.0` and the
+  runtime set). `images` builds this image too when pool-dyn is a Dynamo pool, and
+  `dynamo-image` records its digest in `.state/images.json` (other entries are kept), so
+  `deploy` works after either. The wheel is built
   with `maturin build --release` in a `python:3.11-bookworm` stage with Rust 1.96.1 and the release
   profile overridden (no LTO, 16 codegen units, no debug info, stripped; `nixl-sys` falls back to its
   stub, so no NIXL). The runtime stage is `python:3.11-slim-bookworm` with both wheels installed
@@ -389,9 +420,13 @@ dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
   `mock-llama-3.1-8b-instruct` sample model). The frontend gets `--l2-discovery-seed`,
   `--l2-pool-config` (the same declaration ConfigMap as Pylon with `backend_kind: dynamo`),
   `--l2-token-file`, `--l2-replica-id` and `--l2-tls-ca-path`, never `--l2-tls-insecure`;
-  readiness is `GET /health` (503 until the worker registered and a Stargate replica counts the
-  replica a member; whether it returns to 503 when Stargate is lost depends on the build, and
-  the harness relies on neither), liveness and startup `GET /live`. The chart refuses a dynamo pool without the
+  readiness is `GET /health` (503 only until the worker registered and a Stargate replica first
+  counted the replica a member; then open for good, like Pylon's: a Stargate outage and a withdraw
+  leave it 200, only a SIGTERM drain turns it 503), liveness and startup `GET /live`.
+  `--l2-input-tps-capacity` is `dynamo.inputTpsCapacity`, default `pylon.initialInputTps` (1000):
+  the frontend publishes it as `max_input_tps`, Stargate's placement weight, so the two kinds of
+  pool weigh the same (the chart refuses a non-positive value). Both containers run with a
+  read-only root file system and `emptyDir`s for `/tmp` and the home directory. The chart refuses a dynamo pool without the
   image or model ConfigMap, a declared model that is not the served one, a `backend_kind`
   mismatch, `l2.seeds` (the frontend's `--l2-seed` names one replica), and the grpc path.
 

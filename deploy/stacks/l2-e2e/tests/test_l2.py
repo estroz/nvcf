@@ -1127,6 +1127,15 @@ class WithdrawReferenceTest(unittest.TestCase):
         self.assertIsNotNone(l2.withdraw_lag_problem(t, 111.0, bound, what))
         self.assertIsNone(l2.withdraw_lag_problem(t, 109.0, bound, what))
 
+    def test_pool_withdraw_takes_a_pool_argument_defaulting_to_pool_dyn(self):
+        seen = []
+        with mock.patch.dict(l2.SCENARIOS, {"pool-withdraw": (lambda a: seen.append(a.pool), "x")}):
+            self.assertEqual(l2.main(["scenario", "pool-withdraw"]), 0)
+            self.assertEqual(l2.main(["scenario", "pool-withdraw", "--pool", "pool-pylon"]), 0)
+        self.assertEqual(seen, ["pool-dyn", "pool-pylon"])
+        with self.assertRaises(SystemExit):
+            l2.main(["scenario", "pool-withdraw", "--pool", "l2-a"])
+
     def test_the_dynamo_bound_stays_under_the_lease_and_over_two_declaration_polls(self):
         self.assertGreaterEqual(l2.WITHDRAW_BOUND_DYNAMO_S, 10.0)
         self.assertLess(l2.WITHDRAW_BOUND_DYNAMO_S, 30.0)
@@ -1203,6 +1212,33 @@ class ImageWorkflowTest(unittest.TestCase):
         with mock.patch.object(l2, "build_dynamo_image", return_value="l2e2e-dynamo:local"):
             l2.cmd_dynamo_image(mock.Mock(no_push=True, features="", prune_build_cache=False))
         self.assertFalse(l2.images_file().exists())
+
+    def test_the_recorded_digest_is_the_one_the_registry_serves_not_the_local_index_digest(self):
+        """A pulled multi-arch image pushed from a single-platform store is stored under another
+        digest than `docker image inspect` reports; the pool Pod could not pull the recorded one."""
+        import http.server
+        import threading
+        served = "sha256:" + "6a" * 32
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self_):
+                self_.send_response(200)
+                self_.send_header("Docker-Content-Digest", served)
+                self_.end_headers()
+
+            def log_message(self_, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        port = str(srv.server_address[1])
+        calls = []
+        local_index = "sha256:" + "62" * 32
+        with mock.patch.object(l2, "run", lambda cmd, **k: calls.append(list(map(str, cmd))) or
+                               subprocess.CompletedProcess(cmd, 0, json.dumps([f"127.0.0.1:{port}/x@{local_index}"]), "")):
+            ref = l2.push_and_digest(f"127.0.0.1:{port}/x:l2e2e", "x", port)
+        self.assertEqual(ref, f"{l2.REGISTRY_CONTAINER}:{l2.REGISTRY_PORT_IN_NETWORK}/x@{served}")
+        self.assertEqual(calls, [["docker", "push", f"127.0.0.1:{port}/x:l2e2e"]])
 
     def test_required_images_follow_the_mode_and_missing_names_unrecorded_ones(self):
         self.assertEqual(sorted(l2.required_images()), sorted(self.four()))

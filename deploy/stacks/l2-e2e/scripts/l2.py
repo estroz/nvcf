@@ -675,16 +675,33 @@ def build_dynamo_image(push: bool = True, wheel_features: str = "") -> str:
     return push_and_digest(ref, DYNAMO_REPO, host_port)
 
 
+MANIFEST_ACCEPT = ("application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
+                   "application/vnd.docker.distribution.manifest.v2+json, "
+                   "application/vnd.docker.distribution.manifest.list.v2+json")
+
+
+def registry_digest(host_port: str, repo: str, tag: str) -> str:
+    """The digest the registry itself serves for `repo:tag` (Docker-Content-Digest). Authoritative:
+    `docker image inspect` can report a multi-arch index digest for an image whose push stored
+    only this platform's manifest under another digest."""
+    req = urllib.request.Request(f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{tag}", method="HEAD",
+                                 headers={"Accept": MANIFEST_ACCEPT})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            digest = resp.headers.get("Docker-Content-Digest", "")
+    except OSError as e:
+        raise L2Error(f"cannot read the digest of {repo}:{tag} from the registry: {e}") from e
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise L2Error(f"the registry returned no digest for {repo}:{tag}: {digest!r}")
+    return digest
+
+
 def push_and_digest(ref: str, repo: str, host_port: str) -> str:
     """Push the local image `ref` (127.0.0.1:PORT/REPO:TAG) and return the in-network
-    reference by the registry digest the push produced."""
+    reference by the digest the registry serves for it."""
     run(["docker", "push", ref], capture=False)
-    info = run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", ref]).stdout
-    prefix = f"127.0.0.1:{host_port}/{repo}@"
-    found = {d.removeprefix(prefix) for d in json.loads(info or "null") or [] if d.startswith(prefix)}
-    if len(found) != 1:
-        raise L2Error(f"cannot read one registry digest for {ref}: {info}")
-    return f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}@{found.pop()}"
+    digest = registry_digest(host_port, repo, ref.rpartition(":")[2])
+    return f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}@{digest}"
 
 
 def record_images(update: dict) -> dict:
@@ -827,9 +844,7 @@ def images_missing() -> list:
         digest = ref.partition("@")[2]
         req = urllib.request.Request(
             f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{digest}", method="HEAD",
-            headers={"Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, "
-                               "application/vnd.docker.distribution.manifest.v2+json, "
-                               "application/vnd.docker.distribution.manifest.list.v2+json"})
+            headers={"Accept": MANIFEST_ACCEPT})
         try:
             urllib.request.urlopen(req, timeout=10).close()
         except urllib.error.HTTPError as e:
@@ -2291,6 +2306,43 @@ def withdraw_lag_problem(t_unready: float | None, dropped: float | None, bound: 
 DECLARATION_PATH = "/etc/l2/pool/pool.json"  # where the pool chart mounts the declaration in the proxy
 
 
+def membership_changes(samples: list, t0: float, until: float | None = None) -> list:
+    """The changes of the per-replica member counts in FleetWatcher samples from `t0`:
+    [(seconds after t0, {replica: count})], one entry per change (and the first sample)."""
+    out, last = [], None
+    for t, snap in samples:
+        if t < t0 or (until is not None and t > until):
+            continue
+        key = tuple(sorted(snap.items()))
+        if key != last:
+            out.append((round(t - t0, 1), dict(snap)))
+            last = key
+    return out
+
+
+WITHDRAW_FRAME_RE = re.compile(r'^stargate_pool_control_frames_total\{frame="withdraw",result="(\w+)"\}\s+([0-9.]+)', re.M)
+
+
+def withdraw_frames(body: str) -> dict:
+    """`stargate_pool_control_frames_total{frame="withdraw"}` by result from a Stargate /metrics body."""
+    return {m.group(1): int(float(m.group(2))) for m in WITHDRAW_FRAME_RE.finditer(body)}
+
+
+def withdraw_evidence(pool: Cluster, pods: list) -> list:
+    """Best-effort lines for a withdraw run: the withdraw frames each Stargate replica has counted
+    and the proxies' own log lines about the withdraw."""
+    lines = []
+    for name, v in fleet_metric(lambda port: withdraw_frames(http_get(f"http://127.0.0.1:{port}/metrics"))).items():
+        lines.append(f"stargate {name}: withdraw frames {v}")
+    for pod in pods:
+        r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "--all-containers", "--tail=400", "--timestamps",
+                    check=False, timeout=60)
+        for line in r.stdout.splitlines():
+            if re.search(r"withdraw|declaration (deleted|missing)", line, re.I):
+                lines.append(f"{pod}: {line[:200]}")
+    return lines
+
+
 def withdraw_reference(kind: str, t_unready: float | None, t_file_gone: float | None) -> tuple:
     """(reference time, what it marks, bound) for the withdraw lag. Pylon withdraws and turns
     unready together, so its 503 is the reference. A withdrawn Dynamo frontend stays ready, so
@@ -2489,8 +2541,9 @@ def scenario_drain(args) -> None:
             raise L2Error(f"drain: victim {victim_id} served only {served} load requests in 30 s")
         proof = pylon_proof(pool, victim_pod)
         print(f"  victim {victim_id} served {served} load requests (Stargate view); Pylon's own metrics: "
-              f"{proof['requests_completed']} requests completed, {proof['registration_streams']} "
-              f"registration stream(s) (one per Stargate replica: {TOTAL_STARGATE_REPLICAS})")
+              f"{proof['requests_completed']} requests completed"
+              + ("" if l2_path() else f", {proof['registration_streams']} registration stream(s) "
+                                      f"(one per Stargate replica: {TOTAL_STARGATE_REPLICAS})"))
         if l2_path():
             counted = sorted(k for k, v in proof["stargate_members"].items() if v == 1)
             print(f"  Pylon's pylon_l2_joined: {proof['joined']}, ready: {proof['ready']}, counted a member by "
@@ -2898,29 +2951,33 @@ def scenario_replica_shutdown(args) -> None:
 def scenario_pool_withdraw(args) -> None:
     """D-TST-03 (SRD RES-05): pool withdraw, exercising D-SG-08 (SRD DSC-06).
 
-    Removes pool.json from the single-replica pool-dyn's declaration ConfigMap.
-    Pylon reads the file every second; once it is missing on two reads it sends
-    `withdraw`, which removes the whole pool from every Stargate replica at once.
-    Asserts: Pylon's /ready turns 503 (the kubelet needs up to about a minute to remove the file
-    from the volume; the Dynamo frontend's /health may turn 503 or stay 200, both are accepted);
-    then every Stargate
-    replica drops the pool (its `stargate_pool_members` series disappears) within
-    WITHDRAW_BOUND_S (10 s) of that, well inside the 30 s lease, so a lease expiry
-    cannot pass for a withdraw; at least 50 load requests, 0 failed, and after the
-    drop every request is served by the other pool. The pool is restored in a
-    `finally` (declaration back, replica restarted: Pylon rejoins only on restart).
+    Removes pool.json from a pool's declaration ConfigMap (`--pool pool-dyn`, the default, or
+    `--pool pool-pylon`, two replicas). Pylon reads the file every second, the Dynamo frontend
+    every 5 s; once it is missing on two reads a replica sends `withdraw`, which removes the
+    whole pool from every Stargate replica at once.
+    Asserts: for a Pylon pool, /ready turns 503 (the kubelet needs up to about a minute to remove
+    the file from the volume) and every Stargate replica drops the pool (its
+    `stargate_pool_members` series disappears) within WITHDRAW_BOUND_S (10 s) of the first 503.
+    For a Dynamo frontend, /health stays 200 (its readiness gate is sticky and it still serves
+    direct clients), so the reference is the declaration file disappearing from the Pod
+    (polled with `kubectl exec`) and the bound is WITHDRAW_BOUND_DYNAMO_S (15 s: two 5 s
+    reads). Both are well inside the 30 s lease, so a lease expiry cannot pass for a withdraw;
+    at least 50 load requests, 0 failed, and after the drop every request is served by the other
+    pool. The pool is restored in a `finally` (declaration back, replicas restarted: a proxy
+    rejoins only on restart).
     """
     require_l2_path("pool-withdraw")
-    pool = BY_NAME["pool-dyn"]
-    other = BY_NAME["pool-pylon"]
+    pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
+    other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
     pool_id, other_id = pool_identity(pool), pool_identity(other)
-    pod = f"{pool.name}-0-0"
+    pods = [f"{pool.name}-{i}-0" for i in range(pool.backends)]
     cm = f"{pool.name}-declaration"
     wait_fleet(TOTAL_BACKENDS, 60)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
     problems = []
     restored = False
+    evidence = []
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
@@ -2932,7 +2989,7 @@ def scenario_pool_withdraw(args) -> None:
             loads.append(stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
                                                   headers={"x-stargate-last-cluster-id": pool_id})))
         ready_port, ready_path = readiness_endpoint(pool)
-        pylon = stack.enter_context(forward(pool.context, pod, [ready_port]))
+        fwds = {pod: stack.enter_context(forward(pool.context, pod, [ready_port])) for pod in pods}
         try:
             time.sleep(4)
             if not any(r[5] == pool_id for l in loads for r in l.results):
@@ -2943,34 +3000,52 @@ def scenario_pool_withdraw(args) -> None:
             # Poll the readiness and the pool's drop together: a Pylon replica turns unready, a
             # Dynamo frontend may not (see withdraw_unready_problem), so the drop must not wait
             # for the 503. A frontend that has not turned unready within 15 s of the drop stays ready.
-            t_unready = dropped = t_file_gone = None
+            # A replica withdraws when its own mounted copy of the declaration disappears, and the
+            # kubelet updates each Pod's volume on its own schedule. A Pylon replica that has not yet
+            # seen the deletion re-announces after the first withdraw closes its tunnels, so the pool
+            # comes back until the LAST replica withdraws. The reference is therefore the last
+            # replica's 503 (or, for a frontend, the file gone from the last Pod) and the drop that
+            # counts is the first one at or after it; the first drop and the comeback are reported.
+            unready_at, gone_at = {}, {}
+            dropped = first_drop = None
             frontend = pool_kind(pool) == "dynamo"
             deadline = time.monotonic() + 240
             while time.monotonic() < deadline:
-                if t_unready is None and http_status(f"http://127.0.0.1:{pylon[ready_port]}{ready_path}") == 503:
-                    t_unready = time.monotonic()
-                if frontend and t_file_gone is None:
-                    # the frontend stays ready, so its readiness marks nothing: watch the file itself
-                    r = kubectl(pool.context, "-n", NAMESPACE, "exec", pod, "-c", "frontend", "--", "sh", "-c",
-                                f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
-                    if r.returncode == 0 and r.stdout.strip() == "gone":
-                        t_file_gone = time.monotonic()
-                if dropped is None:
-                    dropped = watcher.first(watcher.all_equal(-1), t_del)
-                if dropped is not None and (
-                        t_unready is not None if not frontend else
-                        (t_file_gone is not None and time.monotonic() > dropped + 15)):
+                for pod in pods:
+                    if pod not in unready_at and http_status(
+                            f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") == 503:
+                        unready_at[pod] = time.monotonic()
+                    if frontend and pod not in gone_at:
+                        # the frontend stays ready, so its readiness marks nothing: watch the file itself
+                        r = kubectl(pool.context, "-n", NAMESPACE, "exec", pod, "-c", "frontend", "--", "sh", "-c",
+                                    f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
+                        if r.returncode == 0 and r.stdout.strip() == "gone":
+                            gone_at[pod] = time.monotonic()
+                marks = gone_at if frontend else unready_at
+                if first_drop is None:
+                    first_drop = watcher.first(watcher.all_equal(-1), t_del)
+                if dropped is None and len(marks) == len(pods):
+                    dropped = watcher.first(watcher.all_equal(-1), max(marks.values()) - 2.0)
+                if dropped is not None and (not frontend or time.monotonic() > dropped + 15):
                     break
                 time.sleep(1)
+            t_file_gone = max(gone_at.values()) if len(gone_at) == len(pods) else None
+            if frontend:
+                t_unready = min(unready_at.values()) if unready_at else None  # any 503 is a problem
+            else:
+                t_unready = max(unready_at.values()) if len(unready_at) == len(pods) else None
             time.sleep(10)  # keep the load running with the pool gone
-            status_after = http_status(f"http://127.0.0.1:{pylon[ready_port]}{ready_path}")
+            status_after = {pod: http_status(f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") for pod in pods}
         finally:
+            with contextlib.suppress(Exception):
+                evidence = withdraw_evidence(pool, pods)
             t_restore = time.monotonic()  # the load keeps running while the pool is restored
             # No --wait: the withdrawn replica stays unready until it is restarted, so helm
             # would wait for a Pod that only the restart below brings back.
             helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE,
                  "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
-            kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
+            for pod in pods:
+                kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
             t_back = time.monotonic()
             rejoined = None
             while time.monotonic() < t_back + 90 and rejoined is None:
@@ -2986,11 +3061,15 @@ def scenario_pool_withdraw(args) -> None:
         print(f"  pool.json removed from the ConfigMap at 0s; gone from the Pod at "
               f"{(t_file_gone - t_del) if t_file_gone else float('nan'):.1f}s (kubelet volume sync); the frontend's "
               f"/health: first 503 {'never' if t_unready is None else f'at {t_unready - t_del:.1f}s'}, "
-              f"status {status_after} 10 s after the drop (a withdrawn frontend stays ready)")
+              f"status {list(status_after.values())} 10 s after the drop (a withdrawn frontend stays ready)")
     else:
-        print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 at "
-              f"{(t_unready - t_del) if t_unready else float('nan'):.1f}s (kubelet volume sync + Pylon's 2 reads)")
-    print(f"  every replica dropped {pool_id} at {(dropped - t_del) if dropped else float('nan'):.1f}s, "
+        print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 per replica at "
+              f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s (kubelet volume sync + Pylon's 2 reads)")
+    if first_drop is not None and dropped is not None and first_drop < dropped - 2.0:
+        print(f"  first dropped at {first_drop - t_del:.1f}s, then back until the last replica withdrew: a replica "
+              f"whose Pod had not yet seen the deletion re-announced (declaration reached the replicas "
+              f"{(max(marks.values()) - min(marks.values())):.1f}s apart)")
+    print(f"  every replica dropped {pool_id} (for good) at {(dropped - t_del) if dropped else float('nan'):.1f}s, "
           f"{(dropped - ref_time) if dropped and ref_time else float('nan'):+.1f}s after {ref_what} "
           f"(bound {ref_bound:.0f}s, sampling resolution about 1 s)")
     print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
@@ -3005,7 +3084,7 @@ def scenario_pool_withdraw(args) -> None:
     lag = withdraw_lag_problem(ref_time, dropped, ref_bound, ref_what)
     if lag:
         problems.append(lag)
-    if frontend and status_after != 200:
+    if frontend and any(v != 200 for v in status_after.values()):
         problems.append(f"the Dynamo frontend's /health was {status_after} after the withdraw, expected 200 (sticky readiness)")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
@@ -3013,6 +3092,16 @@ def scenario_pool_withdraw(args) -> None:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if stray or not after:
         problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+        # evidence: where the stray requests went and what each Stargate replica counted meanwhile
+        by = {}
+        for r in stray:
+            by.setdefault((r[5], r[3]), []).append(round(r[0] - t_del, 1))
+        for (pid, srv), ts in sorted(by.items(), key=lambda kv: str(kv[0])):
+            print(f"  stray: {len(ts)} request(s) on pool {pid} server {srv}, at {ts[0]}..{ts[-1]}s after the edit")
+        for line in evidence:
+            print(f"  evidence: {line}")
+        for rel, snap in membership_changes(watcher.samples, t_del):
+            print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
     if not restored:
         problems.append("the pool did not rejoin after the restore")
     if problems:
@@ -3437,6 +3526,9 @@ def main(argv=None) -> int:
     sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
     sc.add_argument("name")
     sc.add_argument("--conversations", type=int, default=24, help="conversation scenario: number of conversations")
+    sc.add_argument("--pool", choices=[c.name for c in POOL_CLUSTERS], default="pool-dyn",
+                    help="pool-withdraw scenario: which pool's declaration to remove (pool-dyn: Pylon or, with "
+                         "--dyn-pool dynamo, the Dynamo frontend; pool-pylon: two Pylon replicas)")
     dn = sub.add_parser("down", help="delete clusters, registry, network")
     dn.add_argument("--purge", action="store_true", help="also delete .state")
     args = p.parse_args(argv)

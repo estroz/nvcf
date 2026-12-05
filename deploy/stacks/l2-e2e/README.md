@@ -321,7 +321,9 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   started 3 s or more after the delete is served by the victim until a replica counts
   the replacement again (less 1.5 s of sampling slack), and the sibling serves at least
   10 requests in that window.
-- `pool-withdraw`: removes `pool.json` from the pool-dyn declaration ConfigMap. Pylon
+- `pool-withdraw` (`--pool pool-dyn`, the default, or `--pool pool-pylon`): removes `pool.json` from the pool's declaration ConfigMap.
+  With two replicas a withdrawn pool comes back until the last Pod sees the deletion, so the lag is
+  measured from the last replica (see the findings below). Pylon
   withdraws once the file is missing on two reads (the kubelet takes up to about a
   minute to drop it from the volume); asserts Pylon's `/ready` turns 503. A Dynamo frontend
   (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and 10 s after the drop: its
@@ -483,17 +485,50 @@ Extra checks on the frontend (not scenarios):
 - Only the expected warnings: plaintext discovery seed, and `self_host_metadata is ON but
   DYN_SYSTEM_PORT is unset`.
 
-Finding (frontend, not fixed here): the Dynamo pool is never chosen by first-turn placement. The
-frontend's load frame has token totals but no prefill throughput, so pool-link publishes
-`last_mean_input_tps` and `max_input_tps` as unknown (pool-link `state.rs`, table rows 1 and 18).
-Stargate's `first-turn-rendezvous` gives a pool a rendezvous weight from a declared capacity (a seam
-that returns none today), else `max_input_tps`, else `last_mean_input_tps`; a pool with none is
-skipped (`first_turn_rendezvous.rs::weight`). With both pools registered and `active_inference_servers`
-counting 3, 0 of 36 first-turn requests per replica were served by pool-dyn. A request carrying
-`x-stargate-last-cluster-id: <pool id>` is placed on it by step 1 (the hint) and is served
-correctly, which is how the harness exercises the Dynamo pool. Either the frontend must publish an
-input rate (or Stargate read the declared `weight` as capacity) for a Dynamo pool to take new
-conversations.
+Finding of stage 2, since fixed elsewhere: the Dynamo pool was never chosen by first-turn placement,
+because the frontend published no input rate (0 of 36 first-turn requests per replica went to
+pool-dyn) and the harness reached it with the gateway's `x-stargate-last-cluster-id` hint. Stargate
+now gives a pool without a rate the median weight and the frontend publishes a Pylon-equivalent
+`last_mean_input_tps` and, from `--l2-input-tps-capacity`, `max_input_tps`; stage 3 below runs
+with the capacity set by the chart, so placement does not depend on either default.
+
+Stage 3, the final live run: Stargate from this worktree merged with `nvcf-l2` `l2-sdd-poc` `ad103f3f6` (placement default
+weight, shared declaration reader, sticky Pylon readiness) and the Dynamo frontend from `dynamo-l2`
+`l2-sdd-poc` `6355c7a29a` (configured capacity, Pylon-equivalent input rate, sticky readiness), both
+image sets rebuilt. `up --auth projected --dyn-pool dynamo --prune-build-cache`, then `smoke` and the
+scenarios, then `down`; then legacy `up --auth legacy`, `smoke`, `drain`, `down`. Cold build: Stargate
+images 79 s (the Docker cache kept the layers), Dynamo image 349 s; every image digest is the one the
+registry serves.
+
+| Check or scenario | Result |
+|---|---|
+| `smoke` (projected, pool-dyn a Dynamo pool) | PASSED in 18 s. Every replica placed conversations on both pools without a hint (clusters served: both), 3 of 3 hinted requests per replica served by the Dynamo pool; weights from Stargate's spans: pool-dyn 1000 and pool-pylon 1000, both source `max-input-tps` (13 and 4 weighted placements, all `home`, plus 9 `hint`) |
+| `conversation` | PASSED. 24 conversations in 22.7 s: placement share 9 on pool-dyn (38%) and 15 on pool-pylon (62%); 6 more hinted conversations on pool-dyn; 20 had turn 2 in another region; both turns always on the same pool; Pylon-side and Stargate-attributed counters equal (30 and 30); weights 1000 and 1000, source `max-input-tps` (spans: pool-dyn 21 home, pool-pylon 31 home) |
+| `stateful` | PASSED: 400 on all replicas, counters unchanged across the refused requests |
+| `replica-shutdown` (pool-pylon) | PASSED: 105 requests, 0 failed; members 2 to 1 at 12.8 s, back to 2 at 14.7 s; victim `/ready` 503 at 0.0 s |
+| `pool-withdraw` (pool-dyn, the Dynamo frontend) | PASSED: file gone from the Pod 3.3 s after the ConfigMap edit (48.7 s on another run), every replica dropped the pool 6.9 s (6.5 s) after that, bound 15 s; `/health` never 503 and 200 10 s after the drop; 333 requests, 0 failed, 193 after the drop all on pool-pylon; rejoined after the restore |
+| `pool-withdraw --pool pool-pylon` (two Pylon replicas) | PASSED: the two replicas turned unready 19.2 s apart (kubelet sync, 25.4 s and 44.6 s); the pool was first dropped at 24.8 s, came back (the second Pod still had its declaration) and dropped for good at 44.2 s, 0.4 s before the last 503 was seen; 322 requests, 0 failed, 42 after the final drop all on pool-dyn |
+| `coverage` (pool-pylon) | PASSED: gauge 1 at 26.8 s, missing replica named, cleared after the seed was restored |
+| `drain` (pool-pylon) | PASSED: 120 requests, 0 failed; `pylon_l2_joined` 1 and counted a member by all 3 Stargate replicas; Pod gone 14.6 s |
+| `pool-join` (pool-pylon) | PASSED: counted by all replicas at 1.8 s |
+| `stargate-restart` | PASSED: 77 requests, 0 failed; the replacement counted a member of every pool (Stargate side and `pylon_l2_stargate_member` on both Pylon replicas) at 1.4 s, Ready at 8.2 s; survivors never dipped; pool Pods untouched |
+| legacy `smoke` and `drain` | PASSED: both pools served from every replica; drain 121 requests, 0 failed, Pod gone 14.6 s |
+
+Findings of stage 3 (not fixed here):
+
+- `pool-withdraw` on a multi-replica pool is not "at once" for the pool as a whole. A replica
+  withdraws when its own mounted copy of the declaration disappears, and the kubelet updates each
+  Pod's volume on its own schedule (19 s apart on the run above, up to about a minute). The first
+  withdraw removes the pool from every Stargate replica (the series disappears) and Pylon closes its
+  tunnels, but a sibling that has not yet seen the deletion sends a new `poolHello` within about
+  0.4 s and the pool returns, serving traffic, until the last replica withdraws. Evidence from the
+  failed first attempt (before the harness took this into account): withdraw frames applied on
+  every Stargate replica, `pool-pylon-0-0` logged `L2 pool declaration deleted; withdrawing the pool`
+  at 02:23:20.4 and `pool-pylon-1-0` at 02:23:29.6, and `stargate_pool_members` went 2, absent
+  (29.3 s), 1 (29.7 s), absent (38.7 s). This matches docs/pool-control-stream.md (a connected
+  replica rejoins with a new `poolHello` after a withdraw), but not the "removes the whole pool at
+  once" wording of the SDD summary; an operator deleting the declaration sees the pool linger as long
+  as the slowest Pod takes to see it.
 
 ## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU, arm64, cold build)
 

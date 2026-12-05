@@ -1136,6 +1136,19 @@ class WithdrawReferenceTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             l2.main(["scenario", "pool-withdraw", "--pool", "l2-a"])
 
+    def test_membership_changes_lists_only_the_changes_from_t0(self):
+        samples = [(99.0, {"a": 2, "b": 2}), (100.0, {"a": 2, "b": 2}), (100.3, {"a": 2, "b": 2}),
+                   (112.5, {"a": -1, "b": -1}), (112.8, {"a": -1, "b": -1}), (113.5, {"a": 1, "b": 1})]
+        self.assertEqual(l2.membership_changes(samples, 100.0),
+                         [(0.0, {"a": 2, "b": 2}), (12.5, {"a": -1, "b": -1}), (13.5, {"a": 1, "b": 1})])
+        self.assertEqual(l2.membership_changes(samples, 100.0, until=112.6)[-1][0], 12.5)
+
+    def test_withdraw_frames_reads_the_counters_by_result(self):
+        body = ('stargate_pool_control_frames_total{frame="withdraw",result="applied"} 3\n'
+                'stargate_pool_control_frames_total{frame="withdraw",result="stale"} 0\n'
+                'stargate_pool_control_frames_total{frame="pool_hello",result="applied"} 9\n')
+        self.assertEqual(l2.withdraw_frames(body), {"applied": 3, "stale": 0})
+
     def test_the_dynamo_bound_stays_under_the_lease_and_over_two_declaration_polls(self):
         self.assertGreaterEqual(l2.WITHDRAW_BOUND_DYNAMO_S, 10.0)
         self.assertLess(l2.WITHDRAW_BOUND_DYNAMO_S, 30.0)

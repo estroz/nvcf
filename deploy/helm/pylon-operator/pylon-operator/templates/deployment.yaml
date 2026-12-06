@@ -43,7 +43,6 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - {{ printf "--cluster-id=%s" .Values.clusterId | quote }}
-            - {{ printf "--router-grpc-address=%s" .Values.router.grpcAddress | quote }}
             - {{ printf "--pylon-image=%s" (include "pylon-operator.pylonImage" .) | quote }}
             {{- with .Values.pylon.image.pullPolicy }}
             - {{ printf "--pylon-image-pull-policy=%s" . | quote }}
@@ -52,20 +51,32 @@ spec:
             - {{ printf "--watch-namespaces=%s" (join "," .) | quote }}
             {{- end }}
             - {{ printf "--transport-replicas=%d" (int .Values.transport.replicas) | quote }}
-            - {{ printf "--initial-input-tps=%v" .Values.transport.initialInputTPS | quote }}
             - {{ printf "--probe-interval=%s" .Values.probeInterval | quote }}
             - {{ printf "--scrape-interval=%s" .Values.scrapeInterval | quote }}
-            - {{ printf "--cluster-credential-secret=%s" (include "pylon-operator.credentialSecretName" .) | quote }}
-            {{- with .Values.trustBundle.configMap }}
-            - {{ printf "--trust-bundle-configmap=%s" . | quote }}
+            {{- with .Values.l2.discoverySeed }}
+            - {{ printf "--l2-discovery-seed=%s" . | quote }}
             {{- end }}
+            {{- with .Values.l2.seeds }}
+            - {{ printf "--l2-seeds=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .Values.l2.tlsServerName }}
+            - {{ printf "--l2-tls-server-name=%s" . | quote }}
+            {{- end }}
+            {{- if .Values.l2.tlsInsecure }}
+            - "--l2-tls-insecure"
+            {{- end }}
+            {{- with .Values.l2.caConfigMap }}
+            - {{ printf "--l2-ca-configmap=%s" . | quote }}
+            {{- end }}
+            - {{ printf "--l2-input-tps-capacity=%v" .Values.l2.inputTPSCapacity | quote }}
+            {{- with .Values.l2.allowedFeatures }}
+            - {{ printf "--l2-allowed-features=%s" (join "," .) | quote }}
+            {{- end }}
+            - {{ printf "--l2-removal-timeout=%s" .Values.l2.removalTimeout | quote }}
             - {{ printf "--metrics-bind-address=:%d" (int .Values.metrics.port) | quote }}
             - {{ printf "--health-probe-bind-address=:%d" (int .Values.healthProbe.port) | quote }}
             {{- if .Values.leaderElection.enabled }}
             - "--leader-elect"
-            {{- end }}
-            {{- if .Values.devInsecureTransport }}
-            - "--dev-insecure-transport"
             {{- end }}
             {{- with .Values.logLevel }}
             - {{ printf "--zap-log-level=%v" . | quote }}
@@ -74,8 +85,7 @@ spec:
             - {{ . | quote }}
             {{- end }}
           env:
-            # Defaults --operator-namespace, where the credential Secret and
-            # the trust bundle ConfigMap live.
+            # Defaults --operator-namespace, where the L2 CA ConfigMap lives.
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

@@ -66,27 +66,6 @@ Name of the operator ServiceAccount.
 {{- end -}}
 
 {{/*
-Name of the Secret that holds the cluster credential. This is exactly the
-value of --cluster-credential-secret.
-*/}}
-{{- define "pylon-operator.credentialSecretName" -}}
-{{- if .Values.credential.existingSecret -}}
-{{- .Values.credential.existingSecret -}}
-{{- else -}}
-{{- printf "%s-cluster-credential" (include "pylon-operator.fullname" .) -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
-True when the chart owns the credential Secret.
-*/}}
-{{- define "pylon-operator.generateCredential" -}}
-{{- if and (not .Values.credential.existingSecret) .Values.credential.generate -}}
-true
-{{- end -}}
-{{- end -}}
-
-{{/*
 Join a repository and a tag or a sha256 digest into an image reference.
 Usage: include "pylon-operator.imageRef" (list $repository $tag)
 */}}
@@ -131,9 +110,6 @@ is reported at once. Renders nothing.
 {{- if not .Values.clusterId -}}
 {{- $missing = append $missing "clusterId" -}}
 {{- end -}}
-{{- if not .Values.router.grpcAddress -}}
-{{- $missing = append $missing "router.grpcAddress" -}}
-{{- end -}}
 {{- if not .Values.pylon.image.repository -}}
 {{- $missing = append $missing "pylon.image.repository" -}}
 {{- end -}}
@@ -155,10 +131,24 @@ is reported at once. Renders nothing.
 {{- if lt (int .Values.transport.replicas) 1 -}}
 {{- fail "pylon-operator: transport.replicas must be at least 1" -}}
 {{- end -}}
-{{- if le (float64 .Values.transport.initialInputTPS) 0.0 -}}
-{{- fail "pylon-operator: transport.initialInputTPS must be a positive number" -}}
+{{- if le (float64 .Values.l2.inputTPSCapacity) 0.0 -}}
+{{- fail "pylon-operator: l2.inputTPSCapacity must be a positive number" -}}
 {{- end -}}
-{{- if ne .Values.credential.key "cluster-token" -}}
-{{- fail (printf "pylon-operator: credential.key must be cluster-token, got %q; the operator reads only that key" .Values.credential.key) -}}
+{{- /* D-DEP-09: Pylon's own pool-path rules, so a bad pair fails the
+render rather than every transport pod. */ -}}
+{{- if and (not .Values.l2.discoverySeed) (not .Values.l2.seeds) -}}
+{{- fail "pylon-operator: set l2.discoverySeed (the environment's Stargate seed) or l2.seeds" -}}
+{{- end -}}
+{{- if and .Values.l2.discoverySeed .Values.l2.seeds -}}
+{{- fail "pylon-operator: l2.discoverySeed and l2.seeds are exclusive; set one" -}}
+{{- end -}}
+{{- if and .Values.l2.tlsServerName (not .Values.l2.seeds) -}}
+{{- fail "pylon-operator: l2.tlsServerName applies to l2.seeds only; the replica list names each replica's server" -}}
+{{- end -}}
+{{- if and (not .Values.l2.caConfigMap) (not .Values.l2.tlsInsecure) -}}
+{{- fail "pylon-operator: set l2.caConfigMap (the L2 CA bundle), or l2.tlsInsecure for a local cluster" -}}
+{{- end -}}
+{{- if and .Values.l2.caConfigMap .Values.l2.tlsInsecure -}}
+{{- fail "pylon-operator: l2.caConfigMap and l2.tlsInsecure are exclusive; set one" -}}
 {{- end -}}
 {{- end -}}

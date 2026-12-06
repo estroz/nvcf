@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import os
 import re
@@ -2439,6 +2440,82 @@ def unroutable_windows(samples: list, t0: float, t1: float, need: int = 1) -> li
     return out
 
 
+def status_windows(samples: list, t0: float, t1: float, ok: int = 200) -> dict:
+    """Per Pod, the windows in [t0, t1] in which its readiness probe answered something other than
+    `ok` (a 503, or no answer): {pod: [(start s after t0, end s after t0)]}, from ReadinessTracker
+    samples [(t, {pod: status})]. A window still open at t1 ends there."""
+    out, open_at = {}, {}
+    for t, snap in samples:
+        if t < t0 or t > t1:
+            continue
+        for pod, status in snap.items():
+            if status != ok:
+                open_at.setdefault(pod, t)
+            elif pod in open_at:
+                out.setdefault(pod, []).append((round(open_at.pop(pod) - t0, 2), round(t - t0, 2)))
+    for pod, start in open_at.items():
+        out.setdefault(pod, []).append((round(start - t0, 2), round(t1 - t0, 2)))
+    return out
+
+
+class ReadinessTracker:
+    """Polls each Pod's readiness (HTTP status of `probes[pod]()`) about every 0.5 s in the
+    background, so a scenario can report every readiness 503 window and its length."""
+
+    def __init__(self, probes: dict, interval: float = 0.5):
+        self.probes, self.interval = probes, interval
+        self.samples = []  # (monotonic time, {pod: status})
+        self._stop = threading.Event()
+        self._thread = None
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop.is_set():
+            self.samples.append((time.monotonic(), {pod: probe() for pod, probe in self.probes.items()}))
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=15)
+
+
+def redial_lines(text: str, pool_id: str, server_ids: list) -> list:
+    """Stargate log lines (ANSI stripped) showing a proxy of the pool connecting: a v2 tunnel
+    established or a reverse handshake authenticated, for `pool_id` or one of `server_ids`."""
+    out = []
+    for raw in text.splitlines():
+        line = ANSI_RE.sub("", raw)
+        if "reverse tunnel v2 established" not in line and "reverse handshake authenticated" not in line:
+            continue
+        if f"pool_id={pool_id}" in line or any(re.search(rf"(replica_id|inference_server_id)={re.escape(sid)}\b", line)
+                                                for sid in server_ids):
+            out.append(line[:240])
+    return out
+
+
+def stargate_log_text(since_s: float) -> str:
+    """What every Stargate replica logged in the last `since_s` seconds."""
+    parts = []
+    for c in L2_CLUSTERS:
+        for pod in expect_replicas(c):
+            parts.append(kubectl(c.context, "-n", NAMESPACE, "logs", pod, f"--since={max(1, int(since_s))}s",
+                                 check=False, timeout=60).stdout)
+    return "\n".join(parts)
+
+
+def proxy_withdrew(pool: Cluster, pod: str, since_s: float) -> bool:
+    """Whether the proxy in `pod` logged that it withdrew the pool in the last `since_s` seconds
+    (Pylon and the Dynamo frontend both log `L2 pool declaration deleted; withdrawing the pool`)."""
+    container = "frontend" if pool_kind(pool) == "dynamo" else "pylon"
+    r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "-c", container, f"--since={max(1, int(since_s))}s",
+                check=False, timeout=60)
+    return "declaration deleted" in ANSI_RE.sub("", r.stdout)
+
+
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -3152,7 +3229,10 @@ def scenario_pool_withdraw(args) -> None:
     Dynamo frontend is restored with a restart (its rejoin follows the frontend's own fence).
     """
     require_l2_path("pool-withdraw")
-    pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
+    base = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
+    pool = copy.copy(base)
+    pool.backends = getattr(args, "replicas", None) or base.backends
+    scaled = pool.backends != base.backends
     other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
     pool_id, other_id = pool_identity(pool), pool_identity(other)
     pods = [f"{pool.name}-{i}-0" for i in range(pool.backends)]
@@ -3163,12 +3243,29 @@ def scenario_pool_withdraw(args) -> None:
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
     gen_deleted = stamped_generation(pool)
+
+    def settle_members(n, timeout=180):
+        """Wait until every Stargate replica counts `n` members of the pool."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            counts = fleet_metric(metric_extractor("pool_members", pool_id))
+            if all(v == n for v in counts.values()):
+                return
+            time.sleep(2)
+        raise L2Error(f"pool-withdraw: the pool did not settle at {n} member(s): {counts}")
+
+    if scaled:
+        log(f"pool-withdraw: scaling {pool.name} to {pool.backends} replicas")
+        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait", "--timeout", "5m",
+             "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
+        settle_members(pool.backends)
     problems, evidence, say = [], [], []
     state = {"rejoined": False, "recreated": False}
     t_del = t_restore = first_drop = t_window_end = None
-    unready_at, gone_at = {}, {}
+    unready_at, gone_at, withdrawn_at = {}, {}, {}
     status_after = {}
     gens = {}
+    t_settle = None
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=metric_extractor("pool_members", pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
@@ -3184,6 +3281,15 @@ def scenario_pool_withdraw(args) -> None:
 
         def probe(pod):
             return http_status(f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}")
+
+        tracker = stack.enter_context(ReadinessTracker({pod: (lambda pod=pod: probe(pod)) for pod in pods}))
+
+        def withdrew(pod, since):
+            """Whether the replica withdrew since monotonic time `since`: a Pylon replica turns unready,
+            a Dynamo frontend stays ready, so its log says so."""
+            if frontend:
+                return proxy_withdrew(pool, pod, time.monotonic() - since + 5)
+            return probe(pod) == 503
 
         def all_ready():
             return all(probe(pod) == 200 for pod in pods)
@@ -3213,11 +3319,13 @@ def scenario_pool_withdraw(args) -> None:
                 patch_declaration(pool, "remove", replicas=[0])
                 log(f"pool-withdraw: declaration of {pool.name} deleted for replica 0 (generation {gen_deleted})")
                 end = time.monotonic() + 240
-                while time.monotonic() < end and probe(pods[0]) != 503:
+                while time.monotonic() < end and not withdrew(pods[0], t_del):
                     time.sleep(0.5)
-                if probe(pods[0]) != 503:
-                    raise L2Error("pool-withdraw: replica 0 never turned unready after its declaration was deleted (240 s)")
-                unready_at[pods[0]] = time.monotonic()
+                if not withdrew(pods[0], t_del):
+                    raise L2Error("pool-withdraw: replica 0 never withdrew after its declaration was deleted (240 s)")
+                withdrawn_at[pods[0]] = time.monotonic()
+                if probe(pods[0]) == 503:
+                    unready_at[pods[0]] = withdrawn_at[pods[0]]
                 log(f"pool-withdraw: replica 0 withdrew; replica 1 still has the declaration for {WITHDRAW_SKEW_S:.0f}s")
                 time.sleep(WITHDRAW_SKEW_S)
                 patch_declaration(pool, "remove", replicas=range(1, pool.backends))
@@ -3229,6 +3337,8 @@ def scenario_pool_withdraw(args) -> None:
                 for pod in pods:
                     if pod not in unready_at and probe(pod) == 503:
                         unready_at[pod] = time.monotonic()
+                    if pod not in withdrawn_at and withdrew(pod, t_del):
+                        withdrawn_at[pod] = time.monotonic()
                     if frontend and pod not in gone_at:
                         # the frontend stays ready, so its readiness marks nothing: watch the file itself
                         r = kubectl(pool.context, "-n", NAMESPACE, "exec", pod, "-c", "frontend", "--", "sh", "-c",
@@ -3238,19 +3348,22 @@ def scenario_pool_withdraw(args) -> None:
                 marks = gone_at if frontend else unready_at
                 if first_drop is None:
                     first_drop = watcher.first(watcher.all_equal(-1), t_del)
-                # the full kubelet sync window: until every replica has seen the deletion
-                if first_drop is not None and len(marks) == len(pods) and (
+                # the full kubelet sync window: until every replica has seen the deletion and withdrew
+                if first_drop is not None and len(marks) == len(pods) and len(withdrawn_at) == len(pods) and (
                         not frontend or time.monotonic() > first_drop + 15):
                     break
                 time.sleep(1)
             log(f"pool-withdraw: (a) dropped at {(first_drop - t_del) if first_drop else float('nan'):.1f}s; replicas unready at "
                 f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s")
-            time.sleep(5)  # the fence must also hold after the slowest replica withdrew
+            # the fence must also hold after the slowest replica withdrew, and nobody redials
+            t_settle = (max(withdrawn_at.values()) if withdrawn_at else time.monotonic()) + 6
+            time.sleep(max(5, t_settle + 8 - time.monotonic()))
             t_window_end = time.monotonic()
+            gens["redials"] = redial_lines(stargate_log_text(t_window_end - t_settle + 1), pool_id, server_ids)
             status_after = {pod: probe(pod) for pod in pods}
             t_restore = t_window_end
             # ---- (b) a recreation within the hold ---------------------------------------------
-            if not frontend and first_drop is not None and len(unready_at) == len(pods):
+            if first_drop is not None and len(withdrawn_at) == len(pods):
                 gen_b = new_generation(pool, floor=gen_deleted)
                 wall_b = int(time.time() * 1000)
                 gens["b"] = (gen_b, wall_b)
@@ -3293,7 +3406,7 @@ def scenario_pool_withdraw(args) -> None:
                         end = time.monotonic() + 240
                         t_c1_unready = None
                         while time.monotonic() < end and t_c1_unready is None:
-                            if probe(pods[1]) == 503:
+                            if withdrew(pods[1], t_c1):
                                 t_c1_unready = time.monotonic()
                             else:
                                 time.sleep(1)
@@ -3333,6 +3446,13 @@ def scenario_pool_withdraw(args) -> None:
                     rejoined = watcher.first(watcher.all_equal(pool.backends), t_back)
                     time.sleep(1)
                 state["rejoined"] = rejoined is not None
+        if scaled:
+            # back to the topology's replica count (the removed replica leaves the pool)
+            log(f"pool-withdraw: scaling {pool.name} back to {base.backends} replica(s)")
+            new_generation(pool, floor=gens.get("c", gens.get("b", (gen_deleted,)))[0])
+            with contextlib.suppress(Exception):
+                helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                     "--timeout", "5m", "-f", write_values(pool.name, pool_values(base, imgs, seed_ip)))
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     first_unready = min(unready_at.values()) if len(unready_at) == len(pods) else None
@@ -3360,6 +3480,12 @@ def scenario_pool_withdraw(args) -> None:
         n = len([1 for t, _ in watcher.samples if first_drop <= t <= t_window_end])
         say.append(f"(a) routing state sampled {n} times over {t_window_end - first_drop:.1f}s after the drop (longest gap "
                    f"{gap:.2f}s), re-admitted: {back[:3] if back else 'never'}")
+        redials = gens.get("redials") or []
+        say.append(f"(a) after every replica withdrew (+{t_window_end - t_settle:.0f}s window): Stargate logged "
+                   f"{len(redials)} connection(s) of the pool's proxies")
+        if redials:
+            problems.append(f"a proxy redialed or re-announced after the pool was withdrawn, before a higher generation: "
+                            f"{len(redials)} Stargate log line(s), e.g. {redials[0]}")
         if gap > SAMPLE_BOUND_S:
             problems.append(f"the routing state was sampled with a {gap:.2f}s gap (bound {SAMPLE_BOUND_S}s), "
                             "so 'stays gone' is not shown")
@@ -3397,6 +3523,14 @@ def scenario_pool_withdraw(args) -> None:
             windows = unroutable_windows(watcher.samples, *gens["c_window"])
             say.append(f"(c) unroutable windows on any Stargate replica from the announcement of {gen_c} to the end: "
                        f"{windows or 'none'} (bound {UNROUTABLE_BOUND_S}s)")
+            t_c0w, t_c_endw = gens["c_window"]
+            c_failed = [r for r in results if t_c0w <= r[0] <= t_c_endw and not r[1]]
+            c_503 = [r for r in c_failed if r[2] == 503]
+            ready_windows = status_windows(tracker.samples, t_c0w, t_c_endw)
+            say.append(f"(c) 503 windows: client requests failed {len(c_failed)} (503: {len(c_503)}"
+                       + (f", {round(c_503[0][0] - t_c0w, 1)}..{round(c_503[-1][0] - t_c0w, 1)}s" if c_503 else "")
+                       + f"); readiness not 200 per replica: {ready_windows or 'none'}; unroutable on Stargate: "
+                       f"{[(a, b) for a, b, _ in windows] or 'none'}")
             for first_bad, last_bad, bound in windows:
                 if bound > UNROUTABLE_BOUND_S:
                     problems.append(f"(c) the pool was unroutable for up to {bound}s ({first_bad}..{last_bad}s) after "
@@ -3870,6 +4004,9 @@ def main(argv=None) -> int:
     sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
     sc.add_argument("name")
     sc.add_argument("--conversations", type=int, default=24, help="conversation scenario: number of conversations")
+    sc.add_argument("--replicas", type=int, default=None,
+                    help="pool-withdraw scenario: run the pool with this many replicas (helm scales it first and back "
+                         "afterwards), for example --pool pool-dyn --replicas 2 with --dyn-pool dynamo")
     sc.add_argument("--pool", choices=[c.name for c in POOL_CLUSTERS], default="pool-dyn",
                     help="pool-withdraw scenario: which pool's declaration to remove (pool-dyn: Pylon or, with "
                          "--dyn-pool dynamo, the Dynamo frontend; pool-pylon: two Pylon replicas)")

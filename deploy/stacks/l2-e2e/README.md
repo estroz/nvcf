@@ -353,12 +353,19 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
     that announced N or lower, so the pool is never unroutable on any Stargate replica for longer
     than one heartbeat (1 s plus the 0.5 s sampling resolution), ends with both replicas at N+1
     serving, and no request fails.
+  After every replica withdrew, no proxy of the pool may connect to a Stargate replica again before a
+  higher generation exists (Stargate's log is searched for `reverse tunnel v2 established` and
+  `reverse handshake authenticated` of the pool over the last 8 s of the window).
   A Dynamo frontend (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and after the
-  drop: its readiness gate is sticky and a withdrawn frontend still serves direct clients); its lag
-  is measured from the declaration file disappearing from the Pod (polled with `kubectl exec ... test
-  -f` once a second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses,
-  so up to 10 s by design), still half the 30 s lease. It is restored with a restart; (b) and (c)
-  wait for the frontend's own fence. The scenario prints the withdraw frames, the tombstone gauge and
+  drop: its readiness gate is sticky and a withdrawn frontend still serves direct clients); its
+  withdrawal is read from its log (`L2 pool declaration deleted`) and its lag is measured from the
+  declaration file disappearing from the Pod (polled with `kubectl exec ... test -f` once a
+  second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses, so up to 10 s
+  by design), still half the 30 s lease. (b) and (c) apply to it as to Pylon.
+  `--replicas N` runs the pool with N replicas (helm scales it first and back afterwards), so
+  `--pool pool-dyn --replicas 2` with `--dyn-pool dynamo` is a two-replica Dynamo frontend pool.
+  Readiness of every replica is polled every 0.5 s throughout, and (c) records every client 503, every
+  readiness window that is not 200 and every unroutable window, with its length. The scenario prints the withdraw frames, the tombstone gauge and
   fence refusals of each Stargate replica and the proxies' log lines as evidence.
 - `stateful`: on every replica a `/v1/responses` request with `previous_response_id`
   (and one with `conversation`) gets 400 `stateful_request_unsupported` with an OpenAI

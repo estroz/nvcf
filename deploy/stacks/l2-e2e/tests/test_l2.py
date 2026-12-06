@@ -1424,6 +1424,62 @@ class FenceHarnessTest(unittest.TestCase):
         samples = [(t / 10, {"a": 1, "b": 1}) for t in range(30)]
         self.assertEqual(l2.unroutable_windows(samples, 0.0, 3.0), [])
 
+    # ---- readiness windows, redials, markers
+    def test_status_windows_list_every_non_200_stretch_per_pod(self):
+        samples = [(0.0, {"a": 200, "b": 200}), (0.5, {"a": 503, "b": 200}), (1.0, {"a": 503, "b": 200}),
+                   (1.5, {"a": 200, "b": None}), (2.0, {"a": 200, "b": None})]
+        self.assertEqual(l2.status_windows(samples, 0.0, 2.0), {"a": [(0.5, 1.5)], "b": [(1.5, 2.0)]})  # open at t1
+        self.assertEqual(l2.status_windows(samples, 1.5, 2.0), {"b": [(0.0, 0.5)]})
+        self.assertEqual(l2.status_windows([(0.0, {"a": 200})], 0.0, 1.0), {})
+
+    def test_readiness_tracker_samples_in_the_background(self):
+        flip = {"n": 0}
+
+        def probe():
+            flip["n"] += 1
+            return 503 if flip["n"] > 2 else 200
+        with l2.ReadinessTracker({"p": probe}, interval=0.01) as tr:
+            deadline = time.monotonic() + 5
+            while len(tr.samples) < 6 and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertGreaterEqual(len(tr.samples), 6)
+        self.assertEqual(tr.samples[0][1], {"p": 200})
+        self.assertEqual(tr.samples[5][1], {"p": 503})
+
+    def test_redial_lines_find_a_pool_proxy_connecting_and_nothing_else(self):
+        text = (
+            "\x1b[2mt\x1b[0m reverse handshake authenticated inference_server_id=pool-pylon-0 routing_key=Some(\"l2-e2e\")\n"
+            "t reverse tunnel v2 established; awaiting its control stream pool_id=pool-pylon/l2-e2e/pool-proxy replica_id=pool-pylon-1\n"
+            "t reverse handshake authenticated inference_server_id=pool-dyn-0 routing_key=x\n"
+            "t reverse tunnel v2 established; awaiting its control stream pool_id=pool-dyn/l2-e2e/pool-proxy replica_id=pool-dyn-0\n"
+            "t pool announcement applied pool_id=pool-pylon/l2-e2e/pool-proxy replica_id=pool-pylon-0\n"
+            "t reverse handshake authenticated inference_server_id=pool-pylon-10 routing_key=x\n")
+        got = l2.redial_lines(text, "pool-pylon/l2-e2e/pool-proxy", ["pool-pylon-0", "pool-pylon-1"])
+        self.assertEqual(len(got), 2)  # the two of this pool; not pool-dyn, not an announcement, not pool-pylon-10
+        self.assertEqual(l2.redial_lines(text, "pool-x", ["pool-x-0"]), [])
+
+    def test_proxy_withdrew_reads_the_log_of_the_proxy_container_of_the_pool_kind(self):
+        calls = []
+
+        def fake_kubectl(ctx, *a, **k):
+            calls.append(list(a))
+            return subprocess.CompletedProcess(a, 0, "\x1b[33m WARN\x1b[0m L2 pool declaration deleted; withdrawing the pool\n", "")
+        with mock.patch.object(l2, "kubectl", fake_kubectl):
+            self.assertTrue(l2.proxy_withdrew(self.pyl, "pool-pylon-0-0", 30))
+            l2.set_dyn_pool("dynamo")
+            self.assertTrue(l2.proxy_withdrew(self.dyn, "pool-dyn-0-0", 30))
+        self.assertIn("pylon", calls[0])
+        self.assertIn("frontend", calls[1])
+        with mock.patch.object(l2, "kubectl", lambda *a, **k: subprocess.CompletedProcess(a, 0, "ordinary line\n", "")):
+            self.assertFalse(l2.proxy_withdrew(self.pyl, "pool-pylon-0-0", 30))
+
+    def test_pool_withdraw_takes_a_replica_count(self):
+        seen = []
+        with mock.patch.dict(l2.SCENARIOS, {"pool-withdraw": (lambda a: seen.append((a.pool, a.replicas)), "x")}):
+            self.assertEqual(l2.main(["scenario", "pool-withdraw", "--pool", "pool-dyn", "--replicas", "2"]), 0)
+            self.assertEqual(l2.main(["scenario", "pool-withdraw"]), 0)
+        self.assertEqual(seen, [("pool-dyn", 2), ("pool-dyn", None)])
+
     # ---- the Stargate log and metrics
     LOG = (
         "\x1b[2m2026-12-05T02:23:20Z\x1b[0m \x1b[32m INFO\x1b[0m pool announcement applied pool_id=pool-pylon/l2-e2e/pool-proxy "

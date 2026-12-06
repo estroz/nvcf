@@ -295,7 +295,7 @@ spec:
         {{- if eq $.Values.path "l2" }}
         - name: pool-declaration
           configMap:
-            name: {{ $.Release.Name }}-declaration
+            name: {{ $.Release.Name }}-declaration{{ if $.Values.declaration.perReplica }}-{{ $index }}{{ end }}
         {{- end }}
         - name: worker-auth
           {{- if eq $.Values.auth.mode "projected" }}

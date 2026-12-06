@@ -2,16 +2,42 @@
 # SPDX-License-Identifier: Apache-2.0
 
 {{- if eq .Values.path "l2" }}
-# D-PXY-04 (SRD PXY-04): the pool declaration every replica of the pool mounts
+{{- /* D-PRL-02 (SRD PRL-02): `generation` is the owning object's creation time in Unix
+milliseconds, stamped by the harness (or the operators) and never by hand. Helm reads a number
+from a values file as a float and prints a large one in exponent form, which Pylon refuses, so it
+comes in as a string of digits and is rendered as an integer. */}}
+{{- $decl := deepCopy .Values.declaration }}
+{{- if hasKey $decl "generation" }}
+{{- if not (regexMatch "^[1-9][0-9]{0,18}$" (toString $decl.generation)) }}
+{{- fail (printf "declaration.generation must be a string of decimal digits (a positive Unix millisecond time), got %v" $decl.generation) }}
+{{- end }}
+{{- $_ := set $decl "generation" (int64 (toString $decl.generation)) }}
+{{- end }}
+{{- /* perReplica is a test device: each replica mounts its own copy of the declaration, so a
+scenario can show one replica a deletion or a recreation before the other (a real Pod volume
+updates on the kubelet's own schedule). The declaration itself carries no such field. */}}
+{{- $perReplica := $decl.perReplica | default false }}
+{{- $_ := unset $decl "perReplica" }}
+{{- $names := list (printf "%s-declaration" .Release.Name) }}
+{{- if $perReplica }}
+{{- $names = list }}
+{{- range $index := until (int .Values.backendCount) }}
+{{- $names = append $names (printf "%s-declaration-%d" $.Release.Name $index) }}
+{{- end }}
+{{- end }}
+{{- range $name := $names }}
+---
+# D-PXY-04 (SRD PXY-04): the pool declaration the replicas of the pool mount
 # (docs/pylon-pool-path.md). Pylon re-reads it every second; deleting the file
 # withdraws the pool. The routing key must be the namespace's single key in the
 # issuer registry (omit it for an unscoped namespace).
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-declaration
+  name: {{ $name }}
   labels:
-    {{- include "l2-pool.labels" . | nindent 4 }}
+    {{- include "l2-pool.labels" $ | nindent 4 }}
 data:
-  pool.json: {{ .Values.declaration | toJson | quote }}
+  pool.json: {{ $decl | toJson | quote }}
+{{- end }}
 {{- end }}

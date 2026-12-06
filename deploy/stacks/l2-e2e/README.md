@@ -321,21 +321,52 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   started 3 s or more after the delete is served by the victim until a replica counts
   the replacement again (less 1.5 s of sampling slack), and the sibling serves at least
   10 requests in that window.
-- `pool-withdraw` (`--pool pool-dyn`, the default, or `--pool pool-pylon`): removes `pool.json` from the pool's declaration ConfigMap.
-  With two replicas a withdrawn pool comes back until the last Pod sees the deletion, so the lag is
-  measured from the last replica (see the findings below). Pylon
-  withdraws once the file is missing on two reads (the kubelet takes up to about a
-  minute to drop it from the volume); asserts Pylon's `/ready` turns 503. A Dynamo frontend
-  (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and 10 s after the drop: its
-  readiness gate is sticky and a withdrawn frontend still serves direct clients); its lag is
-  measured from the declaration file disappearing from the Pod (polled with `kubectl exec ... test -f`
-  once a second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses,
-  so up to 10 s by design), still half the 30 s lease. Every Stargate
-  replica drops the pool's `stargate_pool_members` series within 10 s of that (a
-  withdraw is immediate, so a 30 s lease expiry fails the scenario), at least 50
-  requests with 0 failed, and every request after the drop goes to
-  the other pool. Restores the pool (declaration back, replica restarted, since Pylon
-  rejoins only on restart) in a `finally`.
+- `pool-withdraw` (`--pool pool-dyn`, the default, or `--pool pool-pylon`): deletes `pool.json`
+  from the pool's declaration ConfigMap(s) and checks the withdrawal fence (D-PRL-02). Every
+  declaration the harness writes carries a `generation`, the declaration's creation time in Unix
+  milliseconds (stamped at the first deploy, kept across redeploys, strictly raised for every
+  recreation; a Kubernetes `creationTimestamp` has one-second resolution, so the harness uses the
+  wall clock in milliseconds, as the operators will for the owning object). It is passed to the
+  chart as a string (`declaration.generation`; Helm prints a large number from a values file in
+  exponent form, which Pylon refuses) and rendered as an integer. A multi-replica pool gets one
+  ConfigMap per replica (`declaration.perReplica`, a test device) so a scenario can show the
+  replicas different states; the kubelet still updates each Pod's volume on its own schedule.
+  - (a) With two replicas the deletion is shown to replica 0 first and to replica 1 15 s after
+    replica 0 withdrew (a real kubelet shows each Pod the deletion 0 to about a minute apart; the
+    harness makes the skew deterministic, so the slower replica still holds the old declaration the
+    whole time). Pylon withdraws once the file is missing on two reads and turns `/ready` 503; every Stargate
+    replica drops the pool's `stargate_pool_members` series within 10 s of the first replica
+    withdrawing (a withdraw is immediate, so a 30 s lease expiry fails the scenario), and the pool
+    stays gone: the routing state is sampled every 0.1 s (the check fails if any gap exceeds
+    0.5 s) from the drop until every replica has seen the deletion plus 5 s, and no sample shows the
+    pool in any replica's view, so a sibling that still has the old declaration is refused by the
+    tombstone instead of re-admitted. At least 50 requests, 0 failed, and every request after the
+    drop goes to the other pool.
+  - (b) (Pylon pools) the declaration is recreated within the tombstone hold with a new generation,
+    strictly above the deleted one and equal to the wall clock at the recreation; every replica
+    rejoins without a restart (counted a member by every Stargate replica, `/ready` 200), serves
+    at least 2 requests, and Stargate's log (`pool announcement applied`) shows each replica
+    announced at the new generation.
+  - (c) (two replicas) a recreation that reaches one replica before the other sees the deletion:
+    replica 0 is given generation N+1, and once Stargate logged its announcement replica 1 is
+    shown the deletion of N and, after it withdrew, N+1. The withdrawal of N ends only members
+    that announced N or lower, so the pool is never unroutable on any Stargate replica for longer
+    than one heartbeat (1 s plus the 0.5 s sampling resolution), ends with both replicas at N+1
+    serving, and no request fails.
+  After every replica withdrew, no proxy of the pool may connect to a Stargate replica again before a
+  higher generation exists (Stargate's log is searched for `reverse tunnel v2 established` and
+  `reverse handshake authenticated` of the pool over the last 8 s of the window).
+  A Dynamo frontend (`--dyn-pool dynamo`) must stay ready (`/health` 200 throughout and after the
+  drop: its readiness gate is sticky and a withdrawn frontend still serves direct clients); its
+  withdrawal is read from its log (`L2 pool declaration deleted`) and its lag is measured from the
+  declaration file disappearing from the Pod (polled with `kubectl exec ... test -f` once a
+  second), bounded at 15 s (the frontend reads every 5 s and withdraws after two misses, so up to 10 s
+  by design), still half the 30 s lease. (b) and (c) apply to it as to Pylon.
+  `--replicas N` runs the pool with N replicas (helm scales it first and back afterwards), so
+  `--pool pool-dyn --replicas 2` with `--dyn-pool dynamo` is a two-replica Dynamo frontend pool.
+  Readiness of every replica is polled every 0.5 s throughout, and (c) records every client 503, every
+  readiness window that is not 200 and every unroutable window, with its length. The scenario prints the withdraw frames, the tombstone gauge and
+  fence refusals of each Stargate replica and the proxies' log lines as evidence.
 - `stateful`: on every replica a `/v1/responses` request with `previous_response_id`
   (and one with `conversation`) gets 400 `stateful_request_unsupported` with an OpenAI
   error object, and none of them reaches a pool: the sum of Pylon's request counters
@@ -514,7 +545,37 @@ registry serves.
 | `stargate-restart` | PASSED: 77 requests, 0 failed; the replacement counted a member of every pool (Stargate side and `pylon_l2_stargate_member` on both Pylon replicas) at 1.4 s, Ready at 8.2 s; survivors never dipped; pool Pods untouched |
 | legacy `smoke` and `drain` | PASSED: both pools served from every replica; drain 121 requests, 0 failed, Pod gone 14.6 s |
 
-Findings of stage 3 (not fixed here):
+Stage 4, the withdrawal fence (2026-12-06): Stargate from this worktree merged with `nvcf-l2`
+`l2-sdd-poc` `6eb60f458` (tombstone with floor, Pylon rejoin after drain and refusal-triggered withdraw)
+and the Dynamo frontend from `dynamo-l2` `l2-sdd-poc` `3a11f5ce13` (pool-link fence, frontend
+follows the refusal). Both image sets rebuilt (Stargate images 36 s, Dynamo image 100 s from a warm
+cache); `up --auth projected --dyn-pool dynamo` took 6 min 25 s. Everything passed except one
+false pass of the first two-replica frontend run, which skipped (b) and (c) because the harness did
+not recognise a replica that was withdrawn by Stargate's refusal instead of by its own deletion;
+fixed and rerun.
+
+| Scenario | Result |
+|---|---|
+| `smoke` | PASSED in 20 s; weights pool-dyn 1000 and pool-pylon 1000, both `max-input-tps` |
+| `conversation` | PASSED in 30 s; placement 10 on pool-dyn (42%) and 14 on pool-pylon (58%), both weight sources `max-input-tps` |
+| `stateful` | PASSED in 7 s |
+| `replica-shutdown` | PASSED in 23 s; 102 requests, 0 failed; members 2 to 1 at 12.7 s, back at 14.6 s |
+| `pool-withdraw --pool pool-pylon` (two Pylon replicas) | PASSED. (a) replica 1 shown the deletion 15 s after replica 0 withdrew (unready at 80.9 s and 95.9 s); every replica dropped the pool at 80.8 s and it stayed gone: 242 samples over 29 s (longest gap 0.13 s), no re-admission, no proxy connection logged by any Stargate replica. (b) recreated at a new generation (equal to the wall clock), rejoined without a restart after 45.5 s, 10 requests on each replica, announcements logged for both. (c) replica 0 given N+1 (announced after 63.3 s), replica 1 shown the deletion of N (withdrew after 14.2 s), then N+1, both routable again 9.2 s later, 10 requests on each. 503 windows in (c): client 503s 0 (0 failed in 1848 requests); readiness not 200 on replica 1 only, 13.9 to 22.6 s (8.8 s, its own withdrawal: a Pylon replica that is withdrawn is unready); unroutable on any Stargate replica: none |
+| `pool-withdraw --pool pool-dyn --replicas 2` (two Dynamo frontend replicas) | PASSED. (a) file gone from replica 0 at 74.0 s, pool dropped at 82.6 s (+8.6 s, bound 15 s), stayed gone for 69 s (578 samples, longest gap 0.13 s), no connection logged for 47 s after both withdrew; `/health` 200 on both throughout. (b) rejoined without a restart after 78.1 s, 8 and 9 requests. (c) replica 0 announced N+1 after 35.6 s, replica 1 withdrew 43.2 s after being shown the deletion, both routable 69.0 s after N+1 was written. 503 windows in (c): client 0 (0 failed in 3011 requests), readiness 0 (the frontend stays ready), unroutable none |
+| `pool-withdraw` (one frontend replica) | PASSED in 168 s: file gone 64.1 s, dropped +5.8 s, no connection after; (b) rejoined without a restart after 58.5 s |
+| `coverage` | PASSED in 49 s (gauge 1 at 31.0 s) |
+| `drain` | PASSED in 23 s, 109 requests, 0 failed |
+| `pool-join` | PASSED, counted by all replicas at 2.4 s |
+| `stargate-restart` | PASSED, 72 requests, 0 failed, counted by both sides at 2.6 s |
+| legacy `up`, `smoke`, `drain` | PASSED (drain 121 requests, 0 failed) |
+
+The kubelet needs 5 to 90 s to show a Pod a ConfigMap change, three times per two-replica run, so
+those scenarios take 4.5 to 6 minutes. A Pylon replica that a sibling's withdrawal ended
+did not redial: it stayed ready until its own deletion arrived (its connection was closed by
+Stargate and the pool left the view); the frontend, ready for its direct clients, never turned
+unready.
+
+Findings of stage 3 (closed by the fence in stage 4; kept for the record):
 
 - `pool-withdraw` on a multi-replica pool is not "at once" for the pool as a whole. A replica
   withdraws when its own mounted copy of the declaration disappears, and the kubelet updates each

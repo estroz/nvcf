@@ -61,6 +61,10 @@ pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
 const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
 /// The `withdraw` reason sent when the declaration file is deleted.
 const WITHDRAW_REASON: &str = "pool declaration deleted";
+/// The reason given to `RelayRole::withdraw` when pool-link withdrew the role on a Stargate
+/// replica's `pool withdrawn` refusal; the call only waits for the `withdraw` pool-link already
+/// sent on the other control streams.
+const REFUSED_WITHDRAW_REASON: &str = "pool withdrawn, refused by a Stargate replica";
 
 /// The backend kind a Pylon pool declares: one OpenAI-compatible HTTP engine. A declaration
 /// file may omit it; any other kind is refused.
@@ -492,7 +496,13 @@ pub fn start_pool_proxy(
         let runs = runs.clone();
         move |stop| async move {
             tokio::join!(
-                run_tunnels(tunnel_tasks, runs.clone(), role.clone(), stop.clone()),
+                run_tunnels(
+                    tunnel_tasks,
+                    runs.clone(),
+                    role.clone(),
+                    withdraw_timeout,
+                    stop.clone()
+                ),
                 forward_load_changes(runtime_state, role.clone(), stop.clone()),
                 follow_membership(readiness.clone(), stop.clone()),
                 watch_declaration(
@@ -949,6 +959,7 @@ async fn run_tunnels(
     tasks: TunnelTasks,
     runs: Arc<TunnelRuns>,
     role: RelayRole,
+    withdraw_timeout: Duration,
     stop: CancellationToken,
 ) {
     let mut phases = role.phase_watch();
@@ -1005,12 +1016,31 @@ async fn run_tunnels(
         // D-PRL-02 (SRD PRL-02, DSC-07): whatever withdrew the role, the run ends: a withdrawn
         // role announces nothing, so its tunnels would only be closed by Stargate and redialed.
         // The declaration watcher's own withdraw ends the run itself, once the `withdraw` went
-        // out; a withdraw by pool-link (Stargate refused a hello because the pool was withdrawn)
-        // ends it here.
+        // out. A withdraw by pool-link (a Stargate replica refused a hello with `pool
+        // withdrawn`, its tombstone) ends it here, once the `withdraw` pool-link sends on the
+        // other control streams was answered (or the withdraw timeout passed), so Stargate
+        // replicas without the tombstone get it before the tunnels close.
         let end_when_withdrawn = async {
             let mut run_phases = role.phase_watch();
             loop {
                 if matches!(role.phase(), RolePhase::Withdrawn { .. }) && !runs.is_withdrawing() {
+                    let generation = role.withdrawn_generation();
+                    info!(
+                        ?generation,
+                        "a Stargate replica refused the L2 pool as withdrawn; closing the \
+                         tunnels once the other Stargate replicas took the withdraw"
+                    );
+                    tokio::select! {
+                        answered = role.withdraw(REFUSED_WITHDRAW_REASON, withdraw_timeout) => {
+                            if !answered {
+                                warn!(
+                                    timeout_ms = withdraw_timeout.as_millis(),
+                                    "not every Stargate replica acknowledged the withdraw"
+                                );
+                            }
+                        }
+                        () = run.cancelled() => return,
+                    }
                     run.cancel();
                     return;
                 }
@@ -1120,12 +1150,12 @@ struct DeclarationWatch {
 /// missing on two reads in a row withdraws the pool, and the tunnels close.
 ///
 /// While withdrawn (by this watcher, or by pool-link): a file that comes back with a generation
-/// strictly above the withdrawn one goes to the relay role, which rejoins, once the withdrawn
-/// run's tunnels have stopped (a recreation while they still drain waits for them; [`rejoin`]);
-/// the tunnels are then dialed again and readiness waits for a new first join. A file with an
-/// equal, lower or no generation, or any file after a withdrawal without a generation, leaves
-/// the pool withdrawn (logged once per distinct reason): Stargate would refuse it, and a
-/// restart announces it.
+/// strictly above the withdrawn one (any generation after a withdrawal without one) goes to the
+/// relay role, which rejoins, once the withdrawn run's tunnels have stopped (a recreation while
+/// they still drain waits for them; [`rejoin`]); the tunnels are then dialed again and readiness
+/// waits for a new first join. A file with an equal, lower or no generation leaves the pool
+/// withdrawn (logged once per distinct reason): Stargate would refuse it, and a restart
+/// announces it.
 async fn watch_declaration(
     watch: DeclarationWatch,
     role: RelayRole,
@@ -1277,6 +1307,20 @@ async fn withdraw_pool(
     }
 }
 
+// D-PRL-02 (SRD PRL-02, DSC-07): the order of declaration generations, as pool-link's relay role
+// and Stargate's fence have it.
+/// Whether a declaration at generation `new` is newer than one at `than`: a higher generation, or
+/// any generation where `than` has none. Mirrors pool-link's rule for
+/// `RelayRole::set_declaration`, so Pylon decides a rejoin, which it defers until the withdrawn
+/// tunnels drained, as the relay role will.
+fn is_higher_generation(new: Option<u64>, than: Option<u64>) -> bool {
+    match (new, than) {
+        (Some(new), Some(than)) => new > than,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
 /// What [`rejoin`] did with a declaration read while withdrawn.
 enum Rejoin {
     /// Its generation is higher: the pool rejoined.
@@ -1303,11 +1347,10 @@ fn rejoin(
 ) -> Rejoin {
     let generation = declaration.generation;
     let withdrawn = role.withdrawn_generation();
-    let higher = matches!((withdrawn, generation), (Some(withdrawn), Some(generation)) if generation > withdrawn);
-    if !higher {
+    if !is_higher_generation(generation, withdrawn) {
         return Rejoin::Stays(match (withdrawn, generation) {
-            (None, _) => "staying withdrawn: the withdrawn L2 pool declaration had no generation, \
-                          so only a restart announces the pool again"
+            (None, _) => "staying withdrawn: neither the withdrawn L2 pool declaration nor this \
+                          one has a generation, so only a restart announces the pool again"
                 .to_owned(),
             (Some(withdrawn), None) => format!(
                 "staying withdrawn: the L2 pool declaration came back without a generation; a \
@@ -1666,19 +1709,39 @@ mod tests {
         watched.finish().await;
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): a declaration withdrawn without a generation cannot be
-    // fenced, so it stays withdrawn until a restart, whatever comes back.
+    // D-PRL-02 (SRD PRL-02, DSC-07): after a withdrawal without a generation, a declaration
+    // without one stays withdrawn until a restart; one with any generation rejoins (pool-link's
+    // and Stargate's rule: any generation is higher than none).
     #[tokio::test]
-    async fn a_withdrawal_without_a_generation_lasts_until_restart() {
+    async fn after_a_withdrawal_without_a_generation_any_generation_rejoins() {
         let watched = Watched::start(POOL_A, POOL_A);
         std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
         wait_for("the withdraw", || watched.first_run.is_cancelled()).await;
         assert_eq!(withdrawn_generation(&watched), Some(None));
-        watched.write(generation_pool(Some(9), "model-b"));
+        watched.runs.run_stopped();
+        watched.write(generation_pool(None, "model-b"));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(withdrawn_generation(&watched), Some(None));
+        assert_eq!(
+            withdrawn_generation(&watched),
+            Some(None),
+            "none stays withdrawn"
+        );
         assert_eq!(watched.announced_model(), "model-a");
+        watched.write(generation_pool(Some(9), "model-b"));
+        wait_for("the rejoin", || watched.role.phase() == RolePhase::Serving).await;
+        assert_eq!(watched.announced_model(), "model-b");
         watched.finish().await;
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): Pylon's rejoin rule is pool-link's.
+    #[test]
+    fn generations_are_ordered_as_the_relay_role_orders_them() {
+        assert!(is_higher_generation(Some(6), Some(5)));
+        assert!(!is_higher_generation(Some(5), Some(5)));
+        assert!(!is_higher_generation(Some(4), Some(5)));
+        assert!(!is_higher_generation(None, Some(5)));
+        assert!(is_higher_generation(Some(1), None));
+        assert!(!is_higher_generation(None, None));
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): a run starts only while the role serves and before
@@ -1748,7 +1811,13 @@ mod tests {
         };
         let runs = Arc::new(TunnelRuns::new());
         let stop = CancellationToken::new();
-        let task = tokio::spawn(run_tunnels(tasks, runs.clone(), role.clone(), stop.clone()));
+        let task = tokio::spawn(run_tunnels(
+            tasks,
+            runs.clone(),
+            role.clone(),
+            Duration::from_millis(100),
+            stop.clone(),
+        ));
         wait_for("the first run", || !runs.is_stopped()).await;
 
         // The watcher's withdraw: the run stays up until the watcher ends it.

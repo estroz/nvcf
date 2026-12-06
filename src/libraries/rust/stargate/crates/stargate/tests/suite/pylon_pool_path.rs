@@ -48,6 +48,11 @@
 //!   declaration recreated at a higher generation rejoins without a restart (fixed seeds and
 //!   discovery); an equal or missing generation stays withdrawn; a recreation while the
 //!   withdrawn tunnels still drain a stream waits for them.
+//! - D-PRL-02 and D-SG-08 (PRL-02, DSC-07) across replicas, with Stargate's tombstone: a stale
+//!   sibling is refused with `pool withdrawn`, withdraws locally and closes its tunnels without
+//!   looping, after its `withdraw` reached the Stargate replicas without the tombstone; a
+//!   replica recreated at N + 1 serves while a late sibling is refused; a late withdraw at N
+//!   does not evict a replica already at N + 1.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -1697,6 +1702,282 @@ async fn a_rejoin_waits_for_the_withdrawn_tunnels_with_discovery() {
     .await;
     let seed = format!("http://{}", fixture.grpc_addr);
     a_rejoin_waits_for_the_withdrawn_tunnels(&fixture, follow_seed(seed)).await;
+    fixture.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// The withdrawal fence across replicas: Stargate's tombstone and pool-link's local withdraw
+// ---------------------------------------------------------------------------
+
+/// The declaration generation the fence tests withdraw.
+const FENCED: u64 = 1_796_083_200_000;
+
+/// A declaration file at `generation`.
+fn declared_at(generation: u64) -> serde_json::Value {
+    pool_declaration(json!({"generation": generation}))
+}
+
+/// Waits until pool-link withdrew `replica`'s role at `generation` on Stargate's `pool
+/// withdrawn` refusal (the role's reason is Stargate's, not this replica's own `withdraw`) and
+/// Pylon closed its tunnels.
+async fn wait_refused_and_closed(replica: &Replica, generation: u64) {
+    eventually(
+        &format!("{} refused as withdrawn, tunnels closed", replica.name),
+        || async {
+            let handle = replica.handle();
+            let refused = matches!(
+                handle.relay_role().phase(),
+                RolePhase::Withdrawn { generation: Some(at), reason }
+                    if at == generation && reason.starts_with("pool withdrawn")
+            );
+            let closed = handle
+                .replica_statuses()
+                .iter()
+                .all(|(_, status)| *status == ReplicaStatus::Stopped);
+            if refused && closed {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{:?}, {:?}",
+                    handle.relay_role().phase(),
+                    handle.replica_statuses()
+                ))
+            }
+        },
+    )
+    .await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07, PRL-02): a stale sibling. Replicas a and b of
+// one pool announce generation N, each from its own copy of the declaration, so b can lag. a reads
+// the deletion and withdraws at N: Stargate tombstones N and ends both members. b, still at N,
+// announces again and is refused with `pool withdrawn`; pool-link withdraws b's role, and Pylon
+// stops announcing, drains and closes b's tunnels. b does not loop: it dials nothing more, and
+// Stargate refuses nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_sibling_is_refused_as_withdrawn_and_closes_its_tunnels() {
+    let fixture = Fixture::start("sg-pool-stale-sibling", &[""]).await;
+    let a_file = fixture.declaration("a.json", declared_at(FENCED));
+    let b_file = fixture.declaration("b.json", declared_at(FENCED));
+    let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
+    let b = Replica::start(&fixture, "replica-b", &b_file, ReplicaOptions::default()).await;
+    fixture
+        .wait_offered("both replicas offered", &["replica-a", "replica-b"])
+        .await;
+
+    std::fs::remove_file(&a_file).unwrap();
+    wait_refused_and_closed(&b, FENCED).await;
+    assert!(!b.handle().is_ready());
+    assert!(matches!(
+        a.handle().relay_role().phase(),
+        RolePhase::Withdrawn {
+            generation: Some(FENCED),
+            ..
+        }
+    ));
+    assert!(fixture.offered_ids().await.is_empty());
+    assert_eq!(fixture.metric("pool_members", &[("pool_id", POOL_A)]), 0.0);
+    let refusals = || fixture.metric("pool_withdraw_refusals_total", &[("reason", "generation")]);
+    assert!(refusals() >= 1.0);
+
+    // No loop: nothing dialed, nothing refused again.
+    let sessions = b.handle().relay_role().stats().sessions;
+    let refused = refusals();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        b.handle().relay_role().stats().sessions,
+        sessions,
+        "no redial"
+    );
+    assert_eq!(refusals(), refused, "no further refusal");
+    assert!(matches!(
+        b.handle().relay_role().phase(),
+        RolePhase::Withdrawn { .. }
+    ));
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07, PRL-02): the recreate case. Replicas a, b and
+// c announce N. b reads the deletion and withdraws at N; a reads the recreated declaration at N + 1
+// right after; c still lags at N. The pool is routable at N + 1 through a and serves a request,
+// and c is refused with `pool withdrawn` and closes its tunnels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recreated_replica_serves_at_the_next_generation_and_the_late_sibling_is_refused() {
+    let fixture = Fixture::start("sg-pool-recreate", &[""]).await;
+    let a_file = fixture.declaration("a.json", declared_at(FENCED));
+    let b_file = fixture.declaration("b.json", declared_at(FENCED));
+    let c_file = fixture.declaration("c.json", declared_at(FENCED));
+    let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
+    let b = Replica::start(&fixture, "replica-b", &b_file, ReplicaOptions::default()).await;
+    let c = Replica::start(&fixture, "replica-c", &c_file, ReplicaOptions::default()).await;
+    fixture
+        .wait_offered(
+            "three replicas offered",
+            &["replica-a", "replica-b", "replica-c"],
+        )
+        .await;
+
+    std::fs::remove_file(&b_file).unwrap();
+    eventually("b withdrew at N", || async {
+        match b.handle().relay_role().phase() {
+            RolePhase::Withdrawn {
+                generation: Some(FENCED),
+                ..
+            } => Ok(()),
+            phase => Err(format!("{phase:?}")),
+        }
+    })
+    .await;
+    std::fs::write(&a_file, declared_at(FENCED + 1).to_string()).unwrap();
+
+    fixture
+        .wait_offered("the pool routable at N + 1 through a", &["replica-a"])
+        .await;
+    assert_eq!(
+        a.handle().relay_role().declaration().generation,
+        Some(FENCED + 1)
+    );
+    let result = fixture.chat("at-the-next-generation").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    wait_refused_and_closed(&c, FENCED).await;
+    assert!(!c.handle().is_ready());
+    assert!(a.handle().is_ready());
+    assert_eq!(fixture.metric("pool_members", &[("pool_id", POOL_A)]), 1.0);
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07, PRL-02): a late withdraw. Replica a already
+// announces N + 1 when an old replica b, still at N, reads the deletion and withdraws at N.
+// Stargate ends only b: a stays a member, is still offered and serves, and never had to announce
+// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_withdraw_does_not_evict_a_replica_at_the_next_generation() {
+    let fixture = Fixture::start("sg-pool-late-withdraw", &[""]).await;
+    let a_file = fixture.declaration("a.json", declared_at(FENCED));
+    let b_file = fixture.declaration("b.json", declared_at(FENCED));
+    let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
+    let b = Replica::start(&fixture, "replica-b", &b_file, ReplicaOptions::default()).await;
+    fixture
+        .wait_offered("both replicas offered", &["replica-a", "replica-b"])
+        .await;
+
+    let a_hellos = a.handle().relay_role().stats().hellos;
+    std::fs::write(&a_file, declared_at(FENCED + 1).to_string()).unwrap();
+    eventually("a announced N + 1", || async {
+        let hellos = a.handle().relay_role().stats().hellos;
+        if hellos > a_hellos && a.member_states().contains(&MemberState::Member) {
+            Ok(())
+        } else {
+            Err(format!("{hellos} hellos, {:?}", a.member_states()))
+        }
+    })
+    .await;
+    let a_hellos = a.handle().relay_role().stats().hellos;
+
+    std::fs::remove_file(&b_file).unwrap();
+    eventually("b withdrew at N", || async {
+        let withdrawn = fixture.metric(
+            "pool_control_frames_total",
+            &[("frame", "withdraw"), ("result", "applied")],
+        );
+        if withdrawn >= 1.0 {
+            Ok(())
+        } else {
+            Err(format!("{withdrawn} withdraws applied"))
+        }
+    })
+    .await;
+    assert!(matches!(
+        b.handle().relay_role().phase(),
+        RolePhase::Withdrawn {
+            generation: Some(FENCED),
+            ..
+        }
+    ));
+    fixture
+        .wait_offered("only a, at N + 1, offered", &["replica-a"])
+        .await;
+    for _ in 0..10 {
+        assert!(
+            a.member_states().contains(&MemberState::Member),
+            "a stays a member: {:?}",
+            a.member_states()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        a.handle().relay_role().stats().hellos,
+        a_hellos,
+        "a never had to announce again"
+    );
+    assert_eq!(fixture.metric("pool_members", &[("pool_id", POOL_A)]), 1.0);
+    let result = fixture.chat("after-the-late-withdraw").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    assert!(a.handle().is_ready());
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07, PRL-02): a refusal-triggered withdraw reaches
+// the Stargate replicas without the tombstone before Pylon closes its tunnels. Replica a dials
+// only Stargate A; replica b dials A and B (a Stargate replica that never saw a's withdraw, as
+// after a restart). a withdraws at N on A. A refuses b's next announcement with `pool withdrawn`;
+// pool-link withdraws b's role and sends `withdraw` on b's stream to B, and Pylon keeps that
+// tunnel up until B took it: B holds the tombstone and no longer offers the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
+    let fixture = Fixture::start("sg-pool-fan-out-a", &[""]).await;
+    let stargate_b = build_l2_stargate("sg-pool-fan-out-b", &fixture.issuer, |_| {});
+    let b_reverse = stargate_b.reverse_addr;
+    let b_stargate = stargate_b
+        .runtime
+        .start()
+        .await
+        .expect("stargate b should start");
+    let a_file = fixture.declaration("a.json", declared_at(FENCED));
+    let b_file = fixture.declaration("b.json", declared_at(FENCED));
+    let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
+    let both = vec![
+        fixture.seed(),
+        ReplicaTarget::from_dial_addr(b_reverse.to_string()),
+    ];
+    let b = Replica::start(
+        &fixture,
+        "replica-b",
+        &b_file,
+        ReplicaOptions {
+            configure: Box::new(move |config| {
+                config.replicas = StargateReplicas::Static(both);
+            }),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    fixture
+        .wait_offered("both replicas offered by A", &["replica-a", "replica-b"])
+        .await;
+    wait_offered_by(&b_stargate, "replica-b", true).await;
+
+    std::fs::remove_file(&a_file).unwrap();
+    wait_refused_and_closed(&b, FENCED).await;
+    assert!(
+        metric_at(
+            &b_stargate,
+            "pool_control_frames_total",
+            &[("frame", "withdraw"), ("result", "applied")],
+        ) >= 1.0,
+        "B took b's withdraw"
+    );
+    assert_eq!(metric_at(&b_stargate, "pool_withdraw_tombstones", &[]), 1.0);
+    wait_offered_by(&b_stargate, "replica-b", false).await;
+    assert!(matches!(
+        a.handle().relay_role().phase(),
+        RolePhase::Withdrawn { .. }
+    ));
+
+    b_stargate.begin_shutdown();
+    assert!(b_stargate.wait_for_shutdown(Duration::from_secs(10)).await);
     fixture.shutdown().await;
 }
 

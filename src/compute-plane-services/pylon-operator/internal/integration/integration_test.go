@@ -180,7 +180,7 @@ func TestCRDValidation(t *testing.T) {
 		{name: "relative health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "health" }, field: "spec.health.path"},
 		{name: "empty health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "" }, field: "spec.health.path"},
 		{name: "zero concurrency", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.MaxEngineConcurrency = ptr.To[int32](0) }, field: "spec.maxEngineConcurrency"},
-		// D-DEP-08 (SRD MDL-11, MDL-03): the owner's L2 tuning.
+		// D-DEP-08 (SRD MDL-11): the owner's L2 tuning.
 		{name: "weight above 100", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
 			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](101)}
 		}, field: "spec.l2.weight"},

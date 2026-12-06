@@ -112,7 +112,7 @@ func TestOperatorNamespaceDefault(t *testing.T) {
 	assert.Equal(t, "explicit", c.OperatorNamespace, "the flag overrides both")
 }
 
-// D-DEP-09 (SRD MDL-12, DSC-02): every platform setting is a flag.
+// D-DEP-09 (SRD MDL-13), D-DEP-08 (SRD MDL-12): every platform setting is a flag.
 func TestParseAllFlags(t *testing.T) {
 	c, err := parse(t,
 		"--cluster-id=spark-berlin",

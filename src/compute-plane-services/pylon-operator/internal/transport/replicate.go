@@ -37,8 +37,8 @@ import (
 // notCreatedSuffix ends the message of a missing CA source.
 const notCreatedSuffix = "; the transport Deployment is not created or updated until it exists"
 
-// D-DEP-09 (SRD MDL-12, PSA-08), D-SEC-02 (SRD SEC-L2-02, PSA-01): the L2 CA
-// is platform configuration, copied next to every pool.
+// D-DEP-09 (SRD MDL-13, PSA-08), D-DEP-08 (SRD MDL-12), D-SEC-02 (SRD SEC-L2-02, PSA-01):
+// the L2 CA is platform configuration, copied next to every pool.
 //
 // replicateCA copies the L2 CA ConfigMap from the operator namespace into the
 // endpoint's namespace, where the transport pods mount it. It returns a

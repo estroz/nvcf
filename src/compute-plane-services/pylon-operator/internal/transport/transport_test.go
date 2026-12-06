@@ -567,7 +567,7 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	assert.Equal(t, int32(1), *f.deployment(ep).Spec.Replicas)
 }
 
-// D-DEP-09 (SRD MDL-12), D-SEC-02 (SRD SEC-L2-02): the L2 CA comes from the
+// D-DEP-09 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02): the L2 CA comes from the
 // platform and is copied next to every pool.
 func TestReconcileCA(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {

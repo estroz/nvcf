@@ -18,6 +18,12 @@ limitations under the License.
 // Package integration runs the operator against a real API server started by
 // controller-runtime's envtest. The tests skip unless KUBEBUILDER_ASSETS
 // points at kube-apiserver and etcd binaries; `make test-envtest` sets it.
+//
+// Beyond the unit tests, it checks what only an API server decides: the CRD's
+// validation and pruning of operator-owned fields (D-DEP-08), the creation
+// timestamp the declaration generation comes from (D-PRL-02), deletion with
+// the pool finalizer (D-DEP-13), and the watches and caches that requeue an
+// endpoint (D-DEP-14).
 package integration
 
 import (
@@ -28,6 +34,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +45,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/client-go/rest"
@@ -57,15 +65,17 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/controller"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/gpu"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/prober"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/registration"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
 const (
 	testModel      = "meta/llama-3.1-8b-instruct"
 	testHealthPath = "/v1/health/ready"
+	testCA         = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 	waitTimeout    = 30 * time.Second
 	pollInterval   = 100 * time.Millisecond
 )
@@ -122,11 +132,16 @@ func requireEnv(t *testing.T) {
 	}
 }
 
-func createNamespace(t *testing.T) string {
+// createNamespace creates a namespace, with the routing key label when
+// routingKey is not empty.
+func createNamespace(t *testing.T, routingKey string) *corev1.Namespace {
 	t.Helper()
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "pylon-"}}
+	if routingKey != "" {
+		ns.Labels = map[string]string{l2.RoutingKeyLabel: routingKey}
+	}
 	require.NoError(t, k8sClient.Create(context.Background(), ns))
-	return ns.Name
+	return ns
 }
 
 func newEndpoint(namespace, name string) *pylonv1alpha1.InferenceEndpoint {
@@ -144,11 +159,12 @@ func newEndpoint(namespace, name string) *pylonv1alpha1.InferenceEndpoint {
 func TestCRDValidation(t *testing.T) {
 	requireEnv(t)
 	ctx := context.Background()
-	ns := createNamespace(t)
+	ns := createNamespace(t, "").Name
 
 	valid := newEndpoint(ns, "valid")
 	valid.Spec.MaxEngineConcurrency = ptr.To[int32](8)
 	valid.Spec.GPU = &pylonv1alpha1.GPUSpec{Product: "NVIDIA-GB10"}
+	valid.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "from_the_future"}, Weight: ptr.To[int32](0)}
 	require.NoError(t, k8sClient.Create(ctx, valid))
 
 	tests := []struct {
@@ -164,6 +180,26 @@ func TestCRDValidation(t *testing.T) {
 		{name: "relative health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "health" }, field: "spec.health.path"},
 		{name: "empty health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "" }, field: "spec.health.path"},
 		{name: "zero concurrency", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.MaxEngineConcurrency = ptr.To[int32](0) }, field: "spec.maxEngineConcurrency"},
+		// D-DEP-08 (SRD MDL-11, MDL-03): the owner's L2 tuning.
+		{name: "weight above 100", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](101)}
+		}, field: "spec.l2.weight"},
+		{name: "negative weight", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](-1)}
+		}, field: "spec.l2.weight"},
+		{name: "feature name shape", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"KV-Aware"}}
+		}, field: "spec.l2.features[0]"},
+		{name: "duplicate feature", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "kv_aware_selection"}}
+		}, field: "spec.l2.features[1]"},
+		{name: "too many features", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			var many []string
+			for i := range 17 {
+				many = append(many, fmt.Sprintf("f%d", i))
+			}
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Features: many}
+		}, field: "spec.l2.features"},
 	}
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -187,10 +223,67 @@ func TestCRDValidation(t *testing.T) {
 	})
 }
 
+// D-DEP-08 (SRD MDL-12): the owner cannot set an operator-owned field. The
+// schema has no field for the routing key, generation, desired state,
+// backend kind, identity, token, seed or CA: strict field validation (the
+// kubectl default) refuses them, and a lenient client's are pruned.
+func TestOwnerCannotSetOperatorOwnedFields(t *testing.T) {
+	requireEnv(t)
+	ctx := context.Background()
+	ns := createNamespace(t, "tenant-a").Name
+	owned := map[string]any{
+		"routingKey": "tenant-b", "routing_key": "tenant-b", "generation": int64(99), "desiredState": "draining",
+		"backendKind": "dynamo", "serviceAccount": "other", "tokenFile": "/x", "discoverySeed": "https://elsewhere:443",
+		"caConfigMap": "other",
+	}
+	manifest := func(name string) *unstructured.Unstructured {
+		l2Section := map[string]any{"features": []any{"kv_aware_selection"}, "weight": int64(10)}
+		for k, v := range owned {
+			l2Section[k] = v
+		}
+		u := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "pylon.nvidia.com/v1alpha1",
+			"kind":       "InferenceEndpoint",
+			"metadata":   map[string]any{"name": name, "namespace": ns},
+			"spec": map[string]any{
+				"modelName":          testModel,
+				"inferenceAPIFormat": map[string]any{"type": "chat"},
+				"service":            map[string]any{"name": "llama-nim", "port": int64(8000)},
+				"health":             map[string]any{"path": testHealthPath},
+				"l2":                 l2Section,
+				"serviceAccountName": "someone-else",
+			},
+		}}
+		return u
+	}
+
+	err := k8sClient.Create(ctx, manifest("strict"), client.FieldValidation(metav1.FieldValidationStrict))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown field")
+	for _, field := range []string{"spec.l2.routingKey", "spec.l2.generation", "spec.l2.desiredState", "spec.serviceAccountName"} {
+		assert.Contains(t, err.Error(), field)
+	}
+
+	lenient := manifest("lenient")
+	require.NoError(t, k8sClient.Create(ctx, lenient, client.FieldValidation(metav1.FieldValidationIgnore)))
+	stored := &pylonv1alpha1.InferenceEndpoint{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "lenient"}, stored))
+	assert.Equal(t, &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection"}, Weight: ptr.To[int32](10)}, stored.Spec.L2)
+	raw := &unstructured.Unstructured{}
+	raw.SetGroupVersionKind(pylonv1alpha1.GroupVersion.WithKind("InferenceEndpoint"))
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "lenient"}, raw))
+	l2Stored, _, _ := unstructured.NestedMap(raw.Object, "spec", "l2")
+	for k := range owned {
+		assert.NotContains(t, l2Stored, k, "pruned")
+	}
+	_, found, _ := unstructured.NestedString(raw.Object, "spec", "serviceAccountName")
+	assert.False(t, found, "pruned")
+}
+
 func TestStatusSubresourceAndPrinterColumns(t *testing.T) {
 	requireEnv(t)
 	ctx := context.Background()
-	ns := createNamespace(t)
+	ns := createNamespace(t, "").Name
 
 	ep := newEndpoint(ns, "llama")
 	require.NoError(t, k8sClient.Create(ctx, ep))
@@ -209,17 +302,19 @@ func TestStatusSubresourceAndPrinterColumns(t *testing.T) {
 		ObservedGeneration: 2,
 		Conditions: []metav1.Condition{
 			{Type: "Ready", Status: metav1.ConditionTrue, Reason: "HealthProbeSucceeded", Message: "ok", LastTransitionTime: now, ObservedGeneration: 2},
-			{Type: "TransportReady", Status: metav1.ConditionUnknown, Reason: "Pending", Message: "pending", LastTransitionTime: now, ObservedGeneration: 2},
-			{Type: "Registered", Status: metav1.ConditionUnknown, Reason: "Pending", Message: "pending", LastTransitionTime: now, ObservedGeneration: 2},
+			{Type: "L2Accepted", Status: metav1.ConditionTrue, Reason: "Accepted", Message: "rendered", LastTransitionTime: now, ObservedGeneration: 2},
+			{Type: "L2Routable", Status: metav1.ConditionTrue, Reason: "Member", Message: "member", LastTransitionTime: now, ObservedGeneration: 2},
+			{Type: "L2Coverage", Status: metav1.ConditionFalse, Reason: "Partial", Message: "partial", LastTransitionTime: now, ObservedGeneration: 2},
 		},
-		Registration: &pylonv1alpha1.RegistrationStatus{ClusterID: "spark-berlin", RoutersConnected: 1, LastRegisteredTime: &now},
-		GPU:          &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10", Source: pylonv1alpha1.GPUSourceNodeLabels, NodeProducts: []string{"NVIDIA-GB10"}},
-		Servers: []pylonv1alpha1.ServerStatus{{
-			InferenceServerID:   "spark-berlin." + ns + ".llama.0",
-			Pod:                 "pylon-llama-0",
-			RegistrationStreams: 1,
-			ReverseTunnels:      1,
-		}},
+		GPU: &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10", Source: pylonv1alpha1.GPUSourceNodeLabels, NodeProducts: []string{"NVIDIA-GB10"}},
+		L2: &pylonv1alpha1.L2Status{
+			PoolID:     "spark-berlin/" + ns + "/pylon-llama",
+			RoutingKey: "tenant-a",
+			Generation: 1796342400000,
+			Features:   []string{"kv_aware_selection"},
+			Stargates:  2,
+			Replicas:   []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-0", MemberOf: 2, Stargates: 3}},
+		},
 	}
 	want := ep.Status.DeepCopy()
 	require.NoError(t, k8sClient.Status().Patch(ctx, ep, patch))
@@ -235,7 +330,7 @@ func TestStatusSubresourceAndPrinterColumns(t *testing.T) {
 	for _, c := range table.ColumnDefinitions {
 		columns = append(columns, c.Name)
 	}
-	assert.Equal(t, []string{"Name", "Model", "GPU", "Ready", "Registered", "Servers", "Age"}, columns)
+	assert.Equal(t, []string{"Name", "Model", "GPU", "Ready", "Routable", "Stargates", "Age"}, columns)
 	require.Len(t, table.Rows, 1)
 	cells := table.Rows[0].Cells
 	require.Len(t, cells, 7)
@@ -243,8 +338,8 @@ func TestStatusSubresourceAndPrinterColumns(t *testing.T) {
 	assert.Equal(t, testModel, cells[1])
 	assert.Equal(t, "NVIDIA-GB10", cells[2])
 	assert.Equal(t, "True", cells[3])
-	assert.Equal(t, "Unknown", cells[4])
-	assert.EqualValues(t, 1, cells[5])
+	assert.Equal(t, "True", cells[4])
+	assert.EqualValues(t, 2, cells[5])
 }
 
 // getTable lists InferenceEndpoints in namespace as a server-side Table, the
@@ -284,52 +379,63 @@ func (s *setupRecorder) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 	return nil
 }
 
+// pylonMetrics serves one exposition for every transport pod.
+type pylonMetrics struct {
+	*httptest.Server
+	body atomic.Pointer[string]
+}
+
+func (p *pylonMetrics) set(body string) { p.body.Store(&body) }
+
+// D-DEP-09, D-DEP-11, D-DEP-12, D-DEP-13, D-DEP-14, D-PRL-02: the operator
+// against a real API server, through its watches and caches.
 func TestControllerReconcilesThroughWatches(t *testing.T) {
 	requireEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	ns := createNamespace(t)
-	otherNS := createNamespace(t)
-	operatorNS := createNamespace(t)
+	nsObj := createNamespace(t, "tenant-a")
+	ns := nsObj.Name
+	otherNS := createNamespace(t, "tenant-a").Name
+	operatorNS := createNamespace(t, "").Name
 
-	source := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultClusterCredentialSecret, Namespace: operatorNS},
-		Data:       map[string][]byte{transport.CredentialKey: []byte("t0-token")},
+	source := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "l2-ca", Namespace: operatorNS},
+		Data:       map[string]string{transport.CAKey: testCA},
 	}
 	require.NoError(t, k8sClient.Create(ctx, source))
 
-	var healthy atomic.Bool
-	healthy.Store(true)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case testHealthPath:
-			if !healthy.Load() {
-				w.WriteHeader(http.StatusServiceUnavailable)
-			}
 		case prober.ModelsPath:
 			_, _ = fmt.Fprintf(w, `{"object":"list","data":[{"id":%q}]}`, testModel)
 		}
 	}))
 	t.Cleanup(backend.Close)
-	// Every transport pod's metrics: one open stream and tunnel.
-	pylon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprint(w, "pylon_registration_stream_connected{router=\"router-0\"} 1\npylon_reverse_tunnel_connected{router=\"router-0\"} 1\n")
+	pylon := &pylonMetrics{}
+	pylon.set("")
+	pylon.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, *pylon.body.Load())
 	}))
 	t.Cleanup(pylon.Close)
 
 	cfg := config.Config{
-		ClusterID:               "spark-berlin",
-		RouterGRPCAddress:       "router:50071",
-		PylonImage:              "nvcr.io/nvidia/pylon:0.15.2",
-		OperatorNamespace:       operatorNS,
-		InitialInputTPS:         config.DefaultInitialInputTPS,
-		WatchNamespaces:         []string{ns},
-		TransportReplicas:       1,
-		ProbeInterval:           time.Hour,
-		ScrapeInterval:          5 * time.Second,
-		MetricsBindAddress:      "0",
-		HealthProbeBindAddress:  "0",
-		ClusterCredentialSecret: config.DefaultClusterCredentialSecret,
+		ClusterID:              "spark-berlin",
+		PylonImage:             "nvcr.io/nvidia/pylon:0.16.0",
+		OperatorNamespace:      operatorNS,
+		WatchNamespaces:        []string{ns},
+		TransportReplicas:      1,
+		ProbeInterval:          time.Hour,
+		ScrapeInterval:         time.Second,
+		MetricsBindAddress:     "0",
+		HealthProbeBindAddress: "0",
+		L2: config.L2Config{
+			DiscoverySeed:    "https://stargate.l2.example:443",
+			CAConfigMap:      "l2-ca",
+			InputTPSCapacity: config.DefaultInputTPSCapacity,
+			AllowedFeatures:  []string{l2.FeatureKVAwareSelection},
+			RemovalTimeout:   time.Minute,
+		},
 	}
 	require.NoError(t, cfg.Validate())
 	opts := cfg.ManagerOptions(scheme)
@@ -341,17 +447,19 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	require.NoError(t, m.Register(prometheus.NewRegistry()))
 	p := prober.New(m)
 	p.BaseURL = func(*pylonv1alpha1.InferenceEndpoint) string { return backend.URL }
-	o := registration.New(mgr.GetClient(), m)
-	o.MetricsURL = func(*corev1.Pod) string { return pylon.URL + registration.MetricsPath }
+	o := membership.New(mgr.GetClient(), m)
+	o.MetricsURL = func(*corev1.Pod) string { return pylon.URL + membership.MetricsPath }
+	tr := transport.New(mgr.GetClient(), cfg)
 	extra := &setupRecorder{}
-	steps := append(controller.DefaultSteps(mgr.GetClient(), p, &gpu.Resolver{Reader: mgr.GetClient()},
-		transport.New(mgr.GetClient(), cfg), o), extra)
+	steps := append(controller.DefaultSteps(mgr.GetClient(), p, &gpu.Resolver{Reader: mgr.GetClient()}, tr, o), extra)
 	r := controller.NewReconciler(controller.Options{
-		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor("pylon-operator"),
-		Config:   cfg,
-		Metrics:  m,
-		Steps:    steps,
+		Client:     mgr.GetClient(),
+		Recorder:   mgr.GetEventRecorderFor("pylon-operator"),
+		Config:     cfg,
+		Metrics:    m,
+		Steps:      steps,
+		Transport:  tr,
+		Membership: o,
 	})
 	require.NoError(t, r.SetupWithManager(ctx, mgr))
 	assert.True(t, extra.called.Load(), "ManagerSetup steps are set up with the controller")
@@ -395,75 +503,125 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	require.NoError(t, k8sClient.Create(ctx, slice))
 
 	ep := newEndpoint(ns, "llama")
+	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{l2.FeatureKVAwareSelection, l2.FeatureTokenInput}}
 	require.NoError(t, k8sClient.Create(ctx, ep))
 	unwatched := newEndpoint(otherNS, "llama")
 	require.NoError(t, k8sClient.Create(ctx, unwatched))
 
-	waitFor(t, ep, "Ready True with the node's GPU, transport pods not running", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+	// D-PRL-02 (SRD PRL-02): the generation is the creation time the API
+	// server set, in Unix milliseconds.
+	generation := ep.CreationTimestamp.UnixMilli()
+	require.Positive(t, generation)
+	waitFor(t, ep, "accepted, Ready True with the node's GPU, transport pods not running", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionTrue, string(pylonv1alpha1.ReadyReasonHealthProbeSucceeded))
-		assertCondition(c, got, pylonv1alpha1.ConditionTransportReady, metav1.ConditionFalse, string(pylonv1alpha1.TransportReadyReasonTransportPodsNotRunning))
-		assertCondition(c, got, pylonv1alpha1.ConditionRegistered, metav1.ConditionFalse, string(pylonv1alpha1.RegisteredReasonTransportPodsNotRunning))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonFeaturesDropped))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonTransportPodsNotRunning))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, string(pylonv1alpha1.L2CoverageReasonNotRoutable))
 		assert.Equal(c, got.Generation, got.Status.ObservedGeneration)
+		assert.Contains(c, got.Finalizers, l2.Finalizer)
 		if assert.NotNil(c, got.Status.GPU) {
 			assert.Equal(c, "NVIDIA-GB10", got.Status.GPU.Product)
-			assert.Equal(c, pylonv1alpha1.GPUSourceNodeLabels, got.Status.GPU.Source)
+		}
+		if assert.NotNil(c, got.Status.L2) {
+			assert.Equal(c, "spark-berlin/"+ns+"/pylon-llama", got.Status.L2.PoolID)
+			assert.Equal(c, generation, got.Status.L2.Generation)
+			assert.Equal(c, []string{l2.FeatureKVAwareSelection}, got.Status.L2.Features)
 		}
 	})
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), ep))
+	assert.Contains(t, meta.FindStatusCondition(ep.Status.Conditions, string(pylonv1alpha1.ConditionL2Accepted)).Message,
+		"token_input (not supported by backend kind openai_http)")
 
-	// The API server accepted the rendered Deployment, owned by the endpoint.
+	// The API server accepted every rendered object, each owned by the
+	// endpoint and labelled for the operator's caches.
 	deployKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama"}
 	deploy := &appsv1.Deployment{}
 	require.NoError(t, k8sClient.Get(ctx, deployKey, deploy))
-	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), ep))
-	assert.True(t, metav1.IsControlledBy(deploy, ep))
-	assert.Equal(t, "pylon-operator", deploy.Labels["app.kubernetes.io/managed-by"])
+	sa := &corev1.ServiceAccount{}
+	require.NoError(t, k8sClient.Get(ctx, deployKey, sa))
+	decl := &corev1.ConfigMap{}
+	declKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2"}
+	require.NoError(t, k8sClient.Get(ctx, declKey, decl))
+	for _, obj := range []client.Object{deploy, sa, decl} {
+		assert.True(t, metav1.IsControlledBy(obj, ep), "%T", obj)
+		assert.Equal(t, "pylon-operator", obj.GetLabels()["app.kubernetes.io/managed-by"], "%T", obj)
+	}
+	assert.Equal(t, fmt.Sprintf(`{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","generation":%d}`+"\n", generation),
+		decl.Data[l2.DeclarationKey])
+	assert.Equal(t, "pylon-llama", deploy.Spec.Template.Spec.ServiceAccountName)
 	templateHash := deploy.Spec.Template.Annotations[transport.SpecHashAnnotation]
 	assert.NotEmpty(t, templateHash)
-	replica := &corev1.Secret{}
-	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: config.DefaultClusterCredentialSecret}, replica))
-	assert.Equal(t, []byte("t0-token"), replica.Data[transport.CredentialKey])
-
-	// Deployment status reaches the endpoint through the owner watch; the
-	// probe interval is an hour, so nothing else requeues it.
-	deploy.Status.Replicas, deploy.Status.ReadyReplicas = 1, 1
-	require.NoError(t, k8sClient.Status().Update(ctx, deploy))
-	waitFor(t, ep, "transport ready, no transport pod listed yet", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
-		assertCondition(c, got, pylonv1alpha1.ConditionTransportReady, metav1.ConditionFalse, string(pylonv1alpha1.TransportReadyReasonTunnelNotConnected))
-		assertCondition(c, got, pylonv1alpha1.ConditionRegistered, metav1.ConditionFalse, string(pylonv1alpha1.RegisteredReasonPending))
-	})
+	caCopy := &corev1.ConfigMap{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "l2-ca"}, caCopy))
+	assert.Equal(t, testCA, caCopy.Data[transport.CAKey])
 
 	// A running transport pod reaches the observer through the Pod cache,
 	// which holds only pods with the managed-by label, and the scrape
 	// interval requeue. A pod without that label is never seen.
+	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
 	podLabels := transport.PodLabels(ep)
 	impostor := runningPod(t, ns, "pylon-llama-impostor", podLabels)
 	podLabels[config.ManagedByLabel] = config.ManagedBy
 	pod := runningPod(t, ns, "pylon-llama-abc12", podLabels)
-	waitFor(t, ep, "registered through the transport pod's metrics", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
-		assertCondition(c, got, pylonv1alpha1.ConditionTransportReady, metav1.ConditionTrue, string(pylonv1alpha1.TransportReadyReasonPylonConnected))
-		assertCondition(c, got, pylonv1alpha1.ConditionRegistered, metav1.ConditionTrue, string(pylonv1alpha1.RegisteredReasonRegisteredWithRouter))
-		if assert.NotNil(c, got.Status.Registration) {
-			assert.Equal(c, int32(1), got.Status.Registration.RoutersConnected)
-			assert.NotNil(c, got.Status.Registration.LastRegisteredTime)
+	waitFor(t, ep, "routable and covering through the transport pod's metrics", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, string(pylonv1alpha1.L2CoverageReasonAllStargates))
+		if assert.NotNil(c, got.Status.L2) {
+			assert.Equal(c, int32(2), got.Status.L2.Stargates)
+			assert.Equal(c, []pylonv1alpha1.L2ReplicaStatus{{Pod: pod.Name, MemberOf: 2, Stargates: 2}}, got.Status.L2.Replicas, "not %s", impostor.Name)
 		}
-		assert.Equal(c, []pylonv1alpha1.ServerStatus{{
-			InferenceServerID:   "spark-berlin." + ns + ".llama." + pod.Name,
-			Pod:                 pod.Name,
-			RegistrationStreams: 1,
-			ReverseTunnels:      1,
-		}}, got.Status.Servers, "not %s", impostor.Name)
 	})
 
-	// A rotated source reaches the copy through the Secret watch.
+	// D-DEP-11 (SRD MDL-14): tuning reaches the declaration, not the pod
+	// template.
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), ep))
+	tune := client.MergeFrom(ep.DeepCopy())
+	ep.Spec.L2.Weight = ptr.To[int32](25)
+	require.NoError(t, k8sClient.Patch(ctx, ep, tune))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
+			assert.Contains(c, got.Data[l2.DeclarationKey], `"weight":25,`)
+		}
+	}, waitTimeout, pollInterval, "the declaration follows spec.l2")
+	require.NoError(t, k8sClient.Get(ctx, deployKey, deploy))
+	assert.Equal(t, templateHash, deploy.Spec.Template.Annotations[transport.SpecHashAnnotation], "tuning does not roll the transport")
+
+	// A routing key label change reaches the endpoint through the Namespace
+	// watch.
+	nsPatch := client.MergeFrom(nsObj.DeepCopy())
+	nsObj.Labels[l2.RoutingKeyLabel] = "tenant-b"
+	require.NoError(t, k8sClient.Patch(ctx, nsObj, nsPatch))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
+			assert.Contains(c, got.Data[l2.DeclarationKey], `"routing_key":"tenant-b"`)
+		}
+	}, waitTimeout, pollInterval, "the declaration follows the namespace label")
+
+	// A rotated CA reaches the copy through the ConfigMap watch.
 	sourcePatch := client.MergeFrom(source.DeepCopy())
-	source.Data[transport.CredentialKey] = []byte("t0-rotated")
+	source.Data[transport.CAKey] = "rotated"
 	require.NoError(t, k8sClient.Patch(ctx, source, sourcePatch))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		got := &corev1.Secret{}
-		if assert.NoError(c, k8sClient.Get(ctx, client.ObjectKeyFromObject(replica), got)) {
-			assert.Equal(c, []byte("t0-rotated"), got.Data[transport.CredentialKey])
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, client.ObjectKeyFromObject(caCopy), got)) {
+			assert.Equal(c, "rotated", got.Data[transport.CAKey])
 		}
-	}, waitTimeout, pollInterval, "replica follows the source")
+	}, waitTimeout, pollInterval, "the copy follows the source")
+
+	// A removed declaration is restored through the owner watch.
+	require.NoError(t, k8sClient.Get(ctx, declKey, decl))
+	declPatch := client.MergeFrom(decl.DeepCopy())
+	decl.Data = map[string]string{l2.DeclarationKey: "{}"}
+	require.NoError(t, k8sClient.Patch(ctx, decl, declPatch))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
+			assert.Contains(c, got.Data[l2.DeclarationKey], `"backend_kind":"openai_http"`)
+		}
+	}, waitTimeout, pollInterval, "drift is restored")
 
 	// A node label change reaches the endpoint through the Node watch. The GPU
 	// type lives in status only, so the transport keeps its pods.
@@ -478,18 +636,14 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	require.NoError(t, k8sClient.Get(ctx, deployKey, deploy))
 	assert.Equal(t, templateHash, deploy.Spec.Template.Annotations[transport.SpecHashAnnotation], "a GPU type change does not roll the transport")
 
-	// An EndpointSlice change reaches it through the EndpointSlice watch.
+	// An EndpointSlice change reaches it through the EndpointSlice watch;
+	// the pool stays routable through a backend outage.
 	slicePatch := client.MergeFrom(slice.DeepCopy())
 	slice.Endpoints[0].Conditions.Ready = ptr.To(false)
 	require.NoError(t, k8sClient.Patch(ctx, slice, slicePatch))
-	waitFor(t, ep, "NoReadyEndpoints", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+	waitFor(t, ep, "NoReadyEndpoints, still routable", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionFalse, string(pylonv1alpha1.ReadyReasonNoReadyEndpoints))
-	})
-
-	// A Service deletion reaches it through the Service watch.
-	require.NoError(t, k8sClient.Delete(ctx, svc))
-	waitFor(t, ep, "ServiceNotFound", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
-		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionFalse, string(pylonv1alpha1.ReadyReasonServiceNotFound))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 	})
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -505,18 +659,106 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		}
 		assert.Equal(c, corev1.EventTypeNormal, reasons["HealthProbeSucceeded"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonGPUProductChanged])
-		assert.Equal(c, corev1.EventTypeWarning, reasons["NoReadyEndpoints"])
-		assert.Equal(c, corev1.EventTypeWarning, reasons["ServiceNotFound"])
+		assert.Equal(c, corev1.EventTypeNormal, reasons["FeaturesDropped"])
 		assert.Equal(c, corev1.EventTypeWarning, reasons["TransportPodsNotRunning"])
-		assert.Equal(c, corev1.EventTypeNormal, reasons["RegisteredWithRouter"])
+		assert.Equal(c, corev1.EventTypeNormal, reasons["Member"])
+		assert.Equal(c, corev1.EventTypeWarning, reasons["NoReadyEndpoints"])
 	}, waitTimeout, pollInterval)
 
 	// The endpoint outside --watch-namespaces is never reconciled.
 	got := &pylonv1alpha1.InferenceEndpoint{}
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(unwatched), got))
 	assert.Empty(t, got.Status.Conditions)
+	assert.Empty(t, got.Finalizers)
 	err = k8sClient.Get(ctx, client.ObjectKey{Namespace: otherNS, Name: "pylon-llama"}, &appsv1.Deployment{})
 	assert.True(t, apierrors.IsNotFound(err), "no transport outside --watch-namespaces")
+
+	// D-DEP-13 (SRD MDL-16, PRL-02): deletion removes pool.json and waits
+	// for the pod to leave L2 before the finalizer goes.
+	require.NoError(t, k8sClient.Delete(ctx, ep))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
+			assert.NotContains(c, got.Data, l2.DeclarationKey, "the key goes, the ConfigMap stays")
+		}
+	}, waitTimeout, pollInterval)
+	waitFor(t, ep, "withdrawing while a pod is a member", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonWithdrawing))
+		assert.Contains(c, got.Finalizers, l2.Finalizer)
+	})
+	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\n")
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
+		assert.True(c, apierrors.IsNotFound(err), "released once no pod is a member: %v", err)
+	}, waitTimeout, pollInterval)
+
+	// D-PRL-02 (SRD PRL-02): a recreated endpoint has metadata.generation 1
+	// again, but a higher declaration generation. envtest runs no garbage
+	// collector, so its part is played here.
+	for _, obj := range []client.Object{deploy, sa, decl, pod, impostor} {
+		require.NoError(t, client.IgnoreNotFound(k8sClient.Delete(ctx, obj)))
+	}
+	time.Sleep(time.Until(ep.CreationTimestamp.Add(time.Second)))
+	again := newEndpoint(ns, "llama")
+	require.NoError(t, k8sClient.Create(ctx, again))
+	assert.Equal(t, int64(1), again.Generation)
+	waitFor(t, again, "the recreated pool's declaration", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonAccepted))
+		if assert.NotNil(c, got.Status.L2) {
+			assert.Greater(c, got.Status.L2.Generation, generation)
+		}
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
+			assert.Contains(c, got.Data[l2.DeclarationKey], fmt.Sprintf(`"generation":%d`, again.CreationTimestamp.UnixMilli()))
+			assert.False(c, strings.Contains(got.Data[l2.DeclarationKey], fmt.Sprintf(`"generation":%d`, generation)))
+		}
+	}, waitTimeout, pollInterval)
+}
+
+// D-DEP-14 (SRD MDL-17): with every namespace watched, the manager's caches
+// hold the labelled ConfigMaps of any namespace and every ConfigMap of the
+// operator namespace, and nothing else.
+func TestManagerCachesAllNamespaces(t *testing.T) {
+	requireEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	operatorNS := createNamespace(t, "").Name
+	poolNS := createNamespace(t, "tenant-a").Name
+	managed := map[string]string{config.ManagedByLabel: config.ManagedBy}
+	for _, cm := range []*corev1.ConfigMap{
+		{ObjectMeta: metav1.ObjectMeta{Name: "l2-ca", Namespace: operatorNS}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "pylon-llama-l2", Namespace: poolNS, Labels: managed}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: poolNS}},
+	} {
+		require.NoError(t, k8sClient.Create(ctx, cm))
+	}
+
+	cfg := config.Config{OperatorNamespace: operatorNS, MetricsBindAddress: "0", HealthProbeBindAddress: "0"}
+	opts := cfg.ManagerOptions(scheme)
+	opts.Logger = testr.New(t)
+	mgr, err := ctrl.NewManager(restConfig, opts)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+	require.True(t, mgr.GetCache().WaitForCacheSync(ctx))
+
+	c := mgr.GetClient()
+	require.EventuallyWithT(t, func(ct *assert.CollectT) {
+		assert.NoError(ct, c.Get(ctx, client.ObjectKey{Namespace: operatorNS, Name: "l2-ca"}, &corev1.ConfigMap{}))
+		assert.NoError(ct, c.Get(ctx, client.ObjectKey{Namespace: poolNS, Name: "pylon-llama-l2"}, &corev1.ConfigMap{}))
+	}, waitTimeout, pollInterval)
+	err = c.Get(ctx, client.ObjectKey{Namespace: poolNS, Name: "unrelated"}, &corev1.ConfigMap{})
+	assert.True(t, apierrors.IsNotFound(err), "an unlabelled ConfigMap outside the operator namespace is not cached: %v", err)
+	ns := &metav1.PartialObjectMetadata{}
+	ns.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Namespace"))
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Name: poolNS}, ns))
+	assert.Equal(t, "tenant-a", ns.GetLabels()[l2.RoutingKeyLabel])
 }
 
 // runningPod creates a pod and reports it running and ready, as the kubelet
@@ -526,7 +768,7 @@ func runningPod(t *testing.T, namespace, name string, labels map[string]string) 
 	ctx := context.Background()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
-		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "pylon", Image: "nvcr.io/nvidia/pylon:0.15.2"}}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "pylon", Image: "nvcr.io/nvidia/pylon:0.16.0"}}},
 	}
 	require.NoError(t, k8sClient.Create(ctx, pod))
 	now := metav1.Now()

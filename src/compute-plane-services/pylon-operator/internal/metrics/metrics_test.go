@@ -41,7 +41,7 @@ const endpointsHeader = `
 func endpointsSeries(values map[string]int) string {
 	var b strings.Builder
 	b.WriteString(endpointsHeader)
-	for _, c := range []string{"Ready", "Registered", "TransportReady"} {
+	for _, c := range []string{"L2Accepted", "L2Coverage", "L2Routable", "Ready"} {
 		for _, s := range []string{"False", "True", "Unknown"} {
 			fmt.Fprintf(&b, "nvcf_pylon_operator_endpoints{condition=%q,status=%q} %d\n", c, s, values[c+"="+s])
 		}
@@ -49,11 +49,14 @@ func endpointsSeries(values map[string]int) string {
 	return b.String()
 }
 
-func conditions(ready, transport, registered metav1.ConditionStatus) []metav1.Condition {
+// conditions sets Ready, L2Accepted and L2Routable; L2Coverage follows
+// L2Routable.
+func conditions(ready, accepted, routable metav1.ConditionStatus) []metav1.Condition {
 	return []metav1.Condition{
 		{Type: string(pylonv1alpha1.ConditionReady), Status: ready},
-		{Type: string(pylonv1alpha1.ConditionTransportReady), Status: transport},
-		{Type: string(pylonv1alpha1.ConditionRegistered), Status: registered},
+		{Type: string(pylonv1alpha1.ConditionL2Accepted), Status: accepted},
+		{Type: string(pylonv1alpha1.ConditionL2Routable), Status: routable},
+		{Type: string(pylonv1alpha1.ConditionL2Coverage), Status: routable},
 		{Type: "SomethingElse", Status: metav1.ConditionTrue},
 	}
 }
@@ -78,12 +81,9 @@ nvcf_pylon_operator_probe_failures_total{reason="ServiceNotFound"} 0
 	count, err = testutil.GatherAndCount(reg, "nvcf_pylon_operator_transport_replicas_ready")
 	require.NoError(t, err)
 	assert.Zero(t, count, "per-endpoint series appear on the first reconcile")
-	count, err = testutil.GatherAndCount(reg, "nvcf_pylon_operator_registered")
+	count, err = testutil.GatherAndCount(reg, "nvcf_pylon_operator_l2_routable")
 	require.NoError(t, err)
 	assert.Zero(t, count, "per-endpoint series appear on the first reconcile")
-	count, err = testutil.GatherAndCount(reg, "nvcf_pylon_operator_time_to_registered_seconds")
-	require.NoError(t, err)
-	assert.Equal(t, 1, count)
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(scrapeFailuresHeader+`
 nvcf_pylon_operator_scrape_failures_total{reason="connect"} 0
 nvcf_pylon_operator_scrape_failures_total{reason="parse"} 0
@@ -97,7 +97,8 @@ const scrapeFailuresHeader = `
 # TYPE nvcf_pylon_operator_scrape_failures_total counter
 `
 
-func TestRegisteredGauge(t *testing.T) {
+// D-DEP-12 (SRD MDL-15): the L2Routable condition as a per-endpoint gauge.
+func TestL2RoutableGauge(t *testing.T) {
 	m := New()
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, m.Register(reg))
@@ -106,29 +107,28 @@ func TestRegisteredGauge(t *testing.T) {
 	m.SetEndpointConditions("models/b", conditions(metav1.ConditionTrue, metav1.ConditionFalse, metav1.ConditionFalse))
 	m.SetEndpointConditions("models/c", nil)
 	const header = `
-# HELP nvcf_pylon_operator_registered 1 when the Registered condition of the InferenceEndpoint is True, else 0, by endpoint namespace/name.
-# TYPE nvcf_pylon_operator_registered gauge
+# HELP nvcf_pylon_operator_l2_routable 1 when the L2Routable condition of the InferenceEndpoint is True, else 0, by endpoint namespace/name.
+# TYPE nvcf_pylon_operator_l2_routable gauge
 `
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(header+`
-nvcf_pylon_operator_registered{endpoint="models/a"} 1
-nvcf_pylon_operator_registered{endpoint="models/b"} 0
-nvcf_pylon_operator_registered{endpoint="models/c"} 0
-`), "nvcf_pylon_operator_registered"))
+nvcf_pylon_operator_l2_routable{endpoint="models/a"} 1
+nvcf_pylon_operator_l2_routable{endpoint="models/b"} 0
+nvcf_pylon_operator_l2_routable{endpoint="models/c"} 0
+`), "nvcf_pylon_operator_l2_routable"))
 
 	m.SetEndpointConditions("models/a", conditions(metav1.ConditionTrue, metav1.ConditionTrue, metav1.ConditionUnknown))
 	m.ForgetEndpoint("models/b")
 	m.ForgetEndpoint("models/c")
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(header+`
-nvcf_pylon_operator_registered{endpoint="models/a"} 0
-`), "nvcf_pylon_operator_registered"))
+nvcf_pylon_operator_l2_routable{endpoint="models/a"} 0
+`), "nvcf_pylon_operator_l2_routable"))
 }
 
-func TestRegistrationObserverMetrics(t *testing.T) {
+func TestScrapeFailureMetrics(t *testing.T) {
 	m := New()
 	reg := prometheus.NewPedanticRegistry()
 	require.NoError(t, m.Register(reg))
 
-	m.ObserveTimeToRegistered(45 * time.Second)
 	m.IncScrapeFailure(ScrapeFailureTimeout)
 	m.IncScrapeFailure(ScrapeFailureTimeout)
 	m.IncScrapeFailure(ScrapeFailureParse)
@@ -139,18 +139,6 @@ nvcf_pylon_operator_scrape_failures_total{reason="parse"} 1
 nvcf_pylon_operator_scrape_failures_total{reason="status"} 0
 nvcf_pylon_operator_scrape_failures_total{reason="timeout"} 2
 `), "nvcf_pylon_operator_scrape_failures_total"))
-	families, err := reg.Gather()
-	require.NoError(t, err)
-	var found bool
-	for _, f := range families {
-		if f.GetName() == "nvcf_pylon_operator_time_to_registered_seconds" {
-			found = true
-			h := f.GetMetric()[0].GetHistogram()
-			assert.Equal(t, uint64(1), h.GetSampleCount())
-			assert.InDelta(t, 45.0, h.GetSampleSum(), 1e-9)
-		}
-	}
-	assert.True(t, found)
 }
 
 func TestTransportReplicasReady(t *testing.T) {
@@ -196,8 +184,9 @@ func TestEndpointConditions(t *testing.T) {
 	m.SetEndpointConditions("models/c", conditions(metav1.ConditionTrue, metav1.ConditionTrue, metav1.ConditionFalse))
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(endpointsSeries(map[string]int{
 		"Ready=True": 2, "Ready=False": 1,
-		"TransportReady=Unknown": 2, "TransportReady=True": 1,
-		"Registered=Unknown": 2, "Registered=False": 1,
+		"L2Accepted=Unknown": 2, "L2Accepted=True": 1,
+		"L2Routable=Unknown": 2, "L2Routable=False": 1,
+		"L2Coverage=Unknown": 2, "L2Coverage=False": 1,
 	})), "nvcf_pylon_operator_endpoints"))
 
 	// Updating an endpoint replaces its previous state.
@@ -205,9 +194,10 @@ func TestEndpointConditions(t *testing.T) {
 	m.ForgetEndpoint("models/c")
 	m.ForgetEndpoint("models/unknown")
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(endpointsSeries(map[string]int{
-		"Ready=True":             2,
-		"TransportReady=Unknown": 2,
-		"Registered=Unknown":     2,
+		"Ready=True":         2,
+		"L2Accepted=Unknown": 2,
+		"L2Routable=Unknown": 2,
+		"L2Coverage=Unknown": 2,
 	})), "nvcf_pylon_operator_endpoints"))
 
 	// An endpoint without conditions counts nowhere.
@@ -250,7 +240,6 @@ func TestNilMetricsIsANoop(t *testing.T) {
 		m.IncProbeFailure(pylonv1alpha1.ReadyReasonServiceNotFound)
 		m.SetEndpointConditions("models/a", conditions(metav1.ConditionTrue, metav1.ConditionTrue, metav1.ConditionTrue))
 		m.SetTransportReplicasReady("models/a", 1)
-		m.ObserveTimeToRegistered(time.Second)
 		m.IncScrapeFailure(ScrapeFailureConnect)
 		m.ForgetEndpoint("models/a")
 	})

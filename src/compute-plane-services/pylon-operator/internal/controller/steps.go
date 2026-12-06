@@ -30,17 +30,16 @@ import (
 
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/gpu"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/prober"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/registration"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
 // Step names, in the order DefaultSteps runs them.
 const (
-	StepBackend              = "backend"
-	StepHealth               = "health"
-	StepGPU                  = "gpu"
-	StepTransport            = "transport"
-	StepRegistrationObserver = "registration-observer"
+	StepBackend    = "backend"
+	StepHealth     = "health"
+	StepGPU        = "gpu"
+	StepTransport  = "transport"
+	StepMembership = "membership"
 )
 
 // EventReasonGPUProductChanged is the Event reason when the effective GPU
@@ -52,22 +51,25 @@ const EventReasonGPUProductChanged = "GPUProductChanged"
 //  1. backend: read the Service and its EndpointSlices.
 //  2. health: compute Ready.
 //  3. gpu: compute status.gpu.
-//  4. transport: replicate the cluster credential and trust bundle, create or
-//     update the transport Deployment from Ready and the effective GPU
-//     product, record ReconcileContext.Transport, and set the fast negatives
-//     of TransportReady and Registered (ScaledToZero, TransportPodsNotRunning).
-//  5. registration-observer: scrape the transport pods' metrics and compute
-//     TransportReady, Registered, status.registration and status.servers
-//     when step 4 set no fast negative.
+//  4. transport: render the pool declaration from the spec, the namespace's
+//     routing key label and the platform's feature allow-list; write the
+//     ServiceAccount, the declaration ConfigMap, the L2 CA copy and the
+//     transport Deployment; set L2Accepted and the declaration part of
+//     status.l2; record ReconcileContext.Transport; and set the fast
+//     negatives of L2Routable and L2Coverage (ScaledToZero, NotAccepted).
+//  5. membership: scrape the transport pods' metrics and compute L2Routable,
+//     L2Coverage and the membership part of status.l2 when step 4 set no
+//     fast negative.
 //
-// reader lists InferenceEndpoints for the transport step's watches.
-func DefaultSteps(reader client.Reader, p *prober.Prober, g *gpu.Resolver, t *transport.Reconciler, o *registration.Observer) []Step {
+// reader reads Namespaces and lists InferenceEndpoints for the transport
+// step's watches; m reads the transport pods' membership.
+func DefaultSteps(reader client.Reader, p *prober.Prober, g *gpu.Resolver, t *transport.Reconciler, m MembershipReader) []Step {
 	return []Step{
 		&backendStep{reader: reader},
 		&healthStep{prober: p},
 		&gpuStep{resolver: g},
 		&transportStep{reconciler: t, reader: reader},
-		&registrationStep{observer: o},
+		&membershipStep{reader: m},
 	}
 }
 

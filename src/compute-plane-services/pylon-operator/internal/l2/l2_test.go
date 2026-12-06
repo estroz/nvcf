@@ -1,0 +1,261 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package l2
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
+)
+
+// created is the creation time of the test endpoint: 2026-12-04T00:00:00Z.
+var created = time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+
+func endpoint() *pylonv1alpha1.InferenceEndpoint {
+	return &pylonv1alpha1.InferenceEndpoint{
+		ObjectMeta: metav1.ObjectMeta{Name: "llama", Namespace: "team-a", CreationTimestamp: metav1.NewTime(created)},
+		Spec: pylonv1alpha1.InferenceEndpointSpec{
+			ModelName:          "meta/llama-3.1-8b-instruct",
+			InferenceAPIFormat: pylonv1alpha1.InferenceAPIFormat{Type: pylonv1alpha1.InferenceAPIFormatChat},
+			Service:            pylonv1alpha1.ServiceReference{Name: "llama-nim", Port: 8000},
+			Health:             pylonv1alpha1.HealthCheck{Path: "/v1/health/ready"},
+		},
+	}
+}
+
+var teamA = map[string]string{RoutingKeyLabel: "tenant-a", "kubernetes.io/metadata.name": "team-a"}
+
+// D-DEP-16 (SRD BKD-05, BKD-07, UC-7): supported x platform-allowed x
+// owner-requested, and every drop is named with its reason.
+func TestFeatures(t *testing.T) {
+	all := []string{FeatureKVAwareSelection, FeatureTokenInput, FeatureMidStreamMigration, FeatureStatefulResponses, FeatureRenderedRequests}
+	tests := []struct {
+		name        string
+		requested   []string
+		allowed     []string
+		wantEnabled []string
+		wantDropped []DroppedFeature
+	}{
+		{name: "nothing requested is nothing on", allowed: all, wantEnabled: []string{}},
+		{name: "nothing allowed drops every request", requested: []string{FeatureKVAwareSelection},
+			wantEnabled: []string{}, wantDropped: []DroppedFeature{{FeatureKVAwareSelection, DropNotAllowed}}},
+		{
+			name:        "all three sets",
+			requested:   []string{FeatureStatefulResponses, FeatureTokenInput, "from_the_future", FeatureKVAwareSelection, FeatureStatefulResponses},
+			allowed:     []string{FeatureKVAwareSelection, FeatureTokenInput},
+			wantEnabled: []string{FeatureKVAwareSelection},
+			wantDropped: []DroppedFeature{
+				{FeatureStatefulResponses, DropNotAllowed},
+				{FeatureTokenInput, DropUnsupported},
+				{"from_the_future", DropUnknown},
+			},
+		},
+		{
+			name:        "announced in pool-link order",
+			requested:   []string{FeatureStatefulResponses, FeatureKVAwareSelection},
+			allowed:     all,
+			wantEnabled: []string{FeatureKVAwareSelection, FeatureStatefulResponses},
+		},
+		{
+			name:        "P2 features are supported by no openai_http pool",
+			requested:   []string{FeatureMidStreamMigration, FeatureRenderedRequests},
+			allowed:     all,
+			wantEnabled: []string{},
+			wantDropped: []DroppedFeature{{FeatureMidStreamMigration, DropUnsupported}, {FeatureRenderedRequests, DropUnsupported}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			enabled, dropped := Features(tt.requested, tt.allowed)
+			assert.Equal(t, tt.wantEnabled, enabled)
+			assert.Equal(t, tt.wantDropped, dropped)
+		})
+	}
+	assert.Equal(t, "token_input (not supported by backend kind openai_http)", DroppedFeature{FeatureTokenInput, DropUnsupported}.String())
+	for _, f := range all {
+		assert.True(t, KnownFeature(f), f)
+	}
+	assert.False(t, KnownFeature("kv-aware-selection"))
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-03 (SRD MDL-01): the generation is the
+// creation time in Unix milliseconds, not metadata.generation, and it rises
+// across a delete and recreate.
+func TestGeneration(t *testing.T) {
+	ep := endpoint()
+	ep.Generation = 7
+	got, err := Generation(ep)
+	require.NoError(t, err)
+	assert.Equal(t, created.UnixMilli(), got)
+	assert.Equal(t, int64(1796342400000), got)
+
+	recreated := endpoint()
+	recreated.Generation = 1
+	recreated.CreationTimestamp = metav1.NewTime(created.Add(time.Second))
+	again, err := Generation(recreated)
+	require.NoError(t, err)
+	assert.Greater(t, again, got, "a recreated endpoint has a higher generation although metadata.generation restarted")
+
+	_, err = Generation(&pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "y"}})
+	assert.EqualError(t, err, "InferenceEndpoint y/x has no creation time")
+}
+
+// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-16 (SRD BKD-05): the rendered
+// declaration, byte for byte.
+func TestRenderGolden(t *testing.T) {
+	ep := endpoint()
+	ep.Spec.ModelName = "meta/llama-3.1-8b-instruct<&>"
+	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{FeatureStatefulResponses, FeatureKVAwareSelection, FeatureTokenInput}, Weight: ptr.To[int32](40)}
+	got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection, FeatureStatefulResponses})
+	require.Nil(t, refusal)
+	want := `{"backend_kind":"openai_http","features":["kv_aware_selection","stateful_responses"],"routing_key":"tenant-a",` +
+		`"models":[{"name":"meta/llama-3.1-8b-instruct<&>"}],"desired_state":"active","weight":40,"generation":1796342400000}` + "\n"
+	assert.Equal(t, want, got.JSON)
+	assert.Equal(t, []DroppedFeature{{FeatureTokenInput, DropUnsupported}}, got.Dropped)
+	assert.Equal(t, Declaration{
+		BackendKind:  "openai_http",
+		Features:     []string{FeatureKVAwareSelection, FeatureStatefulResponses},
+		RoutingKey:   "tenant-a",
+		Models:       []Model{{Name: "meta/llama-3.1-8b-instruct<&>"}},
+		DesiredState: "active",
+		Weight:       ptr.To[int32](40),
+		Generation:   1796342400000,
+	}, got.Declaration)
+
+	// Without spec.l2: no features, and no weight, which Stargate reads as 100.
+	minimal, refusal := Render(endpoint(), teamA, nil)
+	require.Nil(t, refusal)
+	assert.Equal(t, `{"backend_kind":"openai_http","features":[],"routing_key":"tenant-a",`+
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","generation":1796342400000}`+"\n", minimal.JSON)
+	assert.Empty(t, minimal.Dropped)
+
+	// Weight 0 is a weight, not an absent one.
+	zero := endpoint()
+	zero.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](0)}
+	z, refusal := Render(zero, teamA, nil)
+	require.Nil(t, refusal)
+	assert.Contains(t, z.JSON, `"weight":0,`)
+}
+
+// The desired state has one source, which a platform drain (D-DEP-15, out of
+// scope) will extend.
+func TestDesiredStateIsActive(t *testing.T) {
+	assert.Equal(t, "active", desiredState())
+}
+
+// D-DEP-08 (SRD MDL-12): without the namespace's routing key label no pool is
+// rendered.
+func TestRenderRefusesWithoutRoutingKey(t *testing.T) {
+	for name, labels := range map[string]map[string]string{
+		"no labels":   nil,
+		"no label":    {"kubernetes.io/metadata.name": "team-a"},
+		"empty label": {RoutingKeyLabel: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, refusal := Render(endpoint(), labels, nil)
+			assert.Nil(t, got)
+			require.NotNil(t, refusal)
+			assert.Equal(t, pylonv1alpha1.L2AcceptedReasonNoRoutingKey, refusal.Reason)
+			assert.Equal(t, `Namespace "team-a" has no l2.nvidia.com/routing-key label, so the pool has no routing key; the platform sets it, and no pool is rendered until it does`, refusal.Message)
+		})
+	}
+}
+
+// D-DEP-08 (SRD MDL-12): what pool-link's reader would refuse is refused
+// before it is written.
+func TestRenderRefusesInvalidDeclarations(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*pylonv1alpha1.InferenceEndpoint)
+		want   string
+	}{
+		{name: "blank model", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.ModelName = "  " }, want: "spec.modelName is blank"},
+		{name: "no creation time", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.CreationTimestamp = metav1.Time{} }, want: "has no creation time"},
+		{name: "weight above 100", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](101)}
+		}, want: "spec.l2.weight 101 is outside 0 to 100"},
+		{name: "negative weight", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](-1)}
+		}, want: "spec.l2.weight -1 is outside 0 to 100"},
+		{name: "too large", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.ModelName = strings.Repeat("m", MaxDeclarationBytes) }, want: "more than the 65536"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ep := endpoint()
+			tt.mutate(ep)
+			got, refusal := Render(ep, teamA, nil)
+			assert.Nil(t, got)
+			require.NotNil(t, refusal)
+			assert.Equal(t, pylonv1alpha1.L2AcceptedReasonInvalidDeclaration, refusal.Reason)
+			assert.Contains(t, refusal.Message, tt.want)
+		})
+	}
+}
+
+// D-DEP-08 (SRD MDL-12): an owner cannot set an operator-owned field. The
+// API type has no field for the routing key, generation, desired state,
+// backend kind, identity, token, seed or CA, so a strict decoder (the API
+// server's strict field validation, kubectl's default) refuses them, and a
+// lenient one drops them: the declaration still takes them from the
+// namespace, the creation time and the operator.
+func TestOwnerCannotSetOperatorOwnedFields(t *testing.T) {
+	manifest := `{"apiVersion":"pylon.nvidia.com/v1alpha1","kind":"InferenceEndpoint",
+		"metadata":{"name":"llama","namespace":"team-a"},
+		"spec":{"modelName":"m","inferenceAPIFormat":{"type":"chat"},"service":{"name":"s","port":8000},"health":{"path":"/h"},
+		"l2":{"features":["kv_aware_selection"],"weight":10,%s}}}`
+	for _, field := range []string{
+		`"routingKey":"tenant-b"`, `"routing_key":"tenant-b"`, `"generation":99`, `"desiredState":"draining"`,
+		`"desired_state":"draining"`, `"backendKind":"dynamo"`, `"serviceAccount":"other"`, `"token":"x"`,
+		`"discoverySeed":"https://evil"`, `"caConfigMap":"x"`, `"models":[{"name":"other"}]`,
+	} {
+		t.Run(field, func(t *testing.T) {
+			text := strings.Replace(manifest, "%s", field, 1)
+			strict := json.NewDecoder(bytes.NewReader([]byte(text)))
+			strict.DisallowUnknownFields()
+			var refused pylonv1alpha1.InferenceEndpoint
+			err := strict.Decode(&refused)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unknown field")
+
+			var ep pylonv1alpha1.InferenceEndpoint
+			require.NoError(t, json.Unmarshal([]byte(text), &ep))
+			ep.CreationTimestamp = metav1.NewTime(created)
+			got, refusal := Render(&ep, teamA, []string{FeatureKVAwareSelection})
+			require.Nil(t, refusal)
+			assert.Equal(t, "tenant-a", got.Declaration.RoutingKey)
+			assert.Equal(t, created.UnixMilli(), got.Declaration.Generation)
+			assert.Equal(t, "active", got.Declaration.DesiredState)
+			assert.Equal(t, "openai_http", got.Declaration.BackendKind)
+			assert.Equal(t, []Model{{Name: "m"}}, got.Declaration.Models)
+		})
+	}
+}
+
+func TestPoolID(t *testing.T) {
+	assert.Equal(t, "spark-berlin/team-a/pylon-llama", PoolID("spark-berlin", "team-a", "pylon-llama"))
+}

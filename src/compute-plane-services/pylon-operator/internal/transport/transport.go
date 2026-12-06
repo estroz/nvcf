@@ -15,17 +15,35 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package transport reconciles the transport of an InferenceEndpoint: one
-// Pylon Deployment in the endpoint's namespace, controlled by the endpoint so
-// that deleting it garbage-collects the Deployment, and the cluster
-// credential Secret (tier T0) and router trust bundle ConfigMap replicated
-// from the operator namespace into the endpoint's namespace for the pods to
-// mount.
+// Package transport renders and reconciles the L2 pool of an
+// InferenceEndpoint in the endpoint's namespace: the pool's ServiceAccount
+// pylon-<name>, its declaration ConfigMap pylon-<name>-l2 holding pool.json,
+// a copy of the L2 CA ConfigMap from the operator namespace, and the Pylon
+// transport Deployment pylon-<name> that runs Pylon on the L2 pool path in
+// front of the endpoint's Service. The endpoint controls every object but
+// the CA copy, so deleting it garbage-collects them.
+//
+// Implements SDD 5:
+//   - D-DEP-09 (SRD MDL-01, MDL-13, MDL-18, PSA-08, PXY-03): the pool path
+//     only, with one ServiceAccount and a projected token (audience
+//     stargate) per pool, the declaration ConfigMap, the seed and the CA.
+//     The static cluster token and the gRPC registration of the pre-L2
+//     transport are gone.
+//   - D-DEP-11 (SRD MDL-14, BKD-07): the declaration is mounted without
+//     subPath and is not part of the pod template, so tuning never rolls
+//     the pods.
+//   - D-DEP-13 (SRD MDL-16, PRL-02): RemoveDeclaration removes pool.json
+//     from the ConfigMap and keeps the ConfigMap.
+//   - D-DEP-14 (SRD MDL-17, SVC-04, SVC-06): idempotent writes, only to
+//     objects that carry the managed-by label and the endpoint's owner
+//     reference; a same-named object that does not is reported, never
+//     adopted.
 package transport
 
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -34,38 +52,26 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
 )
 
-// Event reasons of a Problem.
-const (
-	// EventReasonClusterCredentialMissing: the cluster credential Secret is
-	// missing from the operator namespace or has no cluster-token key.
-	EventReasonClusterCredentialMissing = "ClusterCredentialMissing"
-	// EventReasonTrustBundleMissing: the trust bundle ConfigMap is missing
-	// from the operator namespace or has no ca.crt key.
-	EventReasonTrustBundleMissing = "TrustBundleMissing"
-	// EventReasonTransportObjectConflict: an object the transport needs
-	// exists under the same name but is not the operator's.
-	EventReasonTransportObjectConflict = "TransportObjectConflict"
-)
-
-// Problem is why the transport step could not create or update the
-// Deployment.
+// Problem is why the transport step could not render the pool. It sets
+// L2Accepted to False with Reason.
 type Problem struct {
-	// EventReason is the reason of the Warning Event the step emits.
-	EventReason string
-	// Message names the object at fault. It never contains credential
-	// material.
+	// Reason is ObjectConflict or CABundleMissing.
+	Reason pylonv1alpha1.L2AcceptedReason
+	// Message names the object at fault.
 	Message string
 }
 
 // State is what the transport step wrote and observed in one reconcile. The
-// registration observer reads it from the ReconcileContext.
+// membership step reads it from the ReconcileContext.
 type State struct {
 	// DeploymentName names the transport Deployment in the endpoint's
 	// namespace, whether or not it exists.
@@ -77,60 +83,47 @@ type State struct {
 	// zero when no Deployment exists.
 	DesiredReplicas int32
 	// ReadyReplicas is status.readyReplicas of the Deployment as read at the
-	// start of this reconcile, before any update. It is zero when no
-	// Deployment exists.
+	// start of this reconcile, before any update. A transport pod is ready
+	// once it joined a Stargate replica. Zero when no Deployment exists.
 	ReadyReplicas int32
 	// ScaledToZero is true while Ready is False with reason
 	// ModelNameMismatch.
 	ScaledToZero bool
-	// Problem is set when the Deployment could not be created or updated.
+	// NotAccepted is true when no declaration was rendered: no pool objects
+	// are written and an existing transport is scaled to zero.
+	NotAccepted bool
+	// Problem is set when the pool could not be rendered.
 	Problem *Problem
 }
 
-// FastNegative is a TransportReady and Registered verdict reached without
-// scraping Pylon.
+// FastNegative is an L2Routable verdict reached without scraping Pylon.
 type FastNegative struct {
-	TransportReady pylonv1alpha1.TransportReadyReason
-	Registered     pylonv1alpha1.RegisteredReason
-	Message        string
+	Reason  pylonv1alpha1.L2RoutableReason
+	Message string
 }
 
-// FastNegative returns the verdicts that precede any scrape result, in the
-// design's order: ScaledToZero first, then TransportPodsNotRunning when the
-// Deployment could not be created or updated or has no ready pods although
-// it wants some. ok is false otherwise, and the registration observer decides
-// from the pods' metrics.
+// FastNegative returns the L2Routable verdict that precedes any scrape:
+// ScaledToZero, then NotAccepted. ok is false otherwise, and the membership
+// observer decides from the pods' metrics.
 func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	switch {
 	case s.ScaledToZero:
-		msg := fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
-			s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch)
-		if s.Problem != nil {
-			msg += "; " + s.Problem.Message
-		}
 		return FastNegative{
-			TransportReady: pylonv1alpha1.TransportReadyReasonScaledToZero,
-			Registered:     pylonv1alpha1.RegisteredReasonScaledToZero,
-			Message:        msg,
+			Reason: pylonv1alpha1.L2RoutableReasonScaledToZero,
+			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
+				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
 		}, true
-	case s.Problem != nil:
+	case s.NotAccepted:
 		return FastNegative{
-			TransportReady: pylonv1alpha1.TransportReadyReasonTransportPodsNotRunning,
-			Registered:     pylonv1alpha1.RegisteredReasonTransportPodsNotRunning,
-			Message:        s.Problem.Message,
-		}, true
-	case s.DesiredReplicas > 0 && s.ReadyReplicas == 0:
-		return FastNegative{
-			TransportReady: pylonv1alpha1.TransportReadyReasonTransportPodsNotRunning,
-			Registered:     pylonv1alpha1.RegisteredReasonTransportPodsNotRunning,
-			Message:        fmt.Sprintf("Transport Deployment %q has no ready pods (0 of %d)", s.DeploymentName, s.DesiredReplicas),
+			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
+			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
 		}, true
 	}
 	return FastNegative{}, false
 }
 
-// Reconciler creates and updates transport Deployments and replicates the
-// credential and trust bundle they mount.
+// Reconciler renders the pool objects of an endpoint and replicates the L2
+// CA they mount.
 type Reconciler struct {
 	client client.Client
 	config config.Config
@@ -147,22 +140,27 @@ func (r *Reconciler) Config() config.Config {
 	return r.config
 }
 
-// Reconcile brings the transport of ep to its desired state and reports it.
-// ep is the reconcile's working copy: the Ready condition and status.gpu are
-// those computed earlier in the same reconcile.
+// Reconcile brings the pool of ep to its desired state and reports it. ep is
+// the reconcile's working copy: the Ready condition is the one computed
+// earlier in the same reconcile. decl is the rendered declaration, or nil
+// when it was refused.
 //
-// The Deployment is created before the backend exists, since Pylon waits for
-// the upstream. It is neither created nor updated while the credential or
-// trust bundle cannot be replicated, except that it is still scaled to zero
-// on a model name mismatch.
-func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (State, error) {
-	scaled := scaledToZero(ep)
+// The objects are written in order: ServiceAccount, declaration ConfigMap,
+// L2 CA copy, Deployment, so a new pod always finds its identity and
+// declaration. The Deployment is created before the backend exists, since
+// Pylon waits for the upstream. With no declaration nothing is created, and
+// an existing Deployment is scaled to zero without a withdrawal: its pods
+// stop and the pool's lease expires, so a later declaration with the same
+// generation is not fenced. On a Problem the Deployment is neither created
+// nor updated, except that it is still scaled to zero.
+func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (State, error) {
+	mismatch := scaledToZero(ep)
 	replicas := r.config.TransportReplicas
-	if scaled {
+	if mismatch || decl == nil {
 		replicas = 0
 	}
 	desired := Deployment(ep, r.config, replicas)
-	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: scaled}
+	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("deployment", desired.Name))
 
 	existing := &appsv1.Deployment{}
@@ -173,31 +171,28 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		existing = nil
 	}
 	if existing != nil && !metav1.IsControlledBy(existing, ep) {
-		st.Problem = &Problem{
-			EventReason: EventReasonTransportObjectConflict,
-			Message:     fmt.Sprintf("Deployment %q exists and is not controlled by this InferenceEndpoint", desired.Name),
-		}
+		st.Problem = conflict("Deployment", desired.Name, "is not controlled by this InferenceEndpoint")
 		return st, nil
 	}
 
-	problem, err := r.replicate(ctx, ep)
+	problem, err := r.render(ctx, ep, decl)
 	if err != nil {
 		return st, err
 	}
-	if problem != nil {
+	if decl == nil || problem != nil {
 		st.Problem = problem
 		if existing != nil {
 			st.ReadyReplicas = existing.Status.ReadyReplicas
 			st.DesiredReplicas = ptr.Deref(existing.Spec.Replicas, 1)
-			if scaled && st.DesiredReplicas != 0 {
-				// Scaling down needs neither credential nor trust bundle, and
-				// a wrong model must never be advertised.
+			if replicas == 0 && st.DesiredReplicas != 0 {
+				// Scaling down needs no other object, and neither a wrong
+				// model nor a refused declaration may be served.
 				scaledDown := existing.DeepCopy()
 				scaledDown.Spec.Replicas = ptr.To[int32](0)
 				if err := r.patch(ctx, existing, scaledDown); err != nil {
 					return st, err
 				}
-				log.FromContext(ctx).Info("Scaled the transport Deployment to zero", "reason", pylonv1alpha1.ReadyReasonModelNameMismatch)
+				log.FromContext(ctx).Info("Scaled the transport Deployment to zero", "modelNameMismatch", mismatch, "declared", decl != nil)
 				st.DesiredReplicas = 0
 			}
 		}
@@ -208,10 +203,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				// Invisible to the cache, so it lacks the managed-by label.
-				st.Problem = &Problem{
-					EventReason: EventReasonTransportObjectConflict,
-					Message:     fmt.Sprintf("Deployment %q exists and is not managed by %s", desired.Name, config.ManagedBy),
-				}
+				st.Problem = conflict("Deployment", desired.Name, "is not managed by "+config.ManagedBy)
 				return st, nil
 			}
 			return st, fmt.Errorf("creating Deployment %q: %w", desired.Name, err)
@@ -236,6 +228,165 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 	return st, r.update(ctx, existing, desired)
 }
 
+// render writes the ServiceAccount, the declaration and the CA copy. It
+// writes nothing without a declaration and stops at the first Problem.
+func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (*Problem, error) {
+	if decl == nil {
+		return nil, nil
+	}
+	if p, err := r.ensureServiceAccount(ctx, ep); p != nil || err != nil {
+		return p, err
+	}
+	if p, err := r.ensureDeclaration(ctx, ep, decl.JSON); p != nil || err != nil {
+		return p, err
+	}
+	if r.config.L2.CAConfigMap == "" {
+		return nil, nil
+	}
+	return r.replicateCA(ctx, ep)
+}
+
+// conflict is the Problem of an object the pool needs whose name is taken.
+func conflict(kind, name, why string) *Problem {
+	return &Problem{
+		Reason:  pylonv1alpha1.L2AcceptedReasonObjectConflict,
+		Message: fmt.Sprintf("%s %q exists and %s; the pool is not rendered until it is removed", kind, name, why),
+	}
+}
+
+// D-DEP-09 (SRD PSA-08), D-DEP-14 (SRD MDL-17): the pool's identity, owned by
+// the endpoint.
+//
+// ensureServiceAccount creates the pool's ServiceAccount, or restores the
+// operator's labels and automount setting on it. A same-named account the
+// endpoint does not control is a Problem: adopting it would give another
+// owner's identity to this pool.
+func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (*Problem, error) {
+	desired := ServiceAccount(ep)
+	existing := &corev1.ServiceAccount{}
+	err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := r.client.Create(ctx, desired); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return conflict("ServiceAccount", desired.Name, "is not managed by "+config.ManagedBy), nil
+			}
+			return nil, fmt.Errorf("creating ServiceAccount %q: %w", desired.Name, err)
+		}
+		log.FromContext(ctx).Info("Created the pool ServiceAccount", "serviceAccount", desired.Name)
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading ServiceAccount %q: %w", desired.Name, err)
+	}
+	if !metav1.IsControlledBy(existing, ep) {
+		return conflict("ServiceAccount", desired.Name, "is not controlled by this InferenceEndpoint"), nil
+	}
+	updated := existing.DeepCopy()
+	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)
+	if !equality.Semantic.DeepEqual(updated.AutomountServiceAccountToken, desired.AutomountServiceAccountToken) {
+		updated.AutomountServiceAccountToken = desired.AutomountServiceAccountToken
+		changed = true
+	}
+	if !changed {
+		return nil, nil
+	}
+	if err := r.client.Patch(ctx, updated, client.MergeFrom(existing)); err != nil {
+		return nil, fmt.Errorf("updating ServiceAccount %q: %w", desired.Name, err)
+	}
+	log.FromContext(ctx).Info("Restored the pool ServiceAccount", "serviceAccount", desired.Name)
+	return nil, nil
+}
+
+// D-DEP-11 (SRD MDL-14, BKD-07): tuning rewrites the ConfigMap, never the
+// pod template.
+//
+// ensureDeclaration creates the declaration ConfigMap, or makes pool.json its
+// only key with content poolJSON. An unchanged declaration writes nothing.
+func (r *Reconciler) ensureDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, poolJSON string) (*Problem, error) {
+	desired := DeclarationConfigMap(ep, poolJSON)
+	existing := &corev1.ConfigMap{}
+	err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := r.client.Create(ctx, desired); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				return conflict("ConfigMap", desired.Name, "is not managed by "+config.ManagedBy), nil
+			}
+			return nil, fmt.Errorf("creating ConfigMap %q: %w", desired.Name, err)
+		}
+		log.FromContext(ctx).Info("Created the pool declaration", "configMap", desired.Name)
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading ConfigMap %q: %w", desired.Name, err)
+	}
+	if !metav1.IsControlledBy(existing, ep) {
+		return conflict("ConfigMap", desired.Name, "is not controlled by this InferenceEndpoint"), nil
+	}
+	updated := existing.DeepCopy()
+	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)
+	if !maps.Equal(updated.Data, desired.Data) || len(updated.BinaryData) > 0 {
+		updated.Data, updated.BinaryData = desired.Data, nil
+		changed = true
+	}
+	if !changed {
+		return nil, nil
+	}
+	if err := r.client.Update(ctx, updated); err != nil {
+		return nil, fmt.Errorf("updating ConfigMap %q: %w", desired.Name, err)
+	}
+	log.FromContext(ctx).Info("Updated the pool declaration", "configMap", desired.Name)
+	return nil, nil
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): withdraw by removing the key, not the
+// ConfigMap.
+//
+// RemoveDeclaration removes pool.json from the declaration ConfigMap of ep
+// and keeps the ConfigMap: the kubelet then removes the file from every
+// transport pod and Pylon withdraws the pool, while deleting the ConfigMap
+// would leave the last mounted file in place. removed is true when this call
+// removed the key. A missing ConfigMap, one without the key and one the
+// endpoint does not control are left alone.
+func (r *Reconciler) RemoveDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (removed bool, err error) {
+	key := client.ObjectKey{Namespace: ep.Namespace, Name: DeclarationConfigMapName(ep)}
+	cm := &corev1.ConfigMap{}
+	if err := r.client.Get(ctx, key, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("reading ConfigMap %q: %w", key.Name, err)
+	}
+	if !metav1.IsControlledBy(cm, ep) {
+		return false, nil
+	}
+	if _, ok := cm.Data[l2.DeclarationKey]; !ok {
+		return false, nil
+	}
+	updated := cm.DeepCopy()
+	delete(updated.Data, l2.DeclarationKey)
+	if err := r.client.Update(ctx, updated); err != nil {
+		return false, fmt.Errorf("removing %s from ConfigMap %q: %w", l2.DeclarationKey, key.Name, err)
+	}
+	log.FromContext(ctx).Info("Removed the pool declaration; the transport pods withdraw the pool", "configMap", key.Name)
+	return true, nil
+}
+
+// mergeLabels sets every label of want on m and reports whether one changed.
+// Labels the operator does not set are kept.
+func mergeLabels(m *metav1.ObjectMeta, want map[string]string) bool {
+	changed := false
+	for k, v := range want {
+		if m.Labels[k] != v {
+			if m.Labels == nil {
+				m.Labels = map[string]string{}
+			}
+			m.Labels[k] = v
+			changed = true
+		}
+	}
+	return changed
+}
+
 // update writes the parts of desired that differ from existing. The template
 // is compared by SpecHashAnnotation only, so defaults the API server adds
 // never cause a write, and an unchanged spec never rolls the pods.
@@ -250,17 +401,7 @@ func (r *Reconciler) update(ctx context.Context, existing, desired *appsv1.Deplo
 		d.Spec.Replicas = ptr.To(*desired.Spec.Replicas)
 		changed = append(changed, "replicas")
 	}
-	labelsChanged := false
-	for k, v := range desired.Labels {
-		if d.Labels[k] != v {
-			if d.Labels == nil {
-				d.Labels = map[string]string{}
-			}
-			d.Labels[k] = v
-			labelsChanged = true
-		}
-	}
-	if labelsChanged {
+	if mergeLabels(&d.ObjectMeta, desired.Labels) {
 		changed = append(changed, "labels")
 	}
 	if len(changed) == 0 {

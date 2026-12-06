@@ -17,6 +17,12 @@ limitations under the License.
 
 // Package config holds the operator's command-line configuration and turns it
 // into controller-runtime manager options.
+//
+// The --l2-* flags are the platform settings of every L2 pool the operator
+// renders (SDD 5, D-DEP-09; SRD MDL-12, DSC-02): the discovery seed, the L2
+// CA, the TLS server name and insecure flag for local clusters, the default
+// input-TPS capacity, the feature allow-list (D-DEP-16) and the removal
+// bound (D-DEP-13). Owners never set them; they are per environment.
 package config
 
 import (
@@ -24,13 +30,15 @@ import (
 	"flag"
 	"fmt"
 	"math"
+	"net"
+	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -47,23 +55,26 @@ const (
 	// LeaderElectionID names the leader election lease.
 	LeaderElectionID = "pylon-operator.pylon.nvidia.com"
 
-	// DefaultClusterCredentialSecret is the Secret holding the T0 cluster
-	// credential.
-	DefaultClusterCredentialSecret = "pylon-operator-cluster-credential"
 	// DefaultProbeInterval is the health probe period.
 	DefaultProbeInterval = 10 * time.Second
 	// DefaultScrapeInterval is the transport metrics scrape period.
 	DefaultScrapeInterval = 5 * time.Second
 	// DefaultHealthProbeBindAddress serves /healthz and /readyz.
 	DefaultHealthProbeBindAddress = ":8081"
-	// DefaultInitialInputTPS is Pylon's --initial-input-tps, the input
-	// tokens per second Pylon assumes for its queue estimate until it has
-	// measured the backend. 100 is the value NVCF passes to every Pylon.
-	DefaultInitialInputTPS = 100.0
+	// DefaultInputTPSCapacity is the default --l2-input-tps-capacity: the
+	// input tokens per second Pylon assumes for a model until it has measured
+	// the backend, passed as --initial-input-tps. 100 is the value NVCF
+	// passes to every Pylon.
+	DefaultInputTPSCapacity = 100.0
+	// DefaultRemovalTimeout bounds how long a deleted endpoint waits for its
+	// pool to leave L2 before the finalizer is released (D-DEP-13, Proposed
+	// 2 min).
+	DefaultRemovalTimeout = 2 * time.Minute
 
 	// ManagedByLabel and ManagedBy mark every object the operator creates:
-	// transport Deployments and the replicated credential Secrets and trust
-	// bundle ConfigMaps. The Deployment cache is restricted to them.
+	// transport Deployments, their ServiceAccounts and declaration
+	// ConfigMaps, and the replicated L2 CA ConfigMaps. The caches of those
+	// kinds are restricted to them.
 	ManagedByLabel = "app.kubernetes.io/managed-by"
 	// ManagedBy is the ManagedByLabel value.
 	ManagedBy = "pylon-operator"
@@ -77,12 +88,15 @@ const (
 // POD_NAMESPACE is unset. A variable so tests can point it elsewhere.
 var serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
+// featureName is the shape of a pool-link feature name.
+var featureName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
+
 // Config is the parsed command line.
 type Config struct {
-	// ClusterID is the installation's cluster name, a DNS label.
+	// ClusterID is the installation's cluster name, a DNS label: the first
+	// segment of every pool ID, as Stargate's issuer registry names this
+	// cluster.
 	ClusterID string
-	// RouterGRPCAddress is the router's registration address given to Pylon.
-	RouterGRPCAddress string
 	// PylonImage is the image of the transport pods.
 	PylonImage string
 	// PylonImagePullPolicy is the transport container's imagePullPolicy.
@@ -95,7 +109,8 @@ type Config struct {
 	TransportReplicas int32
 	// ProbeInterval is the period of the backend health probe.
 	ProbeInterval time.Duration
-	// ScrapeInterval is the period of the transport metrics scrape.
+	// ScrapeInterval is the period of the transport metrics scrape, which
+	// refreshes L2Routable and L2Coverage.
 	ScrapeInterval time.Duration
 	// MetricsBindAddress is where the manager serves metrics; "0" disables.
 	MetricsBindAddress string
@@ -103,42 +118,68 @@ type Config struct {
 	HealthProbeBindAddress string
 	// LeaderElect enables leader election.
 	LeaderElect bool
-	// DevInsecureTransport disables TLS verification on the tunnel, for k3d.
-	DevInsecureTransport bool
-	// ClusterCredentialSecret is the Secret holding the cluster credential.
-	// The operator reads it in OperatorNamespace and replicates its
-	// cluster-token key into every namespace with an InferenceEndpoint.
-	ClusterCredentialSecret string
-	// OperatorNamespace is the namespace the operator runs in, where the
-	// cluster credential Secret and the trust bundle ConfigMap live.
+	// OperatorNamespace is the namespace the operator runs in, where the L2
+	// CA ConfigMap lives.
 	OperatorNamespace string
-	// TrustBundleConfigMap is the ConfigMap in OperatorNamespace whose ca.crt
-	// key holds the router's CA bundle. Empty mounts no trust bundle.
-	TrustBundleConfigMap string
-	// InitialInputTPS is passed to every transport pod as
-	// --initial-input-tps.
-	InitialInputTPS float64
+	// L2 holds the platform settings of the L2 pools.
+	L2 L2Config
+}
+
+// L2Config is the platform's L2 configuration, the same for every pool the
+// operator renders. Owners set none of it (SRD MDL-12).
+type L2Config struct {
+	// DiscoverySeed is the environment's seed, http(s)://HOST[:PORT] of the
+	// regional Stargate gRPC ingress, passed as --l2-discovery-seed. Pylon
+	// follows the Stargate replica list from it.
+	DiscoverySeed string
+	// Seeds are fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME,
+	// passed as --l2-seed, for local clusters and tests. Exclusive with
+	// DiscoverySeed.
+	Seeds []string
+	// TLSServerName is the TLS server name for every Seeds entry that names
+	// none. The replica list carries each replica's own name, so it does not
+	// apply to DiscoverySeed.
+	TLSServerName string
+	// TLSInsecure skips Stargate certificate verification (Pylon's
+	// --quic-insecure). Local clusters only; exclusive with CAConfigMap.
+	TLSInsecure bool
+	// CAConfigMap is the ConfigMap in OperatorNamespace whose ca.crt key is
+	// the L2 CA bundle that signs Stargate's certificates. The operator
+	// replicates it into each endpoint namespace and Pylon trusts it
+	// (--tls-cert-path).
+	CAConfigMap string
+	// InputTPSCapacity is the default input-TPS capacity of a pool replica,
+	// passed to Pylon as --initial-input-tps.
+	InputTPSCapacity float64
+	// AllowedFeatures is the platform's feature allow-list (D-DEP-16).
+	AllowedFeatures []string
+	// RemovalTimeout bounds the wait for a deleted endpoint's pool to leave
+	// L2 before the finalizer is released (D-DEP-13).
+	RemovalTimeout time.Duration
 }
 
 // BindFlags registers every flag on fs with its default.
 func (c *Config) BindFlags(fs *flag.FlagSet) {
-	fs.StringVar(&c.ClusterID, "cluster-id", "", "Name of this installation's cluster, a DNS label. Required.")
-	fs.StringVar(&c.RouterGRPCAddress, "router-grpc-address", "", "gRPC address of the LLM request router that transport pods register with. Required.")
+	fs.StringVar(&c.ClusterID, "cluster-id", "", "Name of this installation's cluster, a DNS label: the cluster ID Stargate's issuer registry gives this cluster. Required.")
 	fs.StringVar(&c.PylonImage, "pylon-image", "", "Container image of the Pylon transport pods. Required.")
 	fs.StringVar(&c.PylonImagePullPolicy, "pylon-image-pull-policy", "", "imagePullPolicy of the Pylon transport container: Always, IfNotPresent or Never. Empty uses the Kubernetes default.")
-	fs.Var((*namespaceList)(&c.WatchNamespaces), "watch-namespaces", "Comma-separated namespaces to watch. Empty watches all namespaces.")
+	fs.Var((*stringList)(&c.WatchNamespaces), "watch-namespaces", "Comma-separated namespaces to watch. Empty watches all namespaces.")
 	c.TransportReplicas = 1
 	fs.Var((*int32Value)(&c.TransportReplicas), "transport-replicas", "Replicas of each transport Deployment.")
 	fs.DurationVar(&c.ProbeInterval, "probe-interval", DefaultProbeInterval, "Period of the backend health probe.")
-	fs.DurationVar(&c.ScrapeInterval, "scrape-interval", DefaultScrapeInterval, "Period of the transport pod metrics scrape.")
+	fs.DurationVar(&c.ScrapeInterval, "scrape-interval", DefaultScrapeInterval, "Period of the transport pod metrics scrape, which refreshes L2Routable and L2Coverage.")
 	fs.StringVar(&c.MetricsBindAddress, "metrics-bind-address", metricsserver.DefaultBindAddress, "Address the metrics endpoint binds to. Use 0 to disable it.")
 	fs.StringVar(&c.HealthProbeBindAddress, "health-probe-bind-address", DefaultHealthProbeBindAddress, "Address the health probe endpoint binds to.")
 	fs.BoolVar(&c.LeaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")
-	fs.BoolVar(&c.DevInsecureTransport, "dev-insecure-transport", false, "Run transport pods with --quic-insecure. For local k3d clusters only.")
-	fs.StringVar(&c.ClusterCredentialSecret, "cluster-credential-secret", DefaultClusterCredentialSecret, "Secret in the operator namespace that holds the cluster credential for transport pods, in key cluster-token.")
-	fs.StringVar(&c.OperatorNamespace, "operator-namespace", defaultOperatorNamespace(), "Namespace the operator runs in. Defaults to $POD_NAMESPACE, then to the service account namespace. Required.")
-	fs.StringVar(&c.TrustBundleConfigMap, "trust-bundle-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the router CA bundle. Empty mounts none.")
-	fs.Float64Var(&c.InitialInputTPS, "initial-input-tps", DefaultInitialInputTPS, "Initial input tokens per second passed to transport pods as --initial-input-tps.")
+	fs.StringVar(&c.OperatorNamespace, "operator-namespace", defaultOperatorNamespace(), "Namespace the operator runs in, where the L2 CA ConfigMap lives. Defaults to $POD_NAMESPACE, then to the service account namespace. Required.")
+	fs.StringVar(&c.L2.DiscoverySeed, "l2-discovery-seed", "", "The environment's L2 seed, http(s)://HOST[:PORT] of the regional Stargate gRPC ingress. Pylon follows the Stargate replica list from it. Set it or --l2-seeds.")
+	fs.Var((*stringList)(&c.L2.Seeds), "l2-seeds", "Comma-separated fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME, instead of --l2-discovery-seed. For local clusters and tests.")
+	fs.StringVar(&c.L2.TLSServerName, "l2-tls-server-name", "", "TLS server name of every --l2-seeds entry that names none.")
+	fs.BoolVar(&c.L2.TLSInsecure, "l2-tls-insecure", false, "Run transport pods with --quic-insecure, which skips Stargate certificate verification. For local k3d clusters only; set it or --l2-ca-configmap.")
+	fs.StringVar(&c.L2.CAConfigMap, "l2-ca-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the L2 CA bundle that signs Stargate's certificates. Set it or --l2-tls-insecure.")
+	fs.Float64Var(&c.L2.InputTPSCapacity, "l2-input-tps-capacity", DefaultInputTPSCapacity, "Default input tokens per second of a pool replica, passed to Pylon as --initial-input-tps.")
+	fs.Var((*stringList)(&c.L2.AllowedFeatures), "l2-allowed-features", "Comma-separated L2 features the platform allows owners to turn on, for example kv_aware_selection. Empty allows none.")
+	fs.DurationVar(&c.L2.RemovalTimeout, "l2-removal-timeout", DefaultRemovalTimeout, "Longest wait for a deleted InferenceEndpoint's pool to leave L2 before its finalizer is released.")
 }
 
 // defaultOperatorNamespace returns $POD_NAMESPACE, or the namespace of the
@@ -161,9 +202,6 @@ func (c *Config) Validate() error {
 		errs = append(errs, errors.New("--cluster-id is required"))
 	} else if msgs := validation.IsDNS1123Label(c.ClusterID); len(msgs) > 0 {
 		errs = append(errs, fmt.Errorf("--cluster-id %q is not a DNS label: %s", c.ClusterID, strings.Join(msgs, "; ")))
-	}
-	if c.RouterGRPCAddress == "" {
-		errs = append(errs, errors.New("--router-grpc-address is required"))
 	}
 	if c.PylonImage == "" {
 		errs = append(errs, errors.New("--pylon-image is required"))
@@ -192,30 +230,127 @@ func (c *Config) Validate() error {
 	if c.ScrapeInterval <= 0 {
 		errs = append(errs, fmt.Errorf("--scrape-interval must be positive, got %s", c.ScrapeInterval))
 	}
-	if msgs := validation.IsDNS1123Subdomain(c.ClusterCredentialSecret); len(msgs) > 0 {
-		errs = append(errs, fmt.Errorf("--cluster-credential-secret %q is not a Secret name: %s", c.ClusterCredentialSecret, strings.Join(msgs, "; ")))
+	errs = append(errs, c.L2.validate()...)
+	return errors.Join(errs...)
+}
+
+// validate checks the platform settings against Pylon's own startup rules,
+// so a bad value fails the operator rather than every transport pod.
+func (l *L2Config) validate() []error {
+	var errs []error
+	switch {
+	case l.DiscoverySeed == "" && len(l.Seeds) == 0:
+		errs = append(errs, errors.New("set --l2-discovery-seed (the environment's seed) or --l2-seeds"))
+	case l.DiscoverySeed != "" && len(l.Seeds) > 0:
+		errs = append(errs, errors.New("--l2-discovery-seed and --l2-seeds are exclusive: set one"))
 	}
-	if c.TrustBundleConfigMap != "" {
-		if msgs := validation.IsDNS1123Subdomain(c.TrustBundleConfigMap); len(msgs) > 0 {
-			errs = append(errs, fmt.Errorf("--trust-bundle-configmap %q is not a ConfigMap name: %s", c.TrustBundleConfigMap, strings.Join(msgs, "; ")))
+	if l.DiscoverySeed != "" {
+		if err := validateSeedURL(l.DiscoverySeed); err != nil {
+			errs = append(errs, fmt.Errorf("--l2-discovery-seed %q: %w", l.DiscoverySeed, err))
+		}
+		if l.TLSServerName != "" {
+			errs = append(errs, errors.New("--l2-tls-server-name applies to --l2-seeds only; the replica list names each replica's server"))
 		}
 	}
-	if !(c.InitialInputTPS > 0) || math.IsInf(c.InitialInputTPS, 0) {
-		errs = append(errs, fmt.Errorf("--initial-input-tps must be a positive number, got %v", c.InitialInputTPS))
+	for _, seed := range l.Seeds {
+		if err := validateSeed(seed); err != nil {
+			errs = append(errs, fmt.Errorf("--l2-seeds entry %q: %w", seed, err))
+		}
 	}
-	return errors.Join(errs...)
+	if l.TLSServerName != "" {
+		if msgs := validation.IsDNS1123Subdomain(l.TLSServerName); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("--l2-tls-server-name %q is not a DNS name: %s", l.TLSServerName, strings.Join(msgs, "; ")))
+		}
+	}
+	switch {
+	case l.CAConfigMap == "" && !l.TLSInsecure:
+		errs = append(errs, errors.New("set --l2-ca-configmap (the L2 CA bundle), or --l2-tls-insecure for a local cluster"))
+	case l.CAConfigMap != "" && l.TLSInsecure:
+		errs = append(errs, errors.New("--l2-ca-configmap and --l2-tls-insecure are exclusive: set one"))
+	}
+	if l.CAConfigMap != "" {
+		if msgs := validation.IsDNS1123Subdomain(l.CAConfigMap); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("--l2-ca-configmap %q is not a ConfigMap name: %s", l.CAConfigMap, strings.Join(msgs, "; ")))
+		}
+	}
+	if !(l.InputTPSCapacity > 0) || math.IsInf(l.InputTPSCapacity, 0) {
+		errs = append(errs, fmt.Errorf("--l2-input-tps-capacity must be a positive number, got %v", l.InputTPSCapacity))
+	}
+	for _, f := range l.AllowedFeatures {
+		if !featureName.MatchString(f) {
+			errs = append(errs, fmt.Errorf("--l2-allowed-features entry %q is not a feature name", f))
+		}
+	}
+	if l.RemovalTimeout <= 0 {
+		errs = append(errs, fmt.Errorf("--l2-removal-timeout must be positive, got %s", l.RemovalTimeout))
+	}
+	return errs
+}
+
+// validateSeedURL accepts http(s)://HOST[:PORT] with nothing after the
+// authority, as Pylon's --l2-discovery-seed does.
+func validateSeedURL(seed string) error {
+	u, err := url.Parse(seed)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("must be http(s)://HOST[:PORT]")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return errors.New("has no host")
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("must be http(s)://HOST[:PORT] with no user, path, query or fragment")
+	}
+	return nil
+}
+
+// validateSeed accepts HOST:PORT or HOST:PORT=SERVER_NAME, Pylon's --l2-seed.
+func validateSeed(seed string) error {
+	addr, name, named := strings.Cut(seed, "=")
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("must be HOST:PORT or HOST:PORT=SERVER_NAME: %w", err)
+	}
+	if host == "" {
+		return errors.New("has no host")
+	}
+	if p, err := strconv.ParseUint(port, 10, 16); err != nil || p == 0 {
+		return fmt.Errorf("port %q is not 1 to 65535", port)
+	}
+	if named {
+		if msgs := validation.IsDNS1123Subdomain(name); len(msgs) > 0 {
+			return fmt.Errorf("server name %q is not a DNS name: %s", name, strings.Join(msgs, "; "))
+		}
+	}
+	return nil
+}
+
+// PylonSeeds are the --l2-seed values of every transport pod: Seeds, with
+// TLSServerName appended to each entry that names no server.
+func (l *L2Config) PylonSeeds() []string {
+	out := make([]string, 0, len(l.Seeds))
+	for _, seed := range l.Seeds {
+		if l.TLSServerName != "" && !strings.Contains(seed, "=") {
+			seed += "=" + l.TLSServerName
+		}
+		out = append(out, seed)
+	}
+	return out
 }
 
 // ManagerOptions builds the controller-runtime manager options. When
 // WatchNamespaces is set, caches of namespaced objects are restricted to those
-// namespaces; cluster-scoped objects such as Nodes are unaffected.
+// namespaces; cluster-scoped objects such as Nodes and Namespaces are
+// unaffected.
 //
-// The caches of the objects the transport step and the registration
-// observer read are narrowed further: Deployments and Pods to those labelled
-// ManagedByLabel=ManagedBy, which are the transport Deployments and their
-// pods, and Secrets and ConfigMaps to the configured credential and trust
-// bundle names in the watched namespaces plus OperatorNamespace, where the
-// sources live. No other Pod, Secret or ConfigMap is ever cached.
+// The caches of the objects the transport step and the membership observer
+// read are narrowed further: Deployments, Pods and ServiceAccounts to those
+// labelled ManagedByLabel=ManagedBy, which are the transport Deployments,
+// their pods and their ServiceAccounts, and ConfigMaps to the labelled ones
+// (declarations and L2 CA copies) plus every ConfigMap of OperatorNamespace,
+// where the L2 CA source lives. No Secret is ever read.
 func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
 	opts := ctrl.Options{
 		Scheme:                        scheme,
@@ -234,55 +369,54 @@ func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
 	}
 	managed := labels.SelectorFromSet(labels.Set{ManagedByLabel: ManagedBy})
 	opts.Cache.ByObject = map[client.Object]cache.ByObject{
-		&appsv1.Deployment{}: {Label: managed},
-		&corev1.Pod{}:        {Label: managed},
-		&corev1.Secret{}:     c.sourceAndReplicas(c.ClusterCredentialSecret),
-	}
-	if c.TrustBundleConfigMap != "" {
-		opts.Cache.ByObject[&corev1.ConfigMap{}] = c.sourceAndReplicas(c.TrustBundleConfigMap)
+		&appsv1.Deployment{}:     {Label: managed},
+		&corev1.Pod{}:            {Label: managed},
+		&corev1.ServiceAccount{}: {Label: managed},
+		&corev1.ConfigMap{}:      {Namespaces: c.configMapNamespaces(managed)},
 	}
 	return opts
 }
 
-// sourceAndReplicas caches the objects called name in the watched namespaces
-// and in OperatorNamespace. A nil Namespaces map means every namespace.
-func (c *Config) sourceAndReplicas(name string) cache.ByObject {
-	by := cache.ByObject{Field: fields.OneTermEqualSelector("metadata.name", name)}
-	if len(c.WatchNamespaces) > 0 {
-		by.Namespaces = make(map[string]cache.Config, len(c.WatchNamespaces)+1)
-		for _, ns := range append([]string{c.OperatorNamespace}, c.WatchNamespaces...) {
-			if ns != "" {
-				by.Namespaces[ns] = cache.Config{}
-			}
-		}
+// configMapNamespaces caches the labelled ConfigMaps of every watched
+// namespace, or of every namespace, and all ConfigMaps of OperatorNamespace.
+func (c *Config) configMapNamespaces(managed labels.Selector) map[string]cache.Config {
+	out := map[string]cache.Config{}
+	if len(c.WatchNamespaces) == 0 {
+		out[cache.AllNamespaces] = cache.Config{LabelSelector: managed}
 	}
-	return by
+	for _, ns := range c.WatchNamespaces {
+		out[ns] = cache.Config{LabelSelector: managed}
+	}
+	if c.OperatorNamespace != "" {
+		out[c.OperatorNamespace] = cache.Config{}
+	}
+	return out
 }
 
-// namespaceList is a flag.Value for a comma-separated, de-duplicated and
-// sorted list of namespaces.
-type namespaceList []string
+// stringList is a flag.Value for a comma-separated, de-duplicated and sorted
+// list.
+type stringList []string
 
-func (l *namespaceList) String() string {
+func (l *stringList) String() string {
 	if l == nil {
 		return ""
 	}
 	return strings.Join(*l, ",")
 }
 
-func (l *namespaceList) Set(value string) error {
+func (l *stringList) Set(value string) error {
 	seen := map[string]struct{}{}
 	out := []string{}
-	for _, ns := range strings.Split(value, ",") {
-		ns = strings.TrimSpace(ns)
-		if ns == "" {
+	for _, item := range strings.Split(value, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
 			continue
 		}
-		if _, ok := seen[ns]; ok {
+		if _, ok := seen[item]; ok {
 			continue
 		}
-		seen[ns] = struct{}{}
-		out = append(out, ns)
+		seen[item] = struct{}{}
+		out = append(out, item)
 	}
 	sort.Strings(out)
 	*l = out

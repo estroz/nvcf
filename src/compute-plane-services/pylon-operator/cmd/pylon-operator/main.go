@@ -16,8 +16,9 @@ limitations under the License.
 */
 
 // Command pylon-operator reconciles InferenceEndpoint objects: it probes the
-// backend Service, resolves the GPU type, runs a Pylon transport Deployment
-// per endpoint and reports status.
+// backend Service, resolves the GPU type, renders each endpoint's L2 pool
+// (ServiceAccount, declaration ConfigMap and a Pylon transport Deployment on
+// the pool path) and reports status from the transport pods' membership.
 package main
 
 import (
@@ -34,9 +35,9 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/controller"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/gpu"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/prober"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/registration"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/version"
 )
@@ -64,7 +65,11 @@ func main() {
 		"watchNamespaces", cfg.WatchNamespaces,
 		"probeInterval", cfg.ProbeInterval.String(),
 		"scrapeInterval", cfg.ScrapeInterval.String(),
-		"leaderElect", cfg.LeaderElect)...)
+		"leaderElect", cfg.LeaderElect,
+		"l2DiscoverySeed", cfg.L2.DiscoverySeed,
+		"l2Seeds", cfg.L2.Seeds,
+		"l2TLSInsecure", cfg.L2.TLSInsecure,
+		"l2AllowedFeatures", cfg.L2.AllowedFeatures)...)
 
 	if err := run(ctrl.SetupSignalHandler(), cfg); err != nil {
 		setupLog.Error(err, "pylon-operator stopped with an error")
@@ -87,18 +92,16 @@ func run(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 
+	t := transport.New(mgr.GetClient(), cfg)
+	o := membership.New(mgr.GetClient(), m)
 	reconciler := controller.NewReconciler(controller.Options{
-		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor(eventSource),
-		Config:   cfg,
-		Metrics:  m,
-		Steps: controller.DefaultSteps(
-			mgr.GetClient(),
-			prober.New(m),
-			&gpu.Resolver{Reader: mgr.GetClient()},
-			transport.New(mgr.GetClient(), cfg),
-			registration.New(mgr.GetClient(), m),
-		),
+		Client:     mgr.GetClient(),
+		Recorder:   mgr.GetEventRecorderFor(eventSource),
+		Config:     cfg,
+		Metrics:    m,
+		Steps:      controller.DefaultSteps(mgr.GetClient(), prober.New(m), &gpu.Resolver{Reader: mgr.GetClient()}, t, o),
+		Transport:  t,
+		Membership: o,
 	})
 	if err := reconciler.SetupWithManager(ctx, mgr); err != nil {
 		return err

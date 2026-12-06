@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	corev1 "k8s.io/api/core/v1"
@@ -39,7 +40,9 @@ import (
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
 // conflictRetryDelay is the requeue delay after an optimistic-lock conflict
@@ -48,11 +51,14 @@ const conflictRetryDelay = time.Second
 
 // Reconciler reconciles InferenceEndpoint objects.
 type Reconciler struct {
-	client   client.Client
-	recorder record.EventRecorder
-	config   config.Config
-	metrics  *metrics.Metrics
-	steps    []Step
+	client     client.Client
+	recorder   record.EventRecorder
+	config     config.Config
+	metrics    *metrics.Metrics
+	steps      []Step
+	transport  *transport.Reconciler
+	membership MembershipReader
+	now        func() time.Time
 }
 
 // Options configures NewReconciler.
@@ -67,40 +73,63 @@ type Options struct {
 	Metrics *metrics.Metrics
 	// Steps is the reconcile pipeline, normally DefaultSteps.
 	Steps []Step
+	// Transport removes a deleted endpoint's declaration (D-DEP-13). Nil
+	// releases the finalizer at once: without a transport no pool exists.
+	Transport *transport.Reconciler
+	// Membership tells when a deleted endpoint's pool has left L2. Nil
+	// releases the finalizer at once.
+	Membership MembershipReader
+	// Now is the clock of the removal bound. Nil is time.Now.
+	Now func() time.Time
 }
 
 // NewReconciler returns a Reconciler.
 func NewReconciler(o Options) *Reconciler {
+	now := o.Now
+	if now == nil {
+		now = time.Now
+	}
 	return &Reconciler{
-		client:   o.Client,
-		recorder: o.Recorder,
-		config:   o.Config,
-		metrics:  o.Metrics,
-		steps:    o.Steps,
+		client:     o.Client,
+		recorder:   o.Recorder,
+		config:     o.Config,
+		metrics:    o.Metrics,
+		steps:      o.Steps,
+		transport:  o.Transport,
+		membership: o.Membership,
+		now:        now,
 	}
 }
 
-// +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints,verbs=get;list;watch
-// +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/status,verbs=get;update;patch
+// D-DEP-14 (SRD MDL-17, SVC-06): least privilege. The rules cover exactly
+// what the operator reads and renders; it reads no Secret and needs no
+// serviceaccounts/token, since the pool token is a projected volume.
+//
+// +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/status,verbs=get;patch
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
-// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
 
-// The finalizers rule lets the transport Deployment's ownerReference set
+// The patch rule on inferenceendpoints adds and removes the l2.nvidia.com/pool
+// finalizer. The finalizers rule lets owner references set
 // blockOwnerDeletion where the OwnerReferencesPermissionEnforcement admission
-// plugin is enabled. Secrets and ConfigMaps are cached only under the
-// configured names, and Pods only with the managed-by label of transport
-// pods; see config.ManagerOptions.
+// plugin is enabled. Deployments, Pods and ServiceAccounts are cached only
+// with the managed-by label, and ConfigMaps only with it or in the operator
+// namespace; see config.ManagerOptions.
 
 // Reconcile runs the steps for one InferenceEndpoint, patches its status and
 // emits Events for condition transitions. It requeues after the probe
-// interval, or sooner when a step asks for it.
+// interval, or sooner when a step asks for it. It first puts the
+// l2.nvidia.com/pool finalizer on the endpoint; a deleted endpoint runs the
+// removal flow instead of the steps (D-DEP-13).
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("clusterId", r.config.ClusterID)
 	ctx = log.IntoContext(ctx, logger)
@@ -113,11 +142,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, fmt.Errorf("reading InferenceEndpoint: %w", err)
 	}
-	if !ep.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
-	}
 	logger = logger.WithValues("model", ep.Spec.ModelName)
 	ctx = log.IntoContext(ctx, logger)
+	if !ep.DeletionTimestamp.IsZero() {
+		return r.remove(ctx, req.NamespacedName, ep)
+	}
+	if err := r.addFinalizer(ctx, ep); err != nil {
+		return r.metadataPatchFailed(ctx, req.NamespacedName, fmt.Errorf("adding finalizer %s: %w", l2.Finalizer, err))
+	}
 
 	original := ep.DeepCopy()
 	rc := newReconcileContext(ep, r.config)
@@ -153,15 +185,38 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: rc.requeueAfter}, nil
 }
 
-// forget drops the metrics and the steps' in-memory state of an endpoint
-// that no longer exists.
+// forget drops the metrics of an endpoint that no longer exists.
 func (r *Reconciler) forget(key types.NamespacedName) {
 	r.metrics.ForgetEndpoint(key.String())
-	for _, s := range r.steps {
-		if f, ok := s.(Forgetter); ok {
-			f.Forget(key)
-		}
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): the finalizer is on the endpoint before any
+// pool object exists, so a deletion always withdraws the pool first.
+//
+// addFinalizer puts l2.nvidia.com/pool on ep. The patch carries the whole
+// finalizers list, so it is sent with an optimistic lock and never drops
+// another controller's finalizer.
+func (r *Reconciler) addFinalizer(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) error {
+	if controllerutil.ContainsFinalizer(ep, l2.Finalizer) {
+		return nil
 	}
+	before := ep.DeepCopy()
+	controllerutil.AddFinalizer(ep, l2.Finalizer)
+	return r.client.Patch(ctx, ep, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// metadataPatchFailed handles a failed finalizer patch: a conflict retries
+// soon, a deleted endpoint is forgotten, any other error is returned.
+func (r *Reconciler) metadataPatchFailed(ctx context.Context, key types.NamespacedName, err error) (ctrl.Result, error) {
+	switch {
+	case apierrors.IsConflict(err):
+		log.FromContext(ctx).V(1).Info("Finalizer patch conflicted; retrying")
+		return ctrl.Result{RequeueAfter: conflictRetryDelay}, nil
+	case apierrors.IsNotFound(err):
+		r.forget(key)
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{}, err
 }
 
 func (r *Reconciler) runSteps(ctx context.Context, rc *ReconcileContext) error {

@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "l2",
+    srcs = [
+        "l2.go",
+    ],
+    importpath = "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2",
+    visibility = ["//src/compute-plane-services/pylon-operator:__subpackages__"],
+    deps = [
+        "//src/compute-plane-services/pylon-operator/api/v1alpha1",
+    ],
+)
+
+alias(
+    name = "go_default_library",
+    actual = ":l2",
+    visibility = ["//src/compute-plane-services/pylon-operator:__subpackages__"],
+)
+
+go_test(
+    name = "l2_test",
+    srcs = [
+        "l2_test.go",
+        "poollink_conformance_test.go",
+    ],
+    embed = [":l2"],
+    deps = [
+        "//src/compute-plane-services/pylon-operator/api/v1alpha1",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+        "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_utils//ptr",
+    ],
+)

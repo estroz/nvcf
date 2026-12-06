@@ -56,10 +56,6 @@ func ScrapeFailureReasons() []ScrapeFailureReason {
 	return []ScrapeFailureReason{ScrapeFailureConnect, ScrapeFailureTimeout, ScrapeFailureStatus, ScrapeFailureParse}
 }
 
-// timeToRegisteredBuckets span a transport that registers within seconds of
-// a warm backend to one that waits out a long model weight load.
-var timeToRegisteredBuckets = []float64{1, 2, 5, 10, 30, 60, 120, 300, 600, 1200, 1800, 3600}
-
 var conditionStatuses = []metav1.ConditionStatus{
 	metav1.ConditionTrue,
 	metav1.ConditionFalse,
@@ -74,8 +70,7 @@ type Metrics struct {
 	probeDuration          prometheus.Histogram
 	probeFailures          *prometheus.CounterVec
 	transportReplicasReady *prometheus.GaugeVec
-	registered             *prometheus.GaugeVec
-	timeToRegistered       prometheus.Histogram
+	l2Routable             *prometheus.GaugeVec
 	scrapeFailures         *prometheus.CounterVec
 
 	mu         sync.Mutex
@@ -116,19 +111,12 @@ func New() *Metrics {
 			Help:      "Ready transport pods of each InferenceEndpoint, by endpoint namespace/name.",
 		}, []string{"endpoint"}),
 		// Per endpoint like transportReplicasReady.
-		registered: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		l2Routable: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace,
 			Subsystem: subsystem,
-			Name:      "registered",
-			Help:      "1 when the Registered condition of the InferenceEndpoint is True, else 0, by endpoint namespace/name.",
+			Name:      "l2_routable",
+			Help:      "1 when the L2Routable condition of the InferenceEndpoint is True, else 0, by endpoint namespace/name.",
 		}, []string{"endpoint"}),
-		timeToRegistered: prometheus.NewHistogram(prometheus.HistogramOpts{
-			Namespace: namespace,
-			Subsystem: subsystem,
-			Name:      "time_to_registered_seconds",
-			Help:      "Time from InferenceEndpoint creation to its first Registered True, observed once per endpoint.",
-			Buckets:   timeToRegisteredBuckets,
-		}),
 		scrapeFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace,
 			Subsystem: subsystem,
@@ -155,7 +143,7 @@ func New() *Metrics {
 func (m *Metrics) Collectors() []prometheus.Collector {
 	return []prometheus.Collector{
 		m.endpoints, m.probeDuration, m.probeFailures, m.transportReplicasReady,
-		m.registered, m.timeToRegistered, m.scrapeFailures,
+		m.l2Routable, m.scrapeFailures,
 	}
 }
 
@@ -185,15 +173,6 @@ func (m *Metrics) IncProbeFailure(reason pylonv1alpha1.ReadyReason) {
 	m.probeFailures.WithLabelValues(string(reason)).Inc()
 }
 
-// ObserveTimeToRegistered records the time from an endpoint's creation to
-// its first Registered True. Call it once per endpoint.
-func (m *Metrics) ObserveTimeToRegistered(d time.Duration) {
-	if m == nil {
-		return
-	}
-	m.timeToRegistered.Observe(d.Seconds())
-}
-
 // IncScrapeFailure counts a failed scrape of a transport pod's metrics.
 func (m *Metrics) IncScrapeFailure(reason ScrapeFailureReason) {
 	if m == nil {
@@ -204,7 +183,7 @@ func (m *Metrics) IncScrapeFailure(reason ScrapeFailureReason) {
 
 // SetEndpointConditions records the condition statuses of one endpoint,
 // keyed by namespace/name, and refreshes the endpoints gauge and the
-// endpoint's registered gauge. Condition types the operator does not own
+// endpoint's l2_routable gauge. Condition types the operator does not own
 // are ignored.
 func (m *Metrics) SetEndpointConditions(key string, conditions []metav1.Condition) {
 	if m == nil {
@@ -218,11 +197,11 @@ func (m *Metrics) SetEndpointConditions(key string, conditions []metav1.Conditio
 			}
 		}
 	}
-	registered := 0.0
-	if state[pylonv1alpha1.ConditionRegistered] == metav1.ConditionTrue {
-		registered = 1
+	routable := 0.0
+	if state[pylonv1alpha1.ConditionL2Routable] == metav1.ConditionTrue {
+		routable = 1
 	}
-	m.registered.WithLabelValues(key).Set(registered)
+	m.l2Routable.WithLabelValues(key).Set(routable)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.conditions[key] = state
@@ -244,7 +223,7 @@ func (m *Metrics) ForgetEndpoint(key string) {
 		return
 	}
 	m.transportReplicasReady.DeleteLabelValues(key)
-	m.registered.DeleteLabelValues(key)
+	m.l2Routable.DeleteLabelValues(key)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.conditions[key]; !ok {

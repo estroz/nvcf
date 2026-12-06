@@ -1,0 +1,182 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
+)
+
+// transportPod is a running transport pod of the test endpoint, visible to
+// the observer's pod list.
+func transportPod(name string) *corev1.Pod {
+	labels := transport.PodLabels(inferenceEndpoint(1))
+	labels[config.ManagedByLabel] = config.ManagedBy
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: labels},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.5"},
+	}
+}
+
+// fakeMembership is a fake metrics source: it returns the snapshots it is
+// given, the last one again once they run out, and counts its calls.
+type fakeMembership struct {
+	mu        sync.Mutex
+	snapshots []membership.Snapshot
+	err       error
+	calls     int
+}
+
+func (m *fakeMembership) Read(_ context.Context, namespace string, podLabels map[string]string) (membership.Snapshot, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls++
+	if namespace != testNamespace || podLabels[transport.EndpointLabel] != testName {
+		return membership.Snapshot{}, fmt.Errorf("unexpected selector %s %v", namespace, podLabels)
+	}
+	if m.err != nil {
+		return membership.Snapshot{}, m.err
+	}
+	if len(m.snapshots) == 0 {
+		return membership.Snapshot{}, nil
+	}
+	s := m.snapshots[0]
+	if len(m.snapshots) > 1 {
+		m.snapshots = m.snapshots[1:]
+	}
+	return s, nil
+}
+
+func (m *fakeMembership) NextScrape(interval time.Duration) time.Duration { return interval }
+
+func (m *fakeMembership) set(snapshots ...membership.Snapshot) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.snapshots = snapshots
+}
+
+// members is a snapshot of one running, scraped pod with the given
+// membership per Stargate replica.
+func members(stargates map[string]bool) membership.Snapshot {
+	return membership.Snapshot{Pods: []membership.Pod{{
+		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates},
+	}}}
+}
+
+// l2RoutableGauge returns nvcf_pylon_operator_l2_routable for endpoint.
+func (f *fixture) l2RoutableGauge(endpoint string) (float64, bool) {
+	f.t.Helper()
+	families, err := f.registry.Gather()
+	require.NoError(f.t, err)
+	for _, fam := range families {
+		if fam.GetName() != "nvcf_pylon_operator_l2_routable" {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			if m.GetLabel()[0].GetValue() == endpoint {
+				return m.GetGauge().GetValue(), true
+			}
+		}
+	}
+	return 0, false
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable, L2Coverage and
+// status.l2 from Pylon's pylon_l2_stargate_member, scraped from the
+// transport pod.
+func TestMembershipStepFromPylonMetrics(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12"))...))
+	f.pylon.set("# TYPE pylon_l2_stargate_member gauge\n" +
+		"pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n" +
+		"pylon_l2_stargate_member{stargate=\"region-b/sg-0\"} 1\n" +
+		"pylon_l2_joined 1\n")
+	res := f.mustReconcile()
+	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, res, "requeued within the scrape interval")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
+		`1 of 1 transport pods are members of 2 Stargate replicas ("region-a/sg-0", "region-b/sg-0")`)
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+	got := f.endpoint().Status.L2
+	assert.Equal(t, int32(2), got.Stargates)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12", MemberOf: 2, Stargates: 2}}, got.Replicas)
+	gauge, ok := f.l2RoutableGauge("models/llama")
+	require.True(t, ok)
+	assert.Equal(t, 1.0, gauge)
+
+	// One Stargate replica drops the pod: routable, not covering.
+	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-b/sg-0\"} 0\n")
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "Partial",
+		`Members of 1 of 2 Stargate replicas; no transport pod is a member of 1 Stargate replica ("region-b/sg-0")`)
+	assert.Equal(t, int32(1), f.endpoint().Status.L2.Stargates)
+
+	// Refused everywhere.
+	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\n")
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotMember")
+	gauge, _ = f.l2RoutableGauge("models/llama")
+	assert.Equal(t, 0.0, gauge)
+
+	// The backend fails and the pod is no member: Pylon waits for it.
+	f.backend.health.Store(503)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
+}
+
+func TestMembershipStepWithAFakeSource(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(members(map[string]bool{}))
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "Pending", "")
+
+	m.set(members(map[string]bool{"sg-0": true}))
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+
+	// The transport's fast negative skips the scrape.
+	calls := m.calls
+	f.backend.setModels("other")
+	f.mustReconcile()
+	assert.Equal(t, calls, m.calls)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ScaledToZero", "")
+	assert.Zero(t, f.endpoint().Status.L2.Stargates)
+	assert.Empty(t, f.endpoint().Status.L2.Replicas)
+
+	m.err = fmt.Errorf("cache not synced")
+	f.backend.setModels(testModel)
+	_, err := f.reconcile()
+	require.EqualError(t, err, "step membership: cache not synced")
+}

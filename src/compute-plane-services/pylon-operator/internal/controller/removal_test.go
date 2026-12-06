@@ -1,0 +1,247 @@
+/*
+SPDX-FileCopyrightText: Copyright (c) NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
+)
+
+// deleted reconciles the endpoint once, so the pool and the finalizer exist,
+// then deletes it; the API server only marks it deleted at f.now.
+func (f *fixture) deleted() {
+	f.t.Helper()
+	f.mustReconcile()
+	ep := f.endpoint()
+	require.Contains(f.t, ep.Finalizers, l2.Finalizer)
+	require.Contains(f.t, f.declaration(), `"generation":1796342400000`)
+	require.NoError(f.t, f.client.Delete(context.Background(), ep))
+	require.False(f.t, f.endpoint().DeletionTimestamp.IsZero())
+	f.events()
+}
+
+func (f *fixture) gone() bool {
+	f.t.Helper()
+	err := f.client.Get(context.Background(), testKey, &pylonv1alpha1.InferenceEndpoint{})
+	if apierrors.IsNotFound(err) {
+		return true
+	}
+	require.NoError(f.t, err)
+	return false
+}
+
+func (f *fixture) declarationConfigMap() *corev1.ConfigMap {
+	f.t.Helper()
+	cm := &corev1.ConfigMap{}
+	require.NoError(f.t, f.client.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: "pylon-llama-l2"}, cm))
+	return cm
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): remove pool.json, keep the ConfigMap, wait
+// until no transport pod is a member, then release the finalizer.
+func TestRemovalWaitsForTheWithdrawal(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(members(map[string]bool{"sg-0": true, "sg-1": true}))
+	f.deleted()
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+	f.now = deletedAt.Add(10 * time.Second)
+
+	// 1. pool.json goes, the ConfigMap stays; both replicas are still
+	// members.
+	res := f.mustReconcile()
+	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, res)
+	cm := f.declarationConfigMap()
+	assert.NotContains(t, cm.Data, l2.DeclarationKey, "the key is removed")
+	assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer, "held while a pod is a member")
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
+		"The InferenceEndpoint is being deleted and pool.json is removed; 1 of 1 transport pods are still members of 2 Stargate replicas. "+
+			"The finalizer l2.nvidia.com/pool is released when none is, at the latest at "+deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
+	assert.Equal(t, int32(2), f.endpoint().Status.L2.Stargates)
+	events := f.events()
+	require.Len(t, events, 1)
+	assert.True(t, strings.HasPrefix(events[0], "Normal PoolWithdrawing Removed pool.json from ConfigMap \"pylon-llama-l2\"; waiting"), events[0])
+
+	// 2. One Stargate replica answered the withdraw; still waiting, no
+	// second PoolWithdrawing.
+	m.set(members(map[string]bool{"sg-0": false, "sg-1": true}))
+	f.mustReconcile()
+	assert.False(t, f.gone())
+	assert.Equal(t, int32(1), f.endpoint().Status.L2.Stargates)
+	assert.Empty(t, f.events())
+
+	// 3. No member left: the finalizer is released and the endpoint goes.
+	// Its ConfigMap, ServiceAccount and Deployment carry owner references
+	// for the garbage collector.
+	m.set(members(map[string]bool{"sg-0": false, "sg-1": false}))
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+	assert.Equal(t, []string{"Normal PoolWithdrawn No transport pod is a member of a Stargate replica; released the finalizer l2.nvidia.com/pool"}, f.events())
+	assert.True(t, metav1.IsControlledBy(f.declarationConfigMap(), inferenceEndpoint(1)))
+
+	// The next reconcile finds nothing and forgets the endpoint.
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	_, ok := f.l2RoutableGauge("models/llama")
+	assert.False(t, ok)
+}
+
+// D-DEP-13 (SRD MDL-16): the wait is bounded.
+func TestRemovalBound(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(members(map[string]bool{"sg-0": true}))
+	f.deleted()
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+
+	// Two seconds before the bound, the requeue is capped at the bound.
+	f.now = deletedAt.Add(2*time.Minute - 2*time.Second)
+	assert.Equal(t, reconcile.Result{RequeueAfter: 2 * time.Second}, f.mustReconcile())
+	f.events()
+
+	// At the bound the finalizer goes although a pod is still a member.
+	f.now = deletedAt.Add(2 * time.Minute)
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+	events := f.events()
+	require.Len(t, events, 1)
+	assert.True(t, strings.HasPrefix(events[0], "Warning PoolWithdrawalTimedOut Transport pods were still members of 1 Stargate replicas 2m0s after the deletion"), events[0])
+}
+
+// A pool that never ran is released at once, and so is one whose pods are
+// gone; another controller's finalizer stays.
+func TestRemovalWithoutMembers(t *testing.T) {
+	ep := inferenceEndpoint(1)
+	ep.Finalizers = []string{"example.com/keep"}
+	objs := withNamespace(withoutReadyTransport(healthyObjects()), namespace(testNamespace, ""))
+	objs[0] = ep
+	f := newFixture(t, withObjects(objs...))
+	f.mustReconcile()
+	assert.Equal(t, []string{"example.com/keep", l2.Finalizer}, f.endpoint().Finalizers)
+	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	f.events()
+
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.Equal(t, []string{"example.com/keep"}, f.endpoint().Finalizers, "only the pool finalizer is released")
+	assert.Equal(t, []string{"Normal PoolWithdrawn No transport pod is a member of a Stargate replica; released the finalizer l2.nvidia.com/pool"}, f.events())
+
+	// Nothing left to do.
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.Empty(t, f.events())
+}
+
+func TestRemovalErrors(t *testing.T) {
+	t.Run("membership read", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.deleted()
+		m.err = fmt.Errorf("cache not synced")
+		_, err := f.reconcile()
+		require.EqualError(t, err, "cache not synced")
+		assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer)
+	})
+
+	t.Run("declaration update", func(t *testing.T) {
+		var failing bool
+		f := newFixture(t, withObjects(healthyObjects()...), withInterceptors(interceptor.Funcs{
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok && failing {
+					return fmt.Errorf("apiserver says no")
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}))
+		f.deleted()
+		failing = true
+		_, err := f.reconcile()
+		require.EqualError(t, err, `removing pool.json from ConfigMap "pylon-llama-l2": apiserver says no`)
+		assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer)
+	})
+
+	for name, patchErr := range map[string]error{"conflict": conflict(), "other": fmt.Errorf("etcd unavailable")} {
+		t.Run("finalizer release "+name, func(t *testing.T) {
+			var failing bool
+			f := newFixture(t, withObjects(healthyObjects()...), withInterceptors(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*pylonv1alpha1.InferenceEndpoint); ok && failing {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}))
+			f.deleted()
+			failing = true
+			res, err := f.reconcile()
+			if name == "conflict" {
+				require.NoError(t, err)
+				assert.Equal(t, reconcile.Result{RequeueAfter: conflictRetryDelay}, res)
+			} else {
+				require.EqualError(t, err, "removing finalizer l2.nvidia.com/pool: etcd unavailable")
+			}
+			assert.False(t, f.gone())
+		})
+	}
+
+	t.Run("status patch while waiting", func(t *testing.T) {
+		m := &fakeMembership{}
+		var failing bool
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m), withInterceptors(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if failing {
+					return conflict()
+				}
+				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+			},
+		}))
+		m.set(members(map[string]bool{"sg-0": true}))
+		f.deleted()
+		failing = true
+		res, err := f.reconcile()
+		require.NoError(t, err)
+		assert.Equal(t, reconcile.Result{RequeueAfter: conflictRetryDelay}, res)
+	})
+}
+
+// Without a transport or membership source there is no pool to withdraw.
+func TestRemovalWithoutAPool(t *testing.T) {
+	ep := inferenceEndpoint(1)
+	ep.Finalizers = []string{l2.Finalizer}
+	f := newFixture(t, withObjects(ep), withSteps())
+	f.reconciler.transport, f.reconciler.membership = nil, nil
+	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+}
+
+var _ MembershipReader = &membership.Observer{}

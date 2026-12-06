@@ -23,7 +23,6 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 
 	corev1 "k8s.io/api/core/v1"
@@ -41,7 +40,7 @@ import (
 // only the status fields it owns. The reconciler runs the steps in order,
 // stops at the first error, and then patches status once.
 //
-// The transport reconciler and the registration observer plug in as further
+// The transport reconciler and the membership observer plug in as further
 // steps; see DefaultSteps.
 type Step interface {
 	// Name identifies the step in logs and errors.
@@ -55,12 +54,6 @@ type Step interface {
 // called before the controller is built; b is the controller's builder.
 type ManagerSetup interface {
 	SetupWithManager(ctx context.Context, mgr ctrl.Manager, b *builder.Builder) error
-}
-
-// Forgetter is implemented by steps that keep per-endpoint state in memory.
-// The reconciler calls Forget when the endpoint no longer exists.
-type Forgetter interface {
-	Forget(key types.NamespacedName)
 }
 
 // Backend is the Service named by the endpoint and its EndpointSlices.
@@ -79,9 +72,9 @@ type ReconcileContext struct {
 	Backend Backend
 	// Transport is filled in by the transport step: the transport
 	// Deployment's name and pod labels, its desired and ready replica counts,
-	// whether it is scaled to zero, and the problem, if any, that kept it
-	// from being created or updated. Nil when the transport step did not run
-	// or failed. The registration observer reads it; see
+	// whether it is scaled to zero or no pool was rendered, and the problem,
+	// if any, that kept the pool from being rendered. Nil when the transport
+	// step did not run or failed. The membership step reads it; see
 	// TransportFastNegative.
 	Transport *transport.State
 	// Config is the operator configuration.
@@ -120,21 +113,26 @@ func (rc *ReconcileContext) SetReady(status metav1.ConditionStatus, reason pylon
 	rc.setCondition(pylonv1alpha1.ConditionReady, status, string(reason), message)
 }
 
-// SetTransportReady sets the TransportReady condition.
-func (rc *ReconcileContext) SetTransportReady(status metav1.ConditionStatus, reason pylonv1alpha1.TransportReadyReason, message string) {
-	rc.setCondition(pylonv1alpha1.ConditionTransportReady, status, string(reason), message)
+// SetL2Accepted sets the L2Accepted condition.
+func (rc *ReconcileContext) SetL2Accepted(status metav1.ConditionStatus, reason pylonv1alpha1.L2AcceptedReason, message string) {
+	rc.setCondition(pylonv1alpha1.ConditionL2Accepted, status, string(reason), message)
 }
 
-// SetRegistered sets the Registered condition.
-func (rc *ReconcileContext) SetRegistered(status metav1.ConditionStatus, reason pylonv1alpha1.RegisteredReason, message string) {
-	rc.setCondition(pylonv1alpha1.ConditionRegistered, status, string(reason), message)
+// SetL2Routable sets the L2Routable condition.
+func (rc *ReconcileContext) SetL2Routable(status metav1.ConditionStatus, reason pylonv1alpha1.L2RoutableReason, message string) {
+	rc.setCondition(pylonv1alpha1.ConditionL2Routable, status, string(reason), message)
 }
 
-// TransportFastNegative reports the TransportReady and Registered verdict the
-// transport step reached without scraping Pylon: ScaledToZero, or
-// TransportPodsNotRunning. When ok is true the transport step has already set
-// both conditions and later steps must leave them; when it is false the
-// registration observer owns them.
+// SetL2Coverage sets the L2Coverage condition.
+func (rc *ReconcileContext) SetL2Coverage(status metav1.ConditionStatus, reason pylonv1alpha1.L2CoverageReason, message string) {
+	rc.setCondition(pylonv1alpha1.ConditionL2Coverage, status, string(reason), message)
+}
+
+// TransportFastNegative reports the L2Routable verdict the transport step
+// reached without scraping Pylon: ScaledToZero, or NotAccepted. When ok is
+// true the transport step has already set L2Routable and L2Coverage and
+// later steps must leave them; when it is false the membership step owns
+// them.
 func (rc *ReconcileContext) TransportFastNegative() (verdict transport.FastNegative, ok bool) {
 	if rc.Transport == nil {
 		return transport.FastNegative{}, false

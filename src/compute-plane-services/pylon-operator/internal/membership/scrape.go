@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package registration
+package membership
 
 import (
 	"bytes"
@@ -35,28 +35,20 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 )
 
-// The Pylon series the observer reads. Pylon's CI pins them with a contract
-// test and only the latest Pylon ships with the stack, so the adapter does
-// not tolerate renamed series.
+// The Pylon series the observer reads, from pylon-lib's stats/metrics.rs on
+// the pool path (docs/pylon-pool-path.md, Readiness). Pylon's tests pin them;
+// renamed series are not tolerated.
 const (
-	// StreamConnectedSeries is 1 per router while the registration stream
-	// to that router is open and acknowledged.
-	StreamConnectedSeries = "pylon_registration_stream_connected"
-	// TunnelConnectedSeries is 1 per router while the QUIC reverse tunnel to
-	// that router is up.
-	TunnelConnectedSeries = "pylon_reverse_tunnel_connected"
-	// StreamClosuresSeries counts registration stream closures by router and
-	// reason.
-	StreamClosuresSeries = "pylon_registration_stream_closures_total"
-	// RouterLabel names the router pod of a series.
-	RouterLabel = "router"
-	// ReasonLabel is the closure reason of StreamClosuresSeries.
-	ReasonLabel = "reason"
-	// ClosureUnauthenticated: the router rejected the cluster credential.
-	ClosureUnauthenticated = "unauthenticated"
-	// ClosureInvalidArgument: the router rejected the registration, for
-	// example a cluster_id that differs from the authenticated one.
-	ClosureInvalidArgument = "invalid_argument"
+	// MemberSeries is 1 while the Stargate replica named by StargateLabel
+	// counts this Pylon replica a member, else 0. The series exists while
+	// the relay role knows the Stargate replica, member or not.
+	MemberSeries = "pylon_l2_stargate_member"
+	// JoinedSeries is 1 once this Pylon replica was first a member of a
+	// Stargate replica.
+	JoinedSeries = "pylon_l2_joined"
+	// StargateLabel names the Stargate replica of MemberSeries, for example
+	// region-a/stargate-0.
+	StargateLabel = "stargate"
 )
 
 const (
@@ -67,70 +59,53 @@ const (
 	acceptHeader = "text/plain; version=0.0.4"
 )
 
-// Closure identifies one series of StreamClosuresSeries.
-type Closure struct {
-	Router string
-	Reason string
-}
-
 // Sample is what one scrape of a transport pod reports.
 type Sample struct {
-	// Streams are the routers, sorted, whose StreamConnectedSeries is
-	// non-zero.
-	Streams []string
-	// Tunnels are the routers, sorted, whose TunnelConnectedSeries is
-	// non-zero.
-	Tunnels []string
-	// Rejections are the values of StreamClosuresSeries whose reason is
-	// ClosureUnauthenticated or ClosureInvalidArgument.
-	Rejections map[Closure]float64
+	// Stargates maps each Stargate replica the pod reports to whether that
+	// replica counts the pod a member.
+	Stargates map[string]bool
+	// Joined is true once the pod was first a member of a Stargate replica.
+	Joined bool
 }
 
-// rejecting reports whether a closure reason is the router's rejection of
-// the registration rather than a disconnect.
-func rejecting(reason string) bool {
-	return reason == ClosureUnauthenticated || reason == ClosureInvalidArgument
+// MemberOf returns the Stargate replicas that count the pod a member, sorted.
+func (s Sample) MemberOf() []string {
+	var out []string
+	for id, member := range s.Stargates {
+		if member {
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
-// Parse reads a Prometheus text exposition and extracts the three series.
-// Every other family is ignored. Counters exposed under an OpenMetrics
-// family name without the _total suffix parse as untyped and are read the
-// same way.
+// Parse reads a Prometheus text exposition and extracts the membership
+// series. Every other family is ignored, and so is a member series without a
+// stargate label.
 func Parse(r io.Reader) (Sample, error) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(r)
 	if err != nil {
 		return Sample{}, err
 	}
-	s := Sample{
-		Streams:    connectedRouters(families[StreamConnectedSeries]),
-		Tunnels:    connectedRouters(families[TunnelConnectedSeries]),
-		Rejections: map[Closure]float64{},
-	}
-	if mf := families[StreamClosuresSeries]; mf != nil {
+	s := Sample{Stargates: map[string]bool{}}
+	if mf := families[MemberSeries]; mf != nil {
 		for _, m := range mf.GetMetric() {
-			c := Closure{Router: label(m, RouterLabel), Reason: label(m, ReasonLabel)}
-			if v, ok := value(m); ok && rejecting(c.Reason) {
-				s.Rejections[c] += v
+			id := label(m, StargateLabel)
+			if v, ok := value(m); ok && id != "" {
+				s.Stargates[id] = s.Stargates[id] || v > 0
+			}
+		}
+	}
+	if mf := families[JoinedSeries]; mf != nil {
+		for _, m := range mf.GetMetric() {
+			if v, ok := value(m); ok && v > 0 {
+				s.Joined = true
 			}
 		}
 	}
 	return s, nil
-}
-
-// connectedRouters returns the distinct router labels of the series in mf
-// with a non-zero value, sorted.
-func connectedRouters(mf *dto.MetricFamily) []string {
-	if mf == nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	for _, m := range mf.GetMetric() {
-		if v, ok := value(m); ok && v > 0 {
-			seen[label(m, RouterLabel)] = struct{}{}
-		}
-	}
-	return sortedKeys(seen)
 }
 
 func label(m *dto.Metric, name string) string {
@@ -153,18 +128,6 @@ func value(m *dto.Metric) (float64, bool) {
 		return m.GetUntyped().GetValue(), true
 	}
 	return 0, false
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
 }
 
 // ScrapeError is a failed scrape and its failure reason.

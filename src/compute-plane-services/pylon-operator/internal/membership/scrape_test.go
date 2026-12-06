@@ -15,7 +15,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package registration
+package membership
 
 import (
 	"context"
@@ -35,26 +35,20 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 )
 
-// pylonText is a trimmed Pylon 0.15 exposition: the three series the
-// observer reads among families it ignores.
+// pylonText is a trimmed exposition of Pylon on the pool path: the two
+// membership series, with the HELP text of pylon-lib's stats/metrics.rs,
+// among families the observer ignores.
 const pylonText = `# HELP pylon_build_info Build information.
 # TYPE pylon_build_info gauge
-pylon_build_info{version="0.15.2"} 1
-# HELP pylon_registration_stream_connected Registration stream state per router.
-# TYPE pylon_registration_stream_connected gauge
-pylon_registration_stream_connected{router="router-0"} 1
-pylon_registration_stream_connected{router="router-1"} 0
-pylon_registration_stream_connected{router="router-2"} 1
-# HELP pylon_reverse_tunnel_connected Reverse tunnel state per router.
-# TYPE pylon_reverse_tunnel_connected gauge
-pylon_reverse_tunnel_connected{router="router-0"} 1
-pylon_reverse_tunnel_connected{router="router-2"} 0
-# HELP pylon_registration_stream_closures_total Registration stream closures.
-# TYPE pylon_registration_stream_closures_total counter
-pylon_registration_stream_closures_total{router="router-1",reason="unauthenticated"} 4
-pylon_registration_stream_closures_total{router="router-1",reason="invalid_argument"} 1
-pylon_registration_stream_closures_total{router="router-1",reason="idle_timeout"} 9
-pylon_registration_stream_closures_total{router="router-0",reason="io"} 2
+pylon_build_info{version="0.16.0"} 1
+# HELP pylon_l2_stargate_member Binary gauge, L2 pool path: 1 when the Stargate replica counts this pool proxy replica a member
+# TYPE pylon_l2_stargate_member gauge
+pylon_l2_stargate_member{stargate="region-a/stargate-0"} 1
+pylon_l2_stargate_member{stargate="region-a/stargate-1"} 0
+pylon_l2_stargate_member{stargate="region-b/stargate-0"} 1
+# HELP pylon_l2_joined Binary gauge, L2 pool path: 1 once this pool proxy replica was a member of a Stargate replica; from then readiness follows Pylon's own state
+# TYPE pylon_l2_joined gauge
+pylon_l2_joined 1
 # HELP pylon_request_duration_seconds Request latency.
 # TYPE pylon_request_duration_seconds histogram
 pylon_request_duration_seconds_bucket{le="0.1"} 3
@@ -63,15 +57,16 @@ pylon_request_duration_seconds_sum 1.5
 pylon_request_duration_seconds_count 5
 `
 
+// D-DEP-12 (SRD MDL-15, OBS-11): membership per Stargate replica from
+// pylon_l2_stargate_member.
 func TestParse(t *testing.T) {
 	s, err := Parse(strings.NewReader(pylonText))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"router-0", "router-2"}, s.Streams)
-	assert.Equal(t, []string{"router-0"}, s.Tunnels)
-	assert.Equal(t, map[Closure]float64{
-		{Router: "router-1", Reason: ClosureUnauthenticated}: 4,
-		{Router: "router-1", Reason: ClosureInvalidArgument}: 1,
-	}, s.Rejections, "only rejecting reasons")
+	assert.Equal(t, Sample{
+		Stargates: map[string]bool{"region-a/stargate-0": true, "region-a/stargate-1": false, "region-b/stargate-0": true},
+		Joined:    true,
+	}, s)
+	assert.Equal(t, []string{"region-a/stargate-0", "region-b/stargate-0"}, s.MemberOf())
 }
 
 func TestParseVariants(t *testing.T) {
@@ -80,34 +75,21 @@ func TestParseVariants(t *testing.T) {
 		text string
 		want Sample
 	}{
+		{name: "empty exposition", text: "", want: Sample{Stargates: map[string]bool{}}},
 		{
-			name: "empty exposition",
-			text: "",
-			want: Sample{Rejections: map[Closure]float64{}},
+			name: "untyped samples without metadata; a series without its label is ignored",
+			text: "pylon_l2_stargate_member 1\npylon_l2_stargate_member{stargate=\"s\"} 1\npylon_l2_joined 0\n",
+			want: Sample{Stargates: map[string]bool{"s": true}},
 		},
 		{
-			name: "untyped samples without metadata and a missing router label",
-			text: "pylon_registration_stream_connected 1\npylon_reverse_tunnel_connected{router=\"r\"} 1\n",
-			want: Sample{Streams: []string{""}, Tunnels: []string{"r"}, Rejections: map[Closure]float64{}},
+			name: "a replica listed twice is a member when either says so",
+			text: "pylon_l2_stargate_member{stargate=\"s\",x=\"a\"} 0\npylon_l2_stargate_member{stargate=\"s\",x=\"b\"} 1\n",
+			want: Sample{Stargates: map[string]bool{"s": true}},
 		},
 		{
-			name: "OpenMetrics counter family without the _total suffix",
-			text: `# TYPE pylon_registration_stream_closures counter
-pylon_registration_stream_closures_total{router="r",reason="unauthenticated"} 2
-pylon_registration_stream_closures_created{router="r",reason="unauthenticated"} 1.7e+09
-# EOF
-`,
-			want: Sample{Rejections: map[Closure]float64{{Router: "r", Reason: ClosureUnauthenticated}: 2}},
-		},
-		{
-			name: "a router listed twice counts once",
-			text: "pylon_registration_stream_connected{router=\"r\",stream=\"a\"} 1\npylon_registration_stream_connected{router=\"r\",stream=\"b\"} 1\n",
-			want: Sample{Streams: []string{"r"}, Rejections: map[Closure]float64{}},
-		},
-		{
-			name: "closures of one router and reason add up",
-			text: "pylon_registration_stream_closures_total{router=\"r\",reason=\"invalid_argument\",code=\"a\"} 1\npylon_registration_stream_closures_total{router=\"r\",reason=\"invalid_argument\",code=\"b\"} 2\n",
-			want: Sample{Rejections: map[Closure]float64{{Router: "r", Reason: ClosureInvalidArgument}: 3}},
+			name: "legacy registration series are not membership",
+			text: "pylon_registration_stream_connected{router=\"r\"} 1\npylon_reverse_tunnel_connected{router=\"r\"} 1\n",
+			want: Sample{Stargates: map[string]bool{}},
 		},
 	}
 	for _, tt := range tests {
@@ -121,8 +103,8 @@ pylon_registration_stream_closures_created{router="r",reason="unauthenticated"} 
 
 func TestParseRejectsMalformedText(t *testing.T) {
 	for _, text := range []string{
-		"pylon_registration_stream_connected{router=\"r\" 1\n",
-		"pylon_registration_stream_connected{router=\"r\"} one\n",
+		"pylon_l2_stargate_member{stargate=\"r\" 1\n",
+		"pylon_l2_stargate_member{stargate=\"r\"} one\n",
 		"<html>not metrics</html>\n",
 	} {
 		_, err := Parse(strings.NewReader(text))
@@ -166,7 +148,7 @@ func TestScrapeFailures(t *testing.T) {
 	o := &Observer{Client: srv.Client(), Timeout: 200 * time.Millisecond}
 	s, err := o.scrape(context.Background(), srv.URL+"/ok")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"router-0", "router-2"}, s.Streams)
+	assert.Len(t, s.Stargates, 3)
 
 	tests := []struct {
 		url  string

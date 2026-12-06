@@ -266,9 +266,9 @@ second:
 
 | The file comes back with | Pylon |
 | --- | --- |
-| a `generation` above the withdrawn one (the pool was recreated) | rejoins without a restart, once the withdrawn tunnels have drained: announces the new declaration, dials its tunnels again (and follows the replica list again), and is unready until a Stargate replica counts it a member again (the first-join rule, [Readiness](#readiness)) |
+| a `generation` above the withdrawn one, or any `generation` after a withdrawal without one (the pool was recreated) | rejoins without a restart, once the withdrawn tunnels have drained: announces the new declaration, dials its tunnels again (and follows the replica list again), and is unready until a Stargate replica counts it a member again (the first-join rule, [Readiness](#readiness)) |
 | the same or a lower `generation`, or none | stays withdrawn, and logs it once: Stargate would refuse the announcement (it fences the withdrawn generation) |
-| anything, after a withdrawal without a `generation` | stays withdrawn until a restart |
+| no `generation`, after a withdrawal without one | stays withdrawn until a restart |
 
 A recreation that arrives while the withdrawn tunnels still finish in-flight
 requests waits for them to close; announcing on them again would let Stargate
@@ -276,10 +276,19 @@ route new requests to tunnels that refuse them with `draining`. A later
 deletion withdraws again, at the new generation. A replica that restarts reads
 the file at startup and announces whatever it finds.
 
-The same applies whatever withdrew the replica: when pool-link takes a
-Stargate's refusal of a withdrawn pool as a withdraw, the relay role is
-withdrawn as after a deletion, and Pylon closes its tunnels and waits for a
-higher generation the same way.
+The same applies whatever withdrew the replica. A sibling that read the
+deletion first withdrew the pool, and Stargate holds a tombstone for the
+withdrawn generation: it refuses this replica's next announcement with
+`pool withdrawn at generation N`. pool-link then withdraws the role itself
+(the relay role's phase becomes `Withdrawn` with Stargate's reason) and sends
+`withdraw` at that generation on its other control streams, so Stargate
+replicas without the tombstone (restarted or new) drop the pool too. Pylon
+waits until those were answered (at most the withdraw timeout, 5 s), then
+closes its tunnels; it does not redial, and it rejoins as above when its file
+comes back with a higher generation. Every Stargate replica that took a
+`withdraw` reports this replica `NotMember` with the reason `pool withdrawn`;
+readiness ignores it (the replica is withdrawn), and
+`pylon_l2_stargate_member` shows 0 until the series goes with the tunnel.
 
 ## Not Covered Yet
 

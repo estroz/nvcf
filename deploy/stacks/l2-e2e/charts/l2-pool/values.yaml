@@ -57,6 +57,11 @@ declaration:
   backend_kind: openai_http
   models: []
   desired_state: active
+  # Optional, D-PRL-02 (SRD PRL-02): the owning object's creation time in Unix milliseconds, as
+  # a string of digits. It fences a withdrawal: the pool rejoins only on a higher one.
+  # generation: "1764900000000"
+  # Test device (not part of the declaration): one ConfigMap per replica instead of one shared.
+  # perReplica: false
 
 # Stargate seed for WatchStargates (grpc path). Pylon follows the seed's remote watch
 # URLs, so one seed per pool reaches every Stargate replica in every region.

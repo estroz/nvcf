@@ -1104,6 +1104,70 @@ def pool_identity(c: Cluster, mode: str | None = None) -> str:
     return c.name if mode == "legacy" else f"{c.name}/{NAMESPACE}/{POOL_SERVICE_ACCOUNT}"
 
 
+def generation_file(c: Cluster) -> Path:
+    return STATE_DIR / f"generation-{c.name}"
+
+
+def get_generation(c: Cluster) -> int | None:
+    """The declaration generation last stamped for pool `c` (None before the first deploy)."""
+    try:
+        value = int(generation_file(c).read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return value if value >= 1 else None
+
+
+def new_generation(c: Cluster, floor: int = 0) -> int:
+    """A fresh declaration generation for pool `c`: the creation time of its declaration in Unix
+    milliseconds, as the operators stamp the owning object's (D-PRL-02 (SRD PRL-02)), and recorded
+    in the state directory. It is strictly above the last one and above `floor`, so a recreation
+    in the same millisecond still orders after what it replaces (a Kubernetes creationTimestamp
+    has one-second resolution, which would not)."""
+    gen = max(int(time.time() * 1000), (get_generation(c) or 0) + 1, floor + 1)
+    ensure_state_dir()
+    write_private(generation_file(c), f"{gen}\n")
+    return gen
+
+
+def stamped_generation(c: Cluster) -> int:
+    """The generation of the declaration deployed for `c`: the recorded one, stamped at the first
+    deploy, so a redeploy of the same pool does not change its declaration."""
+    return get_generation(c) or new_generation(c)
+
+
+def declaration_for(c: Cluster, generation: int | None = None) -> dict:
+    """The pool declaration (docs/pylon-pool-path.md) the harness writes for pool `c`."""
+    decl = {"backend_kind": "dynamo" if pool_kind(c) == "dynamo" else "openai_http",
+            "models": [{"name": MODEL}], "routing_key": ROUTING_KEY, "desired_state": "active"}
+    if generation is not None:
+        decl["generation"] = generation
+    return decl
+
+
+def declaration_text(c: Cluster, generation: int) -> str:
+    """`pool.json` as the chart renders it (sorted keys, compact), with an integer generation."""
+    return json.dumps(declaration_for(c, generation), sort_keys=True, separators=(",", ":"))
+
+
+def declaration_names(c: Cluster) -> list:
+    """The ConfigMaps that hold pool `c`'s declaration: one per replica for a multi-replica pool
+    (so a scenario can show the replicas different states), else the one shared ConfigMap."""
+    if c.backends > 1:
+        return [f"{c.name}-declaration-{i}" for i in range(c.backends)]
+    return [f"{c.name}-declaration"]
+
+
+def patch_declaration(c: Cluster, mode: str, replicas=None, generation: int | None = None) -> None:
+    """Remove (`mode` remove) or write (`add`, replacing any content) `pool.json` in the declaration
+    ConfigMap of each replica in `replicas` (indexes; all by default)."""
+    names = declaration_names(c)
+    for i in (range(len(names)) if replicas is None else replicas):
+        # a merge patch: a JSON `add` of /data/pool.json fails once the removal left no `data`
+        text = None if mode == "remove" else declaration_text(c, generation)
+        kubectl(c.context, "-n", NAMESPACE, "patch", "configmap", names[i], "--type", "merge",
+                "-p", json.dumps({"data": {"pool.json": text}}))
+
+
 def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
                 path: str | None = None) -> dict:
     mode = mode or get_auth_mode()
@@ -1131,9 +1195,12 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
         values["l2"] = {"discoverySeed": f"http://{seed_ip}:50071"}
         # D-PXY-04 (SRD PXY-04): the declaration; routing_key is the namespace's one key
         # in the issuer registry, models are covered by its `models` allowlist.
-        values["declaration"] = {"backend_kind": "dynamo" if kind == "dynamo" else "openai_http",
-                                 "models": [{"name": MODEL}],
-                                 "routing_key": ROUTING_KEY, "desired_state": "active"}
+        values["declaration"] = declaration_for(c)
+        # D-PRL-02 (SRD PRL-02): the creation time of the declaration, as a string (Helm would
+        # print a large number from a values file in exponent form, which Pylon refuses).
+        values["declaration"]["generation"] = str(stamped_generation(c))
+        if c.backends > 1:
+            values["declaration"]["perReplica"] = True
     return values
 
 
@@ -1741,6 +1808,8 @@ def cmd_down(args) -> None:
     auth_mode_file().unlink(missing_ok=True)
     pool_path_file().unlink(missing_ok=True)
     dyn_pool_file().unlink(missing_ok=True)
+    for c in POOL_CLUSTERS:
+        generation_file(c).unlink(missing_ok=True)
     for what in left:
         log(f"left {what} alone: it was not created by this harness (no {HARNESS_LABEL} label)")
     if args.purge and STATE_DIR.exists():
@@ -2317,6 +2386,109 @@ def membership_changes(samples: list, t0: float, until: float | None = None) -> 
         if key != last:
             out.append((round(t - t0, 1), dict(snap)))
             last = key
+    return out
+
+
+# Sampling and gap bounds of the withdrawal-fence checks (D-PRL-02 (SRD PRL-02)).
+SAMPLE_BOUND_S = 0.5       # the routing state is sampled at least this often
+WITHDRAW_SKEW_S = 15.0     # how much later the second replica is shown a deletion (a slow kubelet sync)
+HEARTBEAT_S = 1.0          # Stargate's default --pool-heartbeat-ms: a proxy re-announces within one
+UNROUTABLE_BOUND_S = HEARTBEAT_S + 0.5   # one heartbeat plus the sampling resolution
+
+
+def sampling_gaps(samples: list, t0: float, t1: float) -> float:
+    """The longest time between two consecutive FleetWatcher samples in [t0, t1] (the edges count
+    too), so a check that claims to watch the whole window can show it did."""
+    times = [t for t, _ in samples if t0 <= t <= t1]
+    if not times:
+        return float("inf")
+    points = [t0, *times, t1]
+    return max(b - a for a, b in zip(points, points[1:]))
+
+
+def readmissions(samples: list, t0: float, t1: float, absent: int = -1) -> list:
+    """Samples in [t0, t1] in which some replica showed the pool in its view (a count other than
+    `absent`): [(seconds after t0, {replica: count})]. A missed read (None) shows nothing."""
+    return [(round(t - t0, 2), dict(snap)) for t, snap in samples
+            if t0 <= t <= t1 and any(v is not None and v != absent for v in snap.values())]
+
+
+def unroutable_windows(samples: list, t0: float, t1: float, need: int = 1) -> list:
+    """Windows in [t0, t1] where some Stargate replica counted fewer than `need` members of the pool
+    (absent or in its lease): [(first bad sample, last bad sample, bound)], times relative to t0,
+    where `bound` is the longest the window can have lasted (from the last good sample before it
+    to the first good one after it). Missed reads (None) are skipped."""
+    out, start, prev_good, last_bad = [], None, t0, None
+    for t, snap in samples:
+        if t < t0 or t > t1:
+            continue
+        vals = [v for v in snap.values() if v is not None]
+        if not vals:
+            continue
+        if any(v < need for v in vals):
+            if start is None:
+                start = t
+            last_bad = t
+        else:
+            if start is not None:
+                out.append((round(start - t0, 2), round(last_bad - t0, 2), round(t - prev_good, 2)))
+                start = None
+            prev_good = t
+    if start is not None:
+        out.append((round(start - t0, 2), round(last_bad - t0, 2), round(t1 - prev_good, 2)))
+    return out
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def parse_pool_log(text: str) -> list:
+    """The pool events in a Stargate log: `pool announcement applied` (event `announced`) and
+    `pool declaration withdrawn; holding its tombstone` (event `withdrawn`), each with the pool,
+    the replica and the declaration generation (None when the proxy sent none)."""
+    events = []
+    for raw in text.splitlines():
+        line = ANSI_RE.sub("", raw)
+        if "pool announcement applied" in line:
+            event = "announced"
+        elif "pool declaration withdrawn; holding its tombstone" in line:
+            event = "withdrawn"
+        else:
+            continue
+        fields = dict(re.findall(r"\b(pool_id|replica_id)=(\S+)", line))
+        gen = re.search(r"declaration_generation=(?:Some\((\d+)\)|(\d+))", line)
+        events.append({"event": event, "pool_id": fields.get("pool_id"), "replica_id": fields.get("replica_id"),
+                       "generation": int(gen.group(1) or gen.group(2)) if gen else None})
+    return events
+
+
+def announced_replicas(events: list, pool_id: str, generation: int) -> set:
+    """The replicas of `pool_id` that some Stargate replica logged an announcement at `generation` for."""
+    return {e["replica_id"] for e in events
+            if e["event"] == "announced" and e["pool_id"] == pool_id and e["generation"] == generation}
+
+
+def stargate_pool_events(since_s: float) -> list:
+    """Pool events every Stargate replica logged in the last `since_s` seconds."""
+    events = []
+    for c in L2_CLUSTERS:
+        for pod in expect_replicas(c):
+            r = kubectl(c.context, "-n", NAMESPACE, "logs", pod, f"--since={max(1, int(since_s))}s",
+                        check=False, timeout=60)
+            events += parse_pool_log(r.stdout)
+    return events
+
+
+FENCE_METRIC_RE = re.compile(r'^stargate_pool_withdraw_(tombstones|refusals_total)(\{[^}]*\})?\s+([0-9.]+)', re.M)
+
+
+def fence_metrics(body: str) -> dict:
+    """`stargate_pool_withdraw_tombstones` and `..._refusals_total{reason}` from a Stargate /metrics body."""
+    out = {}
+    for m in FENCE_METRIC_RE.finditer(body):
+        reason = re.search(r'reason="([^"]*)"', m.group(2) or "")
+        key = "tombstones" if m.group(1) == "tombstones" else f"refused:{reason.group(1) if reason else '?'}"
+        out[key] = int(float(m.group(3)))
     return out
 
 
@@ -2949,71 +3121,113 @@ def scenario_replica_shutdown(args) -> None:
 
 
 def scenario_pool_withdraw(args) -> None:
-    """D-TST-03 (SRD RES-05): pool withdraw, exercising D-SG-08 (SRD DSC-06).
+    """D-TST-03 (SRD RES-05): pool withdraw and the withdrawal fence, exercising D-SG-08 (SRD DSC-06)
+    and D-PRL-02 (SRD PRL-02).
 
-    Removes pool.json from a pool's declaration ConfigMap (`--pool pool-dyn`, the default, or
-    `--pool pool-pylon`, two replicas). Pylon reads the file every second, the Dynamo frontend
-    every 5 s; once it is missing on two reads a replica sends `withdraw`, which removes the
-    whole pool from every Stargate replica at once.
-    Asserts: for a Pylon pool, /ready turns 503 (the kubelet needs up to about a minute to remove
-    the file from the volume) and every Stargate replica drops the pool (its
-    `stargate_pool_members` series disappears) within WITHDRAW_BOUND_S (10 s) of the first 503.
-    For a Dynamo frontend, /health stays 200 (its readiness gate is sticky and it still serves
-    direct clients), so the reference is the declaration file disappearing from the Pod
-    (polled with `kubectl exec`) and the bound is WITHDRAW_BOUND_DYNAMO_S (15 s: two 5 s
-    reads). Both are well inside the 30 s lease, so a lease expiry cannot pass for a withdraw;
-    at least 50 load requests, 0 failed, and after the drop every request is served by the other
-    pool. The pool is restored in a `finally` (declaration back, replicas restarted: a proxy
-    rejoins only on restart).
+    Deletes `pool.json` from a pool's declaration ConfigMap(s) (`--pool pool-dyn`, the default, or
+    `--pool pool-pylon`, two replicas with a ConfigMap each). Every declaration carries a
+    `generation`, the creation time in Unix milliseconds, stamped by the harness. A replica
+    withdraws when its own copy disappears (Pylon reads every second, the Dynamo frontend every 5 s,
+    withdraw after two misses) and the kubelet updates each Pod's volume on its own schedule.
+
+    (a) With two replicas the deletion is shown to replica 0 first and to replica 1 WITHDRAW_SKEW_S
+    (15 s) after replica 0 withdrew, as a slow kubelet sync would. The pool leaves every Stargate
+    replica within WITHDRAW_BOUND_S (10 s; for a frontend
+    WITHDRAW_BOUND_DYNAMO_S, 15 s, from the declaration file disappearing from the Pod) of the first
+    replica withdrawing, and stays gone: routing state is sampled every SAMPLE_BOUND_S (0.5 s) or
+    faster from the drop until every replica has seen the deletion (plus 5 s), and no sample shows
+    the pool in any replica's view, so a sibling that still has the old declaration is refused
+    instead of re-admitted. A Pylon replica turns /ready 503; a Dynamo frontend stays 200 (sticky
+    readiness). At least 50 load requests, 0 failed, and after the drop every request goes to the
+    other pool.
+    Pylon pools only:
+    (b) a recreation within the tombstone hold has a new generation, strictly above the deleted one
+    and the time of the recreation; every replica rejoins without a restart (counted a member by every
+    Stargate replica, /ready 200), serves, and Stargate logged each replica's announcement at it.
+    Two replicas only:
+    (c) a recreation that reaches one replica before the other sees the deletion (replica 0 is given
+    generation N+1, replica 1 is then shown the deletion of N and, after it withdrew, N+1) ends
+    routable at N+1 with no unroutable window beyond one heartbeat (UNROUTABLE_BOUND_S) on any
+    Stargate replica: the withdrawal of N ends only the members that announced N or lower. A
+    Dynamo frontend is restored with a restart (its rejoin follows the frontend's own fence).
     """
     require_l2_path("pool-withdraw")
     pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
     other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
     pool_id, other_id = pool_identity(pool), pool_identity(other)
     pods = [f"{pool.name}-{i}-0" for i in range(pool.backends)]
-    cm = f"{pool.name}-declaration"
+    server_ids = [f"{pool.name}-{i}" for i in range(pool.backends)]
+    frontend = pool_kind(pool) == "dynamo"
+    multi = pool.backends > 1
     wait_fleet(TOTAL_BACKENDS, 60)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
-    problems = []
-    restored = False
-    evidence = []
+    gen_deleted = stamped_generation(pool)
+    problems, evidence, say = [], [], []
+    state = {"rejoined": False, "recreated": False}
+    t_del = t_restore = first_drop = t_window_end = None
+    unready_at, gone_at = {}, {}
+    status_after = {}
+    gens = {}
     with contextlib.ExitStack() as stack:
-        watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
+        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=metric_extractor("pool_members", pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
-        if pool_kind(pool) == "dynamo":
-            # placement now spreads over the Dynamo pool too (same published capacity), and a
-            # load with the gateway's pool hint additionally keeps traffic on it until it is
-            # withdrawn, so the drop happens under load whatever the placement draws
-            hint_cluster = L2_CLUSTERS[0]
-            loads.append(stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
-                                                  headers={"x-stargate-last-cluster-id": pool_id})))
+        # Placement spreads over both pools, and a load with the gateway's pool hint additionally
+        # keeps traffic on this pool until it is withdrawn, so the drop happens under load whatever
+        # the placement draws, and the replicas' serving after a rejoin is observable.
+        hint_cluster = L2_CLUSTERS[0]
+        hinted = stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
+                                          headers={"x-stargate-last-cluster-id": pool_id}))
+        loads.append(hinted)
         ready_port, ready_path = readiness_endpoint(pool)
         fwds = {pod: stack.enter_context(forward(pool.context, pod, [ready_port])) for pod in pods}
+
+        def probe(pod):
+            return http_status(f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}")
+
+        def all_ready():
+            return all(probe(pod) == 200 for pod in pods)
+
+        def wait_rejoined(since, timeout):
+            """Time when every Stargate replica counts every replica a member and every Pod is ready."""
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if all_ready() and watcher.first(watcher.all_equal(pool.backends), since) is not None:
+                    return time.monotonic()
+                time.sleep(1)
+            return None
+
+        def served_since(t, pod_server):
+            return sum(1 for r in hinted.results if r[0] > t and r[1] and r[3] == pod_server)
+
         try:
             time.sleep(4)
             if not any(r[5] == pool_id for l in loads for r in l.results):
                 raise L2Error(f"pool-withdraw: {pool_id} served nothing before the withdraw")
+            # ---- (a) the deletion ----------------------------------------------------------
             t_del = time.monotonic()
-            kubectl(pool.context, "-n", NAMESPACE, "patch", "configmap", cm, "--type", "json",
-                    "-p", json.dumps([{"op": "remove", "path": "/data/pool.json"}]))
-            # Poll the readiness and the pool's drop together: a Pylon replica turns unready, a
-            # Dynamo frontend may not (see withdraw_unready_problem), so the drop must not wait
-            # for the 503. A frontend that has not turned unready within 15 s of the drop stays ready.
-            # A replica withdraws when its own mounted copy of the declaration disappears, and the
-            # kubelet updates each Pod's volume on its own schedule. A Pylon replica that has not yet
-            # seen the deletion re-announces after the first withdraw closes its tunnels, so the pool
-            # comes back until the LAST replica withdraws. The reference is therefore the last
-            # replica's 503 (or, for a frontend, the file gone from the last Pod) and the drop that
-            # counts is the first one at or after it; the first drop and the comeback are reported.
-            unready_at, gone_at = {}, {}
-            dropped = first_drop = None
-            frontend = pool_kind(pool) == "dynamo"
+            if multi:
+                # A real kubelet shows each Pod the deletion on its own schedule, 0 to about 60 s
+                # apart; the harness makes the skew deterministic: replica 0 first, the others
+                # WITHDRAW_SKEW_S after it withdrew. Throughout, they still hold the old declaration.
+                patch_declaration(pool, "remove", replicas=[0])
+                log(f"pool-withdraw: declaration of {pool.name} deleted for replica 0 (generation {gen_deleted})")
+                end = time.monotonic() + 240
+                while time.monotonic() < end and probe(pods[0]) != 503:
+                    time.sleep(0.5)
+                if probe(pods[0]) != 503:
+                    raise L2Error("pool-withdraw: replica 0 never turned unready after its declaration was deleted (240 s)")
+                unready_at[pods[0]] = time.monotonic()
+                log(f"pool-withdraw: replica 0 withdrew; replica 1 still has the declaration for {WITHDRAW_SKEW_S:.0f}s")
+                time.sleep(WITHDRAW_SKEW_S)
+                patch_declaration(pool, "remove", replicas=range(1, pool.backends))
+            else:
+                patch_declaration(pool, "remove")
+            log(f"pool-withdraw: declaration of {pool.name} deleted (generation {gen_deleted}); waiting for every replica to withdraw")
             deadline = time.monotonic() + 240
             while time.monotonic() < deadline:
                 for pod in pods:
-                    if pod not in unready_at and http_status(
-                            f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") == 503:
+                    if pod not in unready_at and probe(pod) == 503:
                         unready_at[pod] = time.monotonic()
                     if frontend and pod not in gone_at:
                         # the frontend stays ready, so its readiness marks nothing: watch the file itself
@@ -3024,64 +3238,192 @@ def scenario_pool_withdraw(args) -> None:
                 marks = gone_at if frontend else unready_at
                 if first_drop is None:
                     first_drop = watcher.first(watcher.all_equal(-1), t_del)
-                if dropped is None and len(marks) == len(pods):
-                    dropped = watcher.first(watcher.all_equal(-1), max(marks.values()) - 2.0)
-                if dropped is not None and (not frontend or time.monotonic() > dropped + 15):
+                # the full kubelet sync window: until every replica has seen the deletion
+                if first_drop is not None and len(marks) == len(pods) and (
+                        not frontend or time.monotonic() > first_drop + 15):
                     break
                 time.sleep(1)
-            t_file_gone = max(gone_at.values()) if len(gone_at) == len(pods) else None
-            if frontend:
-                t_unready = min(unready_at.values()) if unready_at else None  # any 503 is a problem
-            else:
-                t_unready = max(unready_at.values()) if len(unready_at) == len(pods) else None
-            time.sleep(10)  # keep the load running with the pool gone
-            status_after = {pod: http_status(f"http://127.0.0.1:{fwds[pod][ready_port]}{ready_path}") for pod in pods}
+            log(f"pool-withdraw: (a) dropped at {(first_drop - t_del) if first_drop else float('nan'):.1f}s; replicas unready at "
+                f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s")
+            time.sleep(5)  # the fence must also hold after the slowest replica withdrew
+            t_window_end = time.monotonic()
+            status_after = {pod: probe(pod) for pod in pods}
+            t_restore = t_window_end
+            # ---- (b) a recreation within the hold ---------------------------------------------
+            if not frontend and first_drop is not None and len(unready_at) == len(pods):
+                gen_b = new_generation(pool, floor=gen_deleted)
+                wall_b = int(time.time() * 1000)
+                gens["b"] = (gen_b, wall_b)
+                t_b = time.monotonic()
+                patch_declaration(pool, "add", generation=gen_b)
+                state["recreated"] = True
+                log(f"pool-withdraw: (b) declaration recreated at generation {gen_b}")
+                t_rejoin = wait_rejoined(t_b, 240)
+                gens["b_rejoin"] = t_rejoin - t_b if t_rejoin else None
+                if t_rejoin:
+                    state["rejoined"] = True
+                    time.sleep(8)  # serve for a while on every replica
+                    gens["b_served"] = {sid: served_since(t_rejoin, sid) for sid in server_ids}
+                    time.sleep(3)  # Stargate's log batches nothing, but give the last lines a moment
+                    gens["b_announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_b + 5),
+                                                             pool_id, gen_b)
+                # ---- (c) a recreation that reaches one replica before the other sees the deletion
+                log(f"pool-withdraw: (b) rejoined after {gens['b_rejoin'] or float('nan'):.1f}s" if t_rejoin else
+                    "pool-withdraw: (b) the replicas did not rejoin")
+                if multi and t_rejoin:
+                    gen_c = new_generation(pool, floor=gen_b)
+                    t_c0 = time.monotonic()
+                    patch_declaration(pool, "add", replicas=[0], generation=gen_c)
+                    t_ann = None
+                    end = time.monotonic() + 240
+                    while time.monotonic() < end and t_ann is None:
+                        got = announced_replicas(stargate_pool_events(time.monotonic() - t_c0 + 5), pool_id, gen_c)
+                        if server_ids[0] in got:
+                            t_ann = time.monotonic()
+                        else:
+                            time.sleep(1)
+                    gens["c"] = (gen_c, t_ann - t_c0 if t_ann else None)
+                    log(f"pool-withdraw: (c) replica 0 announced generation {gen_c}" if t_ann else
+                        f"pool-withdraw: (c) replica 0 never announced generation {gen_c}")
+                    if t_ann:
+                        # replica 1 is shown the deletion of N only now: its withdrawal must end only
+                        # members that announced N or lower, not replica 0 at N+1
+                        t_c1 = time.monotonic()
+                        patch_declaration(pool, "remove", replicas=[1])
+                        end = time.monotonic() + 240
+                        t_c1_unready = None
+                        while time.monotonic() < end and t_c1_unready is None:
+                            if probe(pods[1]) == 503:
+                                t_c1_unready = time.monotonic()
+                            else:
+                                time.sleep(1)
+                        gens["c_unready"] = t_c1_unready - t_c1 if t_c1_unready else None
+                        log("pool-withdraw: (c) replica 1 saw the deletion and withdrew" if t_c1_unready else
+                            "pool-withdraw: (c) replica 1 never withdrew")
+                        t_c2 = time.monotonic()
+                        patch_declaration(pool, "add", replicas=[1], generation=gen_c)
+                        t_final = wait_rejoined(t_c2, 240)
+                        gens["c_final"] = t_final - t_c2 if t_final else None
+                        if t_final:
+                            time.sleep(8)
+                            t_c_end = time.monotonic()
+                            gens["c_window"] = (t_ann, t_c_end)
+                            gens["c_served"] = {sid: served_since(t_final, sid) for sid in server_ids}
+                            gens["c_announced"] = announced_replicas(
+                                stargate_pool_events(time.monotonic() - t_c0 + 5), pool_id, gen_c)
         finally:
             with contextlib.suppress(Exception):
                 evidence = withdraw_evidence(pool, pods)
-            t_restore = time.monotonic()  # the load keeps running while the pool is restored
-            # No --wait: the withdrawn replica stays unready until it is restarted, so helm
-            # would wait for a Pod that only the restart below brings back.
-            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE,
-                 "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
-            for pod in pods:
-                kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
-            t_back = time.monotonic()
-            rejoined = None
-            while time.monotonic() < t_back + 90 and rejoined is None:
-                rejoined = watcher.first(watcher.all_equal(pool.backends), t_back)
-                time.sleep(1)
-            restored = rejoined is not None
+                for name, v in fleet_metric(lambda port: fence_metrics(http_get(f"http://127.0.0.1:{port}/metrics"))).items():
+                    evidence.append(f"stargate {name}: fence {v}")
+            if t_restore is None:
+                t_restore = time.monotonic()
+            if not state["rejoined"]:
+                # No --wait: a withdrawn replica stays unready until it is restarted, so helm would
+                # wait for a Pod that only the restart below brings back. The new generation also
+                # lets a proxy that rejoins on its own do so.
+                new_generation(pool, floor=gens.get("b", (gen_deleted,))[0])
+                helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE,
+                     "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
+                for pod in pods:
+                    kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
+                t_back = time.monotonic()
+                rejoined = None
+                while time.monotonic() < t_back + 90 and rejoined is None:
+                    rejoined = watcher.first(watcher.all_equal(pool.backends), t_back)
+                    time.sleep(1)
+                state["rejoined"] = rejoined is not None
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    after = requests_after_drop(results, dropped, t_restore)
+    first_unready = min(unready_at.values()) if len(unready_at) == len(pods) else None
+    t_file_gone = min(gone_at.values()) if len(gone_at) == len(pods) else None
+    t_unready = (min(unready_at.values()) if unready_at else None) if frontend else first_unready
+    after = requests_after_drop(results, first_drop, t_restore)
     stray = [r for r in after if r[5] != other_id]
     ref_time, ref_what, ref_bound = withdraw_reference(pool_kind(pool), t_unready, t_file_gone)
     if frontend:
-        print(f"  pool.json removed from the ConfigMap at 0s; gone from the Pod at "
-              f"{(t_file_gone - t_del) if t_file_gone else float('nan'):.1f}s (kubelet volume sync); the frontend's "
-              f"/health: first 503 {'never' if t_unready is None else f'at {t_unready - t_del:.1f}s'}, "
-              f"status {list(status_after.values())} 10 s after the drop (a withdrawn frontend stays ready)")
+        say.append(f"pool.json removed at 0s; gone from the Pod at "
+                   f"{(t_file_gone - t_del) if t_file_gone else float('nan'):.1f}s (kubelet volume sync); the frontend's "
+                   f"/health: first 503 {'never' if t_unready is None else f'at {t_unready - t_del:.1f}s'}, "
+                   f"status {list(status_after.values())} after the drop (a withdrawn frontend stays ready)")
     else:
-        print(f"  pool.json removed from the ConfigMap at 0s; readiness -> 503 per replica at "
-              f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s (kubelet volume sync + Pylon's 2 reads)")
-    if first_drop is not None and dropped is not None and first_drop < dropped - 2.0:
-        print(f"  first dropped at {first_drop - t_del:.1f}s, then back until the last replica withdrew: a replica "
-              f"whose Pod had not yet seen the deletion re-announced (declaration reached the replicas "
-              f"{(max(marks.values()) - min(marks.values())):.1f}s apart)")
-    print(f"  every replica dropped {pool_id} (for good) at {(dropped - t_del) if dropped else float('nan'):.1f}s, "
-          f"{(dropped - ref_time) if dropped and ref_time else float('nan'):+.1f}s after {ref_what} "
-          f"(bound {ref_bound:.0f}s, sampling resolution about 1 s)")
-    print(f"  load requests: {len(results)}, failed: {len(failed)}; after the drop: {len(after)} requests, "
-          f"{len(after) - len(stray)} on {other_id}; pool restored and rejoined: {restored}")
+        say.append(f"pool.json removed at 0s (generation {gen_deleted}); readiness -> 503 per replica at "
+                   f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s (kubelet volume sync + Pylon's 2 reads)")
+    if multi:
+        say.append(f"(a) replica 1 was shown the deletion {WITHDRAW_SKEW_S:.0f}s after replica 0 withdrew")
+    say.append(f"(a) every replica dropped {pool_id} at {(first_drop - t_del) if first_drop else float('nan'):.1f}s, "
+               f"{(first_drop - ref_time) if first_drop and ref_time else float('nan'):+.1f}s after {ref_what} "
+               f"(bound {ref_bound:.0f}s)")
+    if first_drop is not None and t_window_end is not None:
+        gap = sampling_gaps(watcher.samples, first_drop, t_window_end)
+        back = readmissions(watcher.samples, first_drop, t_window_end)
+        n = len([1 for t, _ in watcher.samples if first_drop <= t <= t_window_end])
+        say.append(f"(a) routing state sampled {n} times over {t_window_end - first_drop:.1f}s after the drop (longest gap "
+                   f"{gap:.2f}s), re-admitted: {back[:3] if back else 'never'}")
+        if gap > SAMPLE_BOUND_S:
+            problems.append(f"the routing state was sampled with a {gap:.2f}s gap (bound {SAMPLE_BOUND_S}s), "
+                            "so 'stays gone' is not shown")
+        if back:
+            problems.append(f"the pool was re-admitted after it left every Stargate replica: first at +{back[0][0]}s, "
+                            f"{len(back)} sample(s), e.g. {back[0][1]} (the fence did not hold while the slower "
+                            f"replica's Pod still had the declaration; replicas unready at "
+                            f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s)")
+    if "b" in gens:
+        gen_b, wall_b = gens["b"]
+        say.append(f"(b) recreated at generation {gen_b} (deleted {gen_deleted}; wall clock {wall_b}); rejoined without a restart "
+                   f"after {gens.get('b_rejoin') or float('nan'):.1f}s; served {gens.get('b_served')}; "
+                   f"Stargate logged announcements at it for {sorted(gens.get('b_announced') or [])}")
+        if gen_b <= gen_deleted:
+            problems.append(f"(b) the recreated declaration's generation {gen_b} is not above the deleted one {gen_deleted}")
+        if abs(gen_b - wall_b) > 2000:
+            problems.append(f"(b) the generation {gen_b} is not the creation time (wall clock {wall_b})")
+        if gens.get("b_rejoin") is None:
+            problems.append("(b) the replicas did not all rejoin within 240 s of the recreation (no restart)")
+        else:
+            if any(v < 2 for v in (gens.get("b_served") or {}).values()) or not gens.get("b_served"):
+                problems.append(f"(b) not every replica served after the rejoin: {gens.get('b_served')}")
+            if (gens.get("b_announced") or set()) != set(server_ids):
+                problems.append(f"(b) Stargate logged announcements at generation {gen_b} for "
+                                f"{sorted(gens.get('b_announced') or [])}, expected {server_ids}")
+    elif not frontend:
+        problems.append("(b) the declaration was not recreated (the deletion did not reach every replica)")
+    if "c" in gens:
+        gen_c, t_ann_s = gens["c"]
+        say.append(f"(c) replica 0 given generation {gen_c} (announced at Stargate {t_ann_s or float('nan'):.1f}s later); "
+                   f"replica 1 shown the deletion of {gen_b} and unready after {gens.get('c_unready') or float('nan'):.1f}s, "
+                   f"then {gen_c}: both routable again after {gens.get('c_final') or float('nan'):.1f}s; "
+                   f"served {gens.get('c_served')}; announced at it: {sorted(gens.get('c_announced') or [])}")
+        if "c_window" in gens:
+            windows = unroutable_windows(watcher.samples, *gens["c_window"])
+            say.append(f"(c) unroutable windows on any Stargate replica from the announcement of {gen_c} to the end: "
+                       f"{windows or 'none'} (bound {UNROUTABLE_BOUND_S}s)")
+            for first_bad, last_bad, bound in windows:
+                if bound > UNROUTABLE_BOUND_S:
+                    problems.append(f"(c) the pool was unroutable for up to {bound}s ({first_bad}..{last_bad}s) after "
+                                    f"replica 0 announced {gen_c}; one heartbeat is {HEARTBEAT_S}s")
+            if any(v < 2 for v in (gens.get("c_served") or {}).values()) or not gens.get("c_served"):
+                problems.append(f"(c) not every replica served at the end: {gens.get('c_served')}")
+            if (gens.get("c_announced") or set()) != set(server_ids):
+                problems.append(f"(c) Stargate logged announcements at generation {gen_c} for "
+                                f"{sorted(gens.get('c_announced') or [])}, expected {server_ids}")
+        else:
+            problems.append("(c) the replicas did not both rejoin at the new generation within 240 s")
+        if t_ann_s is None:
+            problems.append(f"(c) Stargate never logged replica 0's announcement at {gen_c}")
+    elif multi and "b" in gens and state["rejoined"] and gens.get("b_rejoin") is not None:
+        problems.append("(c) was not run")
+    say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the recreation): "
+               f"{len(after)} requests, {len(after) - len(stray)} on {other_id}; pool restored and rejoined: {state['rejoined']}")
+    for line in say:
+        print(f"  {line}")
     unready = withdraw_unready_problem(pool_kind(pool), t_unready)
     if unready:
         problems.append(unready)
-    if dropped is None:
+    if first_drop is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
-    if ref_time is None and dropped is not None:
+    if ref_time is None and first_drop is not None:
         problems.append(f"no reference time for the withdraw lag: {ref_what} was never observed")
-    lag = withdraw_lag_problem(ref_time, dropped, ref_bound, ref_what)
+    lag = withdraw_lag_problem(ref_time, first_drop, ref_bound, ref_what)
     if lag:
         problems.append(lag)
     if frontend and any(v != 200 for v in status_after.values()):
@@ -3092,7 +3434,10 @@ def scenario_pool_withdraw(args) -> None:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if stray or not after:
         problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
-        # evidence: where the stray requests went and what each Stargate replica counted meanwhile
+    if not state["rejoined"]:
+        problems.append("the pool did not rejoin after the restore")
+    if problems:
+        # evidence: where the stray requests went, what each Stargate replica counted, and the logs
         by = {}
         for r in stray:
             by.setdefault((r[5], r[3]), []).append(round(r[0] - t_del, 1))
@@ -3100,14 +3445,13 @@ def scenario_pool_withdraw(args) -> None:
             print(f"  stray: {len(ts)} request(s) on pool {pid} server {srv}, at {ts[0]}..{ts[-1]}s after the edit")
         for line in evidence:
             print(f"  evidence: {line}")
-        for rel, snap in membership_changes(watcher.samples, t_del):
+        for rel, snap in membership_changes(watcher.samples, t_del)[:40]:
             print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
-    if not restored:
-        problems.append("the pool did not rejoin after the restore")
-    if problems:
         for p_ in problems:
             print("FAIL", p_)
-        raise L2Error("pool-withdraw: " + "; ".join(problems))
+        raise L2Error("pool-withdraw: " + "; ".join(problems[:3]))
+    for line in evidence:
+        print(f"  evidence: {line}")
     log("scenario pool-withdraw PASSED")
 
 

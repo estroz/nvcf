@@ -20,6 +20,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1282,6 +1283,173 @@ class ImageWorkflowTest(unittest.TestCase):
                 mock.patch.object(l2, "deploy_all") as deploy:
             l2.cmd_deploy(mock.Mock(auth=None, pool_path=None))
         deploy.assert_called_once()
+
+
+class FenceHarnessTest(unittest.TestCase):
+    """D-PRL-02 (SRD PRL-02): declaration generations, per-replica declarations and the fence checks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+        l2.set_auth_mode("projected")
+        self.pyl, self.dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        self.imgs = {"mock-dynamo": "m", "pylon": "p", "dynamo": "reg/dynamo@sha256:abc"}
+
+    def values(self, c, **k):
+        with mock.patch.object(l2, "credentials", lambda: {"workerToken": "t"}):
+            return l2.pool_values(c, self.imgs, "172.21.0.4", **k)
+
+    # ---- generations
+    def test_a_generation_is_a_millisecond_time_stamped_once_and_kept_across_redeploys(self):
+        self.assertIsNone(l2.get_generation(self.pyl))
+        t0 = int(time.time() * 1000)
+        g = l2.stamped_generation(self.pyl)
+        self.assertTrue(t0 <= g <= t0 + 5000, g)
+        self.assertEqual(l2.stamped_generation(self.pyl), g)  # a redeploy keeps the declaration unchanged
+        self.assertIsNone(l2.get_generation(self.dyn))  # per pool
+
+    def test_a_new_generation_orders_after_the_last_one_and_after_the_floor(self):
+        g1 = l2.new_generation(self.pyl)
+        g2 = l2.new_generation(self.pyl)  # same millisecond or not, strictly above
+        self.assertGreater(g2, g1)
+        far = g2 + 10 ** 9
+        self.assertEqual(l2.new_generation(self.pyl, floor=far), far + 1)
+        self.assertEqual(l2.get_generation(self.pyl), far + 1)
+        self.assertEqual(stat.S_IMODE(l2.generation_file(self.pyl).stat().st_mode), 0o600)
+
+    def test_values_stamp_the_generation_as_a_string_into_the_declaration_of_both_kinds(self):
+        for c, kind in ((self.pyl, "openai_http"), (self.dyn, "openai_http")):
+            v = self.values(c)
+            self.assertEqual(v["declaration"]["generation"], str(l2.get_generation(c)))
+            self.assertIsInstance(v["declaration"]["generation"], str)  # Helm would print a float in exponent form
+            self.assertEqual(v["declaration"]["backend_kind"], kind)
+        l2.set_dyn_pool("dynamo")
+        dv = self.values(self.dyn)
+        self.assertEqual(dv["declaration"]["backend_kind"], "dynamo")
+        self.assertEqual(dv["declaration"]["generation"], str(l2.get_generation(self.dyn)))
+
+    def test_only_the_multi_replica_pool_gets_a_declaration_per_replica(self):
+        self.assertTrue(self.values(self.pyl)["declaration"]["perReplica"])
+        self.assertNotIn("perReplica", self.values(self.dyn)["declaration"])
+        self.assertEqual(l2.declaration_names(self.pyl), ["pool-pylon-declaration-0", "pool-pylon-declaration-1"])
+        self.assertEqual(l2.declaration_names(self.dyn), ["pool-dyn-declaration"])
+
+    def test_the_grpc_path_has_no_declaration_and_stamps_nothing(self):
+        v = self.values(self.pyl, path="grpc")
+        self.assertNotIn("declaration", v)
+        self.assertIsNone(l2.get_generation(self.pyl))
+
+    def test_declaration_text_is_compact_sorted_json_with_an_integer_generation(self):
+        text = l2.declaration_text(self.pyl, 1764900000123)
+        self.assertEqual(json.loads(text)["generation"], 1764900000123)
+        self.assertNotIn(" ", text)
+        self.assertEqual(list(json.loads(text)), sorted(json.loads(text)))
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_the_chart_renders_what_the_harness_writes_for_a_recreation(self):
+        v = self.values(self.pyl)
+        vf = Path(self.tmp.name) / "v.json"
+        vf.write_text(json.dumps(v))
+        r = subprocess.run(["helm", "template", "pool-pylon", str(STACK / "charts/l2-pool"), "-f", str(vf)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rendered = []
+        for doc in r.stdout.split("\n---\n"):
+            m = re.search(r"kind: ConfigMap\n.*?name: (pool-pylon-declaration-\d)\n.*?pool\.json: (\".*\")", doc, re.S)
+            if m:
+                rendered.append(m.groups())
+        self.assertEqual([n for n, _ in rendered], l2.declaration_names(self.pyl))
+        gen = int(v["declaration"]["generation"])
+        for _, text in rendered:
+            self.assertEqual(json.loads(json.loads(text)), json.loads(l2.declaration_text(self.pyl, gen)))
+            self.assertNotIn("perReplica", json.loads(text))
+        self.assertEqual(len(re.findall(r"^\s+name: pool-pylon-declaration-[01]$", r.stdout, re.M)), 4)  # 2 maps, 2 mounts
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_the_chart_refuses_a_generation_that_is_not_a_digit_string(self):
+        base = ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+                "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2",
+                "--set", "auth.mode=projected", "--set", "l2.discoverySeed=http://1.2.3.4:50071",
+                "--set", "declaration.models[0].name=m"]
+        ok = subprocess.run([*base, "--set-string", "declaration.generation=1764900000123"], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('\\"generation\\":1764900000123', ok.stdout)  # an integer, not 1.7649e+12
+        for bad in ("0", "-3", "abc", "1.7e12"):
+            r = subprocess.run([*base, "--set-string", f"declaration.generation={bad}"], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, bad)
+            self.assertIn("decimal digits", r.stderr)
+
+    # ---- patching the declaration
+    def test_patch_declaration_removes_or_writes_the_key_per_replica(self):
+        calls = []
+        with mock.patch.object(l2, "kubectl", lambda ctx, *a, **k: calls.append((ctx, list(a)))):
+            l2.patch_declaration(self.pyl, "remove")
+            l2.patch_declaration(self.pyl, "add", replicas=[1], generation=1764900000999)
+        self.assertEqual([c[1][4] for c in calls], ["pool-pylon-declaration-0", "pool-pylon-declaration-1", "pool-pylon-declaration-1"])
+        for c in calls:
+            self.assertEqual(c[1][5:7], ["--type", "merge"])
+        self.assertEqual(json.loads(calls[0][1][-1]), {"data": {"pool.json": None}})  # null removes the key
+        add = json.loads(calls[2][1][-1])["data"]["pool.json"]
+        self.assertEqual(json.loads(add)["generation"], 1764900000999)
+        self.assertEqual(add, l2.declaration_text(self.pyl, 1764900000999))
+
+    # ---- the checks over samples
+    S = [(10.0, {"a": 2, "b": 2}), (10.4, {"a": -1, "b": -1}), (10.8, {"a": -1, "b": -1}), (11.2, {"a": -1, "b": None}),
+         (11.6, {"a": -1, "b": -1})]
+
+    def test_sampling_gaps_counts_the_edges_too(self):
+        self.assertAlmostEqual(l2.sampling_gaps(self.S, 10.4, 11.6), 0.4)
+        self.assertAlmostEqual(l2.sampling_gaps(self.S, 10.4, 12.6), 1.0)  # the tail after the last sample
+        self.assertEqual(l2.sampling_gaps([], 0, 5), float("inf"))
+
+    def test_readmissions_finds_a_pool_that_comes_back_and_ignores_missed_reads(self):
+        self.assertEqual(l2.readmissions(self.S, 10.4, 11.6), [])
+        back = self.S + [(12.0, {"a": -1, "b": 1}), (12.4, {"a": 0, "b": -1})]
+        got = l2.readmissions(back, 10.4, 13.0)
+        self.assertEqual([t for t, _ in got], [1.6, 2.0])
+        self.assertEqual(got[0][1], {"a": -1, "b": 1})  # a leased pool (0) is still in the view
+
+    def test_unroutable_windows_bound_a_gap_between_good_samples(self):
+        good = {"a": 2, "b": 2}
+        samples = [(0.0, good), (0.5, good), (1.0, {"a": 2, "b": -1}), (1.5, {"a": 0, "b": 2}), (2.0, good), (2.5, good)]
+        self.assertEqual(l2.unroutable_windows(samples, 0.0, 2.5), [(1.0, 1.5, 1.5)])
+        self.assertEqual(l2.unroutable_windows(samples[:2] + samples[4:], 0.0, 2.5), [])
+        self.assertEqual(l2.unroutable_windows(samples[:3], 0.0, 1.0)[0][:2], (1.0, 1.0))  # ends in a bad one
+
+    def test_a_pool_that_stays_at_one_member_is_routable(self):
+        samples = [(t / 10, {"a": 1, "b": 1}) for t in range(30)]
+        self.assertEqual(l2.unroutable_windows(samples, 0.0, 3.0), [])
+
+    # ---- the Stargate log and metrics
+    LOG = (
+        "\x1b[2m2026-12-05T02:23:20Z\x1b[0m \x1b[32m INFO\x1b[0m pool announcement applied pool_id=pool-pylon/l2-e2e/pool-proxy "
+        "replica_id=pool-pylon-0 incarnation=7 revision=3 backend_kind=openai_http weight=None connected_stargates=3 "
+        "declaration_generation=Some(1764900000123)\n"
+        "2026-12-05T02:23:21Z  INFO pool announcement applied pool_id=pool-pylon/l2-e2e/pool-proxy replica_id=pool-pylon-1 "
+        "declaration_generation=None\n"
+        "2026-12-05T02:23:22Z  INFO pool declaration withdrawn; holding its tombstone pool_id=pool-pylon/l2-e2e/pool-proxy "
+        "replica_id=pool-pylon-1 from_member=true declaration_generation=Some(1764900000123)\n"
+        "2026-12-05T02:23:23Z  INFO something else entirely\n")
+
+    def test_parse_pool_log_reads_announcements_and_withdrawals(self):
+        ev = l2.parse_pool_log(self.LOG)
+        self.assertEqual([e["event"] for e in ev], ["announced", "announced", "withdrawn"])
+        self.assertEqual(ev[0], {"event": "announced", "pool_id": "pool-pylon/l2-e2e/pool-proxy",
+                                 "replica_id": "pool-pylon-0", "generation": 1764900000123})
+        self.assertIsNone(ev[1]["generation"])
+        self.assertEqual(l2.announced_replicas(ev, "pool-pylon/l2-e2e/pool-proxy", 1764900000123), {"pool-pylon-0"})
+        self.assertEqual(l2.announced_replicas(ev, "pool-pylon/l2-e2e/pool-proxy", 1), set())
+
+    def test_fence_metrics_reads_the_tombstone_gauge_and_refusals_by_reason(self):
+        body = ("stargate_pool_withdraw_tombstones 1\n"
+                'stargate_pool_withdraw_refusals_total{reason="generation"} 4\n'
+                'stargate_pool_withdraw_refusals_total{reason="incarnation"} 0\n'
+                'stargate_pool_members{pool_id="x"} 2\n')
+        self.assertEqual(l2.fence_metrics(body), {"tombstones": 1, "refused:generation": 4, "refused:incarnation": 0})
 
 
 class PruneTest(unittest.TestCase):

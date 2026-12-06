@@ -2,9 +2,10 @@
 
 This page runs the Inference Endpoints stack on a local
 [k3d](https://k3d.io/) cluster: the LLM API gateway, the LLM request router,
-Pylon Operator and one OpenAI-compatible model. Use it to develop and test the
-operator, the charts, the gateway, the router or Pylon. The steps match the
-end-to-end test in `tests/e2e/pylon-operator-k3d`.
+Pylon Operator and one OpenAI-compatible model, published to L2 as a pool
+(L2 SDD D-DEP-09). Use it to develop and test the operator, the charts, the
+gateway, the router or Pylon. The steps match the end-to-end test in
+`tests/e2e/pylon-operator-k3d`.
 
 <Info>
 This setup is only for local development. It uses a sample backend that
@@ -17,27 +18,35 @@ One k3d cluster, `pylon-op-e2e`, with three namespaces:
 
 - `llm-stack`: the `llm-gateway-stack` umbrella chart. It runs the LLM API
   gateway (`llm-api-gateway`, HTTPS on port 8080, static API keys) and the LLM
-  request router (`llm-request-router`, Stargate, static cluster credential).
-  The chart generates a CA and the router and gateway certificates.
+  request router (`llm-request-router`, Stargate). The chart generates a CA
+  and the router and gateway certificates. Stargate's issuer registry trusts
+  the cluster's service account issuer.
 - `pylon-operator`: Pylon Operator, watching namespace `models`.
 - `models`: the sample backend (Deployment and Service
   `openai-compatible-sample`, model `test-model`, port 8000) and the
-  `InferenceEndpoint` `test-model`. For that endpoint the operator runs the
-  transport Deployment `pylon-test-model`.
+  `InferenceEndpoint` `test-model`. The namespace carries the platform's
+  routing key label, `l2.nvidia.com/routing-key`.
 
-Pylon, in the transport pod, registers `test-model` with the router over
-plaintext gRPC on port 50071. It also opens a QUIC reverse tunnel to the
-router and verifies the router certificate against the stack CA. A caller
-sends an OpenAI-compatible request with an API key to the gateway. The gateway
-forwards it to the router, the router sends it through the tunnel, and Pylon
-calls the backend Service.
+Every `InferenceEndpoint` is an L2 pool of backend kind `openai_http` (L2 SDD
+D-DEP-09). For `test-model` the operator renders ServiceAccount
+`pylon-test-model`, the pool declaration in ConfigMap `pylon-test-model-l2`
+(`pool.json`), and the transport Deployment `pylon-test-model`. Pylon, in the
+transport pod, runs the L2 pool path: it authenticates to Stargate with a
+projected token of that ServiceAccount (audience `stargate`), opens a QUIC
+tunnel verified against the stack CA, and announces the declaration on the
+tunnel's control stream. There is no gRPC registration and no static cluster
+token. A caller sends an OpenAI-compatible request with an API key to the
+gateway. The gateway forwards it to the router, the router sends it through
+the tunnel, and Pylon calls the backend Service.
 
 ```mermaid
 flowchart LR
     C["curl"] -->|"HTTPS and API key"| GW["llm-api-gateway"]
-    GW -->|"HTTP"| RT["llm-request-router"]
-    OP["Pylon Operator"] -.->|"runs and observes"| P["Pylon: pylon-test-model"]
-    P -->|"gRPC registration and QUIC tunnel"| RT
+    GW -->|"HTTP"| RT["llm-request-router (Stargate)"]
+    OP["Pylon Operator"] -.->|"renders and observes"| P["Pylon: pylon-test-model"]
+    OP -.->|"pool.json"| CM["ConfigMap pylon-test-model-l2"]
+    CM -.->|"mounted"| P
+    P -->|"QUIC tunnel, projected token, poolHello"| RT
     P -->|"HTTP"| B["Service openai-compatible-sample"]
 ```
 
@@ -179,10 +188,10 @@ restarting the Deployments.
 
 `make -C tests/e2e/pylon-operator-k3d deploy` runs the steps in this section
 through `run.sh` with `E2E_DEPLOY_ONLY=1`. It stops once the `InferenceEndpoint`
-reports `Ready`, `TransportReady` and `Registered`, prints the port-forward
-and `curl` commands, and leaves everything installed. It keeps the generated
-files in `${TMPDIR:-/tmp}/pylon-operator-k3d-e2e` and reuses the credentials
-on the next run.
+reports `Ready`, `L2Accepted`, `L2Routable` and `L2Coverage`, prints the
+port-forward and `curl` commands, and leaves everything installed. It keeps
+the generated files in `${TMPDIR:-/tmp}/pylon-operator-k3d-e2e` and reuses
+the credentials on the next run.
 
 The manual steps follow. Check the context first:
 
@@ -190,35 +199,34 @@ The manual steps follow. Check the context first:
 kubectl config current-context    # must print k3d-pylon-op-e2e
 ```
 
-### Namespaces and credentials
+### Namespaces, routing key and credentials
 
-Two secrets connect the components. Each side stores only the SHA-256 of the
-secret it verifies:
-
-- The cluster token. Pylon presents it to the router.
-- The API key. Callers present it to the gateway.
+The platform labels each pool namespace with its routing key. Owners cannot
+change namespace labels, and Stargate's issuer registry binds the same
+namespace to the same key:
 
 ```bash
 WORK="${TMPDIR:-/tmp}/pylon-operator-k3d-e2e"
 mkdir -p "${WORK}" && chmod 700 "${WORK}"
 for ns in llm-stack pylon-operator models; do kubectl create namespace "${ns}"; done
+kubectl label namespace models l2.nvidia.com/routing-key=e2e
+```
 
+Callers present an API key to the gateway, which stores only its SHA-256. The
+stack chart also takes the hash of a worker token for its legacy registration
+path. No L2 pool uses it: pools authenticate with projected service account
+tokens, which the kubelet issues and rotates.
+
+```bash
 CLUSTER_TOKEN="$(openssl rand -hex 24)"
 API_KEY="$(openssl rand -hex 32)"
 (umask 077 && printf '%s' "${API_KEY}" > "${WORK}/api-key")
 TOKEN_SHA256="$(printf '%s' "${CLUSTER_TOKEN}" | shasum -a 256 | cut -d' ' -f1)"
 API_KEY_SHA256="$(printf '%s' "${API_KEY}" | shasum -a 256 | cut -d' ' -f1)"
-
-kubectl -n pylon-operator create secret generic e2e-cluster-credential \
-  --from-literal=cluster-token="${CLUSTER_TOKEN}"
 ```
 
 On Linux, use `sha256sum` in place of `shasum -a 256`. Hash with
 `printf '%s'`, not `echo`, because a trailing newline changes the digest.
-
-The pylon-operator chart can generate the token itself. This page creates it
-first, so the stack can be installed before the operator, in the same order as
-`run.sh`.
 
 ### LLM gateway stack
 
@@ -259,23 +267,63 @@ helm upgrade --install llm-gateway-stack deploy/helm/llm-gateway-stack/llm-gatew
   --wait --timeout 5m
 ```
 
-- `clusterId` must match the operator's `clusterId`. The router accepts the
-  token only for that cluster id.
+- `clusterId` must match the operator's `clusterId` and the `cluster_id` of
+  the issuer registry entry below.
 - The chart renders the router's worker auth file from `clusterId` and
   `clusterCredential.sha256Hashes`, and the gateway's key file from `apiKeys`.
 - `olric.env: local` tunes the gateway's embedded Olric cache for a single pod.
 
-### Router CA for the operator
+### Stargate issuer registry
+
+Stargate verifies each pool's projected token against its issuer registry
+(`src/libraries/rust/stargate/docs/pool-authentication.md`). The entry for
+this cluster pins the cluster's JWKS, since the issuer URL does not resolve
+from Stargate, and lists for namespace `models` the model, the routing key and
+the pool's identity, `pylon-<InferenceEndpoint name>`, with rights `serve` and
+`publish`:
+
+```bash
+ISSUER="$(kubectl get --raw /.well-known/openid-configuration | sed -n 's/.*"issuer":"\([^"]*\)".*/\1/p')"
+JWKS="$(kubectl get --raw /openid/v1/jwks)"
+cat > "${WORK}/issuer-registry.json" <<EOF
+{"version": 1, "clusters": [{
+  "cluster_id": "spark-e2e", "region": "local", "issuer": "${ISSUER}",
+  "jwks": {"pinned": ${JWKS}},
+  "namespaces": [{"name": "models", "models": ["test-model"], "routing_keys": ["e2e"],
+    "identities": [{"service_account": "pylon-test-model", "rights": ["serve", "publish"]}]}]
+}]}
+EOF
+kubectl -n llm-stack create configmap l2-issuer-registry --from-file=registry.json="${WORK}/issuer-registry.json"
+```
+
+The router chart has no value for the registry yet, so mount it into the
+router and point Stargate at it:
+
+```bash
+CONTAINER="$(kubectl -n llm-stack get deployment llm-request-router -o jsonpath='{.spec.template.spec.containers[0].name}')"
+kubectl -n llm-stack patch deployment llm-request-router --type=strategic -p "{
+  \"spec\": {\"template\": {\"spec\": {
+    \"volumes\": [{\"name\": \"l2-issuer-registry\", \"configMap\": {\"name\": \"l2-issuer-registry\"}}],
+    \"containers\": [{\"name\": \"${CONTAINER}\",
+      \"env\": [{\"name\": \"STARGATE_ISSUER_REGISTRY_PATH\", \"value\": \"/etc/stargate/issuer-registry/registry.json\"}],
+      \"volumeMounts\": [{\"name\": \"l2-issuer-registry\", \"mountPath\": \"/etc/stargate/issuer-registry\", \"readOnly\": true}]}]
+  }}}}"
+kubectl -n llm-stack rollout status deployment/llm-request-router
+```
+
+Stargate re-reads the registry file, so a later change to the ConfigMap needs
+no restart.
+
+### L2 CA for the operator
 
 ```bash
 kubectl -n llm-stack get configmap llm-gateway-stack-ca -o jsonpath='{.data.ca\.crt}' > "${WORK}/ca.crt"
-kubectl -n pylon-operator create configmap llm-gateway-stack-ca --from-file=ca.crt="${WORK}/ca.crt"
+kubectl -n pylon-operator create configmap l2-ca --from-file=ca.crt="${WORK}/ca.crt"
 ```
 
-The operator reads its trust bundle from its own namespace and copies it next
-to each transport Deployment. Pylon verifies the router's QUIC certificate
-against it. The same CA verifies the gateway certificate in the `curl`
-commands below.
+The operator reads the L2 CA from its own namespace and copies it next to
+each pool. Pylon verifies Stargate's QUIC certificate against it. The same CA
+verifies the gateway certificate in the `curl` commands below.
 
 ### Pylon Operator
 
@@ -286,8 +334,6 @@ image:
   tag: latest
   pullPolicy: IfNotPresent
 clusterId: spark-e2e
-router:
-  grpcAddress: http://llm-request-router.llm-stack.svc.cluster.local:50071
 pylon:
   image:
     repository: docker.io/src/libraries/rust/stargate/crates/pylon
@@ -295,13 +341,13 @@ pylon:
     pullPolicy: IfNotPresent
 watchNamespaces:
   - models
-credential:
-  existingSecret: e2e-cluster-credential
-trustBundle:
-  configMap: llm-gateway-stack-ca
-devInsecureTransport: false
 transport:
   replicas: 1
+l2:
+  seeds: [llm-request-router.llm-stack.svc.cluster.local:50072]
+  tlsServerName: llm-request-router.llm-stack.svc.cluster.local
+  caConfigMap: l2-ca
+  allowedFeatures: [kv_aware_selection]
 EOF
 
 helm upgrade --install pylon-operator deploy/helm/pylon-operator/pylon-operator \
@@ -309,11 +355,14 @@ helm upgrade --install pylon-operator deploy/helm/pylon-operator/pylon-operator 
   --wait --timeout 5m
 ```
 
-- `router.grpcAddress` starts with `http://` because the router serves
-  plaintext gRPC on port 50071. The QUIC tunnel is still verified against the
-  trust bundle.
-- `credential.existingSecret` names the Secret created above, so the chart
-  generates no token.
+- `l2.seeds` names Stargate's QUIC port directly, which suits a single local
+  router. A deployment sets `l2.discoverySeed` instead, the regional Stargate
+  gRPC ingress, and Pylon follows the Stargate replica list from it.
+- `l2.tlsServerName` is the name Pylon expects on Stargate's certificate.
+  `l2.tlsInsecure: true` (without `caConfigMap`) skips the check on a local
+  cluster.
+- `l2.allowedFeatures` is the platform's allow-list of L2 features owners may
+  turn on.
 - `watchNamespaces` limits the operator to `models`.
 
 ### Backend and InferenceEndpoint
@@ -371,9 +420,12 @@ spec:
     port: 8000
   health:
     path: /health
+  l2:
+    features: [kv_aware_selection]
+    weight: 100
 EOF
 
-kubectl -n models wait inferenceendpoint/test-model --for=condition=Registered --timeout=3m
+kubectl -n models wait inferenceendpoint/test-model --for=condition=L2Routable --timeout=3m
 ```
 
 `tests/e2e/pylon-operator-k3d/manifests/` has the same objects with resource
@@ -386,12 +438,25 @@ The `InferenceEndpoint` fields:
 - `inferenceAPIFormat.type`: `chat`, the only value in `v1alpha1`.
 - `service.name` and `service.port`: a Service in the same namespace and the
   port that serves the OpenAI-compatible API.
-- `health.path`: a path served on `service.port`. The operator, Pylon and the
-  router all probe it.
+- `health.path`: a path served on `service.port`. The operator and Pylon
+  probe it.
 - Optional `maxEngineConcurrency`: a concurrency hint for Pylon.
 - Optional `gpu.product`: the GPU type to report. By default the operator
   reads the `nvidia.com/gpu.product` label of the backend's nodes. k3d nodes
   have no such label, so the `GPU` column stays empty.
+- Optional `l2.features`: L2 features to turn on, by pool-link name. The pool
+  announces a feature only when backend kind `openai_http` supports it
+  (`kv_aware_selection`, `stateful_responses`) and the platform allows it
+  (`l2.allowedFeatures` of the chart). `L2Accepted` names every requested
+  feature that is dropped.
+- Optional `l2.weight`: the pool's traffic weight, 0 to 100, for a gradual
+  ramp. Unset means 100.
+
+The owner sets nothing else about L2. The operator supplies the identity, the
+token, the seed, the CA, the routing key (from the namespace label), the
+declaration's generation (the endpoint's creation time in Unix milliseconds)
+and the desired state. A field for any of them in the manifest is refused by
+`kubectl apply` (strict field validation) or dropped by the API server.
 
 To publish your own model, replace the Deployment and Service with your
 server and set these fields to match it.
@@ -403,12 +468,25 @@ kubectl -n models get inferenceendpoints
 ```
 
 ```text
-NAME         MODEL        GPU   READY   REGISTERED   SERVERS   AGE
-test-model   test-model         True    True         1         3s
+NAME         MODEL        GPU   READY   ROUTABLE   STARGATES   AGE
+test-model   test-model         True    True       1           20s
 ```
 
-`kubectl -n models describe inferenceendpoint test-model` shows the three
-conditions and the Events.
+`ROUTABLE` is the `L2Routable` condition and `STARGATES` the number of
+Stargate replicas that count a transport pod a member.
+`kubectl -n models describe inferenceendpoint test-model` shows the four
+conditions, `status.l2` (pool ID, routing key, generation, announced features
+and membership per transport pod) and the Events.
+
+The declaration the transport pods read:
+
+```bash
+kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.json}'
+```
+
+```json
+{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"e2e","models":[{"name":"test-model"}],"desired_state":"active","weight":100,"generation":1796342400000}
+```
 
 Forward the gateway port in one terminal:
 
@@ -430,14 +508,15 @@ curl --cacert "${WORK}/ca.crt" "${GW}/v1/models"
 ```
 
 Show the registry, one entry per model with its cluster and the number of
-routable inference servers:
+routable inference servers. An L2 pool's cluster is its pool ID,
+`<clusterId>/<namespace>/<service account>`:
 
 ```bash
 curl --cacert "${WORK}/ca.crt" "${GW}/v1/registry"
 ```
 
 ```json
-{"object":"list","data":[{"model":"test-model","clusterId":"spark-e2e","inferenceServers":1}]}
+{"object":"list","data":[{"model":"test-model","clusterId":"spark-e2e/models/pylon-test-model","inferenceServers":1}]}
 ```
 
 Stream a chat completion with the API key:
@@ -516,9 +595,10 @@ quickstart:
 (cd src/libraries/rust/stargate && cargo test -p stargate -p pylon -p pylon-lib)
 ```
 
-The end-to-end test deploys like `make deploy`, then checks the gateway API
-and three failure paths: the backend scaled to zero, a wrong `modelName`, and
-the endpoint deleted. It leaves the stack installed. `make ... test-cleanup`
+The end-to-end test deploys like `make deploy`, then checks the pool objects,
+the gateway API, a weight change that leaves the transport pod alone, and four
+failure paths: the backend scaled to zero, a wrong `modelName`, the routing
+key label removed, and the endpoint deleted. It leaves the stack installed. `make ... test-cleanup`
 also removes the releases, the namespaces and the `InferenceEndpoint` CRD. The
 [end-to-end test README](https://github.com/NVIDIA/nvcf/blob/main/tests/e2e/pylon-operator-k3d/README.md)
 lists its settings and assertions.
@@ -533,72 +613,46 @@ make -C tests/e2e/pylon-operator-k3d all           # images, import, deploy and 
 
 `test-unit` and `images` accept `BAZEL_FLAGS` and `DOCKER_CONFIG_DIR`.
 
-## Rotate the cluster credential
+## Tune and remove a pool
 
-The router's worker auth file is key `credentials.yaml` of Secret
-`llm-gateway-stack-worker-credentials`. It binds each cluster id to the
-SHA-256 hashes of the tokens the router accepts:
+Tuning changes only the declaration (L2 SDD D-DEP-11). The operator rewrites
+`pool.json` in ConfigMap `pylon-test-model-l2`, which the pod mounts as a
+directory and which is not part of the pod template, so the kubelet updates
+the file in place (within about a minute) and Pylon announces the change. The
+transport pod is not restarted:
 
-```yaml
-clusters:
-  spark-e2e:
-    - sha256:<64 hex characters>
+```bash
+kubectl -n models patch inferenceendpoint test-model --type=merge -p '{"spec":{"l2":{"weight":50}}}'
+kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.json}'
+kubectl -n models get pods -l app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=test-model
 ```
 
-To rotate without a registration gap, add the new hash, rotate the operator's
-token Secret, then remove the old hash. The router re-reads the file every 30
-seconds, after the kubelet updates the mounted Secret, which takes up to about
-a minute. Pylon re-reads its token file on each connection. No pod restarts.
+A change to `modelName`, `service`, `health` or `maxEngineConcurrency` does
+roll the transport, since those are Pylon's arguments.
 
-1. Add the hash of a new token next to the current one:
+Deleting the endpoint withdraws the pool first (D-DEP-13). The operator's
+`l2.nvidia.com/pool` finalizer holds the deletion while it removes `pool.json`
+from the ConfigMap (and keeps the ConfigMap, because a deleted ConfigMap
+leaves the mounted file in place). Each transport pod sees the file go and
+sends `withdraw` at the declaration's generation. Once no transport pod is a
+member of a Stargate replica, or after the chart's `l2.removalTimeout`
+(2 minutes), the finalizer is released and garbage collection removes the
+Deployment, ServiceAccount and ConfigMap:
 
-   ```bash
-   OLD_SHA256="$(kubectl -n pylon-operator get secret e2e-cluster-credential \
-     -o jsonpath='{.data.cluster-token}' | base64 --decode | shasum -a 256 | cut -d' ' -f1)"
-   NEW_TOKEN="$(openssl rand -hex 24)"
-   NEW_SHA256="$(printf '%s' "${NEW_TOKEN}" | shasum -a 256 | cut -d' ' -f1)"
-   helm upgrade llm-gateway-stack deploy/helm/llm-gateway-stack/llm-gateway-stack \
-     --namespace llm-stack --reuse-values --wait \
-     --set "clusterCredential.sha256Hashes={sha256:${OLD_SHA256},sha256:${NEW_SHA256}}"
-   ```
+```bash
+kubectl -n models delete inferenceendpoint test-model --wait=false
+kubectl -n models get inferenceendpoint test-model -o jsonpath='{.status.conditions[?(@.type=="L2Accepted")].message}'
+kubectl -n models get events --field-selector involvedObject.name=test-model | grep PoolWithdr
+```
 
-   Wait until the router logs `worker auth credential set changed` with two
-   hashes:
+A recreated endpoint has a later creation time, so its declaration carries a
+higher generation, and Stargate's tombstone for the withdrawn pool does not
+refuse it.
 
-   ```bash
-   kubectl -n llm-stack logs deployment/llm-request-router | grep 'worker auth credential set changed'
-   ```
-
-2. Write the new token into the operator's credential Secret:
-
-   ```bash
-   kubectl -n pylon-operator create secret generic e2e-cluster-credential \
-     --from-literal=cluster-token="${NEW_TOKEN}" --dry-run=client -o yaml | kubectl apply -f -
-   ```
-
-   The operator copies the new token into `models`. Open registration streams
-   stay up, and new connections use the new token. To prove the new token
-   before you remove the old hash, delete the transport pod and check that
-   `REGISTERED` returns to `True`:
-
-   ```bash
-   kubectl -n models delete pod -l app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=test-model
-   kubectl -n models get inferenceendpoints --watch
-   ```
-
-3. Remove the old hash:
-
-   ```bash
-   helm upgrade llm-gateway-stack deploy/helm/llm-gateway-stack/llm-gateway-stack \
-     --namespace llm-stack --reuse-values --wait \
-     --set "clusterCredential.sha256Hashes={sha256:${NEW_SHA256}}"
-   ```
-
-When the router rejects a token, `Registered` turns `False` with reason
-`RegistrationRejected`, and the operator emits `RegistrationStreamRejected`
-Warning Events. `run.sh` reads the token from the Secret, so `make deploy` and
-`make test` keep working after a rotation. API keys rotate through `apiKeys`
-in the same way; the gateway re-reads its key file at most every 60 seconds.
+The pool token needs no rotation: it is a projected service account token
+with a one hour lifetime, which the kubelet refreshes and Pylon re-reads.
+API keys rotate through the stack chart's `apiKeys`; the gateway re-reads its
+key file at most every 60 seconds.
 
 ## Troubleshooting
 
@@ -617,39 +671,45 @@ kubectl -n models describe inferenceendpoint test-model
 | `Ready` | `NoReadyEndpoints` | The Service has no ready pod. | Backend pods and their readiness probe |
 | `Ready` | `HealthProbeFailed` | The health probe failed, timed out or returned a non-2xx status. | Backend logs, `health.path`, `service.port` |
 | `Ready` | `ModelNameMismatch` | The backend's `GET /v1/models` does not list `spec.modelName`. The operator scales the transport to zero. | The backend's model list |
-| `TransportReady` | `PylonConnected` | True. Transport pods are ready and at least one has a QUIC tunnel to the router. | |
-| `TransportReady` | `TunnelNotConnected` | No transport pod has a tunnel. The message counts the pods with a registration stream but no tunnel. | Transport logs: QUIC certificate and trust bundle |
-| `TransportReady` | `TransportPodsNotRunning` | The transport Deployment has no running pod, for example after an image pull failure or a crash loop. | Pods and Events in `models`; the imported Pylon image |
-| `TransportReady` | `WaitingForUpstream` | `Ready` is not True, so Pylon idles. | Fix `Ready` first |
-| `TransportReady` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
-| `Registered` | `RegisteredWithRouter` | True. A transport pod has a registration stream to a router. Stays True while `Ready` is False. | |
-| `Registered` | `Pending` | A transport pod is still connecting. | Wait, then the transport logs |
-| `Registered` | `RouterUnreachable` | The pods have been ready for more than 30 seconds and have no stream. | `router.grpcAddress`, router pods, transport logs |
-| `Registered` | `RegistrationRejected` | The router closed the stream with `unauthenticated` or `invalid_argument`: an unknown token or a `clusterId` mismatch. Set for 60 seconds after each rejection. | Router logs; the token hash and `clusterId` of both charts |
-| `Registered` | `WaitingForUpstream` | `Ready` is not True, so Pylon opens no stream. | Fix `Ready` first |
-| `Registered` | `TransportPodsNotRunning` | The transport Deployment has no running pod. | Pods and Events in `models` |
-| `Registered` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
+| `L2Accepted` | `Accepted` | True. The declaration is valid and rendered: ServiceAccount, ConfigMap `pylon-<name>-l2` and the transport Deployment. The message shows the pool ID, generation, routing key, features and weight. | |
+| `L2Accepted` | `FeaturesDropped` | True, but a requested feature is not announced. The message names each one: not supported by `openai_http`, not allowed by the platform, or not a known feature. | `spec.l2.features`, the chart's `l2.allowedFeatures` |
+| `L2Accepted` | `NoRoutingKey` | The namespace has no `l2.nvidia.com/routing-key` label. No pool runs; an existing transport is scaled to zero. | The namespace labels |
+| `L2Accepted` | `InvalidDeclaration` | The declaration would break a pool-link rule, for example a blank `modelName`. | The message |
+| `L2Accepted` | `CABundleMissing` | ConfigMap `l2-ca` or its `ca.crt` key is missing in `pylon-operator`. The transport Deployment is not created or updated. | The chart's `l2.caConfigMap` |
+| `L2Accepted` | `ObjectConflict` | A ServiceAccount, ConfigMap or Deployment with the pool's name exists and is not the operator's. | Remove the object the message names |
+| `L2Accepted` | `Withdrawing` | The endpoint is being deleted; `pool.json` is removed and the operator waits for the pool to leave L2. | Wait; transport logs |
+| `L2Routable` | `Member` | True. At least one transport pod is a member of a Stargate replica. Stays True while `Ready` is False. | |
+| `L2Routable` | `TransportPodsNotRunning` | No transport pod runs, for example after an image pull failure or a crash loop. | Pods and Events in `models`; the imported Pylon image |
+| `L2Routable` | `WaitingForUpstream` | `Ready` is not True, so Pylon waits for the backend before it joins L2. | Fix `Ready` first |
+| `L2Routable` | `Pending` | No transport pod reports a Stargate replica yet. | The chart's `l2.seeds` or `l2.discoverySeed`; transport logs (QUIC connect, certificate, server name) |
+| `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: Stargate refused the announcement. Pylon logs Stargate's reason; no metric carries it. | Transport logs; the issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>` |
+| `L2Routable` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
+| `L2Routable` | `NotAccepted` | `L2Accepted` is False, so no pool runs. | Fix `L2Accepted` first |
+| `L2Coverage` | `AllStargates` | True. Every Stargate replica a transport pod reports counts some transport pod a member. | |
+| `L2Coverage` | `Partial` | Some reported Stargate replica counts no transport pod a member. The message names them. | Transport logs for those replicas |
+| `L2Coverage` | `NotRoutable` | `L2Routable` is False. | Fix `L2Routable` first |
 
-The operator also emits Warning Events on the endpoint:
+`L2Coverage` counts only the Stargate replicas the transport pods know: a
+replica that no pod ever reached has no membership series.
 
-- `TrustBundleMissing`: ConfigMap `llm-gateway-stack-ca` or its `ca.crt` key
-  is missing in `pylon-operator`. No transport pods run.
-- `ClusterCredentialMissing`: Secret `e2e-cluster-credential` or its
-  `cluster-token` key is missing in `pylon-operator`. No transport pods run.
-- `RegistrationStreamRejected`: a router rejected a registration stream. The
-  message names the pod, the router and the reason.
+The operator also emits Events on the endpoint: one per condition
+transition, `PoolWithdrawing` and `PoolWithdrawn` during a deletion, and the
+Warning `PoolWithdrawalTimedOut` when a pod was still a member at the removal
+timeout.
 
 ### Logs
 
 ```bash
-kubectl -n pylon-operator logs deployment/pylon-operator    # reconciles, probes, registration observer
-kubectl -n models logs deployment/pylon-test-model          # Pylon: upstream health, registration, tunnel
-kubectl -n llm-stack logs deployment/llm-request-router     # Stargate: worker auth, registrations, routing
+kubectl -n pylon-operator logs deployment/pylon-operator    # reconciles, probes, membership observer, removal
+kubectl -n models logs deployment/pylon-test-model          # Pylon: upstream health, tunnels, announcements, refusals
+kubectl -n llm-stack logs deployment/llm-request-router     # Stargate: issuer registry, pool tokens, members, routing
 kubectl -n llm-stack logs deployment/llm-api-gateway        # authentication, one line per upstream request
 ```
 
-The transport Deployment is named `pylon-` followed by the
-`InferenceEndpoint` name.
+The transport Deployment and its ServiceAccount are named `pylon-` followed by
+the `InferenceEndpoint` name. Each transport pod's metrics, on port 9089,
+include `pylon_l2_stargate_member{stargate}`, 1 while that Stargate replica
+counts the pod a member.
 
 ### Gateway errors and model errors
 
@@ -672,7 +732,7 @@ kubectl -n llm-stack logs deployment/llm-api-gateway | grep <x-request-id>
 - A `completed upstream request` line with `upstream_status`: the router or
   the model server answered.
   - 404 with `no_eligible_candidates`: the router has no routable server for
-    that `model`. Check the model name, the endpoint's `Registered`
+    that `model`. Check the model name, the endpoint's `L2Routable`
     condition and `GET /v1/registry`.
   - 503, or 529 for `overloaded_error`: the router has no capacity.
   - Any other status: the model server's own error, relayed through Pylon.
@@ -685,9 +745,9 @@ kubectl -n llm-stack logs deployment/llm-api-gateway | grep <x-request-id>
 - The model is listed with `inferenceServers` N: N inference servers are
   routable. With `transport.replicas: 1`, N is 1.
 - The model is missing: no server is routable. The endpoint is not
-  `Registered`, its tunnel is down, the backend fails the router's health
-  probe, or the endpoint was deleted or scaled to zero. `Registered` stays
-  True while an unhealthy backend is registered.
+  `L2Routable`, the backend fails Pylon's health check, or the endpoint was
+  deleted or scaled to zero. `L2Routable` stays True while an unhealthy
+  backend's pool is a member.
 - `clusterId` lists several ids joined with `,`: the servers of that model
   report different cluster ids. The gateway logs a warning.
 - 502 or 504: the gateway cannot reach the router.
@@ -699,12 +759,16 @@ kubectl -n llm-stack logs deployment/llm-api-gateway | grep <x-request-id>
 - [LLM gateway stack chart](https://github.com/NVIDIA/nvcf/blob/main/deploy/helm/llm-gateway-stack/README.md):
   values, certificates, router TLS trust and rotation
 - [Pylon Operator chart](https://github.com/NVIDIA/nvcf/blob/main/deploy/helm/pylon-operator/README.md):
-  values, cluster credential, trust bundle and CRD upgrades
+  values, platform setup for L2 pools, RBAC and CRD upgrades
+- [Pylon as an L2 pool proxy](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/pylon-pool-path.md):
+  Pylon's pool-path flags, the declaration file, readiness and withdraw
+- [Pool authentication](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/pool-authentication.md):
+  the issuer registry and pool identities
 - [LLM request router chart](https://github.com/NVIDIA/nvcf/blob/main/deploy/helm/llm-request-router/README.md):
   backend worker routing and worker authentication
 - [LLM API gateway](https://github.com/NVIDIA/nvcf/blob/main/src/invocation-plane-services/llm-api-gateway/README.md):
   authentication modes, environment variables and model discovery
 - [Stargate](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/README.md):
-  worker authentication, Pylon registration and checks
+  pool authentication, the pool control stream and checks
 - [Pylon Operator AGENTS.md](https://github.com/NVIDIA/nvcf/blob/main/src/compute-plane-services/pylon-operator/AGENTS.md):
   build, test and conventions of the operator

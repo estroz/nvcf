@@ -1,7 +1,9 @@
 # AGENTS.md - tests/e2e/pylon-operator-k3d
 
 End-to-end test of Pylon Operator with the LLM gateway stack on a local k3d
-cluster. `README.md` lists the prerequisites, settings and assertions.
+cluster: an `InferenceEndpoint` becomes an L2 pool that reaches Stargate on
+Pylon's pool path. `README.md` lists the prerequisites, settings and
+assertions.
 
 ## Layout
 
@@ -34,8 +36,9 @@ make -n -C tests/e2e/pylon-operator-k3d all        # dry run of the whole local 
 - Only the `cluster` and `destroy` Makefile targets create or delete the k3d
   cluster. `cluster` leaves an existing cluster and the current context alone,
   and `destroy` deletes only with `CONFIRM=1`.
-- Never print the cluster token or the API key. The key is written only to the
-  work directory with mode 600.
+- Never print the stack's worker token or the API key. Both are written only to
+  the work directory with mode 600. L2 pools use projected service account
+  tokens, which the test never reads.
 - A new assertion is a check function that returns 0 when satisfied and sets
   `LAST_OBSERVED`, run through `expect` (poll until true) or `hold` (stay true).
 - Chart, operator, Pylon or gateway changes that the test depends on need a

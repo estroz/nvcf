@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # End-to-end test of Pylon Operator with the LLM gateway stack on a local k3d
-# cluster. See README.md for prerequisites and settings.
+# cluster: an InferenceEndpoint becomes an L2 pool (SDD D-DEP-09), reaches
+# Stargate on the pool path, is tuned without a restart (D-DEP-11), reports
+# L2 status (D-DEP-12) and is withdrawn on deletion (D-DEP-13). See README.md
+# for prerequisites and settings.
 #
 # The script is compatible with bash 3.2 (the macOS default). It touches only
 # the kube context in E2E_KUBE_CONTEXT and refuses to run when the current
@@ -30,8 +33,13 @@ E2E_ROUTER_REPOSITORY="${E2E_ROUTER_REPOSITORY:-src/libraries/rust/stargate/crat
 E2E_GATEWAY_REPOSITORY="${E2E_GATEWAY_REPOSITORY:-src/invocation-plane-services/llm-api-gateway}"
 E2E_OPERATOR_REPOSITORY="${E2E_OPERATOR_REPOSITORY:-src/compute-plane-services/pylon-operator}"
 E2E_PYLON_REPOSITORY="${E2E_PYLON_REPOSITORY:-src/libraries/rust/stargate/crates/pylon}"
-E2E_ROUTER_GRPC_ADDRESS="${E2E_ROUTER_GRPC_ADDRESS:-http://llm-request-router.${E2E_STACK_NAMESPACE}.svc.cluster.local:50071}"
-E2E_DEV_INSECURE_TRANSPORT="${E2E_DEV_INSECURE_TRANSPORT:-0}"
+E2E_ROUTING_KEY="${E2E_ROUTING_KEY:-e2e}"
+E2E_REGION="${E2E_REGION:-local}"
+E2E_L2_DISCOVERY_SEED="${E2E_L2_DISCOVERY_SEED:-}"
+E2E_L2_SEEDS="${E2E_L2_SEEDS:-llm-request-router.${E2E_STACK_NAMESPACE}.svc.cluster.local:50072}"
+E2E_L2_TLS_SERVER_NAME="${E2E_L2_TLS_SERVER_NAME:-llm-request-router.${E2E_STACK_NAMESPACE}.svc.cluster.local}"
+E2E_L2_TLS_INSECURE="${E2E_L2_TLS_INSECURE:-0}"
+E2E_CONFIGURE_ISSUER_REGISTRY="${E2E_CONFIGURE_ISSUER_REGISTRY:-1}"
 E2E_ROTATE_CREDENTIALS="${E2E_ROTATE_CREDENTIALS:-0}"
 E2E_GATEWAY_LOCAL_PORT="${E2E_GATEWAY_LOCAL_PORT:-18443}"
 E2E_WORK_DIR="${E2E_WORK_DIR:-${TMPDIR:-/tmp}/pylon-operator-k3d-e2e}"
@@ -40,8 +48,10 @@ readonly STACK_RELEASE="llm-gateway-stack"
 readonly OPERATOR_RELEASE="pylon-operator"
 readonly STACK_CHART="${REPO_ROOT}/deploy/helm/llm-gateway-stack/llm-gateway-stack"
 readonly OPERATOR_CHART="${REPO_ROOT}/deploy/helm/pylon-operator/pylon-operator"
-readonly CREDENTIAL_SECRET="e2e-cluster-credential"
 readonly CA_CONFIGMAP="llm-gateway-stack-ca"
+readonly L2_CA_CONFIGMAP="l2-ca"
+readonly ISSUER_REGISTRY_CONFIGMAP="l2-issuer-registry"
+readonly ISSUER_REGISTRY_MOUNT="/etc/stargate/issuer-registry"
 readonly ROUTER_DEPLOYMENT="llm-request-router"
 readonly GATEWAY_DEPLOYMENT="llm-api-gateway"
 readonly GATEWAY_SERVICE="llm-api-gateway"
@@ -51,12 +61,17 @@ readonly ENDPOINT="test-model"
 readonly MODEL="test-model"
 readonly WRONG_MODEL="wrong-model"
 readonly TRANSPORT_DEPLOYMENT="pylon-${ENDPOINT}"
+readonly POOL_SERVICE_ACCOUNT="pylon-${ENDPOINT}"
+readonly DECLARATION_CONFIGMAP="pylon-${ENDPOINT}-l2"
+readonly ROUTING_KEY_LABEL="l2.nvidia.com/routing-key"
+readonly POOL_FINALIZER="l2.nvidia.com/pool"
 readonly TRANSPORT_SELECTOR="app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=${ENDPOINT}"
 readonly OPERATOR_SELECTOR="app.kubernetes.io/instance=${OPERATOR_RELEASE}"
 
 CA_FILE="${E2E_WORK_DIR}/ca.crt"
 AUTH_HEADER_FILE="${E2E_WORK_DIR}/auth-header"
 API_KEY_FILE="${E2E_WORK_DIR}/api-key"
+CLUSTER_TOKEN_FILE="${E2E_WORK_DIR}/cluster-token"
 PF_LOG="${E2E_WORK_DIR}/port-forward.log"
 PF_PID=""
 
@@ -225,19 +240,19 @@ spec_observed() {
   [ -n "${generation}" ] && [ "${generation}" = "${observed}" ]
 }
 
-routers_connected_at_least() {
+stargates_at_least() {
   local n
-  n="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.status.registration.routersConnected}' 2>/dev/null || true)"
-  LAST_OBSERVED="routersConnected=${n:-<unset>}"
+  n="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.status.l2.stargates}' 2>/dev/null || true)"
+  LAST_OBSERVED="status.l2.stargates=${n:-<unset>}"
   [ -n "${n}" ] && [ "${n}" -ge "$1" ]
 }
 
-servers_count_is() {
+replicas_count_is() {
   local pods n
   pods="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" \
-    -o jsonpath='{range .status.servers[*]}{.pod}{" streams="}{.registrationStreams}{" tunnels="}{.reverseTunnels}{"\n"}{end}' 2>/dev/null || true)"
+    -o jsonpath='{range .status.l2.replicas[*]}{.pod}{" memberOf="}{.memberOf}{" stargates="}{.stargates}{"\n"}{end}' 2>/dev/null || true)"
   n="$(printf '%s' "${pods}" | grep -c . || true)"
-  LAST_OBSERVED="servers=${n}: $(printf '%s' "${pods}" | tr '\n' ';')"
+  LAST_OBSERVED="replicas=${n}: $(printf '%s' "${pods}" | tr '\n' ';')"
   [ "${n}" -eq "$1" ]
 }
 
@@ -247,11 +262,74 @@ printer_columns_ok() {
   header="$(printf '%s\n' "${out}" | head -n 1 | tr -s ' ')"
   row="$(printf '%s\n' "${out}" | grep "^${ENDPOINT} " | tr -s ' ' || true)"
   LAST_OBSERVED="header='${header}' row='${row}'"
-  [ "${header}" = "NAME MODEL GPU READY REGISTERED SERVERS AGE" ] || return 1
+  [ "${header}" = "NAME MODEL GPU READY ROUTABLE STARGATES AGE" ] || return 1
   case "${row}" in
-    "${ENDPOINT} ${MODEL} "*"True True 1 "*) return 0 ;;
+    "${ENDPOINT} ${MODEL} "*"True True "[1-9]*) return 0 ;;
   esac
   return 1
+}
+
+declaration() {
+  kc -n "${E2E_MODELS_NAMESPACE}" get configmap "${DECLARATION_CONFIGMAP}" -o 'jsonpath={.data.pool\.json}' 2>/dev/null || true
+}
+
+# declaration_has TEXT...: pool.json contains every TEXT.
+declaration_has() {
+  local d want
+  d="$(declaration)"
+  LAST_OBSERVED="pool.json=${d:-<none>}"
+  for want in "$@"; do
+    printf '%s' "${d}" | grep -qF -- "${want}" || return 1
+  done
+}
+
+# D-DEP-13: the ConfigMap stays, its pool.json key goes.
+declaration_key_removed() {
+  local keys
+  keys="$(kc -n "${E2E_MODELS_NAMESPACE}" get configmap "${DECLARATION_CONFIGMAP}" -o 'jsonpath={.data}' 2>/dev/null || true)"
+  LAST_OBSERVED="ConfigMap data: ${keys:-<none or gone>}"
+  ! printf '%s' "${keys}" | grep -q 'pool.json'
+}
+
+# D-DEP-09: the identity, declaration and transport the operator rendered.
+pool_objects_ok() {
+  local sa pod_sa volumes subpaths args finalizers generation created
+  sa="$(kc -n "${E2E_MODELS_NAMESPACE}" get serviceaccount "${POOL_SERVICE_ACCOUNT}" -o name 2>/dev/null || true)"
+  pod_sa="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.serviceAccountName}' 2>/dev/null || true)"
+  volumes="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" -o jsonpath='{range .spec.template.spec.volumes[*]}{.name}={.configMap.name}{.projected.sources[0].serviceAccountToken.audience}{" "}{end}' 2>/dev/null || true)"
+  subpaths="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.containers[0].volumeMounts[*].subPath}' 2>/dev/null || true)"
+  args="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)"
+  finalizers="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.metadata.finalizers}' 2>/dev/null || true)"
+  generation="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.status.l2.generation}' 2>/dev/null || true)"
+  created="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.metadata.creationTimestamp}' 2>/dev/null || true)"
+  LAST_OBSERVED="sa=${sa:-<none>} podSA=${pod_sa:-<none>} volumes=${volumes} subPaths='${subpaths}' finalizers=${finalizers} generation=${generation} created=${created}"
+  [ "${sa}" = "serviceaccount/${POOL_SERVICE_ACCOUNT}" ] || return 1
+  [ "${pod_sa}" = "${POOL_SERVICE_ACCOUNT}" ] || return 1
+  printf '%s' "${volumes}" | grep -qF "l2-token=stargate" || return 1
+  printf '%s' "${volumes}" | grep -qF "l2-declaration=${DECLARATION_CONFIGMAP}" || return 1
+  [ -z "${subpaths}" ] || return 1
+  printf '%s' "${args}" | grep -qF -- "--l2-pool-config=" || return 1
+  # shellcheck disable=SC2016 # the literal $(POD_NAME), expanded by the kubelet
+  printf '%s' "${args}" | grep -qF -- '--l2-replica-id=$(POD_NAME)' || return 1
+  ! printf '%s' "${args}" | grep -qF -- "--stargate-address" || return 1
+  printf '%s' "${finalizers}" | grep -qF "${POOL_FINALIZER}" || return 1
+  # D-PRL-02: the generation is the creation time in Unix milliseconds,
+  # a multiple of 1000 well above any metadata.generation.
+  [ -n "${generation}" ] && [ "${generation}" -gt 1000000000000 ] && [ $((generation % 1000)) -eq 0 ]
+}
+
+transport_pod() {
+  kc -n "${E2E_MODELS_NAMESPACE}" get pods -l "${TRANSPORT_SELECTOR}" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{" restarts="}{.status.containerStatuses[0].restartCount}{" hash="}{.metadata.annotations.pylon\.nvidia\.com/transport-spec-hash}{"\n"}{end}' 2>/dev/null || true
+}
+
+# same_transport_pod WANT: the transport pod list is still WANT (D-DEP-11:
+# tuning never restarts or replaces the pods).
+same_transport_pod() {
+  local got
+  got="$(transport_pod)"
+  LAST_OBSERVED="pods: $(printf '%s' "${got}" | tr '\n' ';')"
+  [ -n "${got}" ] && [ "${got}" = "$1" ]
 }
 
 transport_replicas_are() {
@@ -346,7 +424,8 @@ registry_lists_test_model() {
   LAST_OBSERVED="HTTP ${code} ${body:0:300}"
   [ "${code}" = "200" ] || return 1
   printf '%s' "${body}" | grep -q "\"model\":\"${MODEL}\"" || return 1
-  printf '%s' "${body}" | grep -q "\"clusterId\":\"${E2E_CLUSTER_ID}\"" || return 1
+  # Projected pools register under their pool ID, <cluster>/<namespace>/<service account>.
+  printf '%s' "${body}" | grep -Eq "\"clusterId\":\"${E2E_CLUSTER_ID}(/${E2E_MODELS_NAMESPACE}/${POOL_SERVICE_ACCOUNT})?\"" || return 1
   printf '%s' "${body}" | grep -Eq '"inferenceServers":1[,}]'
 }
 
@@ -400,6 +479,9 @@ dump_diagnostics() {
   ensure_context
   section "InferenceEndpoint ${E2E_MODELS_NAMESPACE}/${ENDPOINT}"
   kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o yaml 2>&1 || true
+  section "Pool declaration ${E2E_MODELS_NAMESPACE}/${DECLARATION_CONFIGMAP}"
+  declaration
+  printf '\n'
   section "Pods"
   kc get pods -n "${E2E_STACK_NAMESPACE}" -o wide 2>&1 || true
   kc get pods -n "${E2E_OPERATOR_NAMESPACE}" -o wide 2>&1 || true
@@ -476,23 +558,26 @@ preflight() {
   pass "kube context is ${E2E_KUBE_CONTEXT}"
 }
 
-# A re-run reuses the cluster token of the credential Secret and the API key
-# of the work directory: a new token or key reaches the router and gateway
-# only after the kubelet refreshes their Secret volumes, which can take a
-# minute or more. E2E_ROTATE_CREDENTIALS=1 generates new ones anyway.
+# A re-run reuses the stack's worker token and the API key of the work
+# directory: a new token or key reaches the router and gateway only after the
+# kubelet refreshes their Secret volumes, which can take a minute or more.
+# E2E_ROTATE_CREDENTIALS=1 generates new ones anyway. The worker token is only
+# the stack chart's legacy registration credential: L2 pools authenticate
+# with projected service account tokens and never see it.
 generate_credentials() {
   ensure_context
   CLUSTER_TOKEN=""
   API_KEY=""
   if [ "${E2E_ROTATE_CREDENTIALS}" != "1" ]; then
-    CLUSTER_TOKEN="$(kc -n "${E2E_OPERATOR_NAMESPACE}" get secret "${CREDENTIAL_SECRET}" \
-      -o 'jsonpath={.data.cluster-token}' 2>/dev/null | base64 --decode 2>/dev/null || true)"
+    if [ -s "${CLUSTER_TOKEN_FILE}" ]; then
+      CLUSTER_TOKEN="$(cat "${CLUSTER_TOKEN_FILE}")"
+    fi
     if [ -s "${API_KEY_FILE}" ]; then
       API_KEY="$(cat "${API_KEY_FILE}")"
     fi
   fi
   if [ -n "${CLUSTER_TOKEN}" ]; then
-    log "reusing the cluster token in Secret ${E2E_OPERATOR_NAMESPACE}/${CREDENTIAL_SECRET}"
+    log "reusing the worker token in ${CLUSTER_TOKEN_FILE}"
   else
     CLUSTER_TOKEN="$(random_hex 24)"
     log "generated a cluster token"
@@ -508,6 +593,7 @@ generate_credentials() {
   (
     umask 077
     printf '%s' "${API_KEY}" >"${API_KEY_FILE}"
+    printf '%s' "${CLUSTER_TOKEN}" >"${CLUSTER_TOKEN_FILE}"
     printf 'Authorization: Bearer %s\n' "${API_KEY}" >"${AUTH_HEADER_FILE}"
   )
 }
@@ -518,7 +604,19 @@ create_namespaces() {
   for ns in "${E2E_STACK_NAMESPACE}" "${E2E_OPERATOR_NAMESPACE}" "${E2E_MODELS_NAMESPACE}"; do
     kc create namespace "${ns}" --dry-run=client -o yaml | kc apply -f - >/dev/null
   done
-  pass "namespaces ${E2E_STACK_NAMESPACE}, ${E2E_OPERATOR_NAMESPACE}, ${E2E_MODELS_NAMESPACE}"
+  set_routing_key "${E2E_ROUTING_KEY}"
+  pass "namespaces ${E2E_STACK_NAMESPACE}, ${E2E_OPERATOR_NAMESPACE}, ${E2E_MODELS_NAMESPACE} (routing key ${E2E_ROUTING_KEY})"
+}
+
+# set_routing_key KEY: the platform's routing key label on the models
+# namespace (D-DEP-08); an empty KEY removes it.
+set_routing_key() {
+  ensure_context
+  if [ -n "$1" ]; then
+    kc label namespace "${E2E_MODELS_NAMESPACE}" "${ROUTING_KEY_LABEL}=$1" --overwrite >/dev/null
+  else
+    kc label namespace "${E2E_MODELS_NAMESPACE}" "${ROUTING_KEY_LABEL}-" >/dev/null
+  fi
 }
 
 reset_endpoint() {
@@ -526,16 +624,11 @@ reset_endpoint() {
   if kc get crd inferenceendpoints.pylon.nvidia.com >/dev/null 2>&1 \
     && kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" >/dev/null 2>&1; then
     log "deleting the InferenceEndpoint left by a previous run"
-    kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --wait=true --timeout=60s >/dev/null
+    # The pool finalizer holds the deletion until the pool left L2 (at most
+    # the operator's removal timeout, 2 minutes by default).
+    kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --wait=true --timeout=180s >/dev/null
     poll 60 transport_deployment_gone || true
   fi
-}
-
-create_credential_secret() {
-  ensure_context
-  kc -n "${E2E_OPERATOR_NAMESPACE}" create secret generic "${CREDENTIAL_SECRET}" \
-    --from-literal=cluster-token="${CLUSTER_TOKEN}" --dry-run=client -o yaml | kc apply -f - >/dev/null
-  pass "cluster credential Secret ${E2E_OPERATOR_NAMESPACE}/${CREDENTIAL_SECRET}"
 }
 
 install_stack() {
@@ -581,6 +674,61 @@ EOF
   pass "helm install ${STACK_RELEASE}"
 }
 
+# D-SEC-04, D-SEC-05: Stargate trusts this cluster's service account issuer
+# and the pool's identity. The registry pins the cluster's JWKS (the issuer
+# URL does not resolve from Stargate) and lists, for the models namespace, the
+# model, the routing key and the pool's service account with rights serve and
+# publish (docs/pool-authentication.md in the Stargate tree). The router chart
+# has no value for the registry, so its Deployment is patched to mount it and
+# set STARGATE_ISSUER_REGISTRY_PATH. E2E_CONFIGURE_ISSUER_REGISTRY=0 leaves
+# Stargate alone, for a stack that already trusts the cluster.
+configure_issuer_registry() {
+  ensure_context
+  if [ "${E2E_CONFIGURE_ISSUER_REGISTRY}" != "1" ]; then
+    log "E2E_CONFIGURE_ISSUER_REGISTRY=0: Stargate's issuer registry is left as is"
+    return 0
+  fi
+  local registry="${E2E_WORK_DIR}/issuer-registry.json" oidc issuer jwks container
+  oidc="$(kc get --raw /.well-known/openid-configuration 2>/dev/null || true)"
+  issuer="$(printf '%s' "${oidc}" | sed -n 's/.*"issuer":"\([^"]*\)".*/\1/p')"
+  jwks="$(kc get --raw /openid/v1/jwks 2>/dev/null || true)"
+  if [ -z "${issuer}" ] || ! printf '%s' "${jwks}" | grep -q '"keys"'; then
+    fail "read the cluster's service account issuer and JWKS" "issuer='${issuer}'"
+    return 1
+  fi
+  cat >"${registry}" <<EOF
+{"version": 1, "clusters": [{
+  "cluster_id": "${E2E_CLUSTER_ID}",
+  "region": "${E2E_REGION}",
+  "issuer": "${issuer}",
+  "jwks": {"pinned": ${jwks}},
+  "namespaces": [{
+    "name": "${E2E_MODELS_NAMESPACE}",
+    "models": ["${MODEL}"],
+    "routing_keys": ["${E2E_ROUTING_KEY}"],
+    "identities": [{"service_account": "${POOL_SERVICE_ACCOUNT}", "rights": ["serve", "publish"]}]
+  }]
+}]}
+EOF
+  kc -n "${E2E_STACK_NAMESPACE}" create configmap "${ISSUER_REGISTRY_CONFIGMAP}" --from-file=registry.json="${registry}" \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  container="$(kc -n "${E2E_STACK_NAMESPACE}" get deployment "${ROUTER_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.containers[0].name}')"
+  # A strategic merge patch merges volumes and env by name and mounts by
+  # path, so a re-run changes nothing.
+  kc -n "${E2E_STACK_NAMESPACE}" patch deployment "${ROUTER_DEPLOYMENT}" --type=strategic -p "{
+    \"spec\": {\"template\": {\"spec\": {
+      \"volumes\": [{\"name\": \"${ISSUER_REGISTRY_CONFIGMAP}\", \"configMap\": {\"name\": \"${ISSUER_REGISTRY_CONFIGMAP}\"}}],
+      \"containers\": [{\"name\": \"${container}\",
+        \"env\": [{\"name\": \"STARGATE_ISSUER_REGISTRY_PATH\", \"value\": \"${ISSUER_REGISTRY_MOUNT}/registry.json\"}],
+        \"volumeMounts\": [{\"name\": \"${ISSUER_REGISTRY_CONFIGMAP}\", \"mountPath\": \"${ISSUER_REGISTRY_MOUNT}\", \"readOnly\": true}]}]
+    }}}}" >/dev/null
+  if ! kc -n "${E2E_STACK_NAMESPACE}" rollout status "deployment/${ROUTER_DEPLOYMENT}" --timeout="${E2E_TIMEOUT}s" >/dev/null; then
+    fail "Stargate rolled out with the issuer registry"
+    return 1
+  fi
+  pass "Stargate trusts issuer ${issuer} as cluster ${E2E_CLUSTER_ID}, pool ${E2E_CLUSTER_ID}/${E2E_MODELS_NAMESPACE}/${POOL_SERVICE_ACCOUNT}"
+}
+
 copy_trust_bundle() {
   ensure_context
   kc -n "${E2E_STACK_NAMESPACE}" get configmap "${CA_CONFIGMAP}" -o 'jsonpath={.data.ca\.crt}' >"${CA_FILE}"
@@ -588,24 +736,40 @@ copy_trust_bundle() {
     fail "CA ConfigMap ${E2E_STACK_NAMESPACE}/${CA_CONFIGMAP} has a certificate in ca.crt"
     return 1
   fi
-  kc -n "${E2E_OPERATOR_NAMESPACE}" create configmap "${CA_CONFIGMAP}" --from-file=ca.crt="${CA_FILE}" \
+  kc -n "${E2E_OPERATOR_NAMESPACE}" create configmap "${L2_CA_CONFIGMAP}" --from-file=ca.crt="${CA_FILE}" \
     --dry-run=client -o yaml | kc apply -f - >/dev/null
-  pass "CA ConfigMap copied to ${E2E_OPERATOR_NAMESPACE}/${CA_CONFIGMAP}"
+  pass "stack CA copied to ${E2E_OPERATOR_NAMESPACE}/${L2_CA_CONFIGMAP}, the operator's L2 CA"
+}
+
+# yaml_list A,B,...: a YAML flow list of the comma-separated values.
+yaml_list() {
+  local out="" item
+  local IFS=','
+  for item in $1; do
+    [ -n "${item}" ] && out="${out}${out:+, }\"${item}\""
+  done
+  printf '[%s]' "${out}"
 }
 
 install_operator() {
   ensure_context
   local values="${E2E_WORK_DIR}/pylon-operator-values.yaml"
-  local insecure=false
-  [ "${E2E_DEV_INSECURE_TRANSPORT}" = "1" ] && insecure=true
+  local insecure=false ca="${L2_CA_CONFIGMAP}" seeds="" seed="${E2E_L2_DISCOVERY_SEED}" server_name="${E2E_L2_TLS_SERVER_NAME}"
+  if [ "${E2E_L2_TLS_INSECURE}" = "1" ]; then
+    insecure=true
+    ca=""
+  fi
+  if [ -z "${seed}" ]; then
+    seeds="${E2E_L2_SEEDS}"
+  else
+    server_name=""
+  fi
   cat >"${values}" <<EOF
 image:
   repository: ${E2E_IMAGE_REGISTRY}/${E2E_OPERATOR_REPOSITORY}
   tag: ${E2E_IMAGE_TAG}
   pullPolicy: IfNotPresent
 clusterId: ${E2E_CLUSTER_ID}
-router:
-  grpcAddress: ${E2E_ROUTER_GRPC_ADDRESS}
 pylon:
   image:
     repository: ${E2E_IMAGE_REGISTRY}/${E2E_PYLON_REPOSITORY}
@@ -613,15 +777,19 @@ pylon:
     pullPolicy: IfNotPresent
 watchNamespaces:
   - ${E2E_MODELS_NAMESPACE}
-credential:
-  existingSecret: ${CREDENTIAL_SECRET}
-trustBundle:
-  configMap: ${CA_CONFIGMAP}
-devInsecureTransport: ${insecure}
 transport:
   replicas: 1
+l2:
+  discoverySeed: "${seed}"
+  seeds: $(yaml_list "${seeds}")
+  tlsServerName: "${server_name}"
+  tlsInsecure: ${insecure}
+  caConfigMap: "${ca}"
+  allowedFeatures: [kv_aware_selection]
+  removalTimeout: 2m
+scrapeInterval: 3s
 EOF
-  log "helm upgrade --install ${OPERATOR_RELEASE} (namespace ${E2E_OPERATOR_NAMESPACE}), router ${E2E_ROUTER_GRPC_ADDRESS}, devInsecureTransport=${insecure}"
+  log "helm upgrade --install ${OPERATOR_RELEASE} (namespace ${E2E_OPERATOR_NAMESPACE}), L2 seed ${seed:-${seeds}}, tlsInsecure=${insecure}"
   if ! hm upgrade --install "${OPERATOR_RELEASE}" "${OPERATOR_CHART}" \
     --namespace "${E2E_OPERATOR_NAMESPACE}" --values "${values}" \
     --wait --timeout "${E2E_HELM_TIMEOUT}" >"${E2E_WORK_DIR}/helm-operator.log" 2>&1; then
@@ -653,6 +821,12 @@ scale_backend() {
   kc -n "${E2E_MODELS_NAMESPACE}" scale "deployment/${SAMPLE_DEPLOYMENT}" --replicas="$1" >/dev/null
 }
 
+patch_weight() {
+  ensure_context
+  kc -n "${E2E_MODELS_NAMESPACE}" patch inferenceendpoint "${ENDPOINT}" --type=merge \
+    -p "{\"spec\":{\"l2\":{\"weight\":$1}}}" >/dev/null
+}
+
 patch_model_name() {
   ensure_context
   kc -n "${E2E_MODELS_NAMESPACE}" patch inferenceendpoint "${ENDPOINT}" --type=merge \
@@ -662,10 +836,11 @@ patch_model_name() {
 cleanup() {
   ensure_context
   section "Cleanup (E2E_CLEANUP=1)"
-  kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --ignore-not-found --wait=true --timeout=60s || true
+  kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --ignore-not-found --wait=true --timeout=180s || true
   hm uninstall "${OPERATOR_RELEASE}" --namespace "${E2E_OPERATOR_NAMESPACE}" --wait || true
   hm uninstall "${STACK_RELEASE}" --namespace "${E2E_STACK_NAMESPACE}" --wait || true
   kc delete namespace "${E2E_MODELS_NAMESPACE}" "${E2E_OPERATOR_NAMESPACE}" "${E2E_STACK_NAMESPACE}" --ignore-not-found --wait=true --timeout=120s || true
+  rm -f "${CLUSTER_TOKEN_FILE}"
   # The CRD carries helm.sh/resource-policy: keep, so uninstall leaves it.
   kc delete crd inferenceendpoints.pylon.nvidia.com --ignore-not-found || true
 }
@@ -675,7 +850,7 @@ cleanup() {
 print_access() {
   section "Deployed"
   cat <<EOF
-InferenceEndpoint ${E2E_MODELS_NAMESPACE}/${ENDPOINT} is ready and everything stays installed.
+InferenceEndpoint ${E2E_MODELS_NAMESPACE}/${ENDPOINT} is an L2 pool, routable, and everything stays installed.
 The gateway checks and the failure paths did not run; run the full test without E2E_DEPLOY_ONLY.
 
 Port-forward the gateway in another terminal:
@@ -701,10 +876,10 @@ main() {
     if [ "${E2E_CLEANUP}" = "1" ]; then
       die "E2E_DEPLOY_ONLY=1 leaves everything installed and cannot be combined with E2E_CLEANUP=1"
     fi
-    log "E2E_DEPLOY_ONLY=1: stopping once the InferenceEndpoint is ready"
-    REMAINING_STEPS="setup|steady state conditions|registration status|printer columns|"
+    log "E2E_DEPLOY_ONLY=1: stopping once the InferenceEndpoint is routable"
+    REMAINING_STEPS="setup|steady state conditions|pool objects and status|printer columns|"
   else
-    REMAINING_STEPS="setup|steady state conditions|registration status|printer columns|gateway checks|backend scaled to zero|backend restored|model name mismatch|model name restored|endpoint deleted|"
+    REMAINING_STEPS="setup|steady state conditions|pool objects and status|printer columns|gateway checks|tuning without restart|backend scaled to zero|backend restored|model name mismatch|model name restored|routing key removed|routing key restored|endpoint deleted|"
   fi
 
   section "Setup"
@@ -712,8 +887,8 @@ main() {
   generate_credentials
   create_namespaces
   reset_endpoint
-  create_credential_secret
   install_stack || abort
+  configure_issuer_registry || abort
   copy_trust_bundle || abort
   install_operator || abort
   deploy_backend || abort
@@ -722,11 +897,16 @@ main() {
 
   section "Steady state"
   expect "Ready=True/HealthProbeSucceeded" "${T}" conditions_are Ready=True/HealthProbeSucceeded || abort
-  expect "TransportReady=True/PylonConnected" "${T}" conditions_are TransportReady=True/PylonConnected || abort
-  expect "Registered=True/RegisteredWithRouter" "${T}" conditions_are Registered=True/RegisteredWithRouter || abort
+  expect "L2Accepted=True/Accepted" "${T}" conditions_are L2Accepted=True/Accepted || abort
+  expect "L2Routable=True/Member" "${T}" conditions_are L2Routable=True/Member || abort
+  expect "L2Coverage=True/AllStargates" "${T}" conditions_are L2Coverage=True/AllStargates || true
   step_done
-  expect "status.registration.routersConnected >= 1" "${T}" routers_connected_at_least 1 || true
-  expect "status.servers has one entry" "${T}" servers_count_is 1 || true
+  expect "ServiceAccount, projected token, declaration mount, finalizer and generation" "${T}" pool_objects_ok || true
+  expect "pool.json declares openai_http, the routing key and the model" "${T}" \
+    declaration_has '"backend_kind":"openai_http"' "\"routing_key\":\"${E2E_ROUTING_KEY}\"" "\"models\":[{\"name\":\"${MODEL}\"}]" \
+    '"features":["kv_aware_selection"]' '"desired_state":"active"' '"weight":100' || true
+  expect "status.l2.stargates >= 1" "${T}" stargates_at_least 1 || true
+  expect "status.l2.replicas has one entry" "${T}" replicas_count_is 1 || true
   expect "observedGeneration matches generation" "${T}" spec_observed || true
   step_done
   expect "kubectl get inferenceendpoints shows the printer columns" "${T}" printer_columns_ok || true
@@ -758,37 +938,61 @@ main() {
   expect "POST /v1/embeddings with key is 403" 30 embeddings_is_403 || true
   step_done
 
+  section "Tuning without restart (D-DEP-11)"
+  local pods
+  pods="$(transport_pod)"
+  log "transport pods before tuning: $(printf '%s' "${pods}" | tr '\n' ';')"
+  patch_weight 50
+  expect "spec.l2.weight 50 reaches pool.json" "${T}" declaration_has '"weight":50' || true
+  hold "weight 50: the transport pod is neither restarted nor replaced" 20 same_transport_pod "${pods}" || true
+  hold "weight 50: L2Routable stays True/Member" 10 conditions_are L2Routable=True/Member || true
+  patch_weight 100
+  expect "spec.l2.weight 100 reaches pool.json" "${T}" declaration_has '"weight":100' || true
+  step_done
+
   section "Failure path: backend scaled to zero"
   scale_backend 0
   expect "backend at 0: Ready=False/NoReadyEndpoints" "${T}" conditions_are Ready=False/NoReadyEndpoints || true
-  hold "backend at 0: Registered stays True/RegisteredWithRouter" 20 conditions_are Registered=True/RegisteredWithRouter || true
-  log "backend at 0: $(conditions_are Ready= TransportReady= Registered= || true; printf '%s' "${LAST_OBSERVED}")"
+  hold "backend at 0: L2Routable stays True/Member" 20 conditions_are L2Routable=True/Member || true
+  log "backend at 0: $(conditions_are Ready= L2Accepted= L2Routable= L2Coverage= || true; printf '%s' "${LAST_OBSERVED}")"
   step_done
   scale_backend 1
   expect "backend restored: Ready=True/HealthProbeSucceeded" "${T}" conditions_are Ready=True/HealthProbeSucceeded || true
-  expect "backend restored: Registered=True, TransportReady=True" "${T}" \
-    conditions_are Registered=True/RegisteredWithRouter TransportReady=True/PylonConnected || true
+  expect "backend restored: L2Routable=True, L2Coverage=True" "${T}" \
+    conditions_are L2Routable=True/Member L2Coverage=True/AllStargates || true
   step_done
 
   section "Failure path: model name mismatch"
   patch_model_name "${WRONG_MODEL}"
   expect "modelName ${WRONG_MODEL}: Ready=False/ModelNameMismatch" "${T}" conditions_are Ready=False/ModelNameMismatch || true
   expect "modelName ${WRONG_MODEL}: transport Deployment at 0 replicas" "${T}" transport_replicas_are 0 || true
-  expect "modelName ${WRONG_MODEL}: TransportReady and Registered ScaledToZero" "${T}" \
-    conditions_are TransportReady=False/ScaledToZero Registered=False/ScaledToZero || true
+  expect "modelName ${WRONG_MODEL}: L2Routable False/ScaledToZero" "${T}" \
+    conditions_are L2Routable=False/ScaledToZero L2Coverage=False/NotRoutable || true
   step_done
   patch_model_name "${MODEL}"
   expect "modelName restored: Ready=True/HealthProbeSucceeded" "${T}" conditions_are Ready=True/HealthProbeSucceeded || true
   expect "modelName restored: transport Deployment at 1 replica" "${T}" transport_replicas_are 1 || true
-  expect "modelName restored: TransportReady=True, Registered=True" "${T}" \
-    conditions_are TransportReady=True/PylonConnected Registered=True/RegisteredWithRouter || true
+  expect "modelName restored: L2Routable=True/Member" "${T}" conditions_are L2Routable=True/Member || true
   expect "modelName restored: GET /v1/models lists ${MODEL}" "${T}" models_lists_test_model || true
   step_done
 
-  section "Failure path: endpoint deleted"
+  section "Failure path: routing key removed (D-DEP-08)"
+  set_routing_key ""
+  expect "no routing key: L2Accepted=False/NoRoutingKey, L2Routable=False/NotAccepted" "${T}" \
+    conditions_are L2Accepted=False/NoRoutingKey L2Routable=False/NotAccepted || true
+  expect "no routing key: transport Deployment at 0 replicas" "${T}" transport_replicas_are 0 || true
+  step_done
+  set_routing_key "${E2E_ROUTING_KEY}"
+  expect "routing key restored: L2Accepted=True/Accepted" "${T}" conditions_are L2Accepted=True/Accepted || true
+  expect "routing key restored: transport Deployment at 1 replica" "${T}" transport_replicas_are 1 || true
+  expect "routing key restored: L2Routable=True/Member" "${T}" conditions_are L2Routable=True/Member || true
+  step_done
+
+  section "Failure path: endpoint deleted (D-DEP-13)"
   ensure_context
   kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --wait=false >/dev/null
-  expect "endpoint deleted: InferenceEndpoint gone" "${T}" endpoint_gone || true
+  expect "endpoint deleted: pool.json removed, ConfigMap kept until the finalizer goes" "${T}" declaration_key_removed || true
+  expect "endpoint deleted: InferenceEndpoint gone once the pool left L2" "${T}" endpoint_gone || true
   expect "endpoint deleted: transport Deployment garbage-collected" "${T}" transport_deployment_gone || true
   expect "endpoint deleted: GET /v1/models no longer lists ${MODEL}" "${T}" models_omit_test_model || true
   step_done
@@ -801,7 +1005,9 @@ main() {
     stop_port_forward
     cleanup
   else
-    # Leave the stack in its steady state for inspection.
+    # Leave the stack in its steady state for inspection. The recreated
+    # endpoint's declaration carries a higher generation (its creation time),
+    # so Stargate's tombstone for the deleted one does not refuse it.
     ensure_context
     kc -n "${E2E_MODELS_NAMESPACE}" apply -f "${MANIFESTS}/inference-endpoint.yaml" >/dev/null || true
     log "re-applied InferenceEndpoint ${E2E_MODELS_NAMESPACE}/${ENDPOINT} for inspection; set E2E_CLEANUP=1 to remove everything"

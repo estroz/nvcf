@@ -2507,13 +2507,20 @@ def stargate_log_text(since_s: float) -> str:
     return "\n".join(parts)
 
 
+WITHDRAW_LOG_MARKERS = ("declaration deleted", "refuses this pool as withdrawn", "the pool was withdrawn")
+
+
 def proxy_withdrew(pool: Cluster, pod: str, since_s: float) -> bool:
     """Whether the proxy in `pod` logged that it withdrew the pool in the last `since_s` seconds
-    (Pylon and the Dynamo frontend both log `L2 pool declaration deleted; withdrawing the pool`)."""
+    (Pylon and the Dynamo frontend log `L2 pool declaration deleted; withdrawing the pool` when their own
+    copy of the declaration disappears, and a replica that a Stargate replica refused as withdrawn
+    (a sibling read the deletion first) logs the refusal: the frontend `a Stargate replica refuses this
+    pool as withdrawn`, pool-link `Stargate refuses this pool's announcement: the pool was withdrawn`)."""
     container = "frontend" if pool_kind(pool) == "dynamo" else "pylon"
     r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "-c", container, f"--since={max(1, int(since_s))}s",
                 check=False, timeout=60)
-    return "declaration deleted" in ANSI_RE.sub("", r.stdout)
+    text = ANSI_RE.sub("", r.stdout)
+    return any(marker in text for marker in WITHDRAW_LOG_MARKERS)
 
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -3320,6 +3327,11 @@ def scenario_pool_withdraw(args) -> None:
                 log(f"pool-withdraw: declaration of {pool.name} deleted for replica 0 (generation {gen_deleted})")
                 end = time.monotonic() + 240
                 while time.monotonic() < end and not withdrew(pods[0], t_del):
+                    if frontend and pods[0] not in gone_at:
+                        r = kubectl(pool.context, "-n", NAMESPACE, "exec", pods[0], "-c", "frontend", "--", "sh", "-c",
+                                    f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
+                        if r.returncode == 0 and r.stdout.strip() == "gone":
+                            gone_at[pods[0]] = time.monotonic()
                     time.sleep(0.5)
                 if not withdrew(pods[0], t_del):
                     raise L2Error("pool-withdraw: replica 0 never withdrew after its declaration was deleted (240 s)")
@@ -3511,7 +3523,7 @@ def scenario_pool_withdraw(args) -> None:
             if (gens.get("b_announced") or set()) != set(server_ids):
                 problems.append(f"(b) Stargate logged announcements at generation {gen_b} for "
                                 f"{sorted(gens.get('b_announced') or [])}, expected {server_ids}")
-    elif not frontend:
+    else:
         problems.append("(b) the declaration was not recreated (the deletion did not reach every replica)")
     if "c" in gens:
         gen_c, t_ann_s = gens["c"]

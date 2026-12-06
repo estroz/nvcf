@@ -1472,6 +1472,10 @@ class FenceHarnessTest(unittest.TestCase):
         self.assertIn("frontend", calls[1])
         with mock.patch.object(l2, "kubectl", lambda *a, **k: subprocess.CompletedProcess(a, 0, "ordinary line\n", "")):
             self.assertFalse(l2.proxy_withdrew(self.pyl, "pool-pylon-0-0", 30))
+        for line in ("a Stargate replica refuses this pool as withdrawn; closing the L2 tunnels",
+                     "Stargate refuses this pool's announcement: the pool was withdrawn; withdrawing it"):
+            with mock.patch.object(l2, "kubectl", lambda *a, line=line, **k: subprocess.CompletedProcess(a, 0, line, "")):
+                self.assertTrue(l2.proxy_withdrew(self.pyl, "pool-pylon-0-0", 30), line)
 
     def test_pool_withdraw_takes_a_replica_count(self):
         seen = []

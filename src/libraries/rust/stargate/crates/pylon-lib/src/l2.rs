@@ -124,8 +124,9 @@
 //!   Pylon then waits with `RelayRole::await_withdrawn` until the `withdraw` pool-link sent on the
 //!   other control streams was answered, and closes the tunnels only if the role is still
 //!   withdrawn: a declaration recreated during that wait is applied to the live tunnels, which are
-//!   kept. A declaration file missing at startup starts the replica withdrawn
-//!   (`RelayRole::builder_undeclared`); it joins when a valid declaration appears.
+//!   kept. A declaration file missing at startup, in a directory that exists, starts the replica
+//!   withdrawn (`RelayRole::builder_undeclared`); it joins when a valid declaration appears. A
+//!   missing directory fails startup (the `pylon` binary).
 //!   `pylon_l2_withdrawn{cause}` and `pylon_l2_withdrawn_generation` show the withdrawal, read
 //!   from `RelayRole::withdrawal`.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets

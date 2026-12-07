@@ -184,7 +184,7 @@ struct Args {
     /// Path to file containing the auth token (re-read on each use for rotation)
     #[arg(long, env = "STARGATE_AUTH_TOKEN_FILE", value_name = "PATH")]
     auth_token_file: Option<String>,
-    /// L2 pool path: the pool declaration file (JSON, the Dynamo frontend's format, watched for changes). With --l2-token-file, Pylon joins L2 as a pool proxy (raw QUIC tunnels with handshake v2 and the control stream) instead of registering over gRPC
+    /// L2 pool path: the pool declaration file (JSON, the Dynamo frontend's format, watched for changes). With --l2-token-file, Pylon joins L2 as a pool proxy (raw QUIC tunnels with handshake v2 and the control stream) instead of registering over gRPC. A file that does not exist yet, in a directory that exists (the file's parent, for example a ConfigMap volume without the key), starts Pylon withdrawn until a valid declaration appears there; a missing directory or an invalid file fails startup
     #[arg(long, env = "PYLON_L2_POOL_CONFIG", value_name = "PATH")]
     l2_pool_config: Option<String>,
     /// L2 pool path: the projected service-account token file (audience `stargate`), re-read for every handshake and token refresh. Required with --l2-pool-config

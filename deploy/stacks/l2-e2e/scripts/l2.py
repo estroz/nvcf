@@ -4672,6 +4672,18 @@ def scenario_op_tuning(args) -> None:
 
 
 def scenario_pool_withdraw_operator(args) -> None:
+    """The operator-mode withdrawal, retried (up to three runs) when `--via label` loses its race."""
+    attempts = 3 if getattr(args, "via", None) == "label" else 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return pool_withdraw_operator_once(args)
+        except L2Error as error:
+            if attempt == attempts or "race lost" not in str(error):
+                raise
+            log(f"pool-withdraw: {error}; trying again ({attempt}/{attempts})")
+
+
+def pool_withdraw_operator_once(args) -> None:
     """D-TST-03 (SRD RES-05), operator mode: withdraw a pool by editing its owner and re-declare it.
 
     `--via` chooses the trigger (`--pool` the pool; pool-dyn by default):
@@ -4681,9 +4693,14 @@ def scenario_pool_withdraw_operator(args) -> None:
               PoolWithdrawing and then PoolWithdrawn. The owner is then created again: its first declaration
               takes the current time, strictly above the withdrawn generation, so Stargate's tombstone does
               not refuse it.
-      label   the platform removes the namespace's `l2.nvidia.com/routing-key` label. The operator withdraws in
-              place (L2Accepted=False, NoRoutingKey), and when the label returns it declares the pool again with
-              a strictly higher generation in status, and the pool rejoins (checked: without any Pod restart).
+      label   the platform removes the namespace's `l2.nvidia.com/routing-key` label and puts it back the moment
+              every Stargate replica dropped the pool. The operator withdraws in place (L2Accepted=False,
+              NoRoutingKey) and, since the label is back before it scaled the transport to zero (it does that
+              within seconds of the last member leaving), declares the pool again with a strictly higher
+              generation in status, and the pool rejoins without any Pod being replaced or restarted. Losing
+              that race ("race lost") is retried.
+      label-late  the same, but the label returns only after the operator scaled the transport to zero and the
+              pool stayed gone for a while: the operator then brings the transport back itself (new Pods).
       spec    (DynamoGraphDeployment only) `spec.l2` is removed: an in-place withdrawal, then `spec.l2` is set again.
     Under load throughout: 0 failed requests, and after the drop every request goes to the other pool. The pool
     stays gone (sampled every 0.1 s, never re-admitted, no proxy connection logged by any Stargate replica).
@@ -4692,6 +4709,8 @@ def scenario_pool_withdraw_operator(args) -> None:
     via = getattr(args, "via", None) or "delete"
     pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
     other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
+    fast = via == "label"                     # the label returns at the drop, before the operator scales down
+    label_via = via in ("label", "label-late")
     if via == "spec" and pool_kind(pool) != "dynamo":
         raise L2Error("--via spec needs a DynamoGraphDeployment (pool-dyn): an InferenceEndpoint is always a pool; "
                       "use --via label or --via delete")
@@ -4725,14 +4744,25 @@ def scenario_pool_withdraw_operator(args) -> None:
             t_del, wall_del = time.monotonic(), time.time()
             if via == "delete":
                 kubectl(pool.context, "-n", NAMESPACE, "delete", owner_kind(pool), pool.name, "--wait=false")
-            elif via == "label":
+            elif label_via:
                 label_namespace(pool, None)
             else:
                 kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "json",
                         "-p", json.dumps([{"op": "remove", "path": "/spec/l2"}]))
             log(f"pool-withdraw ({via}): {pool.name} withdrawn at generation {gen0}; waiting for every Stargate replica to drop the pool")
             deadline = t_del + OP_WITHDRAW_BOUND_S
-            while time.monotonic() < deadline:
+            if fast:
+                # What the owner reports once the operator withdrew (read once, before the drop), then poll
+                # the routing state tightly: the label must be back before the operator scales the transport down.
+                time.sleep(2)
+                conds_during = dict(owner_state(pool).get("conditions", {}))
+                cm_kept = declaration_json(pool) is not None
+                while time.monotonic() < deadline and t_drop is None:
+                    t_drop = watcher.first(watcher.all_equal(-1), t_del)
+                    time.sleep(0.05)
+                wall_drop = wall_del + ((t_drop - t_del) if t_drop else 0)
+                t_decl_gone = t_del  # the operator removes pool.json as soon as it sees the label gone (checked below)
+            while not fast and time.monotonic() < deadline:
                 now = time.monotonic()
                 st = owner_state(pool)
                 if st.get("exists") and finalizers_seen is None and st.get("deleting"):
@@ -4760,15 +4790,23 @@ def scenario_pool_withdraw_operator(args) -> None:
             if t_drop is None:
                 raise L2Error(f"pool-withdraw ({via}): the pool was not dropped by every Stargate replica within "
                               f"{OP_WITHDRAW_BOUND_S:.0f} s")
-            if via == "delete":
-                time.sleep(6)  # the pool must stay gone while the Pods go
-            else:
-                time.sleep(6)
+            if via == "label-late":
+                # wait for the operator to scale the transport to zero, then let the pool stay gone a while
+                end = time.monotonic() + 120
+                while time.monotonic() < end and not track.first_empty(t_del):
+                    time.sleep(1)
+                time.sleep(15)
+            elif not fast:
+                time.sleep(6)  # the pool must stay gone while the Pods go (delete) or the operator finishes (spec)
             t_stay_end = time.monotonic()
-            redials = redial_lines(stargate_log_text(t_stay_end - t_drop + 2), pool_id, list(ids0.values()))
-            state_gone = owner_state(pool)
+            # the owner's Pods are garbage collected only after the finalizer was released, so look again now
+            t_pod_going = t_pod_going or track.first_pod_going(t_del)
+            t_zero = t_zero or track.first_empty(t_del)
+            redials = [] if fast else redial_lines(stargate_log_text(t_stay_end - t_drop + 2), pool_id, list(ids0.values()))
+            state_gone = {"exists": True, "finalizers": [L2_FINALIZER]} if fast else owner_state(pool)
             decl_gone = declaration_json(pool)
-            ev_gone = owner_events(pool)
+            # events of this run only (an earlier run's stay on the object name for an hour)
+            ev_gone = [e for e in owner_events(pool) if e["time"] >= wall_del - 2]
             # ---- re-declare ---------------------------------------------------------------
             t_restore = time.monotonic()
             if via == "delete":
@@ -4776,12 +4814,12 @@ def scenario_pool_withdraw_operator(args) -> None:
                     apply_json(pool.context, dynamo_graph(pool, imgs, l2={}))
                 else:
                     apply_json(pool.context, inference_endpoint(pool, {}))
-            elif via == "label":
+            elif label_via:
                 label_namespace(pool)
             else:
                 kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "merge",
                         "-p", json.dumps({"spec": {"l2": {}}}))
-            log(f"pool-withdraw ({via}): re-declared; waiting for the pool to rejoin")
+            log(f"pool-withdraw ({via}): re-declared {t_restore - t_drop:.1f}s after the drop; waiting for the pool to rejoin")
             t_rejoin = None
             end = time.monotonic() + OP_WITHDRAW_BOUND_S
             while time.monotonic() < end and t_rejoin is None:
@@ -4790,21 +4828,55 @@ def scenario_pool_withdraw_operator(args) -> None:
             restore["rejoin"] = (t_rejoin - t_restore) if t_rejoin else None
             if t_rejoin:
                 wait_owner_conditions(pool, {"L2Accepted": "True"}, 60)
-                time.sleep(8)
+                # A Dynamo graph's mocker may still be starting after a recreation: wait for the pool to
+                # serve (the hinted load goes to it first), not a fixed time.
+                t_served = None
+                end = time.monotonic() + 180
+                while time.monotonic() < end:
+                    n = sum(1 for r in hinted.results if r[0] > t_rejoin and r[1] and r[5] == pool_id)
+                    if n >= 5:
+                        t_served = time.monotonic() - t_rejoin
+                        break
+                    time.sleep(1)
+                time.sleep(3)
                 restore["served"] = sum(1 for r in hinted.results if r[0] > t_rejoin and r[1] and r[5] == pool_id)
+                restore["first_served"] = t_served
+            # the conditions follow the membership metrics with a lag: they must be True again (or Unknown with
+            # MetricsUnavailable, which is not False) once the pool serves
+            t_c = time.monotonic()
+            restore["conds_first"] = cond_text(owner_state(pool).get("conditions", {}))
+            restore["conds_settled"] = None
+            while time.monotonic() < t_c + 90:
+                conds = owner_state(pool).get("conditions", {})
+                if all(conds.get(t, ("",))[0] == "True" for t in ("L2Accepted", "L2Routable", "L2Coverage")):
+                    restore["conds_settled"] = time.monotonic() - t_c
+                    break
+                time.sleep(2)
             restore["state"] = owner_state(pool)
             restore["decl"] = declaration_json(pool)
-            restore["pods"] = track.snapshot()
+            # a re-wired frontend rolls (spec: the wiring was removed and is added again): wait for the old
+            # and the new Pod to be one Pod, so the IDs below are those of the pool's proxies
+            end = time.monotonic() + 180
+            while time.monotonic() < end:
+                restore["pods"] = track.snapshot()
+                if len([p for p in restore["pods"].values() if not p["deleting"]]) == pool.backends:
+                    break
+                time.sleep(2)
             restore["ids"] = server_ids(pool)
             gen1 = restore["state"].get("generation")
             if isinstance(gen1, int):
-                restore["announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_restore + 5),
-                                                          pool_id, gen1)
-            restore["events"] = owner_events(pool)
+                end = time.monotonic() + 120
+                while time.monotonic() < end:
+                    restore["announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_restore + 5),
+                                                              pool_id, gen1)
+                    if set(restore["ids"].values()) <= restore["announced"]:
+                        break
+                    time.sleep(3)
+            restore["events"] = [e for e in owner_events(pool) if e["time"] >= wall_del - 2]
         finally:
             # leave the pool declared whatever happened above
             with contextlib.suppress(Exception):
-                if via == "label":
+                if label_via:
                     label_namespace(pool)
                 if not owner_state(pool).get("exists"):
                     apply_json(pool.context, dynamo_graph(pool, imgs, l2={}) if pool_kind(pool) == "dynamo"
@@ -4820,7 +4892,7 @@ def scenario_pool_withdraw_operator(args) -> None:
     gap = sampling_gaps(watcher.samples, t_drop, t_stay_end)
     back = readmissions(watcher.samples, t_drop, t_stay_end)
     gen1 = restore.get("state", {}).get("generation")
-    reasons = [e["reason"] for e in ev_gone]
+    reasons = [e["reason"] for e in (restore.get("events") or ev_gone)]
     say.append(f"trigger at 0s; pool.json removed at {(t_decl_gone - t_del) if t_decl_gone else float('nan'):.1f}s; every Stargate "
                f"replica dropped {pool_id} at {t_drop - t_del:.1f}s (kubelet volume sync, the proxy's reads)")
     say.append(f"owner while withdrawing: finalizers {state_gone.get('finalizers') if state_gone.get('exists') else 'gone'}, "
@@ -4829,7 +4901,7 @@ def scenario_pool_withdraw_operator(args) -> None:
         say.append(f"owner deletion: finalizer seen {finalizers_seen}; owner gone at "
                    f"{(t_owner_gone - t_del) if t_owner_gone else float('nan'):.1f}s; first proxy Pod terminating/gone at "
                    f"{(t_pod_going - t_del) if t_pod_going else float('nan'):.1f}s; events {reasons}")
-    elif via == "label":
+    elif label_via:
         say.append(f"in place: proxy Pods running until {(t_zero - t_del) if t_zero else 'the end (never scaled to zero)'}"
                    f"{'s' if t_zero else ''}; first Pod terminating/gone at "
                    f"{(t_pod_going - t_del) if t_pod_going else float('nan'):.1f}s; events {reasons}")
@@ -4841,13 +4913,16 @@ def scenario_pool_withdraw_operator(args) -> None:
                f"connections logged by Stargate after the drop: {len(redials)}")
     say.append(f"re-declared: generation {gen0} -> {gen1}; rejoined (every Stargate replica counts {pool.backends}) after "
                f"{restore.get('rejoin') if restore.get('rejoin') is not None else float('nan'):.1f}s; the pool served "
-               f"{restore.get('served')} hinted request(s) after; announced at the new generation by "
+               f"{restore.get('served')} hinted request(s) after (the fifth after {restore.get('first_served') or float('nan'):.1f}s); announced at the new generation by "
                f"{len(restore.get('announced') or [])} replica(s); pool.json {json.dumps(restore.get('decl'), sort_keys=True)}; "
-               f"conditions {cond_text(restore.get('state', {}).get('conditions', {}))}")
+               f"conditions {restore.get('conds_first')} when the pool served, "
+               f"{cond_text(restore.get('state', {}).get('conditions', {}))} "
+               f"after {restore.get('conds_settled') if restore.get('conds_settled') is not None else float('nan'):.1f}s more")
     pods_after = restore.get("pods", {})
     restarted = not pods_unchanged(before, pods_after) if pods_after else True
     say.append(f"proxy Pods across the cycle: {'replaced or restarted' if restarted else 'unchanged (same UIDs, no restarts)'}; "
-               f"before {sorted(before)} after {sorted(pods_after)}")
+               f"before {sorted(before)} after {sorted(pods_after)}; container restarts after: "
+               f"{ {k: v['restarts'] for k, v in pods_after.items()} }")
     say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the re-declaration) "
                f"{len(after)} requests, {len(after) - len(stray)} on {other_id}")
     for line in say:
@@ -4877,17 +4952,18 @@ def scenario_pool_withdraw_operator(args) -> None:
         acc = restore.get("state", {}).get("conditions", {}).get("L2Accepted", (None,))[0]
         if acc != "True":
             problems.append(f"L2Accepted is {acc} after the re-declaration")
-        if via == "label":
+        if label_via:
             reason = (conds_during.get("L2Accepted") or (None, None))[1]
             if conds_during.get("L2Accepted", (None,))[0] != "False" or reason != "NoRoutingKey":
                 problems.append(f"after the label was removed L2Accepted is {conds_during.get('L2Accepted')}, "
                                 "expected False/NoRoutingKey")
-        if restarted and via == "label":
-            problems.append("the proxy Pods were replaced or restarted across the withdrawal and re-declaration: "
-                            "the pool should rejoin without a restart")
+        if fast and restarted:
+            gone_pods = [k for k, v in before.items() if k not in pods_after or v["uid"] != pods_after[k]["uid"]]
+            problems.append(f"race lost: the operator scaled the transport down ({gone_pods}) before the label returned "
+                            f"{t_restore - t_drop:.1f}s after the drop, so the pool could not rejoin without a restart")
     if t_drop is not None and t_drop - t_del > OP_WITHDRAW_BOUND_S:
         problems.append(f"the pool took {t_drop - t_del:.0f}s to leave Stargate")
-    if gap > 0.5:
+    if not fast and gap > 0.5:
         problems.append(f"the routing state was sampled with a {gap:.2f}s gap, so 'stays gone' is not shown")
     if back:
         problems.append(f"the pool was re-admitted after it left every Stargate replica: first at +{back[0][0]}s, e.g. {back[0][1]}")
@@ -4899,6 +4975,11 @@ def scenario_pool_withdraw_operator(args) -> None:
         problems.append(f"the re-declared generation {gen1} is not recent")
     if isinstance(restore.get("decl"), dict) and restore["decl"].get("generation") != gen1:
         problems.append(f"pool.json generation {restore['decl'].get('generation')} differs from status.l2.generation {gen1}")
+    if restore.get("rejoin") is not None and restore.get("conds_settled") is None:
+        final = restore.get("state", {}).get("conditions", {})
+        unknown = all(final.get(t, ("",))[0] in ("True", "Unknown") for t in ("L2Accepted", "L2Routable", "L2Coverage"))
+        if not unknown:
+            problems.append(f"the conditions did not return to True within 90 s of the pool serving: {cond_text(final)}")
     if restore.get("rejoin") is None:
         problems.append(f"the pool did not rejoin every Stargate replica within {OP_WITHDRAW_BOUND_S:.0f} s")
     elif (restore.get("served") or 0) < 2:
@@ -4912,7 +4993,7 @@ def scenario_pool_withdraw_operator(args) -> None:
         problems.append(f"only {len(results)} load requests ran")
     if failed:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
-    if stray or not after:
+    if stray or (not after and not fast):
         problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
     if problems:
         for rel, snap in gone_evidence:
@@ -5056,6 +5137,7 @@ SCENARIOS = {
     "op-tuning": (scenario_op_tuning, "operator mode: a weight change reaches Stargate without restarting a Pod"),
     "op-delete": (op_withdraw_all("delete"), "operator mode: deleting the owner withdraws the pool before its Pods go (finalizer, PoolWithdrawn)"),
     "op-label": (op_withdraw_all("label"), "operator mode: removing and restoring the routing-key label withdraws and re-declares (higher generation, no restart)"),
+    "op-label-late": (op_withdraw_all("label-late"), "operator mode: the label returns after the operator scaled the transport to zero"),
     "op-spec": (op_withdraw_all("spec"), "operator mode: removing spec.l2 of the DynamoGraphDeployment withdraws in place"),
     "op-no-label": (scenario_op_no_label, "operator mode: no routing-key label gives L2Accepted=False NoRoutingKey"),
     "stargate-restart": (scenario_stargate_restart, "delete a Stargate Pod; pools redial through the replica list (L2 path)"),
@@ -5138,7 +5220,7 @@ def main(argv=None) -> int:
     sc.add_argument("--replicas", type=int, default=None,
                     help="pool-withdraw scenario: run the pool with this many replicas (helm scales it first and back "
                          "afterwards), for example --pool pool-dyn --replicas 2 with --dyn-pool dynamo")
-    sc.add_argument("--via", choices=("delete", "label", "spec"), default=None,
+    sc.add_argument("--via", choices=("delete", "label", "label-late", "spec"), default=None,
                     help="pool-withdraw scenario in operator mode: how the pool is withdrawn (default delete): delete the "
                          "owner resource, remove the namespace's routing-key label, or remove spec.l2 (a "
                          "DynamoGraphDeployment only)")

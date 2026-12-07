@@ -1341,7 +1341,14 @@ def is_pool_server(c: Cluster, sid: str | None) -> bool:
         return False
     if not operators_mode():
         return sid.startswith(c.name)
-    return sid in server_ids(c).values()
+    cached = _SERVER_ID_CACHE.get(c.name)
+    if cached is None or time.monotonic() - cached[0] > 5 or sid not in cached[1]:
+        cached = (time.monotonic(), set(server_ids(c).values()))
+        _SERVER_ID_CACHE[c.name] = cached
+    return sid in cached[1]
+
+
+_SERVER_ID_CACHE: dict = {}
 
 
 def server_ids(c: Cluster) -> dict:
@@ -1482,7 +1489,7 @@ def inference_endpoint(c: Cluster, l2: dict | None = None) -> dict:
 
 
 def pylon_operator_values(c: Cluster, imgs: dict, seed: str | None = None, seeds: list | None = None,
-                          replicas: int | None = None) -> dict:
+                          replicas: int | None = None, watch: list | None = None) -> dict:
     """Helm values of the Pylon Operator for pool-pylon. `seed` is the regional gRPC ingress (the
     environment's one seed, D-DSC-02); `seeds` instead gives fixed `HOST:PORT=SNI` replicas (the
     coverage scenario)."""
@@ -1497,7 +1504,7 @@ def pylon_operator_values(c: Cluster, imgs: dict, seed: str | None = None, seeds
     return {"image": {"repository": op_repo, "tag": op_tag, "pullPolicy": "IfNotPresent"},
             "clusterId": c.name,
             "pylon": {"image": {"repository": py_repo, "tag": py_tag, "pullPolicy": "IfNotPresent"}},
-            "watchNamespaces": [NAMESPACE],
+            "watchNamespaces": watch or [NAMESPACE],
             "transport": {"replicas": replicas if replicas is not None else c.backends},
             "l2": l2, "logLevel": "debug" if os.environ.get("L2_OPERATOR_DEBUG") else "info"}
 
@@ -1571,6 +1578,21 @@ def dynamo_graph(c: Cluster, imgs: dict, l2: dict | None = None, replicas: int =
     return {"apiVersion": "nvidia.com/v1beta1", "kind": "DynamoGraphDeployment",
             "metadata": {"name": c.name, "namespace": NAMESPACE, "labels": {HARNESS_LABEL: "true"}},
             "spec": spec}
+
+
+def wait_transport_ready(c: Cluster, n: int, timeout: float) -> None:
+    """Wait until the Pylon transport Deployment of pool `c` runs `n` Ready replicas (and no other)."""
+    deadline = time.time() + timeout
+    last = ""
+    while time.time() < deadline:
+        r = kubectl(c.context, "-n", NAMESPACE, "get", "deployment", f"pylon-{c.name}", "-o",
+                    "jsonpath={.spec.replicas} {.status.replicas} {.status.readyReplicas}", check=False)
+        last = r.stdout.strip()
+        if r.returncode == 0 and last.split() == [str(n)] * 3:
+            return
+        time.sleep(1)
+    raise L2Error(f"{c.name}: the transport Deployment did not reach {n} ready replicas in {timeout:.0f}s "
+                  f"(spec/status/ready: {last})")
 
 
 def owner_json(c: Cluster) -> dict:
@@ -2516,12 +2538,25 @@ def scenario_pool_join(args) -> None:
     join_values = pool_values(pool, imgs, seed_ip)
     join_values["backendCount"] = pool.backends + 1
     base_values = pool_values(pool, imgs, seed_ip)
+
+    def scale(n: int, name: str) -> None:
+        """Run the pool with `n` replicas and return once its Pods are Ready. Chart mode: helm
+        scales the StatefulSets. Operator mode: the replica count is the Pylon Operator's platform
+        setting (`transport.replicas`), so the operator is upgraded and the transport Deployment
+        follows without rolling its existing Pods."""
+        if operators_mode():
+            install_pylon_operator(pool, imgs, replicas=n)
+            wait_transport_ready(pool, n, 180)
+        else:
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(f"{pool.name}-{name}", join_values if n > pool.backends
+                                                       else base_values))
+
     with FleetWatcher() as watcher:
         time.sleep(1.5)
         try:
             t0 = time.monotonic()
-            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
-                 "--timeout", "3m", "-f", write_values(f"{pool.name}-join", join_values))
+            scale(pool.backends + 1, "join")
             ready_s = time.monotonic() - t0
             deadline = time.monotonic() + 60
             routable = None
@@ -2531,13 +2566,12 @@ def scenario_pool_join(args) -> None:
             if routable is None:
                 raise L2Error(f"pool-join: not every replica counted {base + 1} backends within 60 s")
             routable_s = routable - t0
-            print(f"  new backend {pool.name}-{pool.backends}: helm returned (Pod Ready) at {ready_s:.1f}s, "
+            print(f"  new backend {pool.name}-{pool.backends}: Pod Ready at {ready_s:.1f}s, "
                   f"counted by all {TOTAL_STARGATE_REPLICAS} Stargate replicas at {routable_s:.1f}s "
                   f"(from the start of `helm upgrade`)")
         finally:
             t1 = time.monotonic()
-            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
-                 "--timeout", "3m", "-f", write_values(pool.name, base_values))
+            scale(pool.backends, "base")
             deadline = time.monotonic() + 120
             back = None
             while back is None and time.monotonic() < deadline:
@@ -2591,8 +2625,7 @@ def pool_pod_requests(c: Cluster, pod: str) -> int:
 def pylon_pool_requests() -> dict:
     """Requests completed so far by each pool's proxy replicas (Pylon or the Dynamo frontend),
     keyed by pool cluster name: a second witness next to Stargate's response headers."""
-    return {c.name: sum(pool_pod_requests(c, f"{c.name}-{i}-0") for i in range(c.backends))
-            for c in POOL_CLUSTERS}
+    return {c.name: sum(pool_pod_requests(c, pod) for pod in pool_pods(c)) for c in POOL_CLUSTERS}
 
 
 def fleet_metric_pod(c: Cluster, pod: str, want: dict) -> dict:
@@ -2944,8 +2977,11 @@ def parse_pool_log(text: str) -> list:
             continue
         fields = dict(re.findall(r"\b(pool_id|replica_id)=(\S+)", line))
         gen = re.search(r"declaration_generation=(?:Some\((\d+)\)|(\d+))", line)
+        weight = re.search(r"\bweight=(?:Some\(([0-9.]+)\)|None)", line)
         events.append({"event": event, "pool_id": fields.get("pool_id"), "replica_id": fields.get("replica_id"),
-                       "generation": int(gen.group(1) or gen.group(2)) if gen else None})
+                       "generation": int(gen.group(1) or gen.group(2)) if gen else None,
+                       # the announced ramp weight (D-DEP-11): None when the declaration has none
+                       "weight": (int(float(weight.group(1))) if weight.group(1) else None) if weight else None})
     return events
 
 
@@ -3151,8 +3187,8 @@ def scenario_drain(args) -> None:
     pool = BY_NAME["pool-pylon"]
     base = TOTAL_BACKENDS
     wait_fleet(base, 60)
-    victim_id = f"{pool.name}-0"
-    victim_pod = f"{pool.name}-0-0"
+    victim_pod = pool_pods(pool)[0]
+    victim_id = server_ids(pool)[victim_pod]
     old_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod,
                       "-o", "jsonpath={.metadata.uid}").stdout.strip()
     entry = [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]
@@ -3445,7 +3481,7 @@ def scenario_conversation(args) -> None:
             if owner:
                 seen_requests[owner] = seen_requests.get(owner, 0) + 1
         pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
-        if pool_cluster is None or not (s1 or "").startswith(pool_cluster.name) or not (s2 or "").startswith(pool_cluster.name):
+        if pool_cluster is None or not is_pool_server(pool_cluster, s1) or not is_pool_server(pool_cluster, s2):
             problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
         if hint_pool and p1 != pool_identity(hint_pool):
             problems.append(f"conversation {i}: hinted to {pool_identity(hint_pool)} but served by {p1}")
@@ -3502,9 +3538,14 @@ def scenario_replica_shutdown(args) -> None:
     require_l2_path("replica-shutdown")
     pool = BY_NAME["pool-pylon"]
     pool_id = pool_identity(pool)
-    victim_id, sibling_id = f"{pool.name}-0", f"{pool.name}-1"
-    victim_pod = f"{pool.name}-0-0"
     wait_fleet(TOTAL_BACKENDS, 60)
+    ids = server_ids(pool)  # {pod: replica ID}; operator mode: generated pod names, Pod UIDs for a frontend
+    victim_pod, sibling_pod = sorted(ids)[:2]
+    victim_id, sibling_id = ids[victim_pod], ids[sibling_pod]
+    # Operator mode: the pool's Pods are a Deployment's, so the replacement starts at once, under a
+    # new name and replica ID, while the victim still drains. The pool then shows one member more for
+    # a while (the replacement joined, the victim not yet gone) instead of one less.
+    surge = operators_mode()
     old_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod,
                       "-o", "jsonpath={.metadata.uid}").stdout.strip()
     streams = LongStreams(victim_id)
@@ -3539,10 +3580,15 @@ def scenario_replica_shutdown(args) -> None:
         dip = recovered = None
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline:
-            dip = dip or watcher.first(watcher.all_equal(pool.backends - 1), t_del)
+            if surge:
+                # the replacement joined (one more) or, if it was slower than the drain, the victim left (one less)
+                marks = [watcher.first(watcher.all_equal(pool.backends + d), t_del) for d in (1, -1)]
+                dip = dip or min((m for m in marks if m is not None), default=None)
+            else:
+                dip = dip or watcher.first(watcher.all_equal(pool.backends - 1), t_del)
             if dip is not None:
                 recovered = watcher.first(watcher.all_equal(pool.backends), dip)
-                if recovered is not None:
+                if recovered is not None and (not surge or time.monotonic() > t_del + 15):
                     break
             time.sleep(1)
         streams.join()
@@ -3550,9 +3596,12 @@ def scenario_replica_shutdown(args) -> None:
         settled = [snap for _, snap in watcher.samples[-3:]]
         new_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod, "-o",
                           "jsonpath={.metadata.uid}", check=False).stdout.strip()
+        if surge:
+            # the Pod name is gone; the pool runs its replicas again under other names
+            new_uid = "gone" if not new_uid and len(pool_pods(pool)) == pool.backends else new_uid
     # The window ends when the first replica counts the replacement again: from then on the
     # restarted replica (same replica ID) may legitimately serve.
-    rejoin_start = watcher.first(lambda snap: any(v == pool.backends for v in snap.values()), dip) if dip else None
+    rejoin_start = watcher.first(lambda snap: any(v == pool.backends for v in snap.values()), dip) if dip and not surge else None
     # SAMPLING_SLACK_S of slack for the sampling (the replacement can serve on one replica
     # before another has been sampled).
     now = time.monotonic()
@@ -3565,7 +3614,8 @@ def scenario_replica_shutdown(args) -> None:
     long_ok = [r for r in streams.results if streams.completed(r)]
     victim_long = [r for r in streams.results if r["server"] == victim_id]
     stream_seconds = LONG_STREAM_TOKENS * 0.020
-    print(f"  members of {pool_id}: 2 -> 1 on every replica at "
+    print(f"  members of {pool_id}: 2 -> {'3 (replacement joined while the victim drains)' if surge else '1'} "
+          f"on every replica at "
           f"{(dip - t_del) if dip else float('nan'):.1f}s, back to 2 at "
           f"{(recovered - t_del) if recovered else float('nan'):.1f}s after the delete")
     late = sorted(round(r[0] - t_del, 1) for r in on_victim)
@@ -3588,7 +3638,8 @@ def scenario_replica_shutdown(args) -> None:
     if ready_503 is None:
         problems.append("the victim's /ready never turned 503 within 10 s of the delete")
     if dip is None:
-        problems.append(f"stargate_pool_members for {pool_id} never dropped to {pool.backends - 1} on every replica")
+        problems.append(f"stargate_pool_members for {pool_id} never changed to {pool.backends + 1 if surge else pool.backends - 1} "
+                        "(or, in operator mode, to one fewer) on every replica")
     if recovered is None:
         problems.append("the replacement did not join every Stargate replica within 150 s")
     if on_victim:
@@ -3639,6 +3690,8 @@ def scenario_pool_withdraw(args) -> None:
     Dynamo frontend is restored with a restart (its rejoin follows the frontend's own fence).
     """
     require_l2_path("pool-withdraw")
+    if operators_mode():
+        return scenario_pool_withdraw_operator(args)
     base = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
     pool = copy.copy(base)
     pool.backends = getattr(args, "replicas", None) or base.backends
@@ -4100,8 +4153,7 @@ def pool_pod_state() -> dict:
     neither replaced a pool Pod nor restarted a container inside one."""
     out = {}
     for c in POOL_CLUSTERS:
-        for i in range(c.backends):
-            pod = f"{c.name}-{i}-0"
+        for pod in pool_pods(c):
             info = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o", "json").stdout)
             restarts = sum(cs.get("restartCount", 0) for cs in info["status"].get("containerStatuses", []))
             out[pod] = (info["metadata"]["uid"], restarts)
@@ -4134,7 +4186,7 @@ def scenario_stargate_restart(args) -> None:
     want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}
     uids = pool_pod_state()
     survivors = [f"{a.name}/{survivor}", f"{b.name}/{b_pod}"]
-    pylon_pods = [(c, f"{c.name}-{i}-0") for c in POOL_CLUSTERS if pool_kind(c) != "dynamo" for i in range(c.backends)]
+    pylon_pods = [(c, pod) for c in POOL_CLUSTERS if pool_kind(c) != "dynamo" for pod in pool_pods(c)]
     old_id = f"{a.region}/{victim}"
     problems = []
     with contextlib.ExitStack() as stack:
@@ -4273,11 +4325,17 @@ def scenario_coverage(args) -> None:
             return missing_gauge(ports[9090])
 
     try:
-        fixed = pool_values(pool, imgs, seed_ip)
-        fixed["l2"] = {"discoverySeed": "", "seeds": region_a_seeds()}
         t0 = time.monotonic()
-        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
-             "--timeout", "3m", "-f", write_values(f"{pool.name}-coverage", fixed))
+        if operators_mode():
+            # The platform's seed is the Pylon Operator's `l2` setting: swap the discovery seed for the
+            # fixed region-a replicas (the transport Deployment rolls, one Pod at a time).
+            install_pylon_operator(pool, imgs, seeds=region_a_seeds())
+            wait_transport_ready(pool, pool.backends, 240)
+        else:
+            fixed = pool_values(pool, imgs, seed_ip)
+            fixed["l2"] = {"discoverySeed": "", "seeds": region_a_seeds()}
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(f"{pool.name}-coverage", fixed))
         with FleetWatcher(extract=members_of_pool) as members:
             joined = None
             while joined is None and time.monotonic() < t0 + 120:
@@ -4301,15 +4359,22 @@ def scenario_coverage(args) -> None:
               f"gauge == 1 on every region-a replica at "
               f"{(reported - joined) if reported else float('nan'):.1f}s; /debug/state missing: {missing_ids}, "
               f"reached {cov.get('reached')} of {cov.get('listed')}")
-        if any(v != 0 for v in early.values()):
+        if any(v != 0 for v in early.values()) and not operators_mode():
+            # Operator mode: the transport Deployment rolls instead of the pool joining from nothing,
+            # so the pool never left and "inside the grace of the join" is not defined; the value is
+            # printed above, not asserted.
             problems.append(f"the gauge was already nonzero inside the grace: {early}")
         if reported is None:
             problems.append("pool_coverage_missing_stargates never reached 1 within 75 s")
         if sorted(missing_ids) != sorted(b_ids):
             problems.append(f"/debug/state missing {missing_ids}, expected {b_ids}")
     finally:
-        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
-             "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
+        if operators_mode():
+            install_pylon_operator(pool, imgs)
+            wait_transport_ready(pool, pool.backends, 240)
+        else:
+            helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
+                 "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
     t1 = time.monotonic()
     cleared = None
     while time.monotonic() < t1 + 90 and cleared is None:
@@ -4340,6 +4405,646 @@ def scenario_coverage(args) -> None:
 
 
 
+# --------------------------------------------------------------------------
+# Operator-mode scenarios (`up --operators`): the owner resource is the interface
+# --------------------------------------------------------------------------
+#
+# A pool is withdrawn, re-declared and tuned by editing its owner resource (or the namespace's
+# routing-key label, which the platform owns), never by writing pool.json. The operator then
+# edits the declaration ConfigMap, which the kubelet shows to the Pods within about a minute and
+# the proxy reads. So these scenarios are slow by design (minutes), and each prints what it timed.
+
+OP_WITHDRAW_BOUND_S = 240.0   # ConfigMap volume sync (up to about 90 s), the proxy's reads, the operator's scrape
+OP_TUNING_BOUND_S = 240.0
+OP_CONDITION_BOUND_S = 120.0
+
+
+def require_operators(name: str) -> None:
+    if not operators_mode():
+        raise L2Error(f"scenario {name} needs operator mode: run `l2.py up --operators` first")
+
+
+def declaration_configmap(c: Cluster) -> str:
+    return f"{c.name}-l2" if pool_kind(c) == "dynamo" else f"pylon-{c.name}-l2"
+
+
+def declaration_json(c: Cluster) -> dict | None:
+    """The declaration the operator wrote for pool `c`: None when the ConfigMap is missing, {} when
+    it has no `pool.json` key (withdrawn), else the parsed declaration."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "configmap", declaration_configmap(c), "-o", "json", check=False)
+    if r.returncode != 0:
+        return None
+    text = (json.loads(r.stdout).get("data") or {}).get("pool.json")
+    return json.loads(text) if text else {}
+
+
+def owner_state(c: Cluster) -> dict:
+    """The owner's lifecycle: whether it exists, is being deleted, its finalizers, the generation the
+    operator keeps in status.l2 and its conditions {type: (status, reason, message)}."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", owner_kind(c), c.name, "-o", "json", check=False)
+    if r.returncode != 0:
+        return {"exists": False}
+    obj = json.loads(r.stdout)
+    st = obj.get("status") or {}
+    return {"exists": True, "deleting": bool(obj["metadata"].get("deletionTimestamp")),
+            "finalizers": obj["metadata"].get("finalizers") or [],
+            "generation": (st.get("l2") or {}).get("generation"),
+            "l2": st.get("l2") or {},
+            "conditions": {x["type"]: (x.get("status"), x.get("reason"), x.get("message", ""))
+                           for x in st.get("conditions", [])}}
+
+
+def owner_events(c: Cluster) -> list:
+    """Events on the owner (the operator's PoolWithdrawing, PoolWithdrawn, PoolRedeclared, ...), oldest
+    first: [{"reason", "type", "time" (wall clock seconds), "message"}]. Survives the owner's deletion."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "events", "--field-selector", f"involvedObject.name={c.name}",
+                "-o", "json", check=False)
+    out = []
+    for e in json.loads(r.stdout or '{"items": []}')["items"]:
+        stamp = e.get("eventTime") or e.get("lastTimestamp") or e.get("firstTimestamp") or e["metadata"]["creationTimestamp"]
+        stamp = re.sub(r"\.\d+Z$", "Z", stamp)
+        when = time.mktime(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+        out.append({"reason": e.get("reason"), "type": e.get("type"), "time": when, "message": e.get("message", "")})
+    return sorted(out, key=lambda e: e["time"])
+
+
+class PodTrack:
+    """Samples a pool's proxy Pods (terminating ones included) about every second: each Pod's UID,
+    restart count and the time it got a deletionTimestamp or vanished."""
+
+    def __init__(self, c: Cluster, interval: float = 0.7):
+        self.c, self.interval = c, interval
+        self.samples = []  # (monotonic time, {pod: {"uid", "restarts", "deleting"}})
+        self._stop = threading.Event()
+        self._thread = None
+
+    def snapshot(self) -> dict:
+        out = json.loads(kubectl(self.c.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(self.c),
+                                 "-o", "json").stdout)
+        return {p["metadata"]["name"]: {
+            "uid": p["metadata"]["uid"], "deleting": bool(p["metadata"].get("deletionTimestamp")),
+            "restarts": sum(cs.get("restartCount", 0) for cs in p["status"].get("containerStatuses", []))}
+            for p in out["items"]}
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop.is_set():
+            with contextlib.suppress(Exception):
+                self.samples.append((time.monotonic(), self.snapshot()))
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=20)
+
+    def first_pod_going(self, after: float) -> float | None:
+        """First sample time at or after `after` where a Pod known before it is terminating or gone."""
+        known = set()
+        for t, snap in self.samples:
+            if t < after:
+                known |= set(snap)
+                continue
+            if any(p.get("deleting") for p in snap.values()) or (known - set(snap)):
+                return t
+            known |= set(snap)
+        return None
+
+    def first_empty(self, after: float) -> float | None:
+        return next((t for t, snap in self.samples if t >= after and not snap), None)
+
+
+def pods_unchanged(before: dict, after: dict) -> bool:
+    """Same Pods, same UIDs, same restart counts."""
+    return {k: (v["uid"], v["restarts"]) for k, v in before.items()} == \
+           {k: (v["uid"], v["restarts"]) for k, v in after.items() if not v["deleting"]}
+
+
+def pool_log_weight(events: list, pool_id: str, replica_ids: set, since_weight: object) -> set:
+    """Replicas of `pool_id` for which some Stargate logged an announcement with weight `since_weight`."""
+    return {e["replica_id"] for e in events if e["event"] == "announced" and e["pool_id"] == pool_id
+            and e["replica_id"] in replica_ids and e.get("weight") == since_weight}
+
+
+def op_pools(args) -> list:
+    name = getattr(args, "pools", None) or "all"
+    return list(POOL_CLUSTERS) if name == "all" else [BY_NAME[name]]
+
+
+def cond_text(conds: dict, types=("L2Accepted", "L2Routable", "L2Coverage")) -> str:
+    return ", ".join(f"{t}={conds[t][0]}/{conds[t][1]}" for t in types if t in conds)
+
+
+def scenario_op_status(args) -> None:
+    """Operator check: the owner's status conditions L2Accepted, L2Routable and L2Coverage reach True
+    (D-DEP-12), with status.l2 naming the pool, the routing key and the generation the operator chose.
+    L2Routable and L2Coverage may be Unknown with reason MetricsUnavailable while the operator cannot read a
+    Pod's metrics; that is not False and is waited out, and a run that ends Unknown is reported, not failed."""
+    require_operators("op-status")
+    wait_fleet(TOTAL_BACKENDS, 90)
+    problems = []
+    for pool in op_pools(args):
+        t0 = time.monotonic()
+        end = t0 + OP_CONDITION_BOUND_S
+        conds, state = {}, {}
+        while time.monotonic() < end:
+            state = owner_state(pool)
+            conds = state.get("conditions", {})
+            if all(conds.get(t, ("",))[0] == "True" for t in ("L2Accepted", "L2Routable", "L2Coverage")):
+                break
+            time.sleep(2)
+        took = time.monotonic() - t0
+        print(f"  {pool.name} ({owner_kind(pool)}): {cond_text(conds)} after {took:.1f}s")
+        for t in ("L2Accepted", "L2Routable", "L2Coverage"):
+            if t in conds:
+                print(f"    {t}: {conds[t][0]} {conds[t][1]}: {conds[t][2][:200]}")
+        l2 = state.get("l2", {})
+        print(f"    status.l2: {json.dumps(l2, sort_keys=True)[:400]}")
+        for t in ("L2Accepted", "L2Routable", "L2Coverage"):
+            status, reason = conds.get(t, (None, None, ""))[:2]
+            if status == "True":
+                continue
+            if status == "Unknown" and reason == "MetricsUnavailable":
+                print(f"    NOTE {t} is Unknown (MetricsUnavailable) after {OP_CONDITION_BOUND_S:.0f}s: not False, "
+                      "reported as inconclusive")
+                continue
+            problems.append(f"{pool.name}: {t} is {status}/{reason} after {OP_CONDITION_BOUND_S:.0f}s")
+        gen = state.get("generation")
+        decl = declaration_json(pool)
+        if not isinstance(gen, int) or gen <= 0:
+            problems.append(f"{pool.name}: status.l2.generation is {gen!r}, expected a Unix millisecond time")
+        elif isinstance(decl, dict) and decl.get("generation") != gen:
+            problems.append(f"{pool.name}: pool.json generation {decl.get('generation')} differs from status {gen}")
+        elif abs(gen - int(time.time() * 1000)) > 7 * 24 * 3600 * 1000:
+            problems.append(f"{pool.name}: generation {gen} is not a recent time in milliseconds")
+        if isinstance(decl, dict) and decl.get("routing_key") != ROUTING_KEY:
+            problems.append(f"{pool.name}: pool.json routing_key {decl.get('routing_key')!r}, namespace label is {ROUTING_KEY!r}")
+        print(f"    pool.json: {json.dumps(decl, sort_keys=True)}")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("op-status: " + "; ".join(problems[:3]))
+    log("scenario op-status PASSED")
+
+
+def scenario_op_tuning(args) -> None:
+    """Operator check (D-DEP-11): a tuning change on the owner (spec.l2.weight) reaches every Stargate
+    replica without restarting any Pod. The operator rewrites pool.json (not part of any Pod template), the
+    kubelet shows it to the Pods, the proxy announces it, and Stargate logs `pool announcement applied` with
+    the new weight for each proxy replica. Asserts: the Pod UIDs and container restart counts are unchanged, the
+    declaration's generation is unchanged (a tuning change is not a re-declaration), the pool's members never
+    dip on any Stargate replica, and L2Routable never turns False. The weight is then removed again."""
+    require_operators("op-tuning")
+    wait_fleet(TOTAL_BACKENDS, 90)
+    problems = []
+    for pool in op_pools(args):
+        pool_id = pool_identity(pool)
+        ids = set(server_ids(pool).values())
+        track = PodTrack(pool)
+        state0 = owner_state(pool)
+        gen0 = state0.get("generation")
+        before = track.snapshot()
+        weight = 50
+        with FleetWatcher(extract=metric_extractor("pool_members", pool_id)) as watcher, track:
+            time.sleep(2)
+            t0 = time.monotonic()
+            wall0 = time.time()
+            kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "merge",
+                    "-p", json.dumps({"spec": {"l2": {"weight": weight}}}))
+            t_decl = None
+            while time.monotonic() < t0 + 60 and t_decl is None:
+                if (declaration_json(pool) or {}).get("weight") == weight:
+                    t_decl = time.monotonic() - t0
+                else:
+                    time.sleep(0.5)
+            got, t_stargate = set(), None
+            while time.monotonic() < t0 + OP_TUNING_BOUND_S and not ids <= got:
+                got = pool_log_weight(stargate_pool_events(time.monotonic() - t0 + 3), pool_id, ids, weight)
+                if ids <= got:
+                    t_stargate = time.monotonic() - t0
+                else:
+                    time.sleep(4)
+            conds_mid = owner_state(pool).get("conditions", {})
+            # restore: remove the weight (the declaration then carries none, L2 uses 100)
+            t1 = time.monotonic()
+            kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "merge",
+                    "-p", json.dumps({"spec": {"l2": {"weight": None}}}))
+            back, t_back = set(), None
+            while time.monotonic() < t1 + OP_TUNING_BOUND_S and not ids <= back:
+                back = pool_log_weight(stargate_pool_events(time.monotonic() - t1 + 3), pool_id, ids, None)
+                if ids <= back:
+                    t_back = time.monotonic() - t1
+                else:
+                    time.sleep(4)
+        after = track.snapshot()
+        state1 = owner_state(pool)
+        dip = never_below(watcher.samples, [k for k in watcher.samples[-1][1]], pool.backends, t0, 3) \
+            if watcher.samples else None
+        print(f"  {pool.name}: weight {weight} in pool.json after {t_decl if t_decl is not None else float('nan'):.1f}s, "
+              f"logged by Stargate for {len(got)}/{len(ids)} replicas after "
+              f"{t_stargate if t_stargate is not None else float('nan'):.1f}s; removed again, logged for "
+              f"{len(back)}/{len(ids)} after {t_back if t_back is not None else float('nan'):.1f}s")
+        print(f"    Pods unchanged (UID and restarts): {pods_unchanged(before, after)}; generation {gen0} -> "
+              f"{state1.get('generation')}; conditions during: {cond_text(conds_mid)}; members never below "
+              f"{pool.backends}: {dip is None}")
+        if t_decl is None:
+            problems.append(f"{pool.name}: pool.json did not carry weight {weight} within 60 s")
+        if not ids <= got:
+            problems.append(f"{pool.name}: Stargate logged weight {weight} for only {sorted(got)} of {sorted(ids)}")
+        if not ids <= back:
+            problems.append(f"{pool.name}: Stargate did not log the restored (no) weight for {sorted(ids - back)}")
+        if not pods_unchanged(before, after):
+            problems.append(f"{pool.name}: a Pod was replaced or restarted by the tuning change: {before} -> {after}")
+        if state1.get("generation") != gen0:
+            problems.append(f"{pool.name}: the generation changed on a tuning change: {gen0} -> {state1.get('generation')}")
+        if dip:
+            problems.append(f"{pool.name}: members dipped during the tuning change: {dip}")
+        if conds_mid.get("L2Routable", ("",))[0] == "False":
+            problems.append(f"{pool.name}: L2Routable turned False during the tuning change")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("op-tuning: " + "; ".join(problems[:3]))
+    log("scenario op-tuning PASSED")
+
+
+def scenario_pool_withdraw_operator(args) -> None:
+    """D-TST-03 (SRD RES-05), operator mode: withdraw a pool by editing its owner and re-declare it.
+
+    `--via` chooses the trigger (`--pool` the pool; pool-dyn by default):
+      delete  `kubectl delete` of the InferenceEndpoint or DynamoGraphDeployment. The operator's finalizer
+              `l2.nvidia.com/pool` must hold the owner while it removes pool.json (D-DEP-13); the pool must
+              leave every Stargate replica before the owner and its Pods go, and the operator emits
+              PoolWithdrawing and then PoolWithdrawn. The owner is then created again: its first declaration
+              takes the current time, strictly above the withdrawn generation, so Stargate's tombstone does
+              not refuse it.
+      label   the platform removes the namespace's `l2.nvidia.com/routing-key` label. The operator withdraws in
+              place (L2Accepted=False, NoRoutingKey), and when the label returns it declares the pool again with
+              a strictly higher generation in status, and the pool rejoins (checked: without any Pod restart).
+      spec    (DynamoGraphDeployment only) `spec.l2` is removed: an in-place withdrawal, then `spec.l2` is set again.
+    Under load throughout: 0 failed requests, and after the drop every request goes to the other pool. The pool
+    stays gone (sampled every 0.1 s, never re-admitted, no proxy connection logged by any Stargate replica).
+    The kubelet needs up to about 90 s to show a Pod the ConfigMap change, so a run takes minutes."""
+    require_operators("pool-withdraw")
+    via = getattr(args, "via", None) or "delete"
+    pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
+    other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
+    if via == "spec" and pool_kind(pool) != "dynamo":
+        raise L2Error("--via spec needs a DynamoGraphDeployment (pool-dyn): an InferenceEndpoint is always a pool; "
+                      "use --via label or --via delete")
+    pool_id, other_id = pool_identity(pool), pool_identity(other)
+    imgs = load_images()
+    wait_fleet(TOTAL_BACKENDS, 90)
+    state0 = owner_state(pool)
+    gen0 = state0.get("generation")
+    if not isinstance(gen0, int):
+        raise L2Error(f"pool-withdraw: {pool.name} has no status.l2.generation yet: {state0}")
+    ids0 = server_ids(pool)
+    before = PodTrack(pool).snapshot()
+    problems, say = [], []
+    t_del = t_drop = t_decl_gone = t_owner_gone = t_pod_going = t_zero = None
+    wall_del = wall_drop = None
+    conds_during, finalizers_seen, cm_kept = {}, None, None
+    restore = {}
+    with contextlib.ExitStack() as stack:
+        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=metric_extractor("pool_members", pool_id)))
+        loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
+        hint_cluster = L2_CLUSTERS[0]
+        hinted = stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
+                                          headers={"x-stargate-last-cluster-id": pool_id}))
+        loads.append(hinted)
+        track = stack.enter_context(PodTrack(pool))
+        try:
+            time.sleep(4)
+            if not any(r[5] == pool_id for l in loads for r in l.results):
+                raise L2Error(f"pool-withdraw: {pool_id} served nothing before the withdraw")
+            # ---- the trigger ------------------------------------------------------------
+            t_del, wall_del = time.monotonic(), time.time()
+            if via == "delete":
+                kubectl(pool.context, "-n", NAMESPACE, "delete", owner_kind(pool), pool.name, "--wait=false")
+            elif via == "label":
+                label_namespace(pool, None)
+            else:
+                kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "json",
+                        "-p", json.dumps([{"op": "remove", "path": "/spec/l2"}]))
+            log(f"pool-withdraw ({via}): {pool.name} withdrawn at generation {gen0}; waiting for every Stargate replica to drop the pool")
+            deadline = t_del + OP_WITHDRAW_BOUND_S
+            while time.monotonic() < deadline:
+                now = time.monotonic()
+                st = owner_state(pool)
+                if st.get("exists") and finalizers_seen is None and st.get("deleting"):
+                    finalizers_seen = (now - t_del, st["finalizers"])
+                decl_now = declaration_json(pool)
+                if t_decl_gone is None and decl_now == {}:
+                    t_decl_gone = now
+                if t_drop is None:
+                    t_drop = watcher.first(watcher.all_equal(-1), t_del)
+                    if t_drop is not None:
+                        wall_drop = wall_del + (t_drop - t_del)
+                        conds_during = dict(st.get("conditions", {}))
+                        cm_kept = decl_now is not None
+                if via == "delete" and t_owner_gone is None and not st.get("exists"):
+                    t_owner_gone = now
+                if t_pod_going is None:
+                    t_pod_going = track.first_pod_going(t_del)
+                if t_zero is None:
+                    t_zero = track.first_empty(t_del)
+                done = t_drop is not None and (t_owner_gone is not None if via == "delete" else
+                                               now > t_drop + (20 if via == "spec" else 25))
+                if done:
+                    break
+                time.sleep(0.5)
+            if t_drop is None:
+                raise L2Error(f"pool-withdraw ({via}): the pool was not dropped by every Stargate replica within "
+                              f"{OP_WITHDRAW_BOUND_S:.0f} s")
+            if via == "delete":
+                time.sleep(6)  # the pool must stay gone while the Pods go
+            else:
+                time.sleep(6)
+            t_stay_end = time.monotonic()
+            redials = redial_lines(stargate_log_text(t_stay_end - t_drop + 2), pool_id, list(ids0.values()))
+            state_gone = owner_state(pool)
+            decl_gone = declaration_json(pool)
+            ev_gone = owner_events(pool)
+            # ---- re-declare ---------------------------------------------------------------
+            t_restore = time.monotonic()
+            if via == "delete":
+                if pool_kind(pool) == "dynamo":
+                    apply_json(pool.context, dynamo_graph(pool, imgs, l2={}))
+                else:
+                    apply_json(pool.context, inference_endpoint(pool, {}))
+            elif via == "label":
+                label_namespace(pool)
+            else:
+                kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "merge",
+                        "-p", json.dumps({"spec": {"l2": {}}}))
+            log(f"pool-withdraw ({via}): re-declared; waiting for the pool to rejoin")
+            t_rejoin = None
+            end = time.monotonic() + OP_WITHDRAW_BOUND_S
+            while time.monotonic() < end and t_rejoin is None:
+                t_rejoin = watcher.first(watcher.all_equal(pool.backends), t_restore)
+                time.sleep(1)
+            restore["rejoin"] = (t_rejoin - t_restore) if t_rejoin else None
+            if t_rejoin:
+                wait_owner_conditions(pool, {"L2Accepted": "True"}, 60)
+                time.sleep(8)
+                restore["served"] = sum(1 for r in hinted.results if r[0] > t_rejoin and r[1] and r[5] == pool_id)
+            restore["state"] = owner_state(pool)
+            restore["decl"] = declaration_json(pool)
+            restore["pods"] = track.snapshot()
+            restore["ids"] = server_ids(pool)
+            gen1 = restore["state"].get("generation")
+            if isinstance(gen1, int):
+                restore["announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_restore + 5),
+                                                          pool_id, gen1)
+            restore["events"] = owner_events(pool)
+        finally:
+            # leave the pool declared whatever happened above
+            with contextlib.suppress(Exception):
+                if via == "label":
+                    label_namespace(pool)
+                if not owner_state(pool).get("exists"):
+                    apply_json(pool.context, dynamo_graph(pool, imgs, l2={}) if pool_kind(pool) == "dynamo"
+                               else inference_endpoint(pool, {}))
+                elif via == "spec":
+                    kubectl(pool.context, "-n", NAMESPACE, "patch", owner_kind(pool), pool.name, "--type", "merge",
+                            "-p", json.dumps({"spec": {"l2": {}}}))
+    results = [r for l in loads for r in l.results]
+    failed = [r for r in results if not r[1]]
+    after = requests_after_drop(results, t_drop, t_restore)
+    stray = [r for r in after if r[5] != other_id]
+    gone_evidence = membership_changes(watcher.samples, t_del)[:12]
+    gap = sampling_gaps(watcher.samples, t_drop, t_stay_end)
+    back = readmissions(watcher.samples, t_drop, t_stay_end)
+    gen1 = restore.get("state", {}).get("generation")
+    reasons = [e["reason"] for e in ev_gone]
+    say.append(f"trigger at 0s; pool.json removed at {(t_decl_gone - t_del) if t_decl_gone else float('nan'):.1f}s; every Stargate "
+               f"replica dropped {pool_id} at {t_drop - t_del:.1f}s (kubelet volume sync, the proxy's reads)")
+    say.append(f"owner while withdrawing: finalizers {state_gone.get('finalizers') if state_gone.get('exists') else 'gone'}, "
+               f"conditions at the drop: {cond_text(conds_during)}; declaration ConfigMap kept at the drop: {cm_kept}")
+    if via == "delete":
+        say.append(f"owner deletion: finalizer seen {finalizers_seen}; owner gone at "
+                   f"{(t_owner_gone - t_del) if t_owner_gone else float('nan'):.1f}s; first proxy Pod terminating/gone at "
+                   f"{(t_pod_going - t_del) if t_pod_going else float('nan'):.1f}s; events {reasons}")
+    elif via == "label":
+        say.append(f"in place: proxy Pods running until {(t_zero - t_del) if t_zero else 'the end (never scaled to zero)'}"
+                   f"{'s' if t_zero else ''}; first Pod terminating/gone at "
+                   f"{(t_pod_going - t_del) if t_pod_going else float('nan'):.1f}s; events {reasons}")
+    else:
+        say.append(f"in place: first Pod terminating/gone at {(t_pod_going - t_del) if t_pod_going else float('nan'):.1f}s; "
+                   f"status.l2 {json.dumps(state_gone.get('l2'), sort_keys=True)[:200]}; events {reasons}")
+    say.append(f"stays gone: {len([1 for t, _ in watcher.samples if t_drop <= t <= t_stay_end])} samples over "
+               f"{t_stay_end - t_drop:.1f}s (longest gap {gap:.2f}s), re-admitted {back[:2] if back else 'never'}; proxy "
+               f"connections logged by Stargate after the drop: {len(redials)}")
+    say.append(f"re-declared: generation {gen0} -> {gen1}; rejoined (every Stargate replica counts {pool.backends}) after "
+               f"{restore.get('rejoin') if restore.get('rejoin') is not None else float('nan'):.1f}s; the pool served "
+               f"{restore.get('served')} hinted request(s) after; announced at the new generation by "
+               f"{len(restore.get('announced') or [])} replica(s); pool.json {json.dumps(restore.get('decl'), sort_keys=True)}; "
+               f"conditions {cond_text(restore.get('state', {}).get('conditions', {}))}")
+    pods_after = restore.get("pods", {})
+    restarted = not pods_unchanged(before, pods_after) if pods_after else True
+    say.append(f"proxy Pods across the cycle: {'replaced or restarted' if restarted else 'unchanged (same UIDs, no restarts)'}; "
+               f"before {sorted(before)} after {sorted(pods_after)}")
+    say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the re-declaration) "
+               f"{len(after)} requests, {len(after) - len(stray)} on {other_id}")
+    for line in say:
+        print(f"  {line}")
+    # ---- assertions ----------------------------------------------------------------------
+    if via == "delete":
+        if not finalizers_seen or L2_FINALIZER not in finalizers_seen[1]:
+            problems.append(f"the owner was not held by the {L2_FINALIZER} finalizer while being deleted: {finalizers_seen}")
+        if t_owner_gone is None:
+            problems.append("the owner was never released by its finalizer")
+        elif t_owner_gone < t_drop - 1.0:
+            problems.append(f"the owner was released {t_drop - t_owner_gone:.1f}s before the pool left Stargate")
+        if t_pod_going is not None and t_pod_going < t_drop - 1.0:
+            problems.append(f"a proxy Pod was terminating {t_drop - t_pod_going:.1f}s before the pool left Stargate: "
+                            "the pods must outlive the withdrawal")
+        withdrawn = [e for e in ev_gone if e["reason"] == "PoolWithdrawn"]
+        if not withdrawn:
+            problems.append(f"no PoolWithdrawn event on the owner (events: {reasons})")
+        elif withdrawn[0]["time"] < wall_drop - 2.0:
+            problems.append(f"PoolWithdrawn was emitted {wall_drop - withdrawn[0]['time']:.1f}s before the pool left Stargate")
+        if "PoolWithdrawing" not in reasons:
+            say_missing = "no PoolWithdrawing event"
+            print(f"  NOTE {say_missing} (events: {reasons})")
+    else:
+        if state_gone.get("exists") is False:
+            problems.append("the owner disappeared")
+        acc = restore.get("state", {}).get("conditions", {}).get("L2Accepted", (None,))[0]
+        if acc != "True":
+            problems.append(f"L2Accepted is {acc} after the re-declaration")
+        if via == "label":
+            reason = (conds_during.get("L2Accepted") or (None, None))[1]
+            if conds_during.get("L2Accepted", (None,))[0] != "False" or reason != "NoRoutingKey":
+                problems.append(f"after the label was removed L2Accepted is {conds_during.get('L2Accepted')}, "
+                                "expected False/NoRoutingKey")
+        if restarted and via == "label":
+            problems.append("the proxy Pods were replaced or restarted across the withdrawal and re-declaration: "
+                            "the pool should rejoin without a restart")
+    if t_drop is not None and t_drop - t_del > OP_WITHDRAW_BOUND_S:
+        problems.append(f"the pool took {t_drop - t_del:.0f}s to leave Stargate")
+    if gap > 0.5:
+        problems.append(f"the routing state was sampled with a {gap:.2f}s gap, so 'stays gone' is not shown")
+    if back:
+        problems.append(f"the pool was re-admitted after it left every Stargate replica: first at +{back[0][0]}s, e.g. {back[0][1]}")
+    if redials:
+        problems.append(f"a proxy connected to Stargate after the pool was withdrawn, before a higher generation: {redials[0]}")
+    if not isinstance(gen1, int) or gen1 <= gen0:
+        problems.append(f"the re-declared generation {gen1} is not strictly above the withdrawn one {gen0}")
+    elif abs(gen1 - int(time.time() * 1000)) > 30 * 60 * 1000:
+        problems.append(f"the re-declared generation {gen1} is not recent")
+    if isinstance(restore.get("decl"), dict) and restore["decl"].get("generation") != gen1:
+        problems.append(f"pool.json generation {restore['decl'].get('generation')} differs from status.l2.generation {gen1}")
+    if restore.get("rejoin") is None:
+        problems.append(f"the pool did not rejoin every Stargate replica within {OP_WITHDRAW_BOUND_S:.0f} s")
+    elif (restore.get("served") or 0) < 2:
+        problems.append(f"the pool served only {restore.get('served')} hinted request(s) after rejoining")
+    if restore.get("announced") is not None and restore.get("rejoin") is not None:
+        want_ids = set((restore.get("ids") or {}).values())
+        if restore["announced"] != want_ids:
+            problems.append(f"Stargate logged announcements at generation {gen1} for {sorted(restore['announced'])}, "
+                            f"expected {sorted(want_ids)}")
+    if len(results) < DRAIN_MIN_LOAD_REQUESTS:
+        problems.append(f"only {len(results)} load requests ran")
+    if failed:
+        problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
+    if stray or not after:
+        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+    if problems:
+        for rel, snap in gone_evidence:
+            print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
+        for e in (restore.get("events") or ev_gone)[-10:]:
+            print(f"  event {e['reason']}: {e['message'][:200]}")
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("pool-withdraw: " + "; ".join(problems[:3]))
+    for e in (restore.get("events") or ev_gone)[-8:]:
+        print(f"  event {e['reason']} ({e['type']}): {e['message'][:160]}")
+    log(f"scenario pool-withdraw ({via}, {pool.name}) PASSED")
+
+
+NOLABEL_NS = "l2-e2e-nolabel"
+NOLABEL_NAME = "nolabel"
+
+
+def scenario_op_no_label(args) -> None:
+    """Operator check (D-DEP-08): an owner in a namespace without the `l2.nvidia.com/routing-key` label gets
+    L2Accepted=False with reason NoRoutingKey and no pool anywhere. Uses a second namespace that the operators
+    watch, so the live pools are untouched. Then the platform labels it with a key Stargate's issuer registry
+    does not bind to that namespace: the operator declares the pool, Stargate refuses it, and L2Routable must not
+    be True. The refusal's reason is not in the owner's status (known gap: a metric is coming); what the status
+    and the proxy's log show is printed."""
+    require_operators("op-no-label")
+    imgs = load_images()
+    problems = []
+    for pool in op_pools(args):
+        dynamo = pool_kind(pool) == "dynamo"
+        owner = {"apiVersion": "nvidia.com/v1beta1" if dynamo else "pylon.nvidia.com/v1alpha1"}
+        try:
+            kubectl(pool.context, "create", "namespace", NOLABEL_NS, check=False)
+            if dynamo:
+                spec = {"components": [{"name": "Frontend", "type": "frontend", "replicas": 1,
+                                        "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
+                                        "podTemplate": {"spec": {"containers": [{
+                                            "name": "main", "image": imgs[DYNAMO_REPO], "imagePullPolicy": "IfNotPresent",
+                                            "env": [{"name": "HOME", "value": "/tmp"}]}]}}}],
+                        "l2": {"models": [MODEL]}}
+                owner.update({"kind": "DynamoGraphDeployment", "metadata": {"name": NOLABEL_NAME, "namespace": NOLABEL_NS},
+                              "spec": spec})
+                kind = "dynamographdeployment"
+            else:
+                install_pylon_operator(pool, imgs, watch=[NAMESPACE, NOLABEL_NS])
+                owner.update({"kind": "InferenceEndpoint", "metadata": {"name": NOLABEL_NAME, "namespace": NOLABEL_NS},
+                              "spec": {"modelName": MODEL, "inferenceAPIFormat": {"type": "chat"},
+                                       "service": {"name": BACKEND_NAME, "port": BACKEND_PORT},
+                                       "health": {"path": "/health"}}})
+                kind = "inferenceendpoint"
+            apply_json(pool.context, owner)
+
+            def cond(name):
+                r = kubectl(pool.context, "-n", NOLABEL_NS, "get", kind, NOLABEL_NAME, "-o", "json", check=False)
+                if r.returncode != 0:
+                    return {}
+                return {x["type"]: (x.get("status"), x.get("reason"), x.get("message", ""))
+                        for x in (json.loads(r.stdout).get("status") or {}).get("conditions", [])}
+
+            end, conds = time.monotonic() + 90, {}
+            while time.monotonic() < end:
+                conds = cond(NOLABEL_NAME)
+                if conds.get("L2Accepted", (None,))[0] == "False":
+                    break
+                time.sleep(2)
+            acc = conds.get("L2Accepted", (None, None, ""))
+            print(f"  {pool.name}: no label: L2Accepted={acc[0]}/{acc[1]}: {acc[2][:160]}; "
+                  f"L2Routable={conds.get('L2Routable', ('-', '-'))[:2]}")
+            if acc[0] != "False" or acc[1] != "NoRoutingKey":
+                problems.append(f"{pool.name}: unlabelled namespace gave L2Accepted={acc[0]}/{acc[1]}, expected False/NoRoutingKey")
+            leaked = [k for k in fleet_metric(lambda port: set(metric_series(http_get(f"http://127.0.0.1:{port}/metrics"),
+                                                                            "pool_members"))).values()
+                      for k in k if f"/{NOLABEL_NS}/" in k]
+            if leaked:
+                problems.append(f"{pool.name}: a pool of the unlabelled namespace is in Stargate: {leaked}")
+            # label it with a key the registry does not bind to this namespace
+            kubectl(pool.context, "label", "namespace", NOLABEL_NS, "--overwrite", f"{ROUTING_KEY_LABEL}={ROUTING_KEY}")
+            end, conds = time.monotonic() + 90, {}
+            while time.monotonic() < end:
+                conds = cond(NOLABEL_NAME)
+                if conds.get("L2Accepted", (None,))[0] == "True" and conds.get("L2Routable", (None,))[0] in ("False", "Unknown"):
+                    time.sleep(10)
+                    conds = cond(NOLABEL_NAME)
+                    break
+                time.sleep(2)
+            print(f"  {pool.name}: labelled, namespace not in Stargate's registry: "
+                  + ", ".join(f"{t}={conds.get(t, ('-', '-'))[0]}/{conds.get(t, ('-', '-', ''))[1]}"
+                              for t in ("L2Accepted", "L2Routable", "L2Coverage")))
+            print(f"    L2Routable message: {conds.get('L2Routable', ('', '', ''))[2][:300]}")
+            if conds.get("L2Routable", (None,))[0] == "True":
+                problems.append(f"{pool.name}: L2Routable is True for a pool Stargate must refuse (namespace not in the registry)")
+            pods = json.loads(kubectl(pool.context, "-n", NOLABEL_NS, "get", "pods", "-o", "json").stdout)["items"]
+            for p in pods[:1]:
+                container = "pylon" if not dynamo else "main"
+                logs = ANSI_RE.sub("", kubectl(pool.context, "-n", NOLABEL_NS, "logs", p["metadata"]["name"], "-c", container,
+                                               "--tail=400", check=False).stdout)
+                lines = [l for l in logs.splitlines() if re.search(r"refus|reject|denied|unauthor|not allowed|forbidden", l, re.I)]
+                print(f"    proxy log, refusal lines: {lines[-2:] if lines else 'none'}")
+            print("    (known gap: the refusal reason is in the proxy log only; the owner's status says NotMember/Pending)")
+        finally:
+            with contextlib.suppress(Exception):
+                kubectl(pool.context, "delete", "namespace", NOLABEL_NS, "--wait=true", "--timeout=180s", timeout=200)
+            if not dynamo:
+                with contextlib.suppress(Exception):
+                    install_pylon_operator(pool, imgs)
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("op-no-label: " + "; ".join(problems[:3]))
+    log("scenario op-no-label PASSED")
+
+
+def withdraw_alias(via: str):
+    def run_it(args):
+        args.via = via
+        scenario_pool_withdraw_operator(args)
+    return run_it
+
+
+def op_withdraw_all(via: str):
+    """op-delete / op-label: the withdrawal scenario on every pool (or --pool)."""
+    def run_it(args):
+        require_operators(f"op-{via}")
+        for pool in op_pools(args):
+            if via == "spec" and pool_kind(pool) != "dynamo":
+                continue
+            args.pool, args.via = pool.name, via
+            scenario_pool_withdraw_operator(args)
+    return run_it
+
+
+
 def not_implemented(name, sdd):
     def run_it(_args):
         raise L2Error(f"scenario {name} is a skeleton: {sdd}")
@@ -4347,6 +5052,12 @@ def not_implemented(name, sdd):
 
 
 SCENARIOS = {
+    "op-status": (scenario_op_status, "operator mode: L2Accepted, L2Routable and L2Coverage reach True"),
+    "op-tuning": (scenario_op_tuning, "operator mode: a weight change reaches Stargate without restarting a Pod"),
+    "op-delete": (op_withdraw_all("delete"), "operator mode: deleting the owner withdraws the pool before its Pods go (finalizer, PoolWithdrawn)"),
+    "op-label": (op_withdraw_all("label"), "operator mode: removing and restoring the routing-key label withdraws and re-declares (higher generation, no restart)"),
+    "op-spec": (op_withdraw_all("spec"), "operator mode: removing spec.l2 of the DynamoGraphDeployment withdraws in place"),
+    "op-no-label": (scenario_op_no_label, "operator mode: no routing-key label gives L2Accepted=False NoRoutingKey"),
     "stargate-restart": (scenario_stargate_restart, "delete a Stargate Pod; pools redial through the replica list (L2 path)"),
     "conversation": (scenario_conversation, "turns of a conversation land on one pool across replicas and regions (L2 path)"),
     "replica-shutdown": (scenario_replica_shutdown, "delete one replica of a two-replica pool under load (L2 path)"),
@@ -4427,6 +5138,12 @@ def main(argv=None) -> int:
     sc.add_argument("--replicas", type=int, default=None,
                     help="pool-withdraw scenario: run the pool with this many replicas (helm scales it first and back "
                          "afterwards), for example --pool pool-dyn --replicas 2 with --dyn-pool dynamo")
+    sc.add_argument("--via", choices=("delete", "label", "spec"), default=None,
+                    help="pool-withdraw scenario in operator mode: how the pool is withdrawn (default delete): delete the "
+                         "owner resource, remove the namespace's routing-key label, or remove spec.l2 (a "
+                         "DynamoGraphDeployment only)")
+    sc.add_argument("--pools", choices=[c.name for c in POOL_CLUSTERS] + ["all"], default="all",
+                    help="operator-mode op-* scenarios: which pool to check (default all)")
     sc.add_argument("--pool", choices=[c.name for c in POOL_CLUSTERS], default="pool-dyn",
                     help="pool-withdraw scenario: which pool's declaration to remove (pool-dyn: Pylon or, with "
                          "--dyn-pool dynamo, the Dynamo frontend; pool-pylon: two Pylon replicas)")

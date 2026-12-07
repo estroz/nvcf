@@ -1506,10 +1506,21 @@ class FenceHarnessTest(unittest.TestCase):
         ev = l2.parse_pool_log(self.LOG)
         self.assertEqual([e["event"] for e in ev], ["announced", "announced", "withdrawn"])
         self.assertEqual(ev[0], {"event": "announced", "pool_id": "pool-pylon/l2-e2e/pool-proxy",
-                                 "replica_id": "pool-pylon-0", "generation": 1764900000123})
+                                 "replica_id": "pool-pylon-0", "generation": 1764900000123, "weight": None})
         self.assertIsNone(ev[1]["generation"])
         self.assertEqual(l2.announced_replicas(ev, "pool-pylon/l2-e2e/pool-proxy", 1764900000123), {"pool-pylon-0"})
         self.assertEqual(l2.announced_replicas(ev, "pool-pylon/l2-e2e/pool-proxy", 1), set())
+
+    def test_parse_pool_log_reads_the_announced_weight(self):
+        line = ("2026-12-07T18:43:27Z  INFO reverse_tunnel_connection: pool announcement applied "
+                "pool_id=pool-pylon/l2-e2e/pylon-pool-pylon replica_id=pylon-pool-pylon-x revision=1 weight=Some(50) "
+                "declaration_generation=Some(1796668552345) addr=0.0.0.0:50072")
+        none = line.replace("weight=Some(50)", "weight=None")
+        ev = l2.parse_pool_log(line + "\n" + none)
+        self.assertEqual([e["weight"] for e in ev], [50, None])
+        ids = {"pylon-pool-pylon-x"}
+        self.assertEqual(l2.pool_log_weight(ev, "pool-pylon/l2-e2e/pylon-pool-pylon", ids, 50), ids)
+        self.assertEqual(l2.pool_log_weight(ev, "pool-pylon/l2-e2e/pylon-pool-pylon", set(), 50), set())
 
     def test_fence_metrics_reads_the_tombstone_gauge_and_refusals_by_reason(self):
         body = ("stargate_pool_withdraw_tombstones 1\n"

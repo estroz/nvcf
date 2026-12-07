@@ -64,6 +64,9 @@ type polled struct {
 	ok      bool
 	started time.Time
 	running bool
+	// epoch counts Invalidate calls; a read records its result only when no
+	// Invalidate came since it began.
+	epoch uint64
 }
 
 // NewPoller returns a Poller over o.
@@ -109,14 +112,14 @@ func (p *Poller) Latest(ctx context.Context, key types.NamespacedName, t Target,
 	}
 	if !st.running && (st.started.IsZero() || now.Sub(st.started) >= maxAge) {
 		st.running, st.started = true, now
-		go p.read(key, t, st, now)
+		go p.read(key, t, st, now, st.epoch)
 	}
 	return st.snap, st.at, st.ok
 }
 
 // read runs one Observer read for key and records it, unless the endpoint
 // was forgotten meanwhile.
-func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started time.Time) {
+func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started time.Time, epoch uint64) {
 	p.mu.Lock()
 	ctx := p.ctx
 	if p.slots == nil {
@@ -144,7 +147,7 @@ func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started ti
 
 	p.mu.Lock()
 	st.running = false
-	current := p.targets[key] == st
+	current := p.targets[key] == st && st.epoch == epoch
 	if err == nil && current {
 		st.snap, st.at, st.ok = snap, started, true
 	}
@@ -158,6 +161,25 @@ func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started ti
 	if current && notify != nil {
 		notify(key)
 	}
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): a reading taken before pool.json was
+// removed never counts for the withdrawal.
+//
+// Invalidate drops key's snapshot and the result of a read of it that is
+// running: Latest reports no snapshot until a read begun after the call
+// completes, and the next Latest starts one. Reads of an endpoint start only
+// from its own reconciles, which never run at once, so a read begun after
+// the reconcile that removed pool.json began after the removal.
+func (p *Poller) Invalidate(key types.NamespacedName) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	st := p.targets[key]
+	if st == nil {
+		return
+	}
+	st.epoch++
+	st.snap, st.at, st.ok, st.started = Snapshot{}, time.Time{}, false, time.Time{}
 }
 
 // Forget drops what the Poller knows about an endpoint that is gone.

@@ -310,17 +310,38 @@ func NextGeneration(ep *pylonv1alpha1.InferenceEndpoint, recorded int64, withdra
 	return max(now.UnixMilli(), above, created)
 }
 
+// Floor is the recorded argument of NextGeneration and the values left out
+// of it.
+type Floor struct {
+	// Generation is the floor: the higher of the plausible values, 0 when
+	// there is none.
+	Generation int64
+	// IgnoredStatus and IgnoredDeclared are the status and pool.json
+	// generations left out as implausible; 0 when taken or absent.
+	IgnoredStatus, IgnoredDeclared int64
+}
+
+// D-DEP-03 (SRD MDL-01): the generation's floor never adopts a value the
+// operator did not write.
+//
 // GenerationFloor is the recorded argument of NextGeneration: the higher of
 // status (status.l2.generation) and declared (the generation read back from
-// pool.json), 0 when both are lost. The ConfigMap is writable in the
-// tenant's namespace, so a declared generation more than MaxGenerationLead
-// ahead of now, which the operator never writes, is not taken as a floor;
-// ignored reports that.
-func GenerationFloor(status, declared int64, now time.Time) (floor int64, ignored bool) {
-	if declared > now.Add(MaxGenerationLead).UnixMilli() {
-		return status, true
+// pool.json), 0 when both are lost. A value more than MaxGenerationLead
+// ahead of now is one the operator never writes: the ConfigMap is writable
+// in the tenant's namespace, and the status is writable by whoever has
+// inferenceendpoints/status. It is left out and reported in the Floor; with
+// both left out the next declaration is a first declaration.
+func GenerationFloor(status, declared int64, now time.Time) Floor {
+	limit := now.Add(MaxGenerationLead).UnixMilli()
+	var f Floor
+	if status > limit {
+		f.IgnoredStatus, status = status, 0
 	}
-	return max(status, declared), false
+	if declared > limit {
+		f.IgnoredDeclared, declared = declared, 0
+	}
+	f.Generation = max(status, declared, 0)
+	return f
 }
 
 // PoolID is the pool's identity at Stargate: <cluster>/<namespace>/<service

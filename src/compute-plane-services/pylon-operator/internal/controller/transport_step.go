@@ -109,15 +109,12 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return err
 	}
 	withdrawn := !current.Declared && (current.Exists || status.WithdrawnAt != nil)
-	floor, ignored := l2.GenerationFloor(status.Generation, current.Generation, rc.Now())
-	if ignored {
-		log.FromContext(ctx).Info("Ignoring an implausible generation in the pool declaration",
-			"configMap", transport.DeclarationConfigMapName(ep), "generation", current.Generation, "maxLead", l2.MaxGenerationLead.String())
-		rc.Event(corev1.EventTypeWarning, EventReasonImplausibleGeneration,
-			"Generation %d in ConfigMap %q is more than %s ahead of the operator's clock, so the operator did not write it; it is not taken as the floor of the next generation",
-			current.Generation, transport.DeclarationConfigMapName(ep), l2.MaxGenerationLead)
+	floor := l2.GenerationFloor(status.Generation, current.Generation, rc.Now())
+	if floor.IgnoredStatus > 0 || floor.IgnoredDeclared > 0 {
+		log.FromContext(ctx).V(1).Info("Ignoring an implausible generation",
+			"status", floor.IgnoredStatus, "configMap", floor.IgnoredDeclared, "maxLead", l2.MaxGenerationLead.String())
 	}
-	generation := l2.NextGeneration(ep, floor, withdrawn, rc.Now())
+	generation := l2.NextGeneration(ep, floor.Generation, withdrawn, rc.Now())
 	decl, refusal := l2.RenderAt(ep, labels, rc.Config.L2.AllowedFeatures, generation)
 
 	var w *inPlaceWithdrawal
@@ -143,6 +140,14 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolRedeclared,
 				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
 				transport.DeclarationConfigMapName(ep), decl.Declaration.Generation)
+		}
+		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
+		// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration,
+		// and with a declaration whose earlier status write was lost, so a
+		// withdrawnAt from before it is known as stale.
+		if st.DeclarationWritten || status.DeclaredAt == nil || status.WithdrawnAt != nil {
+			at := metav1.NewTime(rc.Now().Truncate(time.Second))
+			status.DeclaredAt = &at
 		}
 		status.RoutingKey = decl.Declaration.RoutingKey
 		status.Generation = decl.Declaration.Generation
@@ -172,6 +177,28 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	return nil
 }
 
+// D-DEP-03 (SRD MDL-01): a generation the operator did not write is never
+// adopted, and reported once per write.
+//
+// reportImplausible emits ImplausibleGeneration when this reconcile
+// replaced a generation left out of the floor as implausible: the one in
+// pool.json when the declaration was written (wrote), the one in
+// status.l2.generation (recorded, before this reconcile) when it differs from
+// the declared one. Each is reported when it is replaced, so once per write.
+func reportImplausible(rc *ReconcileContext, floor l2.Floor, recorded int64, wrote bool, declared int64) {
+	cm := transport.DeclarationConfigMapName(rc.Endpoint)
+	if floor.IgnoredDeclared > 0 && wrote {
+		rc.Event(corev1.EventTypeWarning, EventReasonImplausibleGeneration,
+			"Ignored generation %d in ConfigMap %q: more than %s ahead of the operator's clock, so the operator did not write it; declared generation %d",
+			floor.IgnoredDeclared, cm, l2.MaxGenerationLead, declared)
+	}
+	if floor.IgnoredStatus > 0 && recorded == floor.IgnoredStatus && declared != recorded {
+		rc.Event(corev1.EventTypeWarning, EventReasonImplausibleGeneration,
+			"Ignored generation %d in status.l2.generation: more than %s ahead of the operator's clock, so the operator did not write it; declared generation %d",
+			floor.IgnoredStatus, l2.MaxGenerationLead, declared)
+	}
+}
+
 // inPlaceWithdrawal is the withdrawal of a pool whose declaration is refused
 // while the endpoint lives.
 type inPlaceWithdrawal struct {
@@ -179,43 +206,67 @@ type inPlaceWithdrawal struct {
 	start, deadline time.Time
 	// removed is true when this reconcile removed pool.json.
 	removed bool
+	// notRemoved is why pool.json could not be removed by the bound; the
+	// transport is scaled to zero anyway.
+	notRemoved error
 	// hold keeps the transport running: the withdrawal has not settled and
 	// the bound has not passed.
 	hold bool
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): a refused pool is withdrawn like a deleted
-// one: remove pool.json, wait until no pod is a member or the bound, then
+// one: remove pool.json, wait until every pod has left it or the bound, then
 // scale the transport to zero.
 //
-// withdraw removes pool.json when the ConfigMap still holds it and records
-// when in status.l2.withdrawnAt (recordRemoval). It returns nil when no pool
-// was declared. The bound is --l2-removal-timeout from withdrawnAt; only a
-// membership read that began after the removal counts.
+// withdraw starts or continues the in-place withdrawal of a declared pool,
+// and returns nil when no pool was declared. The bound starts at
+// status.l2.withdrawnAt, the first attempt, and stands while removing
+// pool.json keeps failing; one from before status.l2.declaredAt belongs to
+// an earlier withdrawal whose clearing status write was lost, and restarts
+// now. Past the bound a removal that keeps failing no longer holds the
+// transport. Only a membership read that began after the removal, and in the
+// second after withdrawnAt or later, counts. The generation withdrawn is
+// carried into status.l2.generation.
+//
+// Design note (D-DEP-13): the bound restarts while the status write that
+// records withdrawnAt keeps failing (for example a status-validating
+// webhook), as in the Dynamo operator; the transport is then held, its pods
+// withdrawn, until the write lands.
 func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, current transport.Declared, refusal *l2.Refusal) (*inPlaceWithdrawal, error) {
 	ep := rc.Endpoint
-	prior, removed := current, false
-	if current.Declared {
-		var err error
-		if prior, err = s.reconciler.RemoveDeclaration(ctx, ep); err != nil {
-			return nil, err
-		}
-		removed = prior.Declared
-	}
-	recordRemoval(ep, prior, removed, rc.Now())
 	status := ep.Status.L2
-	if status.WithdrawnAt == nil {
+	if !current.Exists && status.WithdrawnAt == nil {
 		return nil, nil
 	}
-	w := &inPlaceWithdrawal{start: status.WithdrawnAt.Time, removed: removed}
-	w.deadline = w.start.Add(rc.Config.L2.RemovalTimeout)
-	w.withdrawal = readWithdrawal(ctx, s.membership, ep, freshAfter(w.start), rc.Config.ScrapeInterval)
-	w.hold = !w.settled() && rc.Now().Before(w.deadline)
-	if removed {
-		rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
-			"Removed %s from ConfigMap %q: %s; waiting until no transport pod is a member of a Stargate replica, at the latest until %s, then scaling the transport to zero",
-			l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))
+	now := rc.Now()
+	generation := withdrawnGeneration(ep, current.Generation, now)
+	start := now.Truncate(time.Second)
+	if at := status.WithdrawnAt; at != nil && (status.DeclaredAt == nil || !at.Before(status.DeclaredAt)) {
+		start = at.Time
+	} else {
+		at := metav1.NewTime(start)
+		status.WithdrawnAt = &at
 	}
+	w := &inPlaceWithdrawal{start: start, deadline: start.Add(rc.Config.L2.RemovalTimeout)}
+	expired := !now.Before(w.deadline)
+	if current.Declared {
+		prior, err := s.reconciler.RemoveDeclaration(ctx, ep)
+		switch {
+		case err != nil && !expired:
+			return nil, err
+		case err != nil:
+			log.FromContext(ctx).Error(err, "Removing the pool declaration failed until the withdrawal bound; scaling the transport to zero")
+			w.notRemoved = err
+		case prior.Declared:
+			w.removed = true
+			s.membership.Invalidate(endpointKey(ep))
+			rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
+				"Removed %s from ConfigMap %q: %s; waiting until every transport pod has left the pool, at the latest until %s, then scaling the transport to zero",
+				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))
+		}
+	}
+	w.withdrawal = readWithdrawal(ctx, s.membership, ep, freshAfter(w.start), rc.Config.ScrapeInterval, generation)
+	w.hold = !w.settled() && !expired
 	return w, nil
 }
 
@@ -227,10 +278,10 @@ func (w *inPlaceWithdrawal) describe(rc *ReconcileContext, st transport.State) s
 	}
 	cm := transport.DeclarationConfigMapName(rc.Endpoint)
 	if st.Withdrawing {
-		return fmt.Sprintf("; %s was removed from ConfigMap %q at %s and the transport keeps running until no pod is a member of a Stargate replica, at the latest until %s: %s",
-			l2.DeclarationKey, cm, w.start.UTC().Format(time.RFC3339), w.deadline.UTC().Format(time.RFC3339), w.progress(sincePoolRemoved))
+		return fmt.Sprintf("; the pool is withdrawn in place since %s (%s removed from ConfigMap %q) and the transport keeps running until every pod has left it, at the latest until %s: %s",
+			w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm, w.deadline.UTC().Format(time.RFC3339), w.progress(sinceWithdrawal))
 	}
-	return fmt.Sprintf("; the pool was withdrawn at %s (%s removed from ConfigMap %q) and the transport is scaled to zero",
+	return fmt.Sprintf("; the pool was withdrawn in place at %s (%s removed from ConfigMap %q) and the transport is scaled to zero",
 		w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm)
 }
 
@@ -240,19 +291,30 @@ func (w *inPlaceWithdrawal) report(rc *ReconcileContext, st transport.State, rea
 	switch {
 	case st.Withdrawing:
 		rc.RequeueAfter(w.requeue(reader, rc.Config.ScrapeInterval, rc.Now(), w.deadline))
+		return
 	case !st.ScaledDown || st.ScaledToZero:
+		return
+	}
+	if w.notRemoved != nil {
+		rc.Event(corev1.EventTypeWarning, EventReasonPoolDeclarationNotRemoved,
+			"Could not remove %s from ConfigMap %q within %s of the withdrawal: %v; scaled the transport Deployment %q to zero, "+
+				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
+			l2.DeclarationKey, transport.DeclarationConfigMapName(rc.Endpoint), rc.Config.L2.RemovalTimeout, w.notRemoved, st.DeploymentName)
+	}
+	switch {
 	case w.settled():
 		rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawn,
-			"No transport pod is a member of a Stargate replica; scaled the transport Deployment %q to zero", st.DeploymentName)
+			"Every transport pod has left the pool; scaled the transport Deployment %q to zero", st.DeploymentName)
 	case !w.fresh:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
 			"No read of the transport pods' membership completed within %s of the withdrawal; scaled the transport Deployment %q to zero, "+
 				"so the pool leaves L2 when the pods stop and Stargate's lease expires", rc.Config.L2.RemovalTimeout, st.DeploymentName)
 	default:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"%s after the withdrawal, transport pods were still members of %d Stargate replicas and the metrics of %d running pods could not be read; "+
-				"scaled the transport Deployment %q to zero, so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			rc.Config.L2.RemovalTimeout, len(w.members), w.unscraped, st.DeploymentName)
+			"%s after the withdrawal, %d running transport pods had not left the pool withdrawn at generation %d (members of %d Stargate replicas) "+
+				"and the metrics of %d running pods could not be read; scaled the transport Deployment %q to zero, "+
+				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
+			rc.Config.L2.RemovalTimeout, len(w.notLeft), w.generation, len(w.members), w.unscraped, st.DeploymentName)
 	}
 }
 

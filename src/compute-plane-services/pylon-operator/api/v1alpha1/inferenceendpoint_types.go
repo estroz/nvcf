@@ -190,14 +190,21 @@ type L2Status struct {
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
 
-	// WithdrawnAt is when the operator removed pool.json, in whole seconds:
-	// in place, because the declaration was refused (for example the
-	// namespace lost its routing key label) while the endpoint lives, after
-	// which the transport is scaled to zero once no pod is a member; or on
-	// deletion. Only membership read after it counts. The next declaration
-	// raises the generation and clears it.
+	// WithdrawnAt is when the operator started withdrawing the pool in place,
+	// in whole seconds: the declaration was refused (for example the
+	// namespace lost its routing key label) while the endpoint lives. It
+	// starts the bound after which the transport is scaled to zero, and
+	// stands while removing pool.json keeps failing; a value from before
+	// declaredAt belongs to an earlier withdrawal and is restarted. The next
+	// declaration raises the generation and clears it.
 	// +optional
 	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
+
+	// DeclaredAt is when the operator last wrote a declaring pool.json: the
+	// pool's first declaration, or its declaration after a withdrawal, in
+	// whole seconds.
+	// +optional
+	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 
 	// Features are the features the declaration announces: supported by the
 	// backend kind, allowed by the platform and requested in spec.l2.

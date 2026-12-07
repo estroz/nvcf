@@ -73,7 +73,9 @@ func transportPod(name string) []client.Object {
 
 // fakeMembership is a fake metrics source: it returns the snapshots it is
 // given, the last one again once they run out, and counts its calls. Each
-// read began at now, the fixture's clock, unless startedAt is set.
+// read began at now, the fixture's clock, unless startedAt is set. Like the
+// Poller, it reports no snapshot after Invalidate until the clock moves on,
+// and none whose read began before the last Invalidate.
 type fakeMembership struct {
 	mu        sync.Mutex
 	snapshots []membership.Snapshot
@@ -83,6 +85,9 @@ type fakeMembership struct {
 	now       func() time.Time
 	calls     int
 	forgotten []types.NamespacedName
+	// invalidatedAt is the clock at the last Invalidate.
+	invalidatedAt time.Time
+	invalidations int
 }
 
 func (m *fakeMembership) Latest(_ context.Context, key types.NamespacedName, t membership.Target, _ time.Duration) (membership.Snapshot, time.Time, bool) {
@@ -99,6 +104,9 @@ func (m *fakeMembership) Latest(_ context.Context, key types.NamespacedName, t m
 	if at.IsZero() {
 		at = m.now()
 	}
+	if !m.invalidatedAt.IsZero() && !at.After(m.invalidatedAt) {
+		return membership.Snapshot{}, time.Time{}, false
+	}
 	if len(m.snapshots) == 0 {
 		return membership.Snapshot{}, at, true
 	}
@@ -110,6 +118,16 @@ func (m *fakeMembership) Latest(_ context.Context, key types.NamespacedName, t m
 }
 
 func (m *fakeMembership) NextScrape(interval time.Duration) time.Duration { return interval }
+
+func (m *fakeMembership) Invalidate(key types.NamespacedName) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if key != testKey {
+		panic(fmt.Sprintf("unexpected key %v", key))
+	}
+	m.invalidatedAt = m.now()
+	m.invalidations++
+}
 
 func (m *fakeMembership) Forget(key types.NamespacedName) {
 	m.mu.Lock()
@@ -123,11 +141,25 @@ func (m *fakeMembership) set(snapshots ...membership.Snapshot) {
 	m.snapshots = snapshots
 }
 
-// members is a snapshot of one running, scraped pod with the given
-// membership per Stargate replica.
+// members is a snapshot of one running, scraped pod of a Pylon without the
+// withdrawal gauges, with the given membership per Stargate replica.
 func members(stargates map[string]bool) membership.Snapshot {
 	return membership.Snapshot{Pods: []membership.Pod{{
-		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates},
+		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates, Proxy: true},
+	}}}
+}
+
+// withdrawn is a snapshot of one running, scraped pod of a Pylon with the
+// withdrawal gauges, withdrawn for cause at generation (cause "" while
+// announced), a member of the Stargate replicas in member.
+func withdrawn(cause string, generation int64, member ...string) membership.Snapshot {
+	stargates := map[string]bool{"sg-0": false}
+	for _, id := range member {
+		stargates[id] = true
+	}
+	return membership.Snapshot{Pods: []membership.Pod{{
+		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates, Proxy: true,
+			Withdrawal: &membership.Withdrawal{Cause: cause, Generation: generation}},
 	}}}
 }
 

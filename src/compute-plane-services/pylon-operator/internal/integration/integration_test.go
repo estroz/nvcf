@@ -36,6 +36,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -911,6 +912,105 @@ func TestEndpointsCreatedTogether(t *testing.T) {
 	for _, e := range events.Items {
 		assert.NotEqual(t, string(pylonv1alpha1.L2AcceptedReasonObjectConflict), e.Reason, "%s: %s", e.InvolvedObject.Name, e.Message)
 	}
+}
+
+// pylonGauges is Pylon's exposition with the refusal codes and the
+// withdrawal gauges: one Stargate replica, a member or not with refusal, and
+// the pool withdrawn for cause at generation (cause "" while announced).
+func pylonGauges(member bool, refusal, cause string, generation int64) string {
+	m := 0
+	if member {
+		m = 1
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "pylon_l2_stargate_member{refusal=%q,stargate=\"region-a/sg-0\"} %d\n", refusal, m)
+	fmt.Fprintf(&b, "pylon_l2_stargate_replicas{refusal=\"\",state=\"member\"} %d\npylon_l2_joined 1\n", m)
+	for _, c := range []string{"deleted", "refused", "undeclared"} {
+		v := 0
+		if c == cause {
+			v = 1
+		}
+		fmt.Fprintf(&b, "pylon_l2_withdrawn{cause=%q} %d\n", c, v)
+	}
+	fmt.Fprintf(&b, "pylon_l2_withdrawn_generation %d\n", generation)
+	return b.String()
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-13 (SRD MDL-16, PRL-02): the
+// operator against a Pylon with the refusal codes and the withdrawal gauges.
+// A pod withdrawn because Stargate refused the declared generation is
+// reported, with one event, and the generation is not raised; on deletion a
+// pod withdrawn at another generation holds the finalizer, one withdrawn at
+// the declared generation releases it, well before the bound.
+func TestWithdrawalGauges(t *testing.T) {
+	requireEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ns := createNamespace(t, "tenant-a").Name
+	operatorNS := createNamespace(t, "").Name
+	createCASource(t, operatorNS)
+	backend := newBackend(t)
+	pylon := newPylonMetrics(t, pylonGauges(true, "", "", 0))
+	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
+
+	ep := newEndpoint(ns, "llama")
+	require.NoError(t, k8sClient.Create(ctx, ep))
+	deploy := &appsv1.Deployment{}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama"}, deploy))
+	}, waitTimeout, pollInterval, "the pool is rendered")
+	podLabels := transport.PodLabels(ep)
+	podLabels[config.ManagedByLabel] = config.ManagedBy
+	runningPod(t, ns, "pylon-llama-abc12", podLabels, transportReplicaSet(t, deploy, podLabels))
+	var generation int64
+	waitFor(t, ep, "routable", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
+		if assert.NotNil(c, got.Status.L2) {
+			generation = got.Status.L2.Generation
+		}
+	})
+	require.Positive(t, generation)
+
+	// Refused as withdrawn at the declared generation: reported, not raised.
+	pylon.set(pylonGauges(false, "pool_withdrawn", "refused", generation))
+	waitFor(t, ep, "PoolWithdrawnByStargate", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate))
+		assert.Contains(c, meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Accepted)).Message,
+			"Stargate replicas refused 1 announcement: pool_withdrawn (1)")
+		assert.Equal(c, generation, got.Status.L2.Generation, "not raised")
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var events corev1.EventList
+		if !assert.NoError(c, k8sClient.List(ctx, &events, client.InNamespace(ns))) {
+			return
+		}
+		n := 0
+		for _, e := range events.Items {
+			if e.Reason == string(pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate) {
+				n += int(e.Count)
+				assert.Equal(c, corev1.EventTypeWarning, e.Type)
+			}
+		}
+		assert.Equal(c, 1, n, "one event")
+	}, waitTimeout, pollInterval)
+
+	// Deleted: a pod withdrawn at another generation holds the finalizer.
+	pylon.set(pylonGauges(false, "", "deleted", generation-1))
+	require.NoError(t, k8sClient.Delete(ctx, ep))
+	waitFor(t, ep, "withdrawing", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonWithdrawing))
+		assert.Contains(c, meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Accepted)).Message,
+			fmt.Sprintf("1 of 1 running transport pods have not left the pool withdrawn at generation %d", generation))
+	})
+	assert.Never(t, func() bool {
+		return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{}))
+	}, 2*time.Second, 200*time.Millisecond, "held while the pod withdrew another generation")
+
+	pylon.set(pylonGauges(false, "", "deleted", generation))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
+		assert.True(c, apierrors.IsNotFound(err), "released once the pod withdrew the declared generation: %v", err)
+	}, waitTimeout, pollInterval)
 }
 
 // D-DEP-13 (SRD MDL-16): deleting the namespace never wedges the finalizer.

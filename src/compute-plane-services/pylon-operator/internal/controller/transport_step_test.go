@@ -139,6 +139,9 @@ func TestTransportStepRendersThePool(t *testing.T) {
 			`routing key "tenant-a", model "meta/llama-3.1-8b-instruct", features kv_aware_selection, weight 40`)
 	got := f.endpoint().Status.L2
 	require.NotNil(t, got)
+	require.NotNil(t, got.DeclaredAt)
+	assert.True(t, got.DeclaredAt.Time.Equal(f.now), "the first declaration")
+	got.DeclaredAt = nil
 	assert.Equal(t, pylonv1alpha1.L2Status{
 		PoolID:     "spark-berlin/models/pylon-llama",
 		RoutingKey: testRoutingKey,
@@ -290,7 +293,7 @@ func TestTransportStepCACopyCreatedMeanwhile(t *testing.T) {
 			return c.Create(ctx, obj, opts...)
 		},
 	}))
-	assert.Equal(t, reconcile.Result{RequeueAfter: transport.ReplicaRetryDelay}, f.mustReconcile())
+	assert.Equal(t, reconcile.Result{RequeueAfter: transport.RetryDelay}, f.mustReconcile())
 	require.True(t, raced)
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
 	assert.Equal(t, int32(1), *f.deployment().Spec.Replicas)

@@ -86,9 +86,10 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	withdrawnAt := f.now
 	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
 	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
-		"at the latest until 2026-12-04T01:03:00Z: no read of the transport pods' metrics has completed since pool.json was removed")
-	assert.Contains(t, f.events(), `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until no transport pod is a member of a Stargate replica, `+
+		"at the latest until 2026-12-04T01:03:00Z: no read of the transport pods' metrics has completed since the withdrawal began")
+	assert.Contains(t, f.events(), `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until every transport pod has left the pool, `+
 		`at the latest until 2026-12-04T01:03:00Z, then scaling the transport to zero`)
+	assert.Equal(t, 1, m.invalidations, "no reading from before the removal counts")
 
 	f.now = f.now.Add(time.Second)
 	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
@@ -100,8 +101,9 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	require.NotNil(t, st.WithdrawnAt)
 	assert.True(t, st.WithdrawnAt.Time.Equal(withdrawnAt), st.WithdrawnAt)
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "NoRoutingKey", noRoutingKey+
-		`; pool.json was removed from ConfigMap "pylon-llama-l2" at 2026-12-04T01:01:00Z and the transport keeps running until no pod is a member of a Stargate replica, `+
-		`at the latest until 2026-12-04T01:03:00Z: 1 of 1 transport pods are still members of 1 Stargate replicas, and the metrics of 0 running pods could not be read`)
+		`; the pool is withdrawn in place since 2026-12-04T01:01:00Z (pool.json removed from ConfigMap "pylon-llama-l2") and the transport keeps running until every pod has left it, `+
+		`at the latest until 2026-12-04T01:03:00Z: 1 of 1 running transport pods have not left the pool withdrawn at generation 1796346000000 (members of 1 Stargate replicas), `+
+		`and the metrics of 0 running pods could not be read`)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 	assert.Empty(t, f.events())
 	return f, withdrawnAt
@@ -160,9 +162,9 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 		f.now = f.now.Add(10 * time.Second)
 		f.mustReconcile()
 		assert.Equal(t, int32(0), f.replicas())
-		assert.Contains(t, f.events(), `Normal PoolWithdrawn No transport pod is a member of a Stargate replica; scaled the transport Deployment "pylon-llama" to zero`)
+		assert.Contains(t, f.events(), `Normal PoolWithdrawn Every transport pod has left the pool; scaled the transport Deployment "pylon-llama" to zero`)
 		f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "NoRoutingKey", noRoutingKey+
-			`; the pool was withdrawn at 2026-12-04T01:01:00Z (pool.json removed from ConfigMap "pylon-llama-l2") and the transport is scaled to zero`)
+			`; the pool was withdrawn in place at 2026-12-04T01:01:00Z (pool.json removed from ConfigMap "pylon-llama-l2") and the transport is scaled to zero`)
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
 		assert.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(withdrawnAt))
 
@@ -202,7 +204,8 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 		f.now = withdrawnAt.Add(2 * time.Minute)
 		f.mustReconcile()
 		assert.Equal(t, int32(0), f.replicas())
-		assert.Contains(t, f.events(), `Warning PoolWithdrawalTimedOut 2m0s after the withdrawal, transport pods were still members of 1 Stargate replicas and the metrics of 0 running pods could not be read; `+
+		assert.Contains(t, f.events(), `Warning PoolWithdrawalTimedOut 2m0s after the withdrawal, 1 running transport pods had not left the pool withdrawn at generation 1796346000000 `+
+			`(members of 1 Stargate replicas) and the metrics of 0 running pods could not be read; `+
 			`scaled the transport Deployment "pylon-llama" to zero, so the pool leaves L2 when the pods stop and Stargate's lease expires`)
 	})
 
@@ -215,7 +218,7 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 			m.startedAt = withdrawnAt.Add(began)
 			assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile(), began)
 			assert.Equal(t, int32(1), f.replicas(), "a reading from before the next second after the removal proves nothing: %s", began)
-			assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "no read of the transport pods' metrics has completed since pool.json was removed")
+			assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "no read of the transport pods' metrics has completed since the withdrawal began")
 		}
 
 		m.unread = true
@@ -340,8 +343,12 @@ func TestImplausibleGenerationInTheConfigMap(t *testing.T) {
 			}
 			assert.Equal(t, testGeneration, f.declaredGeneration(), "rewritten at the operator's generation")
 			assert.Equal(t, testGeneration, f.endpoint().Status.L2.Generation)
-			assert.Contains(t, events, fmt.Sprintf(`Warning ImplausibleGeneration Generation %d in ConfigMap "pylon-llama-l2" is more than 1h0m0s ahead of the operator's clock, `+
-				`so the operator did not write it; it is not taken as the floor of the next generation`, written))
+			assert.Contains(t, events, fmt.Sprintf(`Warning ImplausibleGeneration Ignored generation %d in ConfigMap "pylon-llama-l2": more than 1h0m0s ahead of the operator's clock, `+
+				`so the operator did not write it; declared generation %d`, written, testGeneration))
+
+			// Reported once per write: the rewrite ended it.
+			f.mustReconcile()
+			assert.NotContains(t, fmt.Sprint(f.events()), "ImplausibleGeneration")
 
 			// Withdrawn and declared again: raised to now, above the
 			// last generation the operator declared.
@@ -413,14 +420,167 @@ func TestInPlaceWithdrawalErrors(t *testing.T) {
 	f.mustReconcile()
 	f.setRoutingKey("")
 
-	failUpdate = true
+	failGet = true
 	_, err := f.reconcile()
-	require.EqualError(t, err, `step transport: removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy`)
-	assert.Equal(t, int32(1), f.replicas(), "not scaled down before the withdrawal")
-	assert.Nil(t, f.endpoint().Status.L2.WithdrawnAt)
-
-	failUpdate, failGet = false, true
-	_, err = f.reconcile()
 	require.EqualError(t, err, `step transport: reading ConfigMap "pylon-llama-l2": cache not synced`)
 	assert.Equal(t, int32(1), f.replicas())
+	assert.Nil(t, f.endpoint().Status.L2.WithdrawnAt)
+
+	// D-DEP-13 (SRD MDL-16): a removal that keeps failing starts the bound
+	// at the first attempt and holds the transport only until it passes.
+	failUpdate, failGet = true, false
+	start := f.now
+	_, err = f.reconcile()
+	require.EqualError(t, err, `step transport: removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy`)
+	assert.Equal(t, int32(1), f.replicas(), "not scaled down before the bound")
+	require.NotNil(t, f.endpoint().Status.L2.WithdrawnAt, "the bound starts at the first attempt")
+	assert.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(start))
+	f.now = start.Add(time.Minute)
+	_, err = f.reconcile()
+	require.Error(t, err)
+	assert.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(start), "the bound stands while the removal fails")
+	f.events()
+
+	f.now = start.Add(2 * time.Minute)
+	f.mustReconcile()
+	assert.Equal(t, int32(0), f.replicas())
+	assert.Contains(t, f.declarationConfigMap().Data, l2.DeclarationKey, "never removed")
+	events := fmt.Sprint(f.events())
+	assert.Contains(t, events, `Warning PoolDeclarationNotRemoved Could not remove pool.json from ConfigMap "pylon-llama-l2" within 2m0s of the withdrawal: `+
+		`removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy; scaled the transport Deployment "pylon-llama" to zero`)
+	assert.Contains(t, events, "Warning PoolWithdrawalTimedOut")
+	f.mustReconcile()
+	assert.NotContains(t, fmt.Sprint(f.events()), "PoolDeclarationNotRemoved", "once")
+}
+
+// D-DEP-13 (SRD MDL-16): a withdrawnAt from before declaredAt belongs to an
+// earlier withdrawal whose clearing status write was lost: the bound
+// restarts. The Dynamo operator's declaredAt rule.
+func TestInPlaceWithdrawalIgnoresAStaleStart(t *testing.T) {
+	m := &fakeMembership{}
+	f, first := withdrawnInPlace(t, m)
+	f.setRoutingKey(testRoutingKey)
+	f.now = f.now.Add(time.Minute)
+	f.mustReconcile()
+	declaredAt := f.endpoint().Status.L2.DeclaredAt
+	require.NotNil(t, declaredAt)
+	assert.True(t, declaredAt.Time.Equal(f.now))
+
+	// The status write that cleared withdrawnAt was lost.
+	ep := f.endpoint()
+	ep.Status.L2.WithdrawnAt = &metav1.Time{Time: first}
+	require.NoError(t, f.client.Status().Update(context.Background(), ep))
+
+	f.setRoutingKey("")
+	f.now = f.now.Add(5 * time.Minute)
+	f.mustReconcile()
+	got := f.endpoint().Status.L2.WithdrawnAt
+	require.NotNil(t, got)
+	assert.True(t, got.Time.Equal(f.now), "restarted, not %s", first)
+	assert.Equal(t, int32(1), f.replicas(), "held: the bound runs from now")
+}
+
+// D-DEP-03 (SRD MDL-01): a status generation far ahead of the clock is not
+// adopted either, and is replaced once.
+func TestImplausibleGenerationInTheStatus(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(members(map[string]bool{"sg-0": true}))
+	f.mustReconcile()
+	f.events()
+	ep := f.endpoint()
+	ep.Status.L2.Generation = math.MaxInt64
+	require.NoError(t, f.client.Status().Update(context.Background(), ep))
+
+	f.mustReconcile()
+	assert.Equal(t, testGeneration, f.declaredGeneration())
+	assert.Equal(t, testGeneration, f.endpoint().Status.L2.Generation)
+	assert.Contains(t, fmt.Sprint(f.events()), fmt.Sprintf(`Warning ImplausibleGeneration Ignored generation %d in status.l2.generation: `+
+		`more than 1h0m0s ahead of the operator's clock, so the operator did not write it; declared generation %d`, int64(math.MaxInt64), testGeneration))
+	f.mustReconcile()
+	assert.NotContains(t, fmt.Sprint(f.events()), "ImplausibleGeneration")
+
+	// Withdrawn in place with an implausible status: the withdrawn
+	// generation comes from pool.json, and the status takes it.
+	ep = f.endpoint()
+	ep.Status.L2.Generation = math.MaxInt64
+	require.NoError(t, f.client.Status().Update(context.Background(), ep))
+	f.setRoutingKey("")
+	f.mustReconcile()
+	assert.Equal(t, testGeneration, f.endpoint().Status.L2.Generation)
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): the in-place withdrawal reads the
+// withdrawal gauges like the removal: a pod withdrawn at another generation
+// holds the transport, one withdrawn at the generation being withdrawn
+// releases it.
+func TestInPlaceWithdrawalReadsTheGauges(t *testing.T) {
+	m := &fakeMembership{}
+	f, _ := withdrawnInPlace(t, m)
+	m.set(withdrawn("deleted", testGeneration-1))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	assert.Equal(t, int32(1), f.replicas(), "withdrawn at another generation: held")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
+	f.events()
+
+	m.set(withdrawn("deleted", testGeneration))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	assert.Equal(t, int32(0), f.replicas())
+	assert.Contains(t, f.events(), `Normal PoolWithdrawn Every transport pod has left the pool; scaled the transport Deployment "pylon-llama" to zero`)
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod that
+// withdrew because Stargate refused the declared generation as withdrawn is
+// reported as L2Routable False with reason PoolWithdrawnByStargate and one
+// Warning Event, and the generation is not raised.
+func TestPoolWithdrawnByStargate(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(withdrawn("", 0, "sg-0"))
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.events()
+
+	m.set(withdrawn("refused", testGeneration))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	msg := "Transport pods pylon-llama-a withdrew the pool because Stargate refused generation 1796346000000 as withdrawn " +
+		"(it holds a withdrawal of this generation); no pod rejoins until a higher generation is declared, which the operator does when " +
+		"the namespace's routing key label is removed and, once the withdrawal finished, restored, or when the InferenceEndpoint is recreated"
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "PoolWithdrawnByStargate", msg)
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
+	assert.Equal(t, testGeneration, f.declaredGeneration(), "reported, not raised")
+	assert.Contains(t, f.events(), "Warning PoolWithdrawnByStargate L2Routable is False: "+msg)
+
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	assert.NotContains(t, fmt.Sprint(f.events()), "PoolWithdrawnByStargate", "one event")
+	assert.Equal(t, testGeneration, f.declaredGeneration())
+
+	// The pods restarted after Stargate's hold and rejoined at the same
+	// generation.
+	m.set(withdrawn("", 0, "sg-0"))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): refusal codes are named in
+// L2Routable and in an accepted L2Accepted.
+func TestRefusalCodesInStatus(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	snap := withdrawn("", 0, "sg-0")
+	snap.Pods[0].Sample.Stargates["sg-1"] = false
+	snap.Pods[0].Sample.Refusals = map[string]string{"sg-1": "not_authorized"}
+	m.set(snap)
+	f.mustReconcile()
+	assert.True(t, strings.HasSuffix(f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
+		"; Stargate replicas refused 1 announcement: not_authorized (1)"), f.condition(pylonv1alpha1.ConditionL2Accepted).Message)
+	assert.True(t, strings.HasSuffix(f.condition(pylonv1alpha1.ConditionL2Routable).Message,
+		"; Stargate replicas refused 1 announcement: not_authorized (1)"))
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "Partial", "")
 }

@@ -7,7 +7,7 @@ pool of backend kind `openai_http`. It probes the backend Service, resolves
 the GPU type from node labels, renders the pool (ServiceAccount, declaration
 ConfigMap and a Pylon transport Deployment on the L2 pool path), reports
 `L2Accepted`, `L2Routable` and `L2Coverage`, and withdraws the pool on
-deletion through a finalizer. It is a new service and shares no code with
+deletion through a finalizer, and in place when its declaration is refused. It is a new service and shares no code with
 NVCA.
 
 ## Layout
@@ -19,13 +19,15 @@ NVCA.
 - `internal/prober/`: the `Ready` condition (Service, endpoints, health, model listing)
 - `internal/gpu/`: `status.gpu` from `spec.gpu.product` or `nvidia.com/gpu.product` node labels
 - `internal/l2/`: the pool declaration (`pool.json`): routing key from the
-  namespace label, generation from the creation time, feature intersection,
-  and a Go copy of pool-link's declaration rules in its tests
+  namespace label, the generation (creation time, raised on re-declaration),
+  feature intersection, and a Go copy of pool-link's declaration rules in its
+  tests
 - `internal/transport/`: the pool objects, owned by the endpoint: ServiceAccount
   and Deployment `pylon-<name>`, ConfigMap `pylon-<name>-l2`, and the copy of
   the L2 CA ConfigMap from the operator namespace
 - `internal/membership/`: the membership observer (`L2Routable`, `L2Coverage`,
-  `status.l2` counts) from the transport pods' `pylon_l2_stargate_member`
+  `status.l2` counts) from the transport pods' `pylon_l2_stargate_member`,
+  and the `Poller` that runs its reads in the background
 - `internal/metrics/`: Prometheus collectors
 - `internal/config/`: flags, validation and manager options
 - `internal/version/`: build metadata set by Bazel `x_defs`
@@ -130,17 +132,22 @@ directives here.
   not given the GPU type, so a GPU type change does not roll the transport.
 - The transport step renders the declaration, sets `L2Accepted`, records
   `ReconcileContext.Transport` and sets the fast negatives of `L2Routable`
-  and `L2Coverage` (`ScaledToZero`, then `NotAccepted`). When
-  `rc.TransportFastNegative()` reports one, later steps leave both alone;
-  otherwise the membership step owns them.
+  and `L2Coverage` (`ScaledToZero`, then `NotAccepted`, but not while a pool
+  is withdrawn in place). When `rc.TransportFastNegative()` reports one,
+  later steps leave both alone; otherwise the membership step owns them. In
+  a namespace being deleted the transport step writes nothing.
+- No reconcile waits on a transport pod's network: membership reads run in
+  the `membership.Poller` (see below). The backend health probe does run in
+  the reconcile, so `--max-concurrent-reconciles` (default 8) workers
+  reconcile endpoints at once.
 - The transport template is compared by the `pylon.nvidia.com/transport-spec-hash`
   pod-template annotation only. Any change to rendering rolls every transport
   Deployment once. The declaration (`spec.l2`, routing key, generation) is
   not in the template: it reaches the pods through the mounted ConfigMap.
 - Never log, wrap into an error or put into an Event the content of the L2 CA
   ConfigMap.
-- The operator's own caches: Deployments, Pods and ServiceAccounts labelled
-  `app.kubernetes.io/managed-by=pylon-operator`, ConfigMaps with that label
+- The operator's own caches: Deployments, ReplicaSets, Pods and
+  ServiceAccounts labelled `app.kubernetes.io/managed-by=pylon-operator`, ConfigMaps with that label
   plus every ConfigMap of the operator namespace, and Namespaces and Nodes as
   metadata only (`config.ManagerOptions`). It reads no Secret.
 - Tag code that implements an SDD item with
@@ -160,29 +167,60 @@ directives here.
   (ai-dynamo/dynamo `lib/global/pool-link/src/control/declaration.rs`).
   `internal/l2/poollink_conformance_test.go` holds a Go copy of its rules and
   fixtures; update both when pool-link changes the format.
-- The declaration's `generation` is the endpoint's creation time in Unix
-  milliseconds, never `metadata.generation`. `desired_state` is always
-  `active` (see `l2.desiredState`); the platform drain (L2Drain) is not
-  implemented.
+- The declaration's `generation` starts at the endpoint's creation time in
+  Unix milliseconds, never `metadata.generation`. When the operator declares
+  the pool again after an in-place withdrawal (`status.l2.withdrawnAt` set,
+  or the ConfigMap present without `pool.json`), it raises the generation to
+  the current time in milliseconds, and at least one above the last one
+  (`l2.NextGeneration`), so Stargate's tombstone and Pylon's rejoin rule let
+  the pool back at once. It never goes down: the floor is the larger of
+  `status.l2.generation` and the generation in the ConfigMap; with both lost
+  it falls back to the creation time. `desired_state` is always `active`
+  (see `l2.desiredState`); the platform drain (L2Drain) is not implemented.
 - `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
   is not supported while Pylon reaches its engine through a ClusterIP Service
   (SDD Q-10); see `l2.supportedFeatures`.
 - Removal: the reconciler adds `l2.nvidia.com/pool` before any pool object
   exists. On deletion it removes `pool.json` from the ConfigMap (and keeps the
-  ConfigMap), waits until every running transport pod was scraped in the same
-  pass and is a member of nothing, or until `--l2-removal-timeout` passes,
-  then releases the finalizer. Past the bound nothing holds it: not a member
-  pod, not unreadable metrics, not a failing ConfigMap update.
+  ConfigMap), waits until a membership read that began after the deletion
+  scraped every running transport pod and found each a member of nothing, or
+  until `--l2-removal-timeout` passes, then releases the finalizer. The bound
+  runs from `deletionTimestamp` and is checked first; past it nothing holds
+  the finalizer: not a member pod, not unreadable metrics, not a failing
+  ConfigMap update. The flow creates nothing, so a namespace being deleted
+  (which refuses new objects) cannot wedge it; the envtest
+  `TestNamespaceDeletionReleasesTheFinalizer` covers that.
+- In-place withdrawal: a refused declaration (for example the namespace lost
+  its routing key label) withdraws a declared pool the same way while the
+  endpoint lives. The transport step removes `pool.json`, records
+  `status.l2.withdrawnAt`, keeps the transport running
+  (`transport.Reconcile` with `withdrawing`) until a read that began after
+  `withdrawnAt` finds no member, or `--l2-removal-timeout` after it, and then
+  scales the transport to zero. It never scales a transport up while
+  withdrawn. Events: `PoolWithdrawing`, then `PoolWithdrawn` or the Warning
+  `PoolWithdrawalTimedOut`, and `PoolRedeclared` when the pool is declared
+  again with a raised generation.
 
 ## Membership observer
 
 The last step of `DefaultSteps`. On a transport fast negative it does not
-scrape. Otherwise it reads the transport Deployment (which the endpoint must
+read. Otherwise it takes the latest completed snapshot from the
+`membership.Poller` and requeues after `--scrape-interval` plus or minus 10
+percent; before the first read completes it leaves the conditions alone and
+requeues after a second.
+
+The Poller is a manager Runnable. When an endpoint's snapshot is a scrape
+interval old, `Latest` starts a read in the background and returns at once;
+at most 16 reads run at once across endpoints, one per endpoint, and a
+completed read enqueues its endpoint through a channel source. A read
+(`Observer.Read`) takes the transport Deployment (which the endpoint must
 control), its ReplicaSets and their pods (selected by
 `transport.State.PodLabels`, kept only when their controller is one of those
-ReplicaSets), GETs `http://<podIP>:9089/metrics` on every running pod with an
-IP, concurrently with a 2 second timeout, and requeues after
-`--scrape-interval` plus or minus 10 percent. A failed scrape is logged at
+ReplicaSets), and GETs `http://<podIP>:9089/metrics` on every running pod
+with an IP: at most 8 pods at once, 2 seconds per scrape, 4 seconds per
+read, no redirects, and a body over 4 MiB is a failed scrape. So a
+namespace whose transport metrics cannot be reached delays no other
+endpoint, and not its own reconciles either. A failed scrape is logged at
 V(1) and counted in `nvcf_pylon_operator_scrape_failures_total`; the pod's
 last good reading stands in for three scrape intervals (`Observer.MaxReuse`),
 after which its membership is unknown.
@@ -193,7 +231,8 @@ counts the pod a member) and `pylon_l2_joined`, pinned by Pylon's tests.
 Reasons, in order:
 
 - `L2Routable`: True `Member` when any pod is known to be a member of any
-  Stargate replica, also while `Ready` is False; else
+  Stargate replica, also while `Ready` is False and while the pool is
+  withdrawn in place; else `NotAccepted` while it is withdrawn; else
   `TransportPodsNotRunning` when no pod runs; else Unknown
   `MetricsUnavailable` while a running pod's membership is unknown; else
   `WaitingForUpstream` while `Ready` is not True; else `Pending` while no pod

@@ -153,13 +153,18 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
   the transport Deployment at 0 replicas, and
   `L2Routable=False/ScaledToZero`. Patched back: one replica and
   `L2Routable=True` again.
-- Routing key label removed: `L2Accepted=False/NoRoutingKey`,
-  `L2Routable=False/NotAccepted` and the transport at 0 replicas. Restored:
-  accepted and routable again.
+- Routing key label removed (D-DEP-13): `L2Accepted=False/NoRoutingKey` and
+  `pool.json` removed from the ConfigMap; the transport is scaled to 0
+  replicas within 100 seconds, after its pods withdrew the pool (Event
+  `PoolWithdrawn` that scaled the transport, no `PoolWithdrawalTimedOut`),
+  and `L2Routable=False/NotAccepted`. Restored (D-DEP-03): accepted again,
+  with `pool.json` and `status.l2.generation` carrying a generation above the
+  withdrawn one, one replica and routable again.
 - `InferenceEndpoint` deleted (D-DEP-13): `pool.json` is removed from the
   ConfigMap first; the endpoint is gone within 100 seconds, well before the
   operator's 120 second removal bound, and carries the Event `PoolWithdrawn`
-  and no `PoolWithdrawalTimedOut`, so its pods withdrew the pool; the
+  that released the finalizer and no such `PoolWithdrawalTimedOut`, so its
+  pods withdrew the pool; the
   transport Deployment is garbage-collected and `GET /v1/models` no longer
   lists `test-model`.
 

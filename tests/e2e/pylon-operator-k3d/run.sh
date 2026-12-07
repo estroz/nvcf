@@ -355,16 +355,40 @@ transport_deployment_gone() {
   return 0
 }
 
-# pool_withdrawn UID: the operator released the finalizer of the endpoint
+# events_with UID REASON TEXT: the number of Events of REASON on the object
+# with UID whose message contains TEXT.
+events_with() {
+  kc -n "${E2E_MODELS_NAMESPACE}" get events --field-selector "involvedObject.uid=$1,reason=$2" \
+    -o jsonpath='{range .items[*]}{.message}{"\n"}{end}' 2>/dev/null | grep -cF -- "$3" || true
+}
+
+# pool_withdrawn UID TEXT: the operator ended the withdrawal of the endpoint
 # with UID because no transport pod was a member any more (Event
 # PoolWithdrawn, D-DEP-13), not because the removal bound expired (Event
-# PoolWithdrawalTimedOut).
+# PoolWithdrawalTimedOut). TEXT tells the two ends apart: "released the
+# finalizer" for a deletion, "scaled the transport" for an in-place
+# withdrawal.
 pool_withdrawn() {
   local withdrawn timed_out
-  withdrawn="$(kc -n "${E2E_MODELS_NAMESPACE}" get events --field-selector "involvedObject.uid=$1,reason=PoolWithdrawn" -o name 2>/dev/null | grep -c . || true)"
-  timed_out="$(kc -n "${E2E_MODELS_NAMESPACE}" get events --field-selector "involvedObject.uid=$1,reason=PoolWithdrawalTimedOut" -o name 2>/dev/null | grep -c . || true)"
-  LAST_OBSERVED="Events for ${1}: PoolWithdrawn=${withdrawn:-0} PoolWithdrawalTimedOut=${timed_out:-0}"
+  withdrawn="$(events_with "$1" PoolWithdrawn "$2")"
+  timed_out="$(events_with "$1" PoolWithdrawalTimedOut "$2")"
+  LAST_OBSERVED="Events for ${1} with '${2}': PoolWithdrawn=${withdrawn:-0} PoolWithdrawalTimedOut=${timed_out:-0}"
   [ "${withdrawn:-0}" -ge 1 ] && [ "${timed_out:-0}" -eq 0 ]
+}
+
+status_generation() {
+  kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.status.l2.generation}' 2>/dev/null || true
+}
+
+# generation_raised_above GEN: pool.json and status.l2.generation carry the
+# same generation, above GEN (D-DEP-03: a pool declared again after an
+# in-place withdrawal).
+generation_raised_above() {
+  local declared status
+  declared="$(declaration | sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p')"
+  status="$(status_generation)"
+  LAST_OBSERVED="pool.json generation=${declared:-<none>} status.l2.generation=${status:-<none>} before=$1"
+  [ -n "${declared}" ] && [ "${declared}" -gt "$1" ] && [ "${status}" = "${declared}" ]
 }
 
 endpoint_gone() {
@@ -994,28 +1018,39 @@ main() {
   expect "modelName restored: GET /v1/models lists ${MODEL}" "${T}" models_lists_test_model || true
   step_done
 
-  section "Failure path: routing key removed (D-DEP-08)"
+  # D-DEP-13: without the label the pool is withdrawn in place: pool.json
+  # goes, the pods withdraw, and only then is the transport scaled to zero.
+  # D-DEP-03: restored, the pool is declared again with a higher generation.
+  section "Failure path: routing key removed (D-DEP-08, D-DEP-13)"
+  ensure_context
+  local uid generation_before
+  uid="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.metadata.uid}')"
+  generation_before="$(status_generation)"
   set_routing_key ""
-  expect "no routing key: L2Accepted=False/NoRoutingKey, L2Routable=False/NotAccepted" "${T}" \
-    conditions_are L2Accepted=False/NoRoutingKey L2Routable=False/NotAccepted || true
-  expect "no routing key: transport Deployment at 0 replicas" "${T}" transport_replicas_are 0 || true
+  expect "no routing key: L2Accepted=False/NoRoutingKey" "${T}" conditions_are L2Accepted=False/NoRoutingKey || true
+  expect "no routing key: pool.json removed, ConfigMap kept" "${T}" declaration_key_removed || true
+  expect "no routing key: transport Deployment at 0 replicas within ${WITHDRAW_DEADLINE_SECONDS}s, before the removal bound" \
+    "${WITHDRAW_DEADLINE_SECONDS}" transport_replicas_are 0 || true
+  expect "no routing key: Event PoolWithdrawn, not PoolWithdrawalTimedOut" 30 pool_withdrawn "${uid}" "scaled the transport" || true
+  expect "no routing key: L2Routable=False/NotAccepted" "${T}" conditions_are L2Routable=False/NotAccepted || true
   step_done
   set_routing_key "${E2E_ROUTING_KEY}"
   expect "routing key restored: L2Accepted=True/Accepted" "${T}" conditions_are L2Accepted=True/Accepted || true
+  expect "routing key restored: generation raised above ${generation_before:-<none>}" "${T}" \
+    generation_raised_above "${generation_before:-0}" || true
   expect "routing key restored: transport Deployment at 1 replica" "${T}" transport_replicas_are 1 || true
   expect "routing key restored: L2Routable=True/Member" "${T}" conditions_are L2Routable=True/Member || true
   step_done
 
   section "Failure path: endpoint deleted (D-DEP-13)"
   ensure_context
-  local uid
   uid="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.metadata.uid}')"
   kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --wait=false >/dev/null
   expect "endpoint deleted: pool.json removed, ConfigMap kept until the finalizer goes" "${T}" declaration_key_removed || true
   # Gone well before the ${REMOVAL_TIMEOUT_SECONDS}s bound, so the pods withdrew the pool.
   expect "endpoint deleted: InferenceEndpoint gone within ${WITHDRAW_DEADLINE_SECONDS}s, before the removal bound" \
     "${WITHDRAW_DEADLINE_SECONDS}" endpoint_gone || true
-  expect "endpoint deleted: Event PoolWithdrawn, not PoolWithdrawalTimedOut" 30 pool_withdrawn "${uid}" || true
+  expect "endpoint deleted: Event PoolWithdrawn, not PoolWithdrawalTimedOut" 30 pool_withdrawn "${uid}" "released the finalizer" || true
   expect "endpoint deleted: transport Deployment garbage-collected" "${T}" transport_deployment_gone || true
   expect "endpoint deleted: GET /v1/models no longer lists ${MODEL}" "${T}" models_omit_test_model || true
   step_done

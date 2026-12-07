@@ -456,8 +456,9 @@ The `InferenceEndpoint` fields:
 
 The owner sets nothing else about L2. The operator supplies the identity, the
 token, the seed, the CA, the routing key (from the namespace label), the
-declaration's generation (the endpoint's creation time in Unix milliseconds)
-and the desired state. A field for any of them in the manifest is refused by
+declaration's generation (the endpoint's creation time in Unix milliseconds,
+raised when the pool is declared again after a withdrawal) and the desired
+state. A field for any of them in the manifest is refused by
 `kubectl apply` (strict field validation) or dropped by the API server.
 
 To publish your own model, replace the Deployment and Service with your
@@ -651,6 +652,30 @@ A recreated endpoint has a later creation time, so its declaration carries a
 higher generation, and Stargate's tombstone for the withdrawn pool does not
 refuse it.
 
+Removing the namespace's routing key label withdraws the pool the same way
+while the endpoint stays: the operator removes `pool.json`, records
+`status.l2.withdrawnAt`, keeps the transport running until no pod is a member
+(at most `l2.removalTimeout`), then scales it to zero. `L2Accepted` is False
+with reason `NoRoutingKey`, and its message tells how far the withdrawal got.
+When the label comes back, the operator declares the pool again with the
+generation raised to the current time in milliseconds, so the pool rejoins at
+once, whether the withdrawal had finished or not (Event `PoolRedeclared`):
+
+```bash
+kubectl label namespace models l2.nvidia.com/routing-key-
+kubectl -n models get inferenceendpoint test-model -o jsonpath='{.status.l2}'
+kubectl label namespace models l2.nvidia.com/routing-key=e2e
+kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.json}'
+```
+
+The generation never goes down. The operator keeps it in
+`status.l2.generation` and reads it back from `pool.json`; only when both are
+lost does it fall back to the creation time.
+
+Deleting the namespace deletes its endpoints. Their removal creates nothing,
+so the terminating namespace cannot hold it: each finalizer goes when the
+pool has left L2, or `l2.removalTimeout` after the endpoint's deletion.
+
 The pool token needs no rotation: it is a projected service account token
 with a one hour lifetime, which the kubelet refreshes and Pylon re-reads.
 API keys rotate through the stack chart's `apiKeys`; the gateway re-reads its
@@ -675,7 +700,7 @@ kubectl -n models describe inferenceendpoint test-model
 | `Ready` | `ModelNameMismatch` | The backend's `GET /v1/models` does not list `spec.modelName`. The operator scales the transport to zero. | The backend's model list |
 | `L2Accepted` | `Accepted` | True. The declaration is valid and rendered: ServiceAccount, ConfigMap `pylon-<name>-l2` and the transport Deployment. The message shows the pool ID, generation, routing key, features and weight. | |
 | `L2Accepted` | `FeaturesDropped` | True, but a requested feature is not announced. The message names each one: not supported by `openai_http`, not allowed by the platform, or not a known feature. | `spec.l2.features`, the chart's `l2.allowedFeatures` |
-| `L2Accepted` | `NoRoutingKey` | The namespace has no `l2.nvidia.com/routing-key` label. No pool runs; an existing transport is scaled to zero. | The namespace labels |
+| `L2Accepted` | `NoRoutingKey` | The namespace has no `l2.nvidia.com/routing-key` label. No pool runs. A declared pool is withdrawn in place: `pool.json` goes, and the transport is scaled to zero once no pod is a member or `l2.removalTimeout` has passed. | The namespace labels |
 | `L2Accepted` | `InvalidDeclaration` | The declaration would break a pool-link rule, for example a blank `modelName`. | The message |
 | `L2Accepted` | `CABundleMissing` | ConfigMap `l2-ca` or its `ca.crt` key is missing in `pylon-operator`. The transport Deployment is not created or updated. | The chart's `l2.caConfigMap` |
 | `L2Accepted` | `ObjectConflict` | A ServiceAccount, ConfigMap or Deployment with the pool's name exists and is not the operator's. | Remove the object the message names |
@@ -686,8 +711,8 @@ kubectl -n models describe inferenceendpoint test-model
 | `L2Routable` | `Pending` | No transport pod reports a Stargate replica yet. | The chart's `l2.seeds` or `l2.discoverySeed`; transport logs (QUIC connect, certificate, server name) |
 | `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: Stargate refused the announcement. Pylon logs Stargate's reason; no metric carries it. | Transport logs; the issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>` |
 | `L2Routable` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
-| `L2Routable` | `NotAccepted` | `L2Accepted` is False, so no pool runs. | Fix `L2Accepted` first |
-| `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running transport pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. | Network access from `pylon-operator` to the pods' port 9089 (for example a NetworkPolicy); transport logs |
+| `L2Routable` | `NotAccepted` | `L2Accepted` is False, so no pool runs, or the pool is being withdrawn in place and no pod is known to be a member any more. | Fix `L2Accepted` first |
+| `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running transport pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. The operator reads metrics in the background, so unreachable pods slow down no other endpoint. | Network access from `pylon-operator` to the pods' port 9089 (for example a NetworkPolicy); transport logs |
 | `L2Coverage` | `AllStargates` | True. Every Stargate replica a transport pod reports counts some transport pod a member. | |
 | `L2Coverage` | `Partial` | Some reported Stargate replica counts no transport pod a member. The message names them. | Transport logs for those replicas |
 | `L2Coverage` | `NotRoutable` | `L2Routable` is False. | Fix `L2Routable` first |
@@ -702,10 +727,11 @@ ignored.
 
 The operator also emits Events on the endpoint: one per condition
 transition to True or False (not to Unknown), `PoolWithdrawing` and
-`PoolWithdrawn` during a deletion, the Warning `PoolWithdrawalTimedOut` when
-a pod was still a member, or could not be read, at the removal timeout, and
-the Warning `PoolDeclarationNotRemoved` when `pool.json` could not be removed
-before it.
+`PoolWithdrawn` during a deletion or an in-place withdrawal, the Warning
+`PoolWithdrawalTimedOut` when a pod was still a member, or could not be read,
+at the removal timeout, the Warning `PoolDeclarationNotRemoved` when
+`pool.json` could not be removed before it, and `PoolRedeclared` when a
+withdrawn pool is declared again with a raised generation.
 
 ### Logs
 

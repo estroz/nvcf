@@ -47,8 +47,9 @@ both. Startup fails when:
 - neither or both of `--l2-discovery-seed` and `--l2-seed` are set;
 - the seed URL is invalid, or its trust bundle cannot be read;
 - neither or both of `--tls-cert-path` and `--quic-insecure` are set;
-- the declaration file is invalid (a missing file starts the replica
-  withdrawn instead, see [Withdraw](#withdraw)).
+- the declaration file is invalid, or it and its directory are both missing (a
+  missing file in a directory that exists starts the replica withdrawn
+  instead, see [Withdraw](#withdraw)).
 
 On the pool path Pylon opens no listener and makes no registration call. Its
 only gRPC call is WatchStargates v2 to the discovery seed.
@@ -311,13 +312,17 @@ readiness ignores it (the replica is withdrawn), and
 goes with the tunnel; `pylon_l2_withdrawn{cause="refused"}` is 1 while the
 withdrawal lasts.
 
-A replica whose `--l2-pool-config` file does not exist at startup starts
-withdrawn (pool-link's undeclared relay role): it dials nothing, announces
-nothing and is unready (`pylon_l2_withdrawn{cause="undeclared"}` is 1). When a
-valid declaration appears, it joins, with or without a `generation`, Pylon
-warns about declared models it does not serve, and readiness follows the
-first-join rule. A file that exists but is invalid still fails startup. This lets a pod
-restart while its pool is withdrawn (its declaration removed) without failing.
+A replica whose `--l2-pool-config` file does not exist at startup, in a
+directory that does (the file's parent: a ConfigMap volume's mount point
+exists without the key), starts withdrawn (pool-link's undeclared relay role):
+it dials nothing, announces nothing and is unready
+(`pylon_l2_withdrawn{cause="undeclared"}` is 1). When a valid declaration
+appears, it joins, with or without a `generation`, Pylon warns about declared
+models it does not serve, and readiness follows the first-join rule. A missing
+directory (a mistyped path, or a volume that was never mounted) fails startup,
+naming the path and the directory, as does a file that exists but is invalid.
+This is the Dynamo frontend's rule. This lets a pod restart while its pool is
+withdrawn (its declaration removed) without failing.
 
 ## Not Covered Yet
 

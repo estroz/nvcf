@@ -432,6 +432,12 @@ pub fn start_pool_proxy(
         runtime_state.clone(),
         readiness,
     ));
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): every bounded series exists,
+    // with the withdrawal's current value, before this returns, so no scrape misses them.
+    if let Some(metrics) = runtime_state.metrics() {
+        super::metrics::init(metrics);
+        super::metrics::export_withdrawal(metrics, role.withdrawal());
+    }
     readiness.refresh();
     let runs = Arc::new(TunnelRuns::new());
     let (owner, tunnel_tasks) = match replicas {
@@ -1146,8 +1152,8 @@ async fn forward_load_changes(
 
 // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, visible to
 // operators.
-/// Creates the pool path's bounded metric series and keeps `pylon_l2_withdrawn` and
-/// `pylon_l2_withdrawn_generation` in step with the relay role's withdrawal.
+/// Keeps `pylon_l2_withdrawn` and `pylon_l2_withdrawn_generation` in step with the relay role's
+/// withdrawal (`start_pool_proxy` created the series).
 async fn export_withdrawal(
     role: RelayRole,
     runtime_state: PylonRuntimeState,
@@ -1157,7 +1163,6 @@ async fn export_withdrawal(
         stop.cancelled().await;
         return;
     };
-    super::metrics::init(metrics);
     let mut phases = role.phase_watch();
     loop {
         super::metrics::export_withdrawal(metrics, role.withdrawal());

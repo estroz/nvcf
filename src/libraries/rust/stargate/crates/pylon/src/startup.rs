@@ -113,10 +113,15 @@ pub(super) async fn run(args: Args) -> Result<()> {
     if let Some(pool) = plan.backend_tunnel.pool()
         && pool.declaration.is_none()
     {
+        let dir = declaration_dir(std::path::Path::new(&pool.declaration_path));
         warn!(
             declaration = %pool.declaration_path,
-            "the L2 pool declaration file does not exist; starting withdrawn: announcing nothing \
-             until a valid declaration appears (D-PRL-02)"
+            dir = %dir.display(),
+            "the L2 pool declaration {} does not exist yet, but its directory {} does; starting \
+             withdrawn: announcing nothing and dialing no Stargate replica until a valid \
+             declaration appears (D-PRL-02)",
+            pool.declaration_path,
+            dir.display(),
         );
     }
     if let Some(seed) = plan
@@ -642,11 +647,24 @@ fn pool_path_from_args(
         .or_else(|| nonblank_env(lookup, POD_UID_ENV))
         .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
         .unwrap_or_else(|| args.inference_server_id.clone());
-    // D-PRL-02 (SRD PRL-02, DSC-07): a missing file starts the replica withdrawn (an operator
-    // withdrew the pool, or has not written the declaration yet); an invalid one fails startup.
-    let declaration = match load_pool_declaration(std::path::Path::new(pool_config), &replica_id) {
+    // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet, in a directory that does (a
+    // ConfigMap volume without the key: an operator withdrew the pool, or has not written the
+    // declaration yet), starts the replica withdrawn. A missing directory (a mistyped path, a
+    // volume that was never mounted) and an invalid file fail startup, as in the Dynamo frontend.
+    let declaration_path = std::path::Path::new(pool_config);
+    let declaration = match load_pool_declaration(declaration_path, &replica_id) {
         Ok(declaration) => Some(declaration),
-        Err(error) if error.is_not_found() => None,
+        Err(error) if error.is_not_found() && is_directory(declaration_dir(declaration_path)) => {
+            None
+        }
+        Err(error) if error.is_not_found() => {
+            let dir = declaration_dir(declaration_path);
+            return Err(anyhow::Error::from(error).context(format!(
+                "the directory {} of --l2-pool-config {pool_config} does not exist: a mistyped \
+                 path, or a volume that is not mounted",
+                dir.display()
+            )));
+        }
         Err(error) => return Err(error.into()),
     };
     Ok(Some(PoolPathStartup {
@@ -657,6 +675,19 @@ fn pool_path_from_args(
         replica_id,
         tls,
     }))
+}
+
+/// The directory the declaration file is in (the current directory for a bare file name): a
+/// ConfigMap volume's mount point exists even when the declaration's key is absent.
+fn declaration_dir(path: &std::path::Path) -> &std::path::Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => std::path::Path::new("."),
+    }
+}
+
+fn is_directory(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 // D-DSC-02 (SRD DSC-02), D-SEC-02 (SRD SEC-L2-02, PSA-01), D-SEC-03 (SRD PSA-02): the one
@@ -1626,8 +1657,9 @@ mod tests {
     }
 
     // D-PXY-01 (SRD PXY-01): seeds become replica targets (SNI from the name or the host), the
-    // D-PRL-02 (SRD PRL-02, DSC-07): a declaration file missing at startup starts the replica
-    // withdrawn; one that exists but is invalid still fails startup.
+    // D-PRL-02 (SRD PRL-02, DSC-07): a declaration file missing at startup, in a directory that
+    // exists, starts the replica withdrawn; a missing directory, or a file that exists but is
+    // invalid, fails startup.
     #[test]
     fn a_missing_declaration_starts_withdrawn_and_an_invalid_one_fails() {
         let files = PoolFiles::new();
@@ -1637,12 +1669,49 @@ mod tests {
         let plan = try_plan(&args, &[]).unwrap();
         assert!(plan.backend_tunnel.pool().unwrap().declaration.is_none());
 
+        // The directory must exist: a mistyped path or an unmounted volume fails startup and
+        // names the path and the directory.
+        let mut mistyped = args.clone();
+        let index = mistyped
+            .iter()
+            .position(|arg| arg == "--l2-pool-config")
+            .unwrap();
+        let missing_dir = files.path("not-mounted");
+        mistyped[index + 1] = format!("{missing_dir}/pool.json");
+        let Err(error) = try_plan(&mistyped, &[]) else {
+            panic!("a missing declaration directory should fail startup");
+        };
+        assert!(
+            error.contains(&format!("the directory {missing_dir}")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("{missing_dir}/pool.json")),
+            "{error}"
+        );
+        assert!(error.contains("does not exist"), "{error}");
+
         std::fs::write(files.path("pool.json"), r#"{"models": []}"#).unwrap();
         let Err(error) = try_plan(&args, &[]) else {
             panic!("an invalid declaration should fail startup");
         };
         assert!(error.contains("invalid L2 pool declaration"), "{error}");
         assert!(error.contains("at least one model"), "{error}");
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the directory checked is the file's parent, the current
+    // directory for a bare file name.
+    #[test]
+    fn the_declaration_directory_is_the_files_parent() {
+        use std::path::Path;
+        assert_eq!(
+            declaration_dir(Path::new("/etc/l2/pool.json")),
+            Path::new("/etc/l2")
+        );
+        assert_eq!(declaration_dir(Path::new("pool.json")), Path::new("."));
+        assert!(is_directory(Path::new(".")));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(!is_directory(file.path()), "a file is not a directory");
     }
 
     // replica ID falls back to the pod's identity, and the declaration is read at startup.

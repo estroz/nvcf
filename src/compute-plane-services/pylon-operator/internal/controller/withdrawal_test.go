@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,8 +70,9 @@ func (f *fixture) replicas() int32 {
 }
 
 // withdrawnInPlace declares the pool with one member pod, then removes the
-// namespace's routing key label one minute later and reconciles once. It
-// returns the fixture and the time of the withdrawal.
+// namespace's routing key label one minute later and reconciles: once to
+// remove pool.json, and once a second later, when reads count. It returns
+// the fixture and the time of the withdrawal.
 func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	t.Helper()
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
@@ -81,6 +84,13 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	f.setRoutingKey("")
 	f.now = f.now.Add(time.Minute)
 	withdrawnAt := f.now
+	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
+		"at the latest until 2026-12-04T01:03:00Z: no read of the transport pods' metrics has completed since pool.json was removed")
+	assert.Contains(t, f.events(), `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until no transport pod is a member of a Stargate replica, `+
+		`at the latest until 2026-12-04T01:03:00Z, then scaling the transport to zero`)
+
+	f.now = f.now.Add(time.Second)
 	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
 	assert.NotContains(t, f.declarationConfigMap().Data, l2.DeclarationKey, "the key is removed")
 	assert.Equal(t, int32(1), f.replicas(), "the pods keep running to withdraw")
@@ -93,8 +103,7 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 		`; pool.json was removed from ConfigMap "pylon-llama-l2" at 2026-12-04T01:01:00Z and the transport keeps running until no pod is a member of a Stargate replica, `+
 		`at the latest until 2026-12-04T01:03:00Z: 1 of 1 transport pods are still members of 1 Stargate replicas, and the metrics of 0 running pods could not be read`)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
-	assert.Contains(t, f.events(), `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until no transport pod is a member of a Stargate replica, `+
-		`at the latest until 2026-12-04T01:03:00Z, then scaling the transport to zero`)
+	assert.Empty(t, f.events())
 	return f, withdrawnAt
 }
 
@@ -200,12 +209,14 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 	t.Run("no fresh read", func(t *testing.T) {
 		m := &fakeMembership{}
 		f, withdrawnAt := withdrawnInPlace(t, m)
-		m.startedAt = withdrawnAt.Add(-time.Second)
 		m.set(members(map[string]bool{"sg-0": false}))
-		f.now = withdrawnAt.Add(time.Second)
-		assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
-		assert.Equal(t, int32(1), f.replicas(), "a reading from before the withdrawal proves nothing")
-		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "no read of the transport pods' metrics has completed since the withdrawal began")
+		f.now = withdrawnAt.Add(10 * time.Second)
+		for _, began := range []time.Duration{-time.Second, 0, 999 * time.Millisecond} {
+			m.startedAt = withdrawnAt.Add(began)
+			assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile(), began)
+			assert.Equal(t, int32(1), f.replicas(), "a reading from before the next second after the removal proves nothing: %s", began)
+			assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "no read of the transport pods' metrics has completed since pool.json was removed")
+		}
 
 		m.unread = true
 		f.now = withdrawnAt.Add(2 * time.Minute)
@@ -227,8 +238,9 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 }
 
 // D-DEP-03 (SRD MDL-01): the generation never goes down. With the status
-// lost, the ConfigMap's generation is the floor; with both lost, the
-// creation time.
+// lost, the ConfigMap's generation is the floor; with both lost, the next
+// declaration is a first declaration again and takes the current time,
+// above the old generation.
 func TestGenerationNeverLowered(t *testing.T) {
 	m := &fakeMembership{}
 	f, _ := withdrawnInPlace(t, m)
@@ -263,6 +275,87 @@ func TestGenerationNeverLowered(t *testing.T) {
 	f.mustReconcile()
 	assert.Equal(t, f.now.UnixMilli(), f.declaredGeneration())
 	assert.Greater(t, f.declaredGeneration(), raised)
+	again := f.declaredGeneration()
+
+	// Both lost while declared: a first declaration again, at the current
+	// time, above the old generation, so Stargate's tombstone of the old
+	// pool refuses no replica.
+	lose()
+	require.NoError(t, f.client.Delete(context.Background(), f.declarationConfigMap()))
+	f.events()
+	f.now = f.now.Add(time.Minute)
+	f.mustReconcile()
+	assert.Equal(t, f.now.UnixMilli(), f.declaredGeneration())
+	assert.Greater(t, f.declaredGeneration(), again)
+	assert.Equal(t, f.declaredGeneration(), f.endpoint().Status.L2.Generation)
+	assert.NotContains(t, fmt.Sprint(f.events()), "PoolRedeclared", "nothing was withdrawn in place")
+	again = f.declaredGeneration()
+
+	// Both lost while withdrawn: the same once the label returns.
+	f.setRoutingKey("")
+	f.mustReconcile()
+	lose()
+	require.NoError(t, f.client.Delete(context.Background(), f.declarationConfigMap()))
+	f.mustReconcile()
+	assert.Nil(t, f.endpoint().Status.L2.WithdrawnAt, "nothing left that shows a withdrawal")
+	f.setRoutingKey(testRoutingKey)
+	f.now = f.now.Add(time.Minute)
+	f.mustReconcile()
+	assert.Equal(t, f.now.UnixMilli(), f.declaredGeneration())
+	assert.Greater(t, f.declaredGeneration(), again)
+}
+
+// D-DEP-03 (SRD MDL-01): the ConfigMap is writable in the tenant's
+// namespace. A generation there far ahead of the clock, up to math.MaxInt64,
+// is not taken as a floor, so it can neither wrap the next raise around nor
+// pin it; one within MaxGenerationLead is.
+func TestImplausibleGenerationInTheConfigMap(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lead    func(now time.Time) int64
+		ignored bool
+	}{
+		"MaxInt64":           {lead: func(time.Time) int64 { return math.MaxInt64 }, ignored: true},
+		"two hours ahead":    {lead: func(now time.Time) int64 { return now.Add(2 * time.Hour).UnixMilli() }, ignored: true},
+		"half an hour ahead": {lead: func(now time.Time) int64 { return now.Add(30 * time.Minute).UnixMilli() }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &fakeMembership{}
+			f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+			m.set(members(map[string]bool{"sg-0": false}))
+			f.mustReconcile()
+			f.events()
+			written := tc.lead(f.now)
+			cm := f.declarationConfigMap()
+			cm.Data[l2.DeclarationKey] = strings.Replace(cm.Data[l2.DeclarationKey],
+				fmt.Sprintf(`"generation":%d`, testGeneration), fmt.Sprintf(`"generation":%d`, written), 1)
+			require.NoError(t, f.client.Update(context.Background(), cm))
+
+			f.mustReconcile()
+			events := fmt.Sprint(f.events())
+			if !tc.ignored {
+				assert.Equal(t, written, f.declaredGeneration(), "a floor")
+				assert.Equal(t, written, f.endpoint().Status.L2.Generation)
+				assert.NotContains(t, events, "ImplausibleGeneration")
+				return
+			}
+			assert.Equal(t, testGeneration, f.declaredGeneration(), "rewritten at the operator's generation")
+			assert.Equal(t, testGeneration, f.endpoint().Status.L2.Generation)
+			assert.Contains(t, events, fmt.Sprintf(`Warning ImplausibleGeneration Generation %d in ConfigMap "pylon-llama-l2" is more than 1h0m0s ahead of the operator's clock, `+
+				`so the operator did not write it; it is not taken as the floor of the next generation`, written))
+
+			// Withdrawn and declared again: raised to now, above the
+			// last generation the operator declared.
+			f.setRoutingKey("")
+			f.mustReconcile()
+			f.now = f.now.Add(time.Second)
+			f.mustReconcile()
+			f.setRoutingKey(testRoutingKey)
+			f.now = f.now.Add(time.Minute)
+			f.mustReconcile()
+			assert.Equal(t, f.now.UnixMilli(), f.declaredGeneration())
+			assert.Greater(t, f.declaredGeneration(), testGeneration)
+		})
+	}
 }
 
 // A pool that was never declared has nothing to withdraw.
@@ -276,7 +369,7 @@ func TestRefusalWithoutAPool(t *testing.T) {
 
 	f.setRoutingKey(testRoutingKey)
 	f.mustReconcile()
-	assert.Equal(t, testGeneration, f.declaredGeneration(), "the first declaration carries the creation time")
+	assert.Equal(t, f.now.UnixMilli(), f.declaredGeneration(), "the first declaration carries the current time")
 	assert.NotContains(t, fmt.Sprint(f.events()), "PoolRedeclared")
 }
 
@@ -295,7 +388,7 @@ func TestTransportStepInANamespaceBeingDeleted(t *testing.T) {
 
 	// Its deletion then runs the removal flow, which creates nothing.
 	f.deleteEndpoint()
-	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	f.releasedWithoutMembers()
 	assert.True(t, f.gone())
 }
 

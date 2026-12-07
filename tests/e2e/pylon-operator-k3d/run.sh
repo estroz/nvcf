@@ -297,6 +297,12 @@ declaration_key_removed() {
   ! printf '%s' "${keys}" | grep -q 'pool.json'
 }
 
+# epoch_seconds TIME: the Unix seconds of a UTC RFC 3339 TIME, with GNU or
+# BSD date.
+epoch_seconds() {
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null
+}
+
 # D-DEP-09: the identity, declaration and transport the operator rendered.
 pool_objects_ok() {
   local sa pod_sa volumes subpaths args finalizers generation created
@@ -319,9 +325,13 @@ pool_objects_ok() {
   printf '%s' "${args}" | grep -qF -- '--l2-replica-id=$(POD_NAME)' || return 1
   ! printf '%s' "${args}" | grep -qF -- "--stargate-address" || return 1
   printf '%s' "${finalizers}" | grep -qF "${POOL_FINALIZER}" || return 1
-  # D-PRL-02: the generation is the creation time in Unix milliseconds,
-  # a multiple of 1000 well above any metadata.generation.
-  [ -n "${generation}" ] && [ "${generation}" -gt 1000000000000 ] && [ $((generation % 1000)) -eq 0 ]
+  # D-DEP-03, D-PRL-02: the first declaration's time in Unix milliseconds,
+  # never below the creation time and well above any metadata.generation;
+  # pool.json carries the same.
+  local created_s
+  created_s="$(epoch_seconds "${created}")"
+  [ -n "${generation}" ] && [ -n "${created_s}" ] && [ "${generation}" -ge $((created_s * 1000)) ] || return 1
+  declaration | grep -qF "\"generation\":${generation}"
 }
 
 transport_pod() {
@@ -1064,8 +1074,9 @@ main() {
     cleanup
   else
     # Leave the stack in its steady state for inspection. The recreated
-    # endpoint's declaration carries a higher generation (its creation time),
-    # so Stargate's tombstone for the deleted one does not refuse it.
+    # endpoint's first declaration carries the current time, a higher
+    # generation, so Stargate's tombstone for the deleted one does not refuse
+    # it.
     ensure_context
     kc -n "${E2E_MODELS_NAMESPACE}" apply -f "${MANIFESTS}/inference-endpoint.yaml" >/dev/null || true
     log "re-applied InferenceEndpoint ${E2E_MODELS_NAMESPACE}/${ENDPOINT} for inspection; set E2E_CLEANUP=1 to remove everything"

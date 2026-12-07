@@ -61,6 +61,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -98,6 +99,10 @@ const (
 
 	// maxListed caps the Stargate replicas quoted in a message.
 	maxListed = 3
+	// maxIDRunes caps each Stargate replica ID quoted in a message. The IDs
+	// come from the transport pods' /metrics, which the tenant's image
+	// serves, and a condition message is at most 32768 bytes.
+	maxIDRunes = 64
 )
 
 // Target names the transport whose pods are observed.
@@ -597,12 +602,21 @@ func describe(ids []string) string {
 	}
 	quoted := make([]string, 0, len(ids))
 	for _, id := range ids {
-		quoted = append(quoted, strconv.Quote(id))
+		quoted = append(quoted, quoteID(id))
 	}
 	if len(quoted) > maxListed {
 		quoted = append(quoted[:maxListed], fmt.Sprintf("and %d more", len(ids)-maxListed))
 	}
 	return fmt.Sprintf("%d %s (%s)", len(ids), noun, strings.Join(quoted, ", "))
+}
+
+// quoteID quotes a Stargate replica ID in ASCII, cut to maxIDRunes runes and
+// then marked with "...".
+func quoteID(id string) string {
+	if utf8.RuneCountInString(id) <= maxIDRunes {
+		return strconv.QuoteToASCII(id)
+	}
+	return strconv.QuoteToASCII(string([]rune(id)[:maxIDRunes])) + "..."
 }
 
 func sortedKeys(m map[string]struct{}) []string {

@@ -94,6 +94,7 @@ func run(ctx context.Context, cfg config.Config) error {
 	}
 
 	t := transport.New(mgr.GetClient(), cfg)
+	t.APIReader = mgr.GetAPIReader()
 	o := membership.New(mgr.GetClient(), m)
 	o.MaxReuse = membership.ReuseIntervals * cfg.ScrapeInterval
 	p := membership.NewPoller(o)

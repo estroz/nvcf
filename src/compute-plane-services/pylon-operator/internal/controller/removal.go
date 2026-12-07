@@ -62,18 +62,19 @@ const (
 // remove runs the removal of a deleted endpoint that still carries the
 // l2.nvidia.com/pool finalizer:
 //
-//  1. It removes pool.json from the declaration ConfigMap and keeps the
-//     ConfigMap. Each transport pod sees the file go and sends withdraw with
+//  1. It removes pool.json from the declaration ConfigMap, keeps the
+//     ConfigMap, and records when in status.l2.withdrawnAt. Each transport pod sees the file go and sends withdraw with
 //     the declaration's generation; Stargate's tombstone for that generation
 //     keeps a sibling that has not seen the deletion yet from bringing the
 //     pool back (D-PRL-02).
 //  2. Until the bound (--l2-removal-timeout from the deletion) it requeues,
 //     reporting L2Accepted False with reason Withdrawing, while any
 //     transport pod may still be a member: no read of the pods' metrics has
-//     completed since the deletion, or the latest found a pod that is a
-//     member, or a running pod whose metrics it could not get (an earlier
-//     reading does not prove a pod left). The reads run in the background
-//     (membership.Poller), so the wait never blocks a worker.
+//     begun since pool.json was removed (rounded up to the next second; the
+//     deletion when there was none to remove), or the latest found a pod
+//     that is a member, or a running pod whose metrics it could not get (an
+//     earlier reading does not prove a pod left). The reads run in the
+//     background (membership.Poller), so the wait never blocks a worker.
 //  3. It releases the finalizer. Owner references then garbage-collect the
 //     Deployment, the ServiceAccount and the ConfigMap.
 //
@@ -109,7 +110,9 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 	expired := !now.Before(deadline)
 	w := withdrawal{fresh: true}
 	if r.transport != nil && r.membership != nil {
-		removed, err := r.transport.RemoveDeclaration(ctx, ep)
+		original := ep.DeepCopy()
+		prior, err := r.transport.RemoveDeclaration(ctx, ep)
+		removed := err == nil && prior.Declared
 		switch {
 		case err != nil && !expired:
 			return ctrl.Result{}, err
@@ -123,14 +126,22 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				"Removed %s from ConfigMap %q; waiting until no transport pod is a member of a Stargate replica, at the latest until %s",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), deadline.UTC().Format(time.RFC3339))
 		}
-		w = readWithdrawal(ctx, r.membership, ep, ep.DeletionTimestamp.Time, r.config.ScrapeInterval)
+		if err == nil {
+			recordRemoval(ep, prior, removed, now)
+		}
+		// Reads count from the removal of pool.json, or from the deletion
+		// when the pool had none to remove.
+		start, since := ep.DeletionTimestamp.Time, sinceDeletion
+		if st := ep.Status.L2; st != nil && st.WithdrawnAt != nil {
+			start, since = st.WithdrawnAt.Time, sincePoolRemoved
+		}
+		w = readWithdrawal(ctx, r.membership, ep, freshAfter(start), r.config.ScrapeInterval)
 		if !expired && !w.settled() {
-			original := ep.DeepCopy()
 			rc := newReconcileContext(ep, r.config)
 			rc.clock = r.now
 			rc.SetL2Accepted(metav1.ConditionFalse, pylonv1alpha1.L2AcceptedReasonWithdrawing,
 				fmt.Sprintf("The InferenceEndpoint is being deleted and %s is removed; %s. The finalizer %s is released when every pod is known to be a member of none, at the latest at %s",
-					l2.DeclarationKey, w.progress("the deletion"), l2.Finalizer, deadline.UTC().Format(time.RFC3339)))
+					l2.DeclarationKey, w.progress(since), l2.Finalizer, deadline.UTC().Format(time.RFC3339)))
 			if w.fresh {
 				if ep.Status.L2 == nil {
 					ep.Status.L2 = &pylonv1alpha1.L2Status{}

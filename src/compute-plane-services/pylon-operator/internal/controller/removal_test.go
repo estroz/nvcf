@@ -46,7 +46,7 @@ func (f *fixture) deleted() {
 	f.mustReconcile()
 	ep := f.endpoint()
 	require.Contains(f.t, ep.Finalizers, l2.Finalizer)
-	require.Contains(f.t, f.declaration(), `"generation":1796342400000`)
+	require.Contains(f.t, f.declaration(), `"generation":1796346000000`)
 	f.deleteEndpoint()
 	f.events()
 }
@@ -60,6 +60,17 @@ func (f *fixture) deleteEndpoint() {
 	ep := f.endpoint()
 	require.False(f.t, ep.DeletionTimestamp.IsZero())
 	f.now = ep.DeletionTimestamp.Time
+}
+
+// releasedWithoutMembers runs the removal of a deleted endpoint whose
+// transport pods are members of nothing. Reads count only from the second
+// after pool.json was removed, or after the deletion, so the first reconcile
+// waits a second and the next one releases the finalizer.
+func (f *fixture) releasedWithoutMembers() {
+	f.t.Helper()
+	assert.Equal(f.t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+	f.now = f.now.Add(time.Second)
+	assert.Equal(f.t, reconcile.Result{}, f.mustReconcile())
 }
 
 func (f *fixture) gone() bool {
@@ -89,21 +100,33 @@ func TestRemovalWaitsForTheWithdrawal(t *testing.T) {
 	deletedAt := f.endpoint().DeletionTimestamp.Time
 	f.now = deletedAt.Add(10 * time.Second)
 
-	// 1. pool.json goes, the ConfigMap stays; both replicas are still
-	// members.
+	// 1. pool.json goes, the ConfigMap stays, and status.l2.withdrawnAt
+	// records when. Reads count from the next second.
 	res := f.mustReconcile()
-	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, res)
+	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, res)
 	cm := f.declarationConfigMap()
 	assert.NotContains(t, cm.Data, l2.DeclarationKey, "the key is removed")
+	assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer, "held until a read after the removal")
+	require.NotNil(t, f.endpoint().Status.L2.WithdrawnAt)
+	assert.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(deletedAt.Add(10*time.Second)))
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
+		"The InferenceEndpoint is being deleted and pool.json is removed; no read of the transport pods' metrics has completed since pool.json was removed. "+
+			"The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
+			deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
+	events := f.events()
+	require.Len(t, events, 1)
+	assert.True(t, strings.HasPrefix(events[0], "Normal PoolWithdrawing Removed pool.json from ConfigMap \"pylon-llama-l2\"; waiting"), events[0])
+
+	// A second later both replicas are still members.
+	f.now = f.now.Add(time.Second)
+	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
 	assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer, "held while a pod is a member")
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
 		"The InferenceEndpoint is being deleted and pool.json is removed; 1 of 1 transport pods are still members of 2 Stargate replicas, "+
 			"and the metrics of 0 running pods could not be read. The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
 			deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
 	assert.Equal(t, int32(2), f.endpoint().Status.L2.Stargates)
-	events := f.events()
-	require.Len(t, events, 1)
-	assert.True(t, strings.HasPrefix(events[0], "Normal PoolWithdrawing Removed pool.json from ConfigMap \"pylon-llama-l2\"; waiting"), events[0])
+	assert.Empty(t, f.events())
 
 	// 2. One Stargate replica answered the withdraw; still waiting, no
 	// second PoolWithdrawing.
@@ -135,6 +158,7 @@ func TestRemovalBound(t *testing.T) {
 	m.set(members(map[string]bool{"sg-0": true}))
 	f.deleted()
 	deletedAt := f.endpoint().DeletionTimestamp.Time
+	f.mustReconcile()
 
 	// Two seconds before the bound, the requeue is capped at the bound.
 	f.now = deletedAt.Add(2*time.Minute - 2*time.Second)
@@ -164,6 +188,7 @@ func TestRemovalWaitsForUnreadablePods(t *testing.T) {
 			m.set(membership.Snapshot{Pods: []membership.Pod{p}})
 			f.deleted()
 			deletedAt := f.endpoint().DeletionTimestamp.Time
+			f.mustReconcile()
 
 			f.now = deletedAt.Add(time.Minute)
 			assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
@@ -185,7 +210,7 @@ func TestRemovalWaitsForUnreadablePods(t *testing.T) {
 		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
 		m.set(membership.Snapshot{Pods: []membership.Pod{{Name: "pylon-llama-a"}}})
 		f.deleted()
-		assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+		f.releasedWithoutMembers()
 		assert.True(t, f.gone())
 	})
 }
@@ -241,34 +266,83 @@ func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[1], "Normal PoolWithdrawn"), events[1])
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): only a read that began after the deletion
-// counts, and none completing by the bound does not hold the finalizer.
+// D-DEP-13 (SRD MDL-16, PRL-02): only a read begun after pool.json was
+// removed counts. The removal is recorded in whole seconds and rounded up, so
+// a read begun in the same second, or before the removal, never ends the
+// wait. None completing by the bound does not hold the finalizer.
 func TestRemovalWaitsForAFreshRead(t *testing.T) {
-	m := &fakeMembership{}
-	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
-	f.deleted()
-	deletedAt := f.endpoint().DeletionTimestamp.Time
+	t.Run("reads from before the removal", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.deleted()
+		deletedAt := f.endpoint().DeletionTimestamp.Time
 
-	// A non-member reading from before the deletion proves nothing.
-	m.startedAt = deletedAt.Add(-time.Second)
-	f.now = deletedAt.Add(time.Second)
-	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
-	assert.False(t, f.gone())
-	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
-		"The InferenceEndpoint is being deleted and pool.json is removed; no read of the transport pods' metrics has completed since the deletion. "+
-			"The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
-			deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
-	f.events()
+		// The removal comes 30.5 s after the deletion; withdrawnAt is
+		// deletedAt+30s. A read begun at the deletion, and one begun in the
+		// second of the removal, prove nothing.
+		f.now = deletedAt.Add(30500 * time.Millisecond)
+		for _, began := range []time.Duration{0, 30200 * time.Millisecond, 30500 * time.Millisecond, 30999 * time.Millisecond} {
+			m.startedAt = deletedAt.Add(began)
+			assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile(), began)
+			assert.False(t, f.gone(), began)
+		}
+		require.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(deletedAt.Add(30*time.Second)))
+		f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
+			"The InferenceEndpoint is being deleted and pool.json is removed; no read of the transport pods' metrics has completed since pool.json was removed. "+
+				"The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
+				deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
 
-	// No read completes at all: held until the bound, then released.
-	m.unread = true
-	f.now = deletedAt.Add(2*time.Minute - 500*time.Millisecond)
-	assert.Equal(t, reconcile.Result{RequeueAfter: 500 * time.Millisecond}, f.mustReconcile())
-	f.now = deletedAt.Add(2 * time.Minute)
-	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
-	assert.True(t, f.gone())
-	assert.Equal(t, []string{"Warning PoolWithdrawalTimedOut No read of the transport pods' membership completed within 2m0s of the deletion; " +
-		"released the finalizer l2.nvidia.com/pool, so the pool leaves L2 when the pods stop and Stargate's lease expires"}, f.events())
+		// A read begun in the next second counts.
+		m.startedAt = deletedAt.Add(31 * time.Second)
+		f.now = deletedAt.Add(35 * time.Second)
+		assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+		assert.True(t, f.gone())
+	})
+
+	t.Run("nothing to remove", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.deleted()
+		require.NoError(t, f.client.Delete(context.Background(), f.declarationConfigMap()))
+		deletedAt := f.endpoint().DeletionTimestamp.Time
+		m.startedAt = deletedAt.Add(500 * time.Millisecond)
+		f.now = deletedAt.Add(time.Second)
+		assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile(), "counts from the deletion, rounded up")
+		assert.Nil(t, f.endpoint().Status.L2.WithdrawnAt)
+		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "has completed since the deletion")
+		m.startedAt = deletedAt.Add(time.Second)
+		assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+		assert.True(t, f.gone())
+	})
+
+	t.Run("removal time lost", func(t *testing.T) {
+		// pool.json went in an earlier pass whose status patch was lost:
+		// reads count from when that is noticed.
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.deleted()
+		cm := f.declarationConfigMap()
+		delete(cm.Data, l2.DeclarationKey)
+		require.NoError(t, f.client.Update(context.Background(), cm))
+		f.now = f.endpoint().DeletionTimestamp.Add(10 * time.Second)
+		f.releasedWithoutMembers()
+		assert.True(t, f.gone())
+	})
+
+	t.Run("no read completes", func(t *testing.T) {
+		m := &fakeMembership{unread: true}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.deleted()
+		deletedAt := f.endpoint().DeletionTimestamp.Time
+		f.now = deletedAt.Add(2*time.Minute - 500*time.Millisecond)
+		assert.Equal(t, reconcile.Result{RequeueAfter: 500 * time.Millisecond}, f.mustReconcile())
+		f.events()
+		f.now = deletedAt.Add(2 * time.Minute)
+		assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+		assert.True(t, f.gone())
+		assert.Equal(t, []string{"Warning PoolWithdrawalTimedOut No read of the transport pods' membership completed within 2m0s of the deletion; " +
+			"released the finalizer l2.nvidia.com/pool, so the pool leaves L2 when the pods stop and Stargate's lease expires"}, f.events())
+	})
 }
 
 // A pool that never ran is released at once, and so is one whose pods are
@@ -284,7 +358,7 @@ func TestRemovalWithoutMembers(t *testing.T) {
 	f.deleteEndpoint()
 	f.events()
 
-	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	f.releasedWithoutMembers()
 	assert.Equal(t, []string{"example.com/keep"}, f.endpoint().Finalizers, "only the pool finalizer is released")
 	assert.Equal(t, []string{"Normal PoolWithdrawn No transport pod is a member of a Stargate replica; released the finalizer l2.nvidia.com/pool"}, f.events())
 
@@ -323,6 +397,8 @@ func TestRemovalErrors(t *testing.T) {
 				},
 			}))
 			f.deleted()
+			f.mustReconcile()
+			f.now = f.now.Add(time.Second)
 			failing = true
 			res, err := f.reconcile()
 			if name == "conflict" {

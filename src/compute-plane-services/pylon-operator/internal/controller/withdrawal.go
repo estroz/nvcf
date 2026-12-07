@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
@@ -51,8 +53,45 @@ func (w withdrawal) settled() bool {
 	return w.fresh && len(w.members) == 0 && w.unscraped == 0
 }
 
+// Phrases for withdrawal.progress.
+const (
+	sincePoolRemoved = "pool.json was removed"
+	sinceDeletion    = "the deletion"
+)
+
+// D-DEP-13 (SRD MDL-16, PRL-02): a reading taken before pool.json was
+// removed proves nothing.
+//
+// recordRemoval sets status.l2.withdrawnAt to now, in whole seconds, when
+// this reconcile removed pool.json (removed), or when prior, the ConfigMap as
+// found, has no pool.json and no time is recorded: the status was lost, or
+// the patch after the removal failed, and counting from now is late, never
+// early.
+func recordRemoval(ep *pylonv1alpha1.InferenceEndpoint, prior transport.Declared, removed bool, now time.Time) {
+	if ep.Status.L2 == nil {
+		ep.Status.L2 = &pylonv1alpha1.L2Status{}
+	}
+	status := ep.Status.L2
+	lost := prior.Exists && !prior.Declared && status.WithdrawnAt == nil
+	if !removed && !lost {
+		return
+	}
+	// metav1.Time keeps whole seconds; truncating keeps the bound the same in
+	// every reconcile.
+	at := metav1.NewTime(now.Truncate(time.Second))
+	status.WithdrawnAt = &at
+}
+
+// freshAfter is the moment from which a membership read counts for a
+// removal recorded at t in whole seconds: the next whole second, since the
+// removal came up to a second after t. Rounding down would let a read begun
+// just before the removal end the wait.
+func freshAfter(t time.Time) time.Time {
+	return t.Truncate(time.Second).Add(time.Second)
+}
+
 // readWithdrawal takes the latest snapshot of ep's transport pods for a
-// withdrawal that began at start. It never waits on the network.
+// withdrawal whose reads count from start. It never waits on the network.
 func readWithdrawal(ctx context.Context, reader MembershipReader, ep *pylonv1alpha1.InferenceEndpoint, start time.Time, interval time.Duration) withdrawal {
 	snap, at, ok := reader.Latest(ctx, endpointKey(ep), transportTarget(ep, transport.DeploymentName(ep), transport.PodLabels(ep)), interval)
 	w := withdrawal{snap: snap, fresh: ok && !at.Before(start)}

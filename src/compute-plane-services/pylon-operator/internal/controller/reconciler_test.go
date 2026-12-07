@@ -68,11 +68,12 @@ const (
 	scrapeInterval    = 5 * time.Second
 )
 
-// testCreated is the test endpoint's creation time; its declaration
-// generation is testGeneration.
+// testCreated is the test endpoint's creation time. The fixture's clock
+// starts an hour later, so the pool's first declaration carries
+// testGeneration, that time in Unix milliseconds (D-DEP-03).
 var testCreated = time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
 
-const testGeneration = int64(1796342400000)
+const testGeneration = int64(1796346000000)
 
 func testConfig() config.Config {
 	return config.Config{
@@ -705,7 +706,7 @@ func TestReconcileNotFoundForgetsMetrics(t *testing.T) {
 	// The deletion runs the removal: no transport pod is a member, so the
 	// finalizer goes at once and the endpoint with it.
 	f.deleteEndpoint()
-	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	f.releasedWithoutMembers()
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.Equal(t, 0.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))
 }

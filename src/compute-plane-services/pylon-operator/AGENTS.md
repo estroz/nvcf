@@ -19,7 +19,8 @@ NVCA.
 - `internal/prober/`: the `Ready` condition (Service, endpoints, health, model listing)
 - `internal/gpu/`: `status.gpu` from `spec.gpu.product` or `nvidia.com/gpu.product` node labels
 - `internal/l2/`: the pool declaration (`pool.json`): routing key from the
-  namespace label, the generation (creation time, raised on re-declaration),
+  namespace label, the generation (first declaration time, raised on
+  re-declaration),
   feature intersection, and a Go copy of pool-link's declaration rules in its
   tests
 - `internal/transport/`: the pool objects, owned by the endpoint: ServiceAccount
@@ -144,6 +145,16 @@ directives here.
   pod-template annotation only. Any change to rendering rolls every transport
   Deployment once. The declaration (`spec.l2`, routing key, generation) is
   not in the template: it reaches the pods through the mounted ConfigMap.
+- The L2 CA copy is shared by the endpoints of a namespace, which reconcile
+  at once. A create that finds the copy already there reads it past the
+  cache (`transport.Reconciler.APIReader`): a copy with the managed-by label
+  is another endpoint's, so the endpoint renders its transport anyway and is
+  reconciled again after a second (`State.RetryAfter`); an update conflict
+  is retried the same way. Only a copy without the label is an
+  `ObjectConflict`.
+- Stargate replica IDs come from the transport pods' `/metrics`, which the
+  tenant's image serves: condition messages quote at most three, each cut
+  to 64 characters and escaped to ASCII.
 - Never log, wrap into an error or put into an Event the content of the L2 CA
   ConfigMap.
 - The operator's own caches: Deployments, ReplicaSets, Pods and
@@ -167,24 +178,33 @@ directives here.
   (ai-dynamo/dynamo `lib/global/pool-link/src/control/declaration.rs`).
   `internal/l2/poollink_conformance_test.go` holds a Go copy of its rules and
   fixtures; update both when pool-link changes the format.
-- The declaration's `generation` starts at the endpoint's creation time in
-  Unix milliseconds, never `metadata.generation`. When the operator declares
-  the pool again after an in-place withdrawal (`status.l2.withdrawnAt` set,
-  or the ConfigMap present without `pool.json`), it raises the generation to
-  the current time in milliseconds, and at least one above the last one
-  (`l2.NextGeneration`), so Stargate's tombstone and Pylon's rejoin rule let
-  the pool back at once. It never goes down: the floor is the larger of
-  `status.l2.generation` and the generation in the ConfigMap; with both lost
-  it falls back to the creation time. `desired_state` is always `active`
-  (see `l2.desiredState`); the platform drain (L2Drain) is not implemented.
+- The declaration's `generation` is in Unix milliseconds, never
+  `metadata.generation` (`l2.NextGeneration`). A pool's first declaration
+  takes the current time, never below the endpoint's creation time. When the
+  operator declares the pool again after an in-place withdrawal
+  (`status.l2.withdrawnAt` set, or the ConfigMap present without
+  `pool.json`), it raises the generation to the current time, and at least
+  one above the last one, so Stargate's tombstone and Pylon's rejoin rule
+  let the pool back at once. It never goes down: the floor is the larger of
+  `status.l2.generation` and the generation in the ConfigMap
+  (`l2.GenerationFloor`). The ConfigMap is writable in the tenant's
+  namespace, so a value there more than an hour ahead of the operator's
+  clock is ignored (Warning `ImplausibleGeneration`), and the arithmetic
+  saturates at `math.MaxInt64`. With both lost, the next declaration is a
+  first declaration again and takes the current time, above any tombstone
+  of the old pool. `desired_state` is always `active` (see
+  `l2.desiredState`); the platform drain (L2Drain) is not implemented.
 - `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
   is not supported while Pylon reaches its engine through a ClusterIP Service
   (SDD Q-10); see `l2.supportedFeatures`.
 - Removal: the reconciler adds `l2.nvidia.com/pool` before any pool object
   exists. On deletion it removes `pool.json` from the ConfigMap (and keeps the
-  ConfigMap), waits until a membership read that began after the deletion
-  scraped every running transport pod and found each a member of nothing, or
-  until `--l2-removal-timeout` passes, then releases the finalizer. The bound
+  ConfigMap) and records when in `status.l2.withdrawnAt`, waits until a
+  membership read that began after the removal scraped every running
+  transport pod and found each a member of nothing, or until
+  `--l2-removal-timeout` passes, then releases the finalizer. `withdrawnAt`
+  has whole seconds, so reads count from the next second; with nothing to
+  remove they count from the second after the `deletionTimestamp`. The bound
   runs from `deletionTimestamp` and is checked first; past it nothing holds
   the finalizer: not a member pod, not unreadable metrics, not a failing
   ConfigMap update. The flow creates nothing, so a namespace being deleted
@@ -194,8 +214,9 @@ directives here.
   its routing key label) withdraws a declared pool the same way while the
   endpoint lives. The transport step removes `pool.json`, records
   `status.l2.withdrawnAt`, keeps the transport running
-  (`transport.Reconcile` with `withdrawing`) until a read that began after
-  `withdrawnAt` finds no member, or `--l2-removal-timeout` after it, and then
+  (`transport.Reconcile` with `withdrawing`) until a read that began in the
+  second after `withdrawnAt` or later finds no member, or
+  `--l2-removal-timeout` after `withdrawnAt`, and then
   scales the transport to zero. It never scales a transport up while
   withdrawn. Events: `PoolWithdrawing`, then `PoolWithdrawn` or the Warning
   `PoolWithdrawalTimedOut`, and `PoolRedeclared` when the pool is declared

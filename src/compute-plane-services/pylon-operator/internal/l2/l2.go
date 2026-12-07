@@ -30,9 +30,11 @@ limitations under the License.
 //     namespace label l2.nvidia.com/routing-key; without it no pool is
 //     rendered (NoRoutingKey).
 //   - SDD 5, D-DEP-03 (SRD MDL-01, SVC-06) and SDD 3.6, D-PRL-02 (SRD PRL-02,
-//     DSC-07): the declaration's generation is the endpoint's creation time
-//     in Unix milliseconds, which rises across a delete and recreate where
-//     metadata.generation restarts at 1.
+//     DSC-07): the declaration's generation is the time of the pool's first
+//     declaration in Unix milliseconds, never below the endpoint's creation
+//     time, so it rises across a delete and recreate where
+//     metadata.generation restarts at 1; it rises again on every
+//     re-declaration after an in-place withdrawal (NextGeneration).
 //   - SDD 5, D-DEP-16 (SRD BKD-05, BKD-07, UC-7): the announced features are
 //     the intersection of what openai_http pools support (a static table),
 //     what the platform allows (operator configuration) and what the owner
@@ -44,12 +46,11 @@ limitations under the License.
 // chart of deploy/stacks/l2-e2e and the Dynamo operator write. Feature and
 // backend kind names are pool-link's names.rs wire names.
 //
-// Design note: Kubernetes stores metadata.creationTimestamp with one second
-// resolution, so the generation is a multiple of 1000 and an endpoint
-// recreated within the same second as its deletion would repeat it. The
-// removal finalizer (D-DEP-13) waits for the pool to leave L2 before the old
-// endpoint is gone, which keeps a recreate of a pool that was a member at
-// least that long after the deletion.
+// Design note: generations come from the operator's clock. A recreated
+// endpoint's first declaration is stamped after the old endpoint's removal
+// finished (the finalizer, D-DEP-13), so it is above the old generation
+// unless the clock went back; the creation time, in whole seconds, is a
+// floor that does not depend on the operator's clock.
 //
 // Design note: D-DEP-16 asks for what the platform allows "for the model";
 // the allow-list here is one list for every endpoint the operator serves.
@@ -64,6 +65,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -91,6 +93,11 @@ const (
 	// declaration that does not fit one 256 KiB poolHello frame together with
 	// 256 connected Stargate IDs of 128 bytes; 64 KiB always fits.
 	MaxDeclarationBytes = 64 << 10
+	// MaxGenerationLead is how far a generation read back from pool.json may
+	// be ahead of the operator's clock and still count as a floor. The
+	// operator writes at most now, or one millisecond above the last
+	// generation.
+	MaxGenerationLead = time.Hour
 
 	// desiredStateActive is the declaration's desired_state for a pool that
 	// serves.
@@ -251,14 +258,13 @@ func desiredState() string {
 }
 
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
-// withdrawal fence's generation.
+// withdrawal fence's generation never goes below the creation time.
 //
-// Generation is the declaration generation of ep: its creation time in Unix
-// milliseconds. It rises whenever the endpoint is recreated, so Stargate's
-// tombstone for a withdrawn pool never refuses the recreated one, while
-// metadata.generation restarts at 1 and would be refused. It fails for an
+// CreationGeneration is the lowest generation a declaration of ep carries:
+// its creation time in Unix milliseconds. It rises whenever the endpoint is
+// recreated, while metadata.generation restarts at 1. It fails for an
 // endpoint without a creation time, which the API server always sets.
-func Generation(ep *pylonv1alpha1.InferenceEndpoint) (int64, error) {
+func CreationGeneration(ep *pylonv1alpha1.InferenceEndpoint) (int64, error) {
 	ms := ep.CreationTimestamp.UnixMilli()
 	if ep.CreationTimestamp.IsZero() || ms < 1 {
 		return 0, fmt.Errorf("InferenceEndpoint %s/%s has no creation time", ep.Namespace, ep.Name)
@@ -266,33 +272,55 @@ func Generation(ep *pylonv1alpha1.InferenceEndpoint) (int64, error) {
 	return ms, nil
 }
 
-// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): a generation that
-// rises on every re-declaration after an in-place withdrawal.
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the first
+// declaration takes the current time, and every re-declaration after an
+// in-place withdrawal rises above the last.
 //
-// NextGeneration is the generation of ep's next declaration. It starts at
-// the creation time in Unix milliseconds and never goes below recorded, the
-// generation the operator last declared (status.l2.generation; 0 when the
-// status is lost, which falls back to the creation time). When the pool was
-// withdrawn in place since (withdrawn), it rises to now in Unix
-// milliseconds, and above recorded in any case, so Stargate's tombstone for
-// the withdrawn generation lets the replicas rejoin at once. It is 0 for an
-// endpoint without a creation time, which RenderAt refuses.
+// NextGeneration is the generation of ep's next declaration, never below
+// the creation time (CreationGeneration). recorded is the floor of what the
+// operator declared before: the higher of status.l2.generation and the
+// generation in the ConfigMap's pool.json (GenerationFloor).
+//   - Without a record (recorded 0) the declaration is a first declaration:
+//     the pool's first, or one whose status and ConfigMap were both lost.
+//     It takes now in Unix milliseconds, which is above any tombstone of
+//     the old pool, so no replica waits for a restart.
+//   - A pool still declared keeps recorded.
+//   - When the pool was withdrawn in place since (withdrawn), it rises to
+//     now, and at least one above recorded, so Stargate's tombstone for the
+//     withdrawn generation lets the replicas rejoin at once.
 //
-// Design note: when the status is lost while a raised generation is
-// declared, the next declaration falls back to the creation time, which
-// lowers it. Stargate then refuses the pool only while it holds a tombstone
-// at or above the creation time (a withdrawal in the last hold period), as
-// the SDD accepts for this case.
+// The arithmetic saturates: at math.MaxInt64 the generation stays, it never
+// wraps around to a lower one. It is 0 for an endpoint without a creation
+// time, which RenderAt refuses.
 func NextGeneration(ep *pylonv1alpha1.InferenceEndpoint, recorded int64, withdrawn bool, now time.Time) int64 {
-	base, err := Generation(ep)
+	created, err := CreationGeneration(ep)
 	if err != nil {
 		return 0
 	}
-	base = max(base, recorded)
-	if withdrawn {
-		return max(now.UnixMilli(), base+1)
+	switch {
+	case recorded <= 0:
+		return max(now.UnixMilli(), created)
+	case !withdrawn:
+		return max(recorded, created)
 	}
-	return base
+	above := recorded
+	if recorded < math.MaxInt64 {
+		above = recorded + 1
+	}
+	return max(now.UnixMilli(), above, created)
+}
+
+// GenerationFloor is the recorded argument of NextGeneration: the higher of
+// status (status.l2.generation) and declared (the generation read back from
+// pool.json), 0 when both are lost. The ConfigMap is writable in the
+// tenant's namespace, so a declared generation more than MaxGenerationLead
+// ahead of now, which the operator never writes, is not taken as a floor;
+// ignored reports that.
+func GenerationFloor(status, declared int64, now time.Time) (floor int64, ignored bool) {
+	if declared > now.Add(MaxGenerationLead).UnixMilli() {
+		return status, true
+	}
+	return max(status, declared), false
 }
 
 // PoolID is the pool's identity at Stargate: <cluster>/<namespace>/<service
@@ -310,9 +338,10 @@ func PoolID(clusterID, namespace, serviceAccount string) string {
 // (no pool is rendered, D-DEP-08), and with InvalidDeclaration when the
 // declaration would break a rule pool-link's reader enforces: a blank model
 // name, no generation, a weight outside 0 to 100, or more than
-// MaxDeclarationBytes.
+// MaxDeclarationBytes. Its generation is CreationGeneration; the operator
+// renders with RenderAt and NextGeneration.
 func Render(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]string, allowed []string) (*Rendered, *Refusal) {
-	generation, err := Generation(ep)
+	generation, err := CreationGeneration(ep)
 	if err != nil {
 		generation = 0
 	}

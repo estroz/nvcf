@@ -46,6 +46,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -101,6 +102,9 @@ type State struct {
 	Withdrawing bool
 	// ScaledDown is true when this reconcile scaled the transport to zero.
 	ScaledDown bool
+	// RetryAfter asks for the next reconcile this soon: another endpoint's
+	// reconcile wrote the namespace's shared L2 CA copy at the same time.
+	RetryAfter time.Duration
 	// Problem is set when the pool could not be rendered.
 	Problem *Problem
 }
@@ -136,12 +140,23 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 type Reconciler struct {
 	client client.Client
 	config config.Config
+	// APIReader reads past the cache, to tell another endpoint's copy of the
+	// L2 CA, created a moment ago, from a foreign object. Nil uses the
+	// client.
+	APIReader client.Reader
 }
 
 // New returns a Reconciler. In the operator c reads through the manager's
 // cache, which config.ManagerOptions narrows to the objects read here.
 func New(c client.Client, cfg config.Config) *Reconciler {
 	return &Reconciler{client: c, config: cfg}
+}
+
+func (r *Reconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.client
 }
 
 // Config returns the configuration the Reconciler renders with.
@@ -187,9 +202,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		return st, nil
 	}
 
-	problem, err := r.render(ctx, ep, decl)
+	problem, retry, err := r.render(ctx, ep, decl)
 	if err != nil {
 		return st, err
+	}
+	if retry {
+		st.RetryAfter = ReplicaRetryDelay
 	}
 	if decl == nil || problem != nil {
 		st.Problem = problem
@@ -242,19 +260,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 }
 
 // render writes the ServiceAccount, the declaration and the CA copy. It
-// writes nothing without a declaration and stops at the first Problem.
-func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (*Problem, error) {
+// writes nothing without a declaration and stops at the first Problem. retry
+// is true when another endpoint's reconcile wrote the shared CA copy at the
+// same time; the copy exists, so the transport is rendered anyway.
+func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (problem *Problem, retry bool, err error) {
 	if decl == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	if p, err := r.ensureServiceAccount(ctx, ep); p != nil || err != nil {
-		return p, err
+		return p, false, err
 	}
 	if p, err := r.ensureDeclaration(ctx, ep, decl.JSON); p != nil || err != nil {
-		return p, err
+		return p, false, err
 	}
 	if r.config.L2.CAConfigMap == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	return r.replicateCA(ctx, ep)
 }
@@ -380,27 +400,34 @@ type Declared struct {
 // Declaration reads the endpoint's declaration ConfigMap. One the endpoint
 // does not control counts as absent.
 func (r *Reconciler) Declaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (Declared, error) {
+	_, d, err := r.declarationConfigMap(ctx, ep)
+	return d, err
+}
+
+// declarationConfigMap reads the endpoint's declaration ConfigMap and what it
+// holds. cm is nil when it is missing or not the endpoint's.
+func (r *Reconciler) declarationConfigMap(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (*corev1.ConfigMap, Declared, error) {
 	cm := &corev1.ConfigMap{}
 	if err := r.client.Get(ctx, client.ObjectKey{Namespace: ep.Namespace, Name: DeclarationConfigMapName(ep)}, cm); err != nil {
 		if apierrors.IsNotFound(err) {
-			return Declared{}, nil
+			return nil, Declared{}, nil
 		}
-		return Declared{}, fmt.Errorf("reading ConfigMap %q: %w", DeclarationConfigMapName(ep), err)
+		return nil, Declared{}, fmt.Errorf("reading ConfigMap %q: %w", DeclarationConfigMapName(ep), err)
 	}
 	if !metav1.IsControlledBy(cm, ep) {
-		return Declared{}, nil
+		return nil, Declared{}, nil
 	}
 	d := Declared{Exists: true}
 	data, ok := cm.Data[l2.DeclarationKey]
 	if !ok {
-		return d, nil
+		return cm, d, nil
 	}
 	d.Declared = true
 	var decl l2.Declaration
 	if err := json.Unmarshal([]byte(data), &decl); err == nil {
 		d.Generation = decl.Generation
 	}
-	return d, nil
+	return cm, d, nil
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): withdraw by removing the key, not the
@@ -409,31 +436,22 @@ func (r *Reconciler) Declaration(ctx context.Context, ep *pylonv1alpha1.Inferenc
 // RemoveDeclaration removes pool.json from the declaration ConfigMap of ep
 // and keeps the ConfigMap: the kubelet then removes the file from every
 // transport pod and Pylon withdraws the pool, while deleting the ConfigMap
-// would leave the last mounted file in place. removed is true when this call
+// would leave the last mounted file in place. prior is what the ConfigMap
+// held before the call: without an error, prior.Declared means this call
 // removed the key. A missing ConfigMap, one without the key and one the
 // endpoint does not control are left alone.
-func (r *Reconciler) RemoveDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (removed bool, err error) {
-	key := client.ObjectKey{Namespace: ep.Namespace, Name: DeclarationConfigMapName(ep)}
-	cm := &corev1.ConfigMap{}
-	if err := r.client.Get(ctx, key, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("reading ConfigMap %q: %w", key.Name, err)
-	}
-	if !metav1.IsControlledBy(cm, ep) {
-		return false, nil
-	}
-	if _, ok := cm.Data[l2.DeclarationKey]; !ok {
-		return false, nil
+func (r *Reconciler) RemoveDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (prior Declared, err error) {
+	cm, prior, err := r.declarationConfigMap(ctx, ep)
+	if err != nil || !prior.Declared {
+		return prior, err
 	}
 	updated := cm.DeepCopy()
 	delete(updated.Data, l2.DeclarationKey)
 	if err := r.client.Update(ctx, updated); err != nil {
-		return false, fmt.Errorf("removing %s from ConfigMap %q: %w", l2.DeclarationKey, key.Name, err)
+		return prior, fmt.Errorf("removing %s from ConfigMap %q: %w", l2.DeclarationKey, cm.Name, err)
 	}
-	log.FromContext(ctx).Info("Removed the pool declaration; the transport pods withdraw the pool", "configMap", key.Name)
-	return true, nil
+	log.FromContext(ctx).Info("Removed the pool declaration; the transport pods withdraw the pool", "configMap", cm.Name)
+	return prior, nil
 }
 
 // mergeLabels sets every label of want on m and reports whether one changed.

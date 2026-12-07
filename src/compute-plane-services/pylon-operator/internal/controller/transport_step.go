@@ -44,9 +44,16 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
-// EventReasonPoolRedeclared: a pool withdrawn in place was declared again
-// with a raised generation.
-const EventReasonPoolRedeclared = "PoolRedeclared"
+// Event reasons of the transport step.
+const (
+	// EventReasonPoolRedeclared: a pool withdrawn in place was declared
+	// again with a raised generation.
+	EventReasonPoolRedeclared = "PoolRedeclared"
+	// EventReasonImplausibleGeneration: the generation in pool.json is too
+	// far ahead of the operator's clock to be the operator's, so it is not
+	// taken as the floor of the next generation.
+	EventReasonImplausibleGeneration = "ImplausibleGeneration"
+)
 
 // transportStep renders the endpoint's L2 pool: it builds the declaration,
 // runs the transport reconciler, records its State on the ReconcileContext,
@@ -67,11 +74,13 @@ func (s *transportStep) Name() string { return StepTransport }
 // PSA-08, PXY-03), D-DEP-12 (SRD MDL-15): render the pool and report
 // L2Accepted.
 //
-// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the generation is the
-// creation time in Unix milliseconds, raised to the current time when the
-// pool is declared again after an in-place withdrawal, and never lowered:
-// its floor is the larger of status.l2.generation and the generation in the
-// ConfigMap.
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the first
+// declaration takes the current time in Unix milliseconds, never below the
+// creation time; a declaration after an in-place withdrawal rises to the
+// current time, at least one above the last; and the generation is never
+// lowered: its floor is the larger of status.l2.generation and a plausible
+// generation in the ConfigMap (l2.GenerationFloor). With both lost the next
+// declaration is a first declaration again.
 //
 // Run renders the declaration and writes the pool. In a namespace being
 // deleted it writes nothing: the namespace refuses new objects and deletes
@@ -100,7 +109,15 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return err
 	}
 	withdrawn := !current.Declared && (current.Exists || status.WithdrawnAt != nil)
-	generation := l2.NextGeneration(ep, max(status.Generation, current.Generation), withdrawn, rc.Now())
+	floor, ignored := l2.GenerationFloor(status.Generation, current.Generation, rc.Now())
+	if ignored {
+		log.FromContext(ctx).Info("Ignoring an implausible generation in the pool declaration",
+			"configMap", transport.DeclarationConfigMapName(ep), "generation", current.Generation, "maxLead", l2.MaxGenerationLead.String())
+		rc.Event(corev1.EventTypeWarning, EventReasonImplausibleGeneration,
+			"Generation %d in ConfigMap %q is more than %s ahead of the operator's clock, so the operator did not write it; it is not taken as the floor of the next generation",
+			current.Generation, transport.DeclarationConfigMapName(ep), l2.MaxGenerationLead)
+	}
+	generation := l2.NextGeneration(ep, floor, withdrawn, rc.Now())
 	decl, refusal := l2.RenderAt(ep, labels, rc.Config.L2.AllowedFeatures, generation)
 
 	var w *inPlaceWithdrawal
@@ -114,6 +131,7 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return err
 	}
 	rc.Transport = &st
+	rc.RequeueAfter(st.RetryAfter)
 
 	status.PoolID = l2.PoolID(rc.Config.ClusterID, ep.Namespace, transport.ServiceAccountName(ep))
 	switch {
@@ -171,29 +189,27 @@ type inPlaceWithdrawal struct {
 // scale the transport to zero.
 //
 // withdraw removes pool.json when the ConfigMap still holds it and records
-// the start of the withdrawal in status.l2.withdrawnAt. It returns nil when
-// no pool was declared. The bound is --l2-removal-timeout from withdrawnAt.
+// when in status.l2.withdrawnAt (recordRemoval). It returns nil when no pool
+// was declared. The bound is --l2-removal-timeout from withdrawnAt; only a
+// membership read that began after the removal counts.
 func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, current transport.Declared, refusal *l2.Refusal) (*inPlaceWithdrawal, error) {
-	ep, status := rc.Endpoint, rc.Endpoint.Status.L2
-	removed := false
+	ep := rc.Endpoint
+	prior, removed := current, false
 	if current.Declared {
 		var err error
-		if removed, err = s.reconciler.RemoveDeclaration(ctx, ep); err != nil {
+		if prior, err = s.reconciler.RemoveDeclaration(ctx, ep); err != nil {
 			return nil, err
 		}
+		removed = prior.Declared
 	}
-	if removed || (status.WithdrawnAt == nil && current.Exists) {
-		// metav1.Time keeps whole seconds; truncating now keeps the bound
-		// the same in every reconcile.
-		at := metav1.NewTime(rc.Now().Truncate(time.Second))
-		status.WithdrawnAt = &at
-	}
+	recordRemoval(ep, prior, removed, rc.Now())
+	status := ep.Status.L2
 	if status.WithdrawnAt == nil {
 		return nil, nil
 	}
 	w := &inPlaceWithdrawal{start: status.WithdrawnAt.Time, removed: removed}
 	w.deadline = w.start.Add(rc.Config.L2.RemovalTimeout)
-	w.withdrawal = readWithdrawal(ctx, s.membership, ep, w.start, rc.Config.ScrapeInterval)
+	w.withdrawal = readWithdrawal(ctx, s.membership, ep, freshAfter(w.start), rc.Config.ScrapeInterval)
 	w.hold = !w.settled() && rc.Now().Before(w.deadline)
 	if removed {
 		rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
@@ -212,7 +228,7 @@ func (w *inPlaceWithdrawal) describe(rc *ReconcileContext, st transport.State) s
 	cm := transport.DeclarationConfigMapName(rc.Endpoint)
 	if st.Withdrawing {
 		return fmt.Sprintf("; %s was removed from ConfigMap %q at %s and the transport keeps running until no pod is a member of a Stargate replica, at the latest until %s: %s",
-			l2.DeclarationKey, cm, w.start.UTC().Format(time.RFC3339), w.deadline.UTC().Format(time.RFC3339), w.progress("the withdrawal began"))
+			l2.DeclarationKey, cm, w.start.UTC().Format(time.RFC3339), w.deadline.UTC().Format(time.RFC3339), w.progress(sincePoolRemoved))
 	}
 	return fmt.Sprintf("; the pool was withdrawn at %s (%s removed from ConfigMap %q) and the transport is scaled to zero",
 		w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm)

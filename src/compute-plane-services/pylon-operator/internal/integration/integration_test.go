@@ -21,7 +21,7 @@ limitations under the License.
 //
 // Beyond the unit tests, it checks what only an API server decides: the CRD's
 // validation and pruning of operator-owned fields (D-DEP-08), the creation
-// timestamp the declaration generation comes from (D-PRL-02), deletion with
+// timestamp under the declaration generation (D-PRL-02), deletion with
 // the pool finalizer (D-DEP-13), also of a whole namespace, the in-place
 // withdrawal and re-declaration when the routing key label goes and comes
 // back (D-DEP-03), and the watches and caches that requeue an endpoint
@@ -36,7 +36,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -478,6 +478,7 @@ func startOperator(ctx context.Context, t *testing.T, cfg config.Config, backend
 	o.MetricsURL = func(*corev1.Pod) string { return pylonURL + membership.MetricsPath }
 	poller := membership.NewPoller(o)
 	tr := transport.New(mgr.GetClient(), cfg)
+	tr.APIReader = mgr.GetAPIReader()
 	steps := append(controller.DefaultSteps(mgr.GetClient(), p, &gpu.Resolver{Reader: mgr.GetClient()}, tr, poller), extra...)
 	r := controller.NewReconciler(controller.Options{
 		Client:     mgr.GetClient(),
@@ -554,10 +555,12 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	unwatched := newEndpoint(otherNS, "llama")
 	require.NoError(t, k8sClient.Create(ctx, unwatched))
 
-	// D-PRL-02 (SRD PRL-02): the generation is the creation time the API
-	// server set, in Unix milliseconds.
-	generation := ep.CreationTimestamp.UnixMilli()
-	require.Positive(t, generation)
+	// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02): the first declaration
+	// takes the current time in Unix milliseconds, never below the creation
+	// time the API server set.
+	created := ep.CreationTimestamp.UnixMilli()
+	require.Positive(t, created)
+	var generation int64
 	waitFor(t, ep, "accepted, Ready True with the node's GPU, transport pods not running", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionTrue, string(pylonv1alpha1.ReadyReasonHealthProbeSucceeded))
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonFeaturesDropped))
@@ -570,8 +573,9 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		}
 		if assert.NotNil(c, got.Status.L2) {
 			assert.Equal(c, "spark-berlin/"+ns+"/pylon-llama", got.Status.L2.PoolID)
-			assert.Equal(c, generation, got.Status.L2.Generation)
+			assert.GreaterOrEqual(c, got.Status.L2.Generation, created)
 			assert.Equal(c, []string{l2.FeatureKVAwareSelection}, got.Status.L2.Features)
+			generation = got.Status.L2.Generation
 		}
 	})
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), ep))
@@ -733,7 +737,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotAccepted))
 	})
 	setRoutingKey("tenant-b")
-	redeclared(second)
+	last := redeclared(second)
 	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
 	waitFor(t, ep, "routable again", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
@@ -842,28 +846,71 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	}, waitTimeout, pollInterval)
 
 	// D-PRL-02 (SRD PRL-02): a recreated endpoint has metadata.generation 1
-	// again, but a higher declaration generation. envtest runs no garbage
-	// collector, so its part is played here.
+	// again, but its first declaration takes the current time, above every
+	// generation of the old pool. envtest runs no garbage collector, so its
+	// part is played here.
 	for _, obj := range []client.Object{deploy, rs, sa, decl, pod, impostor} {
 		require.NoError(t, client.IgnoreNotFound(k8sClient.Delete(ctx, obj)))
 	}
-	time.Sleep(time.Until(ep.CreationTimestamp.Add(time.Second)))
 	again := newEndpoint(ns, "llama")
 	require.NoError(t, k8sClient.Create(ctx, again))
 	assert.Equal(t, int64(1), again.Generation)
+	var recreated int64
 	waitFor(t, again, "the recreated pool's declaration", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonAccepted))
 		if assert.NotNil(c, got.Status.L2) {
-			assert.Greater(c, got.Status.L2.Generation, generation)
+			assert.Greater(c, got.Status.L2.Generation, last)
+			recreated = got.Status.L2.Generation
 		}
 	})
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		got := &corev1.ConfigMap{}
 		if assert.NoError(c, k8sClient.Get(ctx, declKey, got)) {
-			assert.Contains(c, got.Data[l2.DeclarationKey], fmt.Sprintf(`"generation":%d`, again.CreationTimestamp.UnixMilli()))
-			assert.False(c, strings.Contains(got.Data[l2.DeclarationKey], fmt.Sprintf(`"generation":%d`, generation)))
+			assert.Contains(c, got.Data[l2.DeclarationKey], fmt.Sprintf(`"generation":%d}`, recreated))
 		}
 	}, waitTimeout, pollInterval)
+}
+
+// D-DEP-14 (SRD MDL-17, SVC-04): endpoints of one namespace created together
+// reconcile at once and race to create the namespace's L2 CA copy; none of
+// them reports the copy as a conflict, and every one becomes its owner.
+func TestEndpointsCreatedTogether(t *testing.T) {
+	requireEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ns := createNamespace(t, "tenant-a").Name
+	operatorNS := createNamespace(t, "").Name
+	createCASource(t, operatorNS)
+	backend := newBackend(t)
+	pylon := newPylonMetrics(t, "")
+	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
+
+	const n = 6
+	var created sync.WaitGroup
+	for i := range n {
+		created.Add(1)
+		go func(i int) {
+			defer created.Done()
+			assert.NoError(t, k8sClient.Create(ctx, newEndpoint(ns, fmt.Sprintf("model-%d", i))))
+		}(i)
+	}
+	created.Wait()
+	for i := range n {
+		waitFor(t, newEndpoint(ns, fmt.Sprintf("model-%d", i)), "accepted", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+			assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonAccepted))
+		})
+	}
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		caCopy := &corev1.ConfigMap{}
+		if assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "l2-ca"}, caCopy)) {
+			assert.Len(c, caCopy.OwnerReferences, n)
+		}
+	}, waitTimeout, pollInterval, "every endpoint owns the copy")
+	var events corev1.EventList
+	require.NoError(t, k8sClient.List(ctx, &events, client.InNamespace(ns)))
+	for _, e := range events.Items {
+		assert.NotEqual(t, string(pylonv1alpha1.L2AcceptedReasonObjectConflict), e.Reason, "%s: %s", e.InvolvedObject.Name, e.Message)
+	}
 }
 
 // D-DEP-13 (SRD MDL-16): deleting the namespace never wedges the finalizer.

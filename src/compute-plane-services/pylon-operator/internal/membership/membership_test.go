@@ -621,3 +621,23 @@ func TestReadDeadline(t *testing.T) {
 	}
 	assert.Equal(t, 4.0, failures, "each pod counts one failure")
 }
+
+// Stargate IDs come from the tenant's /metrics: each quoted one is cut to
+// maxIDRunes runes and escaped to ASCII, and at most maxListed are quoted.
+func TestDescribeCapsStargateIDs(t *testing.T) {
+	long := strings.Repeat("s", 10000)
+	got := describe([]string{long, "region-a/sg-0", "caf\u00e9\n", "b", "c"})
+	assert.Equal(t, `5 Stargate replicas ("`+strings.Repeat("s", maxIDRunes)+`"..., "region-a/sg-0", "caf\u00e9\n", and 2 more)`, got)
+	assert.Equal(t, `1 Stargate replica ("`+strings.Repeat(`\u00e9`, maxIDRunes)+`"...)`, describe([]string{strings.Repeat("\u00e9", 1000)}))
+
+	ids := make([]string, 1000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%d-%s", i, long)
+	}
+	v := Coverage(snapshot(running("a", map[string]bool{ids[0]: true})), Routable(snapshot(running("a", map[string]bool{ids[0]: true})), true, state))
+	assert.Less(t, len(v.Message), 1024)
+	for _, r := range describe(ids) {
+		assert.Less(t, r, rune(128), "ASCII")
+	}
+	assert.Less(t, len(describe(ids)), 1024)
+}

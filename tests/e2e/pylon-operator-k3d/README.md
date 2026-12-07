@@ -129,7 +129,8 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
   template with that ServiceAccount, the projected token (audience
   `stargate`) and the declaration ConfigMap mounted without `subPath`, Pylon
   on the pool path, the `l2.nvidia.com/pool` finalizer, and
-  `status.l2.generation` a creation time in Unix milliseconds.
+  `status.l2.generation` a time in Unix milliseconds not below the creation
+  time, the same as in `pool.json`.
 - `pool.json` in ConfigMap `pylon-test-model-l2` declares `openai_http`, the
   routing key, the model, `kv_aware_selection`, `active` and weight 100.
 - `status.l2.stargates` is at least 1, `status.l2.replicas` has one entry,
@@ -169,9 +170,9 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
   lists `test-model`.
 
 At the end the script applies the `InferenceEndpoint` again, so the stack is
-left in its steady state for inspection. The recreated endpoint has a later
-creation time, so its declaration generation is higher and Stargate admits it
-despite the withdrawn one. With `E2E_CLEANUP=1` it instead uninstalls both
+left in its steady state for inspection. The recreated endpoint's first
+declaration takes the current time, so its generation is higher and Stargate
+admits it despite the withdrawn one. With `E2E_CLEANUP=1` it instead uninstalls both
 releases, deletes the three namespaces and deletes the `InferenceEndpoint`
 CRD, which the chart keeps on uninstall.
 

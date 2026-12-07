@@ -456,9 +456,9 @@ The `InferenceEndpoint` fields:
 
 The owner sets nothing else about L2. The operator supplies the identity, the
 token, the seed, the CA, the routing key (from the namespace label), the
-declaration's generation (the endpoint's creation time in Unix milliseconds,
-raised when the pool is declared again after a withdrawal) and the desired
-state. A field for any of them in the manifest is refused by
+declaration's generation (the time of the first declaration in Unix
+milliseconds, never below the endpoint's creation time, raised when the pool
+is declared again after a withdrawal) and the desired state. A field for any of them in the manifest is refused by
 `kubectl apply` (strict field validation) or dropped by the API server.
 
 To publish your own model, replace the Deployment and Service with your
@@ -648,9 +648,9 @@ kubectl -n models get inferenceendpoint test-model -o jsonpath='{.status.conditi
 kubectl -n models get events --field-selector involvedObject.name=test-model | grep PoolWithdr
 ```
 
-A recreated endpoint has a later creation time, so its declaration carries a
-higher generation, and Stargate's tombstone for the withdrawn pool does not
-refuse it.
+A recreated endpoint's first declaration takes the current time, so it
+carries a higher generation than the withdrawn pool, and Stargate's tombstone
+for that pool does not refuse it.
 
 Removing the namespace's routing key label withdraws the pool the same way
 while the endpoint stays: the operator removes `pool.json`, records
@@ -669,8 +669,10 @@ kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.js
 ```
 
 The generation never goes down. The operator keeps it in
-`status.l2.generation` and reads it back from `pool.json`; only when both are
-lost does it fall back to the creation time.
+`status.l2.generation` and reads it back from `pool.json`, but ignores a
+value there more than an hour ahead of its clock (Warning Event
+`ImplausibleGeneration`). When both are lost, the next declaration is a first
+declaration again and takes the current time, above the old generation.
 
 Deleting the namespace deletes its endpoints. Their removal creates nothing,
 so the terminating namespace cannot hold it: each finalizer goes when the

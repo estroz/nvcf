@@ -20,6 +20,7 @@ package l2
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -120,13 +121,13 @@ func TestFeatures(t *testing.T) {
 	assert.False(t, KnownFeature("kv-aware-selection"))
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-03 (SRD MDL-01): the generation is the
-// creation time in Unix milliseconds, not metadata.generation, and it rises
-// across a delete and recreate.
-func TestGeneration(t *testing.T) {
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-03 (SRD MDL-01): the lowest
+// generation is the creation time in Unix milliseconds, not
+// metadata.generation, and it rises across a delete and recreate.
+func TestCreationGeneration(t *testing.T) {
 	ep := endpoint()
 	ep.Generation = 7
-	got, err := Generation(ep)
+	got, err := CreationGeneration(ep)
 	require.NoError(t, err)
 	assert.Equal(t, created.UnixMilli(), got)
 	assert.Equal(t, int64(1796342400000), got)
@@ -134,21 +135,23 @@ func TestGeneration(t *testing.T) {
 	recreated := endpoint()
 	recreated.Generation = 1
 	recreated.CreationTimestamp = metav1.NewTime(created.Add(time.Second))
-	again, err := Generation(recreated)
+	again, err := CreationGeneration(recreated)
 	require.NoError(t, err)
-	assert.Greater(t, again, got, "a recreated endpoint has a higher generation although metadata.generation restarted")
+	assert.Greater(t, again, got, "a recreated endpoint has a higher floor although metadata.generation restarted")
 
-	_, err = Generation(&pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "y"}})
+	_, err = CreationGeneration(&pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "y"}})
 	assert.EqualError(t, err, "InferenceEndpoint y/x has no creation time")
 }
 
-// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the generation
-// starts at the creation time, rises to now after an in-place withdrawal,
-// strictly above the last one, and never goes down.
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): a first declaration
+// takes now, never below the creation time; a declared pool keeps its
+// generation; a re-declaration after an in-place withdrawal rises to now,
+// strictly above the last one; nothing goes down or wraps around.
 func TestNextGeneration(t *testing.T) {
 	ep := endpoint()
 	base := created.UnixMilli()
 	later := created.Add(time.Hour)
+	old := later.Add(-time.Minute).UnixMilli()
 	tests := []struct {
 		name      string
 		recorded  int64
@@ -156,14 +159,19 @@ func TestNextGeneration(t *testing.T) {
 		now       time.Time
 		want      int64
 	}{
-		{name: "first declaration", now: later, want: base},
-		{name: "declared, recorded", recorded: base, now: later, want: base},
-		{name: "a raised generation is kept", recorded: base + 5000, now: later, want: base + 5000},
-		{name: "a lower record is ignored", recorded: 1, now: later, want: base},
-		{name: "after a withdrawal: now", recorded: base, withdrawn: true, now: later, want: later.UnixMilli()},
-		{name: "after a withdrawal, status lost: now", withdrawn: true, now: later, want: later.UnixMilli()},
+		{name: "first declaration: now", now: later, want: later.UnixMilli()},
+		{name: "first declaration, clock behind the creation: the creation time", now: created.Add(-time.Hour), want: base},
+		{name: "both lost: a first declaration again, above the old generation", now: later, want: later.UnixMilli()},
+		{name: "declared: kept", recorded: old, now: later, want: old},
+		{name: "a raised generation is kept", recorded: later.UnixMilli() + 5000, now: later, want: later.UnixMilli() + 5000},
+		{name: "a record below the creation time is raised to it", recorded: 1, now: later, want: base},
+		{name: "after a withdrawal: now", recorded: old, withdrawn: true, now: later, want: later.UnixMilli()},
+		{name: "after a withdrawal, status and ConfigMap lost: now", withdrawn: true, now: later, want: later.UnixMilli()},
 		{name: "after a withdrawal, clock behind: one above", recorded: later.UnixMilli(), withdrawn: true, now: created, want: later.UnixMilli() + 1},
 		{name: "after a withdrawal, same millisecond: one above", recorded: later.UnixMilli(), withdrawn: true, now: later, want: later.UnixMilli() + 1},
+		{name: "saturates: never wraps around", recorded: math.MaxInt64, withdrawn: true, now: later, want: math.MaxInt64},
+		{name: "one below the maximum: rises to it", recorded: math.MaxInt64 - 1, withdrawn: true, now: later, want: math.MaxInt64},
+		{name: "the maximum, declared", recorded: math.MaxInt64, now: later, want: math.MaxInt64},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -171,6 +179,37 @@ func TestNextGeneration(t *testing.T) {
 		})
 	}
 	assert.Zero(t, NextGeneration(&pylonv1alpha1.InferenceEndpoint{}, 7, true, later), "no creation time")
+	assert.Zero(t, NextGeneration(&pylonv1alpha1.InferenceEndpoint{}, 0, false, later), "no creation time")
+}
+
+// D-DEP-03 (SRD MDL-01): the floor is the higher of status and pool.json,
+// unless pool.json is more than MaxGenerationLead ahead of the clock.
+func TestGenerationFloor(t *testing.T) {
+	now := created.Add(time.Hour)
+	ms := now.UnixMilli()
+	lead := MaxGenerationLead.Milliseconds()
+	tests := []struct {
+		name             string
+		status, declared int64
+		want             int64
+		ignored          bool
+	}{
+		{name: "both lost", want: 0},
+		{name: "status only", status: ms, want: ms},
+		{name: "pool.json only", declared: ms, want: ms},
+		{name: "the higher", status: ms, declared: ms + 5, want: ms + 5},
+		{name: "a lower pool.json", status: ms, declared: ms - 5, want: ms},
+		{name: "at the lead", status: ms, declared: ms + lead, want: ms + lead},
+		{name: "beyond the lead", status: ms, declared: ms + lead + 1, want: ms, ignored: true},
+		{name: "MaxInt64", status: ms, declared: math.MaxInt64, want: ms, ignored: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ignored := GenerationFloor(tt.status, tt.declared, now)
+			assert.Equal(t, tt.want, got)
+			assert.Equal(t, tt.ignored, ignored)
+		})
+	}
 }
 
 // RenderAt writes the given generation; Render uses the creation time.

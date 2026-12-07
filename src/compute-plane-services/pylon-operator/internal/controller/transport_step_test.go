@@ -24,11 +24,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -128,12 +130,12 @@ func TestTransportStepRendersThePool(t *testing.T) {
 
 	assert.Equal(t, int32(1), *f.deployment().Spec.Replicas)
 	assert.Equal(t, `{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
-		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","weight":40,"generation":1796342400000}`+"\n", f.declaration())
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","weight":40,"generation":1796346000000}`+"\n", f.declaration())
 	sa := &corev1.ServiceAccount{}
 	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: "pylon-llama"}, sa))
 
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted",
-		`Pool spark-berlin/models/pylon-llama declared in ConfigMap "pylon-llama-l2", generation 1796342400000: `+
+		`Pool spark-berlin/models/pylon-llama declared in ConfigMap "pylon-llama-l2", generation 1796346000000: `+
 			`routing key "tenant-a", model "meta/llama-3.1-8b-instruct", features kv_aware_selection, weight 40`)
 	got := f.endpoint().Status.L2
 	require.NotNil(t, got)
@@ -150,7 +152,7 @@ func TestTransportStepRendersThePool(t *testing.T) {
 
 	// The endpoint goes away: its transport series goes with it.
 	f.deleteEndpoint()
-	f.mustReconcile()
+	f.releasedWithoutMembers()
 	f.mustReconcile()
 	_, ok = f.transportReplicasReady("models/llama")
 	assert.False(t, ok)
@@ -166,7 +168,7 @@ func TestTransportStepNamesDroppedFeatures(t *testing.T) {
 	f := newFixture(t, withObjects(objs...))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "FeaturesDropped",
-		`Pool spark-berlin/models/pylon-llama declared in ConfigMap "pylon-llama-l2", generation 1796342400000: `+
+		`Pool spark-berlin/models/pylon-llama declared in ConfigMap "pylon-llama-l2", generation 1796346000000: `+
 			`routing key "tenant-a", model "meta/llama-3.1-8b-instruct", features kv_aware_selection, weight unset (100); `+
 			`requested features not turned on: stateful_responses (not supported by backend kind openai_http), `+
 			`token_input (not supported by backend kind openai_http), from_the_future (not a known L2 feature)`)
@@ -266,6 +268,33 @@ func TestTransportStepConflict(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "ObjectConflict",
 		`ServiceAccount "pylon-llama" exists and is not controlled by this InferenceEndpoint; the pool is not rendered until it is removed`)
 	f.notFound(&appsv1.Deployment{}, "pylon-llama")
+}
+
+// D-DEP-14 (SRD MDL-17, SVC-04): another endpoint's reconcile created the
+// namespace's L2 CA copy a moment ago. The pool is rendered and accepted,
+// and the endpoint is reconciled again within a second, not reported as a
+// conflict.
+func TestTransportStepCACopyCreatedMeanwhile(t *testing.T) {
+	var raced bool
+	f := newFixture(t, withObjects(withoutReadyTransport(healthyObjects())...), withInterceptors(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Name == testCAConfigMap && cm.Namespace == testNamespace && !raced {
+				raced = true
+				other := cm.DeepCopy()
+				other.OwnerReferences = nil
+				if err := c.Create(ctx, other, opts...); err != nil {
+					return err
+				}
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "configmaps"}, cm.Name)
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}))
+	assert.Equal(t, reconcile.Result{RequeueAfter: transport.ReplicaRetryDelay}, f.mustReconcile())
+	require.True(t, raced)
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
+	assert.Equal(t, int32(1), *f.deployment().Spec.Replicas)
+	assert.NotContains(t, fmt.Sprint(f.events()), "ObjectConflict")
 }
 
 func TestTransportStepScaledToZero(t *testing.T) {

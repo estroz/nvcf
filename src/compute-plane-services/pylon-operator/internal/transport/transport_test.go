@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-logr/logr/funcr"
@@ -848,7 +849,7 @@ func TestReconcileConflicts(t *testing.T) {
 		})
 	}
 
-	for _, kind := range []string{"ServiceAccount", "Declaration", "ConfigMap", "Deployment"} {
+	for _, kind := range []string{"ServiceAccount", "Declaration", "Deployment"} {
 		t.Run(kind+" invisible to the cache", func(t *testing.T) {
 			f := newFixture(t, testConfig(), caSource())
 			f.fail = func(op, k, _ string) error {
@@ -864,6 +865,138 @@ func TestReconcileConflicts(t *testing.T) {
 			assert.Equal(t, int32(0), st.DesiredReplicas)
 		})
 	}
+}
+
+// D-DEP-14 (SRD MDL-17, SVC-04): endpoints of one namespace reconcile at
+// once and share the L2 CA copy. Two created together both find no copy and
+// both create it: the loser renders its transport anyway and retries the
+// copy, which is never reported as a conflict.
+func TestReplicaCreatedTogether(t *testing.T) {
+	f := newFixture(t, testConfig(), caSource())
+	eps := []*pylonv1alpha1.InferenceEndpoint{endpoint(), endpointNamed(testNamespace, "mistral", "uid-mistral")}
+	decls := []*l2.Rendered{declare(t, eps[0]), declare(t, eps[1])}
+	var creates atomic.Int32
+	var bothFoundNone sync.WaitGroup
+	bothFoundNone.Add(2)
+	f.fail = func(op, kind, namespace string) error {
+		if op == "create" && kind == "ConfigMap" && namespace == testNamespace && creates.Add(1) <= 2 {
+			// Both reconciles found no copy; neither creates it before the
+			// other has looked.
+			bothFoundNone.Done()
+			bothFoundNone.Wait()
+		}
+		return nil
+	}
+	states := make([]State, 2)
+	errs := make([]error, 2)
+	var done sync.WaitGroup
+	for i := range eps {
+		done.Add(1)
+		go func(i int) {
+			defer done.Done()
+			states[i], errs[i] = f.r.Reconcile(f.ctx(), eps[i], decls[i], false)
+		}(i)
+	}
+	done.Wait()
+	f.fail = nil
+	retried := 0
+	for i := range eps {
+		require.NoError(t, errs[i])
+		assert.Nil(t, states[i].Problem, eps[i].Name)
+		assert.Equal(t, int32(1), *f.deployment(eps[i]).Spec.Replicas, "rendered anyway: %s", eps[i].Name)
+		if states[i].RetryAfter > 0 {
+			assert.Equal(t, ReplicaRetryDelay, states[i].RetryAfter)
+			retried++
+		}
+	}
+	assert.Equal(t, 1, retried, "the loser retries")
+	assert.Len(t, f.configMap(testNamespace, testCAConfigMap).OwnerReferences, 1)
+
+	// The retry adds the loser as an owner.
+	for i := range eps {
+		st := f.reconcileWith(eps[i], decls[i])
+		assert.Zero(t, st.RetryAfter)
+	}
+	assert.Len(t, f.configMap(testNamespace, testCAConfigMap).OwnerReferences, 2)
+}
+
+// The live read after AlreadyExists tells another endpoint's copy from a
+// foreign object; an update that conflicts with another reconcile retries.
+func TestReplicaRaces(t *testing.T) {
+	alreadyExists := func(op, kind, _ string) error {
+		if op == "create" && kind == "ConfigMap" {
+			return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "configmaps"}, testCAConfigMap)
+		}
+		return nil
+	}
+	live := func(t *testing.T, objs ...client.Object) client.Reader {
+		scheme := runtime.NewScheme()
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
+		return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	}
+	copyNamed := func(labels map[string]string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: testCAConfigMap, Namespace: testNamespace, Labels: labels}}
+	}
+
+	t.Run("another endpoint's copy", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		f.fail = alreadyExists
+		f.r.APIReader = live(t, copyNamed(map[string]string{config.ManagedByLabel: config.ManagedBy}))
+		st := f.reconcile(endpoint())
+		assert.Nil(t, st.Problem)
+		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+		assert.Equal(t, int32(1), st.DesiredReplicas)
+	})
+
+	t.Run("foreign object", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		f.fail = alreadyExists
+		f.r.APIReader = live(t, copyNamed(nil))
+		st := f.reconcile(endpoint())
+		require.NotNil(t, st.Problem)
+		assert.Equal(t, pylonv1alpha1.L2AcceptedReasonObjectConflict, st.Problem.Reason)
+		assert.Equal(t, `ConfigMap "l2-ca" exists and is not managed by pylon-operator; the pool is not rendered until it is removed`, st.Problem.Message)
+		assert.Zero(t, st.RetryAfter)
+		assert.Equal(t, int32(0), st.DesiredReplicas)
+	})
+
+	t.Run("deleted again", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		f.fail = alreadyExists
+		st := f.reconcile(endpoint())
+		assert.Nil(t, st.Problem)
+		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+	})
+
+	t.Run("live read fails", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		f.fail = alreadyExists
+		scheme := runtime.NewScheme()
+		require.NoError(t, clientgoscheme.AddToScheme(scheme))
+		f.r.APIReader = fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return fmt.Errorf("apiserver says no")
+			},
+		}).Build()
+		_, err := f.r.Reconcile(f.ctx(), endpoint(), declare(t, endpoint()), false)
+		assert.EqualError(t, err, `reading ConfigMap models/l2-ca: apiserver says no`)
+	})
+
+	t.Run("update conflict", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		f.reconcile(endpoint())
+		f.fail = func(op, kind, _ string) error {
+			if op == "update" && kind == "ConfigMap" {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, testCAConfigMap, fmt.Errorf("modified"))
+			}
+			return nil
+		}
+		other := endpointNamed(testNamespace, "mistral", "uid-mistral")
+		st := f.reconcile(other)
+		assert.Nil(t, st.Problem)
+		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+		assert.Equal(t, int32(1), *f.deployment(other).Spec.Replicas)
+	})
 }
 
 // D-DEP-14 (SRD MDL-17): owned objects that drift are restored.
@@ -1035,32 +1168,32 @@ func TestRemoveDeclaration(t *testing.T) {
 	require.NoError(t, f.client.Update(context.Background(), cm))
 	f.takeWrites()
 
-	removed, err := f.r.RemoveDeclaration(f.ctx(), ep)
+	prior, err := f.r.RemoveDeclaration(f.ctx(), ep)
 	require.NoError(t, err)
-	assert.True(t, removed)
+	assert.Equal(t, Declared{Exists: true, Declared: true, Generation: declare(t, ep).Declaration.Generation}, prior, "removed by this call")
 	assert.Equal(t, []string{"update ConfigMap models/pylon-llama-l2"}, f.takeWrites())
 	cm = f.configMap(testNamespace, "pylon-llama-l2")
 	assert.Equal(t, map[string]string{"note": "kept"}, cm.Data, "the ConfigMap stays; only pool.json goes")
 
-	removed, err = f.r.RemoveDeclaration(f.ctx(), ep)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), ep)
 	require.NoError(t, err)
-	assert.False(t, removed, "idempotent")
+	assert.Equal(t, Declared{Exists: true}, prior, "idempotent")
 	assert.Empty(t, f.takeWrites())
 
 	// Missing, or not the endpoint's: nothing to do.
 	other := endpointNamed(testNamespace, "mistral", "uid-mistral")
-	removed, err = f.r.RemoveDeclaration(f.ctx(), other)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), other)
 	require.NoError(t, err)
-	assert.False(t, removed)
+	assert.Equal(t, Declared{}, prior)
 	foreign := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "pylon-mistral-l2", Namespace: testNamespace},
 		Data:       map[string]string{l2.DeclarationKey: "users-own"},
 	}
 	require.NoError(t, f.client.Create(context.Background(), foreign))
 	f.takeWrites()
-	removed, err = f.r.RemoveDeclaration(f.ctx(), other)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), other)
 	require.NoError(t, err)
-	assert.False(t, removed)
+	assert.Equal(t, Declared{}, prior)
 	assert.Empty(t, f.takeWrites())
 
 	// Errors.

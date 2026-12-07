@@ -80,6 +80,10 @@ probeInterval: 10s
 # Period of the transport pod metrics scrape, which refreshes L2Routable and
 # L2Coverage. Passed as --scrape-interval.
 scrapeInterval: 5s
+# InferenceEndpoints reconciled at once. Scrapes run in the background and
+# never hold a worker; the backend health probe does. Passed as
+# --max-concurrent-reconciles.
+maxConcurrentReconciles: 8
 
 leaderElection:
   # Passed as --leader-elect. The chart creates a Role for Leases in the

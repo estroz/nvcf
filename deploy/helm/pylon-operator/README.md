@@ -117,9 +117,10 @@ checks types, names, the seed formats and the durations.
 | `l2.caConfigMap` | `""` | Existing ConfigMap in the release namespace whose `ca.crt` key holds the L2 CA bundle. `--l2-ca-configmap`. |
 | `l2.inputTPSCapacity` | `100` | Default input tokens per second of a pool replica, passed to Pylon as `--initial-input-tps`. `--l2-input-tps-capacity`. |
 | `l2.allowedFeatures` | `[]` | L2 features owners may turn on in `spec.l2.features`. Empty allows none. `--l2-allowed-features`. |
-| `l2.removalTimeout` | `2m` | Longest wait for a deleted endpoint's pool to leave L2 before its finalizer is released. `--l2-removal-timeout`. |
+| `l2.removalTimeout` | `2m` | Longest wait for a pool to leave L2: before a deleted endpoint's finalizer is released, and before the transport of a pool withdrawn in place is scaled to zero. `--l2-removal-timeout`. |
 | `probeInterval` | `10s` | Backend health probe period. `--probe-interval`. |
 | `scrapeInterval` | `5s` | Transport metrics scrape period, which refreshes `L2Routable` and `L2Coverage`. `--scrape-interval`. |
+| `maxConcurrentReconciles` | `8` | InferenceEndpoints reconciled at once. Scrapes never hold a worker; the backend health probe does. `--max-concurrent-reconciles`. |
 | `leaderElection.enabled` | `true` | Adds `--leader-elect`. When false, the Deployment uses the `Recreate` strategy. |
 | `installCRDs` | `true` | Render the `InferenceEndpoint` CRD. |
 | `logLevel` | `info` | `--zap-log-level`. |
@@ -146,7 +147,10 @@ Owners write only the `InferenceEndpoint`, with an optional `spec.l2`
 1. **Routing key.** Label each namespace whose models join L2 with its
    routing key. Owners cannot change namespace labels. Without the label an
    endpoint reports `L2Accepted=False` with reason `NoRoutingKey`, and no pool
-   runs:
+   runs. Removing the label from a namespace withdraws its pools in place:
+   `pool.json` goes, and each transport is scaled to zero once no pod is a
+   member (at most `l2.removalTimeout`). Restoring it declares the pools again
+   with a raised generation, so they rejoin at once:
 
    ```bash
    kubectl label namespace models l2.nvidia.com/routing-key=tenant-a
@@ -222,6 +226,12 @@ for three scrape intervals, after which `L2Routable` and `L2Coverage` turn
 If they stay `Unknown`, check that the operator can reach the transport pods,
 for example through a NetworkPolicy.
 
+Scrapes run in the background, never in a reconcile: at most 16 transports
+are read at once, at most 8 pods of one transport at once, 2 seconds per
+scrape and 4 seconds per read. Redirects are not followed, and a response
+over 4 MiB is a failed scrape. Pods whose metrics cannot be reached therefore
+delay no other endpoint.
+
 The transport pods' readiness probe (`/ready`) passes once a pod has joined a
 Stargate replica, so a rollout keeps the old pods until the new ones join. A
 permanent refusal, such as a pool identity missing from Stargate's issuer
@@ -233,7 +243,10 @@ Every `InferenceEndpoint` carries the `l2.nvidia.com/pool` finalizer, which
 the operator releases after the pool has left L2 (at most
 `l2.removalTimeout`). Delete the endpoints while the operator runs, then
 uninstall. Endpoints deleted without the operator stay in `Terminating` until
-it runs again or someone removes the finalizer by hand.
+it runs again or someone removes the finalizer by hand. Deleting a namespace
+deletes its endpoints; the removal creates no object, so the terminating
+namespace cannot hold it, and each finalizer goes at most
+`l2.removalTimeout` after the endpoint's deletion.
 
 Deletion propagation:
 

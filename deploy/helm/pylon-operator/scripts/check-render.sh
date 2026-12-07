@@ -104,6 +104,9 @@ assert_render_fails "'/watchNamespaces/0': 'Team_A' does not match pattern" \
 assert_render_fails "'/transport/replicas': minimum" \
   --values "${ci_values}" \
   --set transport.replicas=0
+assert_render_fails "'/maxConcurrentReconciles': minimum" \
+  --values "${ci_values}" \
+  --set maxConcurrentReconciles=0
 # The L2 platform settings follow Pylon's own pool-path rules.
 assert_render_fails "'/l2/inputTPSCapacity'" \
   --values "${ci_values}" \
@@ -161,6 +164,7 @@ has_arg "${default_args}" "--l2-removal-timeout=2m" || fail "missing --l2-remova
 ! has_arg "${default_args}" "--l2-tls-insecure" || fail "default must verify Stargate's certificate"
 has_arg "${default_args}" "--probe-interval=10s" || fail "missing --probe-interval=10s"
 has_arg "${default_args}" "--scrape-interval=5s" || fail "missing --scrape-interval=5s"
+has_arg "${default_args}" "--max-concurrent-reconciles=8" || fail "missing --max-concurrent-reconciles=8"
 has_arg "${default_args}" "--metrics-bind-address=:8080" || fail "missing --metrics-bind-address"
 has_arg "${default_args}" "--health-probe-bind-address=:8081" || fail "missing --health-probe-bind-address"
 has_arg "${default_args}" "--leader-elect" || fail "leader election must be on by default"
@@ -268,6 +272,7 @@ render "${tuned_manifest}" \
   --set l2.removalTimeout=30s \
   --set probeInterval=30s \
   --set scrapeInterval=15s \
+  --set maxConcurrentReconciles=2 \
   --set metrics.port=9090 \
   --set healthProbe.port=9091 \
   --set-string pylon.image.tag=sha256:0123456789abcdef \
@@ -281,6 +286,7 @@ has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_respo
 has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"
 has_arg "${tuned_args}" "--probe-interval=30s" || fail "probeInterval must reach --probe-interval"
 has_arg "${tuned_args}" "--scrape-interval=15s" || fail "scrapeInterval must reach --scrape-interval"
+has_arg "${tuned_args}" "--max-concurrent-reconciles=2" || fail "maxConcurrentReconciles must reach --max-concurrent-reconciles"
 has_arg "${tuned_args}" "--metrics-bind-address=:9090" || fail "metrics.port must reach --metrics-bind-address"
 has_arg "${tuned_args}" "--health-probe-bind-address=:9091" || fail "healthProbe.port must reach --health-probe-bind-address"
 has_arg "${tuned_args}" "--pylon-image=$(yq -r '.pylon.image.repository' "${ci_values}")@sha256:0123456789abcdef" ||

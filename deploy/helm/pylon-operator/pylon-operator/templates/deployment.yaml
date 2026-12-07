@@ -53,6 +53,7 @@ spec:
             - {{ printf "--transport-replicas=%d" (int .Values.transport.replicas) | quote }}
             - {{ printf "--probe-interval=%s" .Values.probeInterval | quote }}
             - {{ printf "--scrape-interval=%s" .Values.scrapeInterval | quote }}
+            - {{ printf "--max-concurrent-reconciles=%d" (int .Values.maxConcurrentReconciles) | quote }}
             {{- with .Values.l2.discoverySeed }}
             - {{ printf "--l2-discovery-seed=%s" . | quote }}
             {{- end }}

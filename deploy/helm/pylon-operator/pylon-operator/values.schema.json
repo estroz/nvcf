@@ -187,6 +187,12 @@
             "$ref": "#/definitions/duration",
             "description": "Period of the transport pod metrics scrape, which refreshes L2Routable and L2Coverage"
         },
+        "maxConcurrentReconciles": {
+            "type": "integer",
+            "description": "InferenceEndpoints reconciled at once",
+            "minimum": 1,
+            "default": 8
+        },
         "leaderElection": {
             "type": "object",
             "additionalProperties": false,

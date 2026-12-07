@@ -38,9 +38,11 @@ import (
 // notCreatedSuffix ends the message of a missing CA source.
 const notCreatedSuffix = "; the transport Deployment is not created or updated until it exists"
 
-// ReplicaRetryDelay is how soon an endpoint is reconciled again after
-// another endpoint's reconcile wrote the shared L2 CA copy at the same time.
-const ReplicaRetryDelay = time.Second
+// RetryDelay is how soon an endpoint is reconciled again after an object of
+// its pool was found created a moment ago, invisible to the cache (by its
+// previous reconcile, or another endpoint's for the shared L2 CA copy), or
+// after another reconcile updated the shared L2 CA copy at the same time.
+const RetryDelay = time.Second
 
 // D-DEP-09 (SRD MDL-13, PSA-08), D-DEP-08 (SRD MDL-12), D-SEC-02 (SRD SEC-L2-02, PSA-01):
 // the L2 CA is platform configuration, copied next to every pool.
@@ -90,7 +92,7 @@ func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.Inferenc
 // alone and reported as a Problem. Endpoints of one namespace reconcile at
 // once (--max-concurrent-reconciles), so a create can find the copy another
 // endpoint created a moment ago, and an update can conflict with that
-// endpoint's: either is retried after ReplicaRetryDelay, not reported.
+// endpoint's: either is retried after RetryDelay, not reported.
 func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired, src *corev1.ConfigMap) (problem *Problem, retry bool, err error) {
 	key := client.ObjectKeyFromObject(desired)
 	logger := log.FromContext(ctx).WithValues("replica", key.String())
@@ -101,7 +103,10 @@ func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.Infere
 		desired.SetOwnerReferences([]metav1.OwnerReference{ownerRef(ep)})
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				return r.createdMeanwhile(ctx, key)
+				live := &corev1.ConfigMap{}
+				return r.createdMeanwhile(ctx, "ConfigMap", key, live,
+					func() bool { return live.GetLabels()[config.ManagedByLabel] == config.ManagedBy },
+					func() *Problem { return conflict("ConfigMap", key.Name, "is not managed by "+config.ManagedBy) })
 			}
 			return nil, false, fmt.Errorf("creating ConfigMap %s: %w", key, err)
 		}
@@ -135,23 +140,27 @@ func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.Infere
 	return nil, false, nil
 }
 
-// createdMeanwhile handles a create of the copy that found it already there,
-// invisible to the cache. Read past the cache: a copy with the managed-by
-// label is another endpoint's, created a moment ago, and is retried; anything
-// else is a foreign object, reported as a Problem.
-func (r *Reconciler) createdMeanwhile(ctx context.Context, key client.ObjectKey) (problem *Problem, retry bool, err error) {
-	live := &corev1.ConfigMap{}
+// D-DEP-14 (SRD MDL-17, SVC-04): a create that finds its object already there
+// is told apart from a name taken by someone else.
+//
+// createdMeanwhile handles a create of kind that found key taken although the
+// cache held no such object. It reads the object past the cache into live.
+// One of the pool (ours) was created a moment ago, by the endpoint's
+// previous reconcile or, for the shared L2 CA copy, by another endpoint's,
+// and the cache has not seen it yet: the step is retried after RetryDelay,
+// not reported. One deleted again since is retried too. Anything else is
+// reported as foreign returns it.
+func (r *Reconciler) createdMeanwhile(ctx context.Context, kind string, key client.ObjectKey, live client.Object, ours func() bool, foreign func() *Problem) (problem *Problem, retry bool, err error) {
 	if err := r.apiReader().Get(ctx, key, live); err != nil {
 		if apierrors.IsNotFound(err) {
-			// Deleted again since: the next reconcile creates it.
 			return nil, true, nil
 		}
-		return nil, false, fmt.Errorf("reading ConfigMap %s: %w", key, err)
+		return nil, false, fmt.Errorf("reading %s %s: %w", kind, key, err)
 	}
-	if live.GetLabels()[config.ManagedByLabel] != config.ManagedBy {
-		return conflict("ConfigMap", key.Name, "is not managed by "+config.ManagedBy), false, nil
+	if !ours() {
+		return foreign(), false, nil
 	}
-	log.FromContext(ctx).V(1).Info("Another endpoint's reconcile created the L2 CA replica first; retrying", "replica", key.String())
+	log.FromContext(ctx).V(1).Info("The object was created a moment ago and the cache has not seen it; retrying", "kind", kind, "object", key.String())
 	return nil, true, nil
 }
 

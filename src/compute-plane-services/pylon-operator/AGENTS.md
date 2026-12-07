@@ -145,13 +145,15 @@ directives here.
   pod-template annotation only. Any change to rendering rolls every transport
   Deployment once. The declaration (`spec.l2`, routing key, generation) is
   not in the template: it reaches the pods through the mounted ConfigMap.
-- The L2 CA copy is shared by the endpoints of a namespace, which reconcile
-  at once. A create that finds the copy already there reads it past the
-  cache (`transport.Reconciler.APIReader`): a copy with the managed-by label
-  is another endpoint's, so the endpoint renders its transport anyway and is
-  reconciled again after a second (`State.RetryAfter`); an update conflict
-  is retried the same way. Only a copy without the label is an
-  `ObjectConflict`.
+- A create that finds its object already there although the cache had none
+  reads it past the cache (`transport.Reconciler.APIReader`,
+  `createdMeanwhile`). The endpoint's own ServiceAccount, declaration
+  ConfigMap or Deployment, created by its previous reconcile and not yet in
+  the cache, and a copy of the L2 CA with the managed-by label (shared by
+  the endpoints of a namespace, which reconcile at once) are retried after
+  a second (`State.RetryAfter`), not reported; the transport is rendered
+  anyway. An update conflict on the CA copy is retried the same way. Only
+  an object of another owner is an `ObjectConflict`.
 - Stargate replica IDs come from the transport pods' `/metrics`, which the
   tenant's image serves: condition messages quote at most three, each cut
   to 64 characters and escaped to ASCII.
@@ -189,35 +191,47 @@ directives here.
   `status.l2.generation` and the generation in the ConfigMap
   (`l2.GenerationFloor`). The ConfigMap is writable in the tenant's
   namespace, so a value there more than an hour ahead of the operator's
-  clock is ignored (Warning `ImplausibleGeneration`), and the arithmetic
-  saturates at `math.MaxInt64`. With both lost, the next declaration is a
+  clock, or above the int64 range, is ignored; so is such a value in
+  status. Warning `ImplausibleGeneration` is emitted when the declaration or
+  the status replaces it, once per bad write. The arithmetic saturates at
+  `math.MaxInt64`. With both lost, the next declaration is a
   first declaration again and takes the current time, above any tombstone
   of the old pool. `desired_state` is always `active` (see
   `l2.desiredState`); the platform drain (L2Drain) is not implemented.
 - `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
   is not supported while Pylon reaches its engine through a ClusterIP Service
   (SDD Q-10); see `l2.supportedFeatures`.
+- Withdrawal evidence, per pod (`membership.Sample.Left`): with Pylon's
+  withdrawal gauges, a pod has left when it has no pool proxy, withdrew at
+  exactly the generation being withdrawn (`cause` `deleted` or `refused`),
+  or is `undeclared`; from an older Pylon, when it is a member of no
+  Stargate replica. The generation being withdrawn is the floor of
+  `status.l2.generation` and `pool.json`, carried into status before the key
+  goes. A withdrawal settles when a read scraped every running pod and found
+  each has left. Removing `pool.json` invalidates the endpoint's membership
+  snapshot (`MembershipReader.Invalidate`), so no read begun before the
+  removal counts; reads also count only from the second after the start
+  (whole seconds, rounded up).
 - Removal: the reconciler adds `l2.nvidia.com/pool` before any pool object
   exists. On deletion it removes `pool.json` from the ConfigMap (and keeps the
-  ConfigMap) and records when in `status.l2.withdrawnAt`, waits until a
-  membership read that began after the removal scraped every running
-  transport pod and found each a member of nothing, or until
-  `--l2-removal-timeout` passes, then releases the finalizer. `withdrawnAt`
-  has whole seconds, so reads count from the next second; with nothing to
-  remove they count from the second after the `deletionTimestamp`. The bound
-  runs from `deletionTimestamp` and is checked first; past it nothing holds
-  the finalizer: not a member pod, not unreadable metrics, not a failing
-  ConfigMap update. The flow creates nothing, so a namespace being deleted
-  (which refuses new objects) cannot wedge it; the envtest
+  ConfigMap), waits until the withdrawal settles or `--l2-removal-timeout`
+  passes, then releases the finalizer. The bound runs from
+  `deletionTimestamp` and is checked first; past it nothing holds the
+  finalizer: not a pod that has not left, not unreadable metrics, not a
+  failing ConfigMap update. The flow creates nothing, so a namespace being
+  deleted (which refuses new objects) cannot wedge it; the envtest
   `TestNamespaceDeletionReleasesTheFinalizer` covers that.
 - In-place withdrawal: a refused declaration (for example the namespace lost
   its routing key label) withdraws a declared pool the same way while the
-  endpoint lives. The transport step removes `pool.json`, records
-  `status.l2.withdrawnAt`, keeps the transport running
-  (`transport.Reconcile` with `withdrawing`) until a read that began in the
-  second after `withdrawnAt` or later finds no member, or
-  `--l2-removal-timeout` after `withdrawnAt`, and then
-  scales the transport to zero. It never scales a transport up while
+  endpoint lives. `status.l2.withdrawnAt` records the first attempt to remove
+  `pool.json` and starts the bound; it stands while the removal keeps
+  failing, and one from before `status.l2.declaredAt` (when a declaring
+  `pool.json` was last written) belongs to an earlier withdrawal and
+  restarts: the Dynamo operator's rule. The transport keeps running
+  (`transport.Reconcile` with `withdrawing`) until the withdrawal settles,
+  or `--l2-removal-timeout` after `withdrawnAt`, and is then scaled to zero,
+  also when `pool.json` could not be removed (Warning
+  `PoolDeclarationNotRemoved`). It never scales a transport up while
   withdrawn. Events: `PoolWithdrawing`, then `PoolWithdrawn` or the Warning
   `PoolWithdrawalTimedOut`, and `PoolRedeclared` when the pool is declared
   again with a raised generation.
@@ -246,19 +260,32 @@ V(1) and counted in `nvcf_pylon_operator_scrape_failures_total`; the pod's
 last good reading stands in for three scrape intervals (`Observer.MaxReuse`),
 after which its membership is unknown.
 
-It reads `pylon_l2_stargate_member{stargate}` (1 while that Stargate replica
-counts the pod a member) and `pylon_l2_joined`, pinned by Pylon's tests.
+It reads `pylon_l2_stargate_member{stargate,refusal}` (1 while that Stargate
+replica counts the pod a member; `refusal` is pool-link's code of a
+not-member answer), `pylon_l2_joined`, `pylon_l2_stargate_replicas{state,refusal}`,
+`pylon_l2_withdrawn{cause}` and `pylon_l2_withdrawn_generation`, pinned by
+Pylon's tests, in both shapes: a Pylon from before the refusal codes exports
+the member series without `refusal` and no withdrawal gauges. A refusal code
+outside pool-link's seven counts as `other`.
 
 Reasons, in order:
 
-- `L2Routable`: True `Member` when any pod is known to be a member of any
-  Stargate replica, also while `Ready` is False and while the pool is
-  withdrawn in place; else `NotAccepted` while it is withdrawn; else
-  `TransportPodsNotRunning` when no pod runs; else Unknown
-  `MetricsUnavailable` while a running pod's membership is unknown; else
-  `WaitingForUpstream` while `Ready` is not True; else `Pending` while no pod
-  reports a Stargate replica; else `NotMember`. Pylon exports no refusal
-  reason, so `NotMember` points at the pods' logs.
+- `L2Routable`: False `PoolWithdrawnByStargate` when a running pod shows
+  `pylon_l2_withdrawn{cause="refused"}` at the declared generation and the
+  pool is not withdrawing: Stargate holds a withdrawal of that generation.
+  The transition emits one Warning event. The operator does not raise the
+  generation on its own (SDD D-DEP-12); the platform restores the pool by
+  removing and restoring the routing key label once the withdrawal
+  finished, or the owner by recreating the endpoint. Else True `Member` when
+  any pod is known to be a member of any Stargate replica, also while
+  `Ready` is False and while the pool is withdrawn in place; else
+  `NotAccepted` while it is withdrawn; else `TransportPodsNotRunning` when
+  no pod runs; else Unknown `MetricsUnavailable` while a running pod's
+  membership is unknown; else `WaitingForUpstream` while `Ready` is not
+  True; else `Pending` while no pod reports a Stargate replica; else
+  `NotMember`. `Member` and `NotMember` messages name the refusal codes the
+  pods report, and so does an accepted `L2Accepted`; from an older Pylon
+  `NotMember` points at the pods' logs.
 - `L2Coverage`: True `AllStargates` when every Stargate replica some pod
   reports counts some pod a member; Unknown `MetricsUnavailable` when a
   replica lacks a known member while a pod's membership is unknown, or

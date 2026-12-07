@@ -18,14 +18,24 @@ limitations under the License.
 // Package membership is the L2 membership observer. It scrapes Pylon's
 // /metrics on every transport pod of an InferenceEndpoint and derives the
 // L2Routable and L2Coverage conditions and status.l2's membership counts
-// from pylon_l2_stargate_member{stargate}, one series per Stargate replica
-// the pod's relay role knows: 1 while that replica counts the pod a member.
-// It never contacts Stargate.
+// from pylon_l2_stargate_member{stargate,refusal}, one series per Stargate
+// replica the pod's relay role knows: 1 while that replica counts the pod a
+// member, with the refusal code of a not-member answer. It also reads the
+// withdrawal gauges pylon_l2_withdrawn{cause} and
+// pylon_l2_withdrawn_generation. It never contacts Stargate.
 //
-// Implements SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): status read from
-// the proxies' membership metrics, the way the operator scraped Pylon's
-// registration metrics before L2. The removal finalizer (D-DEP-13) uses the
-// same snapshot to see when no transport pod is a member any longer.
+// Implements SDD 5:
+//   - D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): status read from the proxies'
+//     membership metrics, the way the operator scraped Pylon's registration
+//     metrics before L2. A refused announcement surfaces with Stargate's
+//     refusal code on L2Routable and L2Accepted, and a pod withdrawn
+//     because Stargate refused the declared generation as withdrawn sets
+//     L2Routable False with reason PoolWithdrawnByStargate.
+//   - D-DEP-13 (SRD MDL-16, PRL-02): the removal and the in-place withdrawal
+//     use the same snapshot for positive evidence that every pod has left
+//     (Sample.Left): with the withdrawal gauges, withdrawn at the generation
+//     being withdrawn, or never declared; from an older Pylon, a member of
+//     no Stargate replica.
 //
 // Only the pods of the endpoint's own transport are observed: pods whose
 // controller is a ReplicaSet controlled by the transport Deployment, which
@@ -43,10 +53,10 @@ limitations under the License.
 // no transport pod ever opened a control stream with has no series, so it is
 // not counted: Pylon exports no metric for replicas it could not reach.
 //
-// Design note: D-DEP-12 asks for a refused announcement to show Stargate's
-// reason. Pylon keeps the reason in its relay role (pool-link's
-// MemberState::NotMember) and logs it, but exports no metric with it, so the
-// NotMember message points at the transport pods' logs instead.
+// Compatibility kept: both shapes of Pylon's series are read (see Parse).
+// From a Pylon without the refusal label the NotMember message points at
+// the transport pods' logs, and without the withdrawal gauges a pod has
+// left when it is a member of nothing, as before.
 package membership
 
 import (
@@ -197,6 +207,74 @@ func (s Snapshot) Listed() []string {
 		}
 	}
 	return sortedKeys(set)
+}
+
+// NotLeft returns the running pods scraped in this observation that have
+// not left the pool withdrawn at generation (Sample.Left), by name.
+func (s Snapshot) NotLeft(generation int64) []string {
+	var out []string
+	for _, p := range s.Pods {
+		if p.Running && p.Scraped && !p.Sample.Left(generation) {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): pods that
+// withdrew because Stargate refused the declared generation as withdrawn.
+//
+// RefusedAt returns the running pods, with a known reading, whose replica
+// withdrew the pool at generation because a Stargate replica refused it as
+// withdrawn, by name. None when generation is 0 (no declared generation).
+func (s Snapshot) RefusedAt(generation int64) []string {
+	var out []string
+	for _, p := range s.Pods {
+		w := p.Sample.Withdrawal
+		if generation > 0 && p.Running && p.Known() && w != nil && w.Cause == WithdrawalRefused && w.Generation == generation {
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a refused announcement surfaces
+// with Stargate's refusal code.
+//
+// RefusalMessage counts the not-member answers with a refusal code in every
+// known pod's reading, by code: "Stargate replicas refused 3 announcements:
+// not_authorized (1), routing_key_conflict (2)". Empty when there is none,
+// which is always the case from a Pylon without the refusal label. The
+// codes are bounded, so the message is.
+func (s Snapshot) RefusalMessage() string {
+	byCode := map[string]int{}
+	total := 0
+	for _, p := range s.Pods {
+		if !p.Known() {
+			continue
+		}
+		for _, code := range p.Sample.Refusals {
+			byCode[code]++
+			total++
+		}
+	}
+	if total == 0 {
+		return ""
+	}
+	codes := make([]string, 0, len(byCode))
+	for code := range byCode {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	parts := make([]string, 0, len(codes))
+	for _, code := range codes {
+		parts = append(parts, fmt.Sprintf("%s (%d)", code, byCode[code]))
+	}
+	noun := "announcements"
+	if total == 1 {
+		noun = "announcement"
+	}
+	return fmt.Sprintf("Stargate replicas refused %d %s: %s", total, noun, strings.Join(parts, ", "))
 }
 
 // Replicas is status.l2.replicas: one entry per pod, sorted by pod name.
@@ -463,25 +541,50 @@ type Verdict[R ~string] struct {
 // D-DEP-12 (SRD MDL-15, MDL-02): routable means at least one replica is a
 // member of at least one Stargate replica.
 //
-// Routable applies the reasons of L2Routable in order: Member when any pod
-// is known to be a member of any Stargate replica, whatever the backend does
-// (Ready False with L2Routable True is the shape of a backend outage), even
-// while a refused pool is withdrawn in place; NotAccepted otherwise while it
-// is withdrawn; TransportPodsNotRunning when no pod runs; Unknown with
-// MetricsUnavailable while a running pod's membership is unknown, since that
-// pod may be the member; WaitingForUpstream while Ready is not True, since
-// Pylon waits for the backend before it joins; Pending while no pod reports
-// a Stargate replica; NotMember otherwise. st is the transport step's State and ready
+// Routable applies the reasons of L2Routable in order:
+// PoolWithdrawnByStargate when a running pod withdrew because Stargate
+// refused the declared generation (st.Generation) as withdrawn, while the
+// pool is declared; Member when any pod is known to be a member of any
+// Stargate replica, whatever the backend does (Ready False with L2Routable
+// True is the shape of a backend outage), even while a refused pool is
+// withdrawn in place; NotAccepted otherwise while it is withdrawn;
+// TransportPodsNotRunning when no pod runs; Unknown with MetricsUnavailable
+// while a running pod's membership is unknown, since that pod may be the
+// member; WaitingForUpstream while Ready is not True, since Pylon waits for
+// the backend before it joins; Pending while no pod reports a Stargate
+// replica; NotMember otherwise. Member and NotMember messages name the
+// refusal codes the pods report. st is the transport step's State and ready
 // is whether Ready is True.
 func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.L2RoutableReason] {
 	members := s.Members()
+	refusals := s.RefusalMessage()
+	var refused []string
+	if !st.Withdrawing {
+		refused = s.RefusedAt(st.Generation)
+	}
 	switch {
-	case len(members) > 0:
+	case len(refused) > 0:
+		// D-DEP-03 (SRD MDL-01): reported, never answered by raising the
+		// generation, which would override a withdrawal a replica really sent.
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionTrue,
-			Reason: pylonv1alpha1.L2RoutableReasonMember,
-			Message: fmt.Sprintf("%d of %d transport pods are members of %s",
-				s.MemberPods(), len(s.Pods), describe(members)),
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate,
+			Message: fmt.Sprintf("Transport pods %s withdrew the pool because Stargate refused generation %d as withdrawn "+
+				"(it holds a withdrawal of this generation); no pod rejoins until a higher generation is declared, "+
+				"which the operator does when the namespace's routing key label is removed and, once the withdrawal finished, restored, "+
+				"or when the InferenceEndpoint is recreated",
+				names(refused), st.Generation),
+		}
+	case len(members) > 0:
+		msg := fmt.Sprintf("%d of %d transport pods are members of %s",
+			s.MemberPods(), len(s.Pods), describe(members))
+		if refusals != "" {
+			msg += "; " + refusals
+		}
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status:  metav1.ConditionTrue,
+			Reason:  pylonv1alpha1.L2RoutableReasonMember,
+			Message: msg,
 		}
 	case st.Withdrawing:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
@@ -519,6 +622,15 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		}
 	}
+	if refusals != "" {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+			Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member; %s. "+
+				"Check the namespace's routing key, model and service account in Stargate's issuer registry",
+				describe(listed), refusals),
+		}
+	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
@@ -526,6 +638,14 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry",
 			describe(listed)),
 	}
+}
+
+// names lists pod names, at most maxListed of them.
+func names(pods []string) string {
+	if len(pods) > maxListed {
+		return strings.Join(pods[:maxListed], ", ") + fmt.Sprintf(" and %d more", len(pods)-maxListed)
+	}
+	return strings.Join(pods, ", ")
 }
 
 // D-DEP-12 (SRD MDL-15, OBS-11): coverage means every listed Stargate

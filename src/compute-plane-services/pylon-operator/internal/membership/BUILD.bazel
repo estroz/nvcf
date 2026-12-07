@@ -41,6 +41,7 @@ go_test(
         "membership_test.go",
         "poller_test.go",
         "scrape_test.go",
+        "shapes_test.go",
     ],
     embed = [":membership"],
     deps = [

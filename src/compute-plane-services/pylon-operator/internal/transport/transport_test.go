@@ -20,6 +20,7 @@ package transport
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -264,9 +265,11 @@ func TestReconcileCreatesThePool(t *testing.T) {
 
 	st := f.reconcileWith(ep, decl)
 	assert.Equal(t, State{
-		DeploymentName:  "pylon-llama",
-		PodLabels:       map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
-		DesiredReplicas: 1,
+		DeploymentName:     "pylon-llama",
+		PodLabels:          map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
+		DesiredReplicas:    1,
+		Generation:         decl.Declaration.Generation,
+		DeclarationWritten: true,
 	}, st)
 	assert.Equal(t, []string{
 		"create ServiceAccount models/pylon-llama",
@@ -610,6 +613,22 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	assert.True(t, st.ScaledToZero)
 }
 
+// D-DEP-13 (SRD MDL-16): DeclarationWritten tells a written pool.json, which
+// moves status.l2.declaredAt, from an unchanged one or a label repair.
+func TestDeclarationWritten(t *testing.T) {
+	f := newFixture(t, testConfig(), caSource())
+	ep := endpoint()
+	assert.True(t, f.reconcile(ep).DeclarationWritten, "created")
+	assert.False(t, f.reconcile(ep).DeclarationWritten, "unchanged")
+	cm := f.configMap(testNamespace, "pylon-llama-l2")
+	delete(cm.Labels, config.ManagedByLabel)
+	require.NoError(t, f.client.Update(context.Background(), cm))
+	assert.False(t, f.reconcile(ep).DeclarationWritten, "a label repair only")
+	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](5)}
+	assert.True(t, f.reconcile(ep).DeclarationWritten, "tuned")
+	assert.False(t, f.reconcileWith(ep, nil).DeclarationWritten, "refused")
+}
+
 // D-DEP-03 (SRD MDL-01): Declaration reads back what the ConfigMap holds,
 // the floor of the next generation.
 func TestDeclaration(t *testing.T) {
@@ -637,6 +656,26 @@ func TestDeclaration(t *testing.T) {
 	got, err = f.r.Declaration(f.ctx(), ep)
 	require.NoError(t, err)
 	assert.Equal(t, Declared{Exists: true, Declared: true}, got, "an unreadable generation is no floor")
+
+	// D-DEP-03 (SRD MDL-01): a tenant's value above the int64 range
+	// saturates, so the floor ignores it as implausible; a negative or
+	// fractional one is none.
+	for written, want := range map[string]int64{
+		`{"generation":9223372036854775807}`: math.MaxInt64,
+		`{"generation":9223372036854775808}`: math.MaxInt64,
+		`{"generation":1e30}`:                math.MaxInt64,
+		`{"generation":-5}`:                  0,
+		`{"generation":1.5}`:                 0,
+		`{"generation":"1796342400000"}`:     0,
+		`{"generation":1796342400000,"x":1}`: 1796342400000,
+	} {
+		cm := f.configMap(testNamespace, "pylon-llama-l2")
+		cm.Data = map[string]string{l2.DeclarationKey: written}
+		require.NoError(t, f.client.Update(context.Background(), cm))
+		got, err = f.r.Declaration(f.ctx(), ep)
+		require.NoError(t, err)
+		assert.Equal(t, Declared{Exists: true, Declared: true, Generation: want}, got, written)
+	}
 
 	other := endpointNamed(testNamespace, "mistral", "uid-mistral")
 	foreign := &corev1.ConfigMap{
@@ -849,22 +888,81 @@ func TestReconcileConflicts(t *testing.T) {
 		})
 	}
 
+	// D-DEP-14 (SRD MDL-17, SVC-04): a create that finds the name taken
+	// although the cache had no such object reads it past the cache. The
+	// endpoint's own object, created by its previous reconcile and not yet in
+	// the cache, is retried, not reported; so is one deleted again since.
+	// Another owner's is a conflict.
+	ep := endpoint()
+	owned := map[string]client.Object{
+		"ServiceAccount": ServiceAccount(ep),
+		"Declaration":    DeclarationConfigMap(ep, "{}"),
+		"Deployment":     Deployment(ep, testConfig(), 1),
+	}
 	for _, kind := range []string{"ServiceAccount", "Declaration", "Deployment"} {
-		t.Run(kind+" invisible to the cache", func(t *testing.T) {
-			f := newFixture(t, testConfig(), caSource())
-			f.fail = func(op, k, _ string) error {
-				if op == "create" && k == kind {
-					return apierrors.NewAlreadyExists(schema.GroupResource{Resource: kind}, "x")
-				}
-				return nil
+		alreadyExists := func(op, k, _ string) error {
+			if op == "create" && k == kind {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: kind}, "x")
 			}
+			return nil
+		}
+		t.Run(kind+" invisible to the cache, ours", func(t *testing.T) {
+			f := newFixture(t, testConfig(), caSource())
+			f.fail = alreadyExists
+			f.r.APIReader = liveReader(t, owned[kind])
+			st := f.reconcile(endpoint())
+			assert.Nil(t, st.Problem)
+			assert.Equal(t, RetryDelay, st.RetryAfter)
+		})
+		t.Run(kind+" invisible to the cache, deleted again", func(t *testing.T) {
+			f := newFixture(t, testConfig(), caSource())
+			f.fail = alreadyExists
+			st := f.reconcile(endpoint())
+			assert.Nil(t, st.Problem)
+			assert.Equal(t, RetryDelay, st.RetryAfter)
+		})
+		t.Run(kind+" invisible to the cache, another owner's", func(t *testing.T) {
+			f := newFixture(t, testConfig(), caSource())
+			f.fail = alreadyExists
+			foreign := owned[kind].DeepCopyObject().(client.Object)
+			foreign.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "someone-else", UID: "uid-else", Controller: ptr.To(true)}})
+			f.r.APIReader = liveReader(t, foreign)
 			st := f.reconcile(endpoint())
 			require.NotNil(t, st.Problem)
 			assert.Equal(t, pylonv1alpha1.L2AcceptedReasonObjectConflict, st.Problem.Reason)
-			assert.Contains(t, st.Problem.Message, "is not managed by pylon-operator")
+			assert.Contains(t, st.Problem.Message, "is not controlled by this InferenceEndpoint")
+			assert.Zero(t, st.RetryAfter)
 			assert.Equal(t, int32(0), st.DesiredReplicas)
 		})
+		t.Run(kind+" invisible to the cache, live read fails", func(t *testing.T) {
+			f := newFixture(t, testConfig(), caSource())
+			f.fail = alreadyExists
+			f.r.APIReader = failingReader(t)
+			_, err := f.r.Reconcile(f.ctx(), endpoint(), declare(t, endpoint()), false)
+			assert.ErrorContains(t, err, "apiserver says no")
+		})
 	}
+}
+
+// liveReader reads objs past the cache.
+func liveReader(t *testing.T, objs ...client.Object) client.Reader {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	require.NoError(t, pylonv1alpha1.AddToScheme(scheme))
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+}
+
+// failingReader fails every read.
+func failingReader(t *testing.T) client.Reader {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	return fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return fmt.Errorf("apiserver says no")
+		},
+	}).Build()
 }
 
 // D-DEP-14 (SRD MDL-17, SVC-04): endpoints of one namespace reconcile at
@@ -905,7 +1003,7 @@ func TestReplicaCreatedTogether(t *testing.T) {
 		assert.Nil(t, states[i].Problem, eps[i].Name)
 		assert.Equal(t, int32(1), *f.deployment(eps[i]).Spec.Replicas, "rendered anyway: %s", eps[i].Name)
 		if states[i].RetryAfter > 0 {
-			assert.Equal(t, ReplicaRetryDelay, states[i].RetryAfter)
+			assert.Equal(t, RetryDelay, states[i].RetryAfter)
 			retried++
 		}
 	}
@@ -944,7 +1042,7 @@ func TestReplicaRaces(t *testing.T) {
 		f.r.APIReader = live(t, copyNamed(map[string]string{config.ManagedByLabel: config.ManagedBy}))
 		st := f.reconcile(endpoint())
 		assert.Nil(t, st.Problem)
-		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+		assert.Equal(t, RetryDelay, st.RetryAfter)
 		assert.Equal(t, int32(1), st.DesiredReplicas)
 	})
 
@@ -965,7 +1063,7 @@ func TestReplicaRaces(t *testing.T) {
 		f.fail = alreadyExists
 		st := f.reconcile(endpoint())
 		assert.Nil(t, st.Problem)
-		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+		assert.Equal(t, RetryDelay, st.RetryAfter)
 	})
 
 	t.Run("live read fails", func(t *testing.T) {
@@ -994,7 +1092,7 @@ func TestReplicaRaces(t *testing.T) {
 		other := endpointNamed(testNamespace, "mistral", "uid-mistral")
 		st := f.reconcile(other)
 		assert.Nil(t, st.Problem)
-		assert.Equal(t, ReplicaRetryDelay, st.RetryAfter)
+		assert.Equal(t, RetryDelay, st.RetryAfter)
 		assert.Equal(t, int32(1), *f.deployment(other).Spec.Replicas)
 	})
 }

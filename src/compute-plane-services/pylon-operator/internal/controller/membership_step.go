@@ -53,6 +53,10 @@ type MembershipReader interface {
 	NextScrape(interval time.Duration) time.Duration
 	// Forget drops what the reader knows about an endpoint that is gone.
 	Forget(key types.NamespacedName)
+	// Invalidate drops key's snapshot, and the result of any read begun
+	// before the call: pool.json was just removed, so no reading from
+	// before counts.
+	Invalidate(key types.NamespacedName)
 }
 
 // membershipStep is the membership observer: L2Routable, L2Coverage and the
@@ -64,13 +68,15 @@ type membershipStep struct {
 func (s *membershipStep) Name() string { return StepMembership }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from
-// pylon_l2_stargate_member, refreshed every scrape interval.
+// pylon_l2_stargate_member and the withdrawal gauges, refreshed every scrape
+// interval.
 //
 // Run leaves both conditions to a fast negative of the transport step.
 // Otherwise it takes the latest snapshot of the transport pods and asks for
 // the next reconcile within the scrape interval, with jitter, so status
-// follows membership while the endpoint exists. Before the first read
-// completes it leaves both conditions as they are.
+// follows membership while the endpoint exists. Refusal codes the pods
+// report are named in L2Routable and, while it is True, in L2Accepted.
+// Before the first read completes it leaves the conditions as they are.
 func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if _, ok := rc.TransportFastNegative(); ok {
 		return nil
@@ -90,6 +96,13 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	coverage := membership.Coverage(snap, routable)
 	rc.SetL2Routable(routable.Status, routable.Reason, routable.Message)
 	rc.SetL2Coverage(coverage.Status, coverage.Reason, coverage.Message)
+	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): an accepted declaration whose
+	// announcements Stargate refuses names the refusal codes.
+	if accepted := rc.Condition(pylonv1alpha1.ConditionL2Accepted); accepted != nil && accepted.Status == metav1.ConditionTrue {
+		if refusals := snap.RefusalMessage(); refusals != "" {
+			rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReason(accepted.Reason), accepted.Message+"; "+refusals)
+		}
+	}
 	if ep.Status.L2 == nil {
 		ep.Status.L2 = &pylonv1alpha1.L2Status{}
 	}

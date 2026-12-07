@@ -46,6 +46,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -102,9 +103,16 @@ type State struct {
 	Withdrawing bool
 	// ScaledDown is true when this reconcile scaled the transport to zero.
 	ScaledDown bool
-	// RetryAfter asks for the next reconcile this soon: another endpoint's
-	// reconcile wrote the namespace's shared L2 CA copy at the same time.
+	// RetryAfter asks for the next reconcile this soon: an object of the
+	// pool was created a moment ago, by this endpoint's previous reconcile or
+	// by another endpoint's, and the cache has not seen it yet.
 	RetryAfter time.Duration
+	// Generation is the generation of the declaration rendered in this
+	// reconcile; 0 without one.
+	Generation int64
+	// DeclarationWritten is true when this reconcile wrote pool.json: it
+	// created the declaration ConfigMap or changed its content.
+	DeclarationWritten bool
 	// Problem is set when the pool could not be rendered.
 	Problem *Problem
 }
@@ -202,15 +210,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		return st, nil
 	}
 
-	problem, retry, err := r.render(ctx, ep, decl)
+	if decl != nil {
+		st.Generation = decl.Declaration.Generation
+	}
+	out, err := r.render(ctx, ep, decl)
 	if err != nil {
 		return st, err
 	}
-	if retry {
-		st.RetryAfter = ReplicaRetryDelay
+	st.DeclarationWritten = out.wrote
+	if out.retry {
+		st.RetryAfter = RetryDelay
 	}
-	if decl == nil || problem != nil {
-		st.Problem = problem
+	if decl == nil || out.problem != nil {
+		st.Problem = out.problem
 		if existing != nil {
 			st.ReadyReplicas = existing.Status.ReadyReplicas
 			st.DesiredReplicas = ptr.Deref(existing.Spec.Replicas, 1)
@@ -233,9 +245,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 	if existing == nil {
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				// Invisible to the cache, so it lacks the managed-by label.
-				st.Problem = conflict("Deployment", desired.Name, "is not managed by "+config.ManagedBy)
-				return st, nil
+				live := &appsv1.Deployment{}
+				problem, retry, err := r.createdMeanwhile(ctx, "Deployment", client.ObjectKeyFromObject(desired), live,
+					func() bool { return metav1.IsControlledBy(live, ep) },
+					func() *Problem { return notControlled("Deployment", live, ep) })
+				if retry {
+					st.RetryAfter = RetryDelay
+				}
+				st.Problem = problem
+				return st, err
 			}
 			return st, fmt.Errorf("creating Deployment %q: %w", desired.Name, err)
 		}
@@ -259,24 +277,40 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 	return st, r.update(ctx, existing, desired)
 }
 
+// rendered is the outcome of render.
+type rendered struct {
+	// problem stops the rendering.
+	problem *Problem
+	// retry: an object was created a moment ago and the cache has not seen
+	// it; it exists, so the transport is rendered anyway.
+	retry bool
+	// wrote: pool.json was written.
+	wrote bool
+}
+
 // render writes the ServiceAccount, the declaration and the CA copy. It
-// writes nothing without a declaration and stops at the first Problem. retry
-// is true when another endpoint's reconcile wrote the shared CA copy at the
-// same time; the copy exists, so the transport is rendered anyway.
-func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (problem *Problem, retry bool, err error) {
+// writes nothing without a declaration and stops at the first Problem.
+func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (rendered, error) {
+	var out rendered
 	if decl == nil {
-		return nil, false, nil
+		return out, nil
 	}
-	if p, err := r.ensureServiceAccount(ctx, ep); p != nil || err != nil {
-		return p, false, err
+	problem, retry, err := r.ensureServiceAccount(ctx, ep)
+	if problem != nil || err != nil {
+		return rendered{problem: problem}, err
 	}
-	if p, err := r.ensureDeclaration(ctx, ep, decl.JSON); p != nil || err != nil {
-		return p, false, err
+	out.retry = retry
+	problem, retry, out.wrote, err = r.ensureDeclaration(ctx, ep, decl.JSON)
+	if problem != nil || err != nil {
+		return rendered{problem: problem, wrote: out.wrote}, err
 	}
+	out.retry = out.retry || retry
 	if r.config.L2.CAConfigMap == "" {
-		return nil, false, nil
+		return out, nil
 	}
-	return r.replicateCA(ctx, ep)
+	problem, retry, err = r.replicateCA(ctx, ep)
+	out.problem, out.retry = problem, out.retry || retry
+	return out, err
 }
 
 // conflict is the Problem of an object the pool needs whose name is taken.
@@ -308,26 +342,30 @@ func notControlled(kind string, obj metav1.Object, ep *pylonv1alpha1.InferenceEn
 // ensureServiceAccount creates the pool's ServiceAccount, or restores the
 // operator's labels and automount setting on it. A same-named account the
 // endpoint does not control is a Problem: adopting it would give another
-// owner's identity to this pool.
-func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (*Problem, error) {
+// owner's identity to this pool. One the endpoint created a moment ago,
+// which the cache has not seen, is retried (createdMeanwhile).
+func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (problem *Problem, retry bool, err error) {
 	desired := ServiceAccount(ep)
 	existing := &corev1.ServiceAccount{}
-	err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	err = r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				return conflict("ServiceAccount", desired.Name, "is not managed by "+config.ManagedBy), nil
+				live := &corev1.ServiceAccount{}
+				return r.createdMeanwhile(ctx, "ServiceAccount", client.ObjectKeyFromObject(desired), live,
+					func() bool { return metav1.IsControlledBy(live, ep) },
+					func() *Problem { return notControlled("ServiceAccount", live, ep) })
 			}
-			return nil, fmt.Errorf("creating ServiceAccount %q: %w", desired.Name, err)
+			return nil, false, fmt.Errorf("creating ServiceAccount %q: %w", desired.Name, err)
 		}
 		log.FromContext(ctx).Info("Created the pool ServiceAccount", "serviceAccount", desired.Name)
-		return nil, nil
+		return nil, false, nil
 	case err != nil:
-		return nil, fmt.Errorf("reading ServiceAccount %q: %w", desired.Name, err)
+		return nil, false, fmt.Errorf("reading ServiceAccount %q: %w", desired.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
-		return notControlled("ServiceAccount", existing, ep), nil
+		return notControlled("ServiceAccount", existing, ep), false, nil
 	}
 	updated := existing.DeepCopy()
 	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)
@@ -336,54 +374,60 @@ func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1
 		changed = true
 	}
 	if !changed {
-		return nil, nil
+		return nil, false, nil
 	}
 	if err := r.client.Patch(ctx, updated, client.MergeFrom(existing)); err != nil {
-		return nil, fmt.Errorf("updating ServiceAccount %q: %w", desired.Name, err)
+		return nil, false, fmt.Errorf("updating ServiceAccount %q: %w", desired.Name, err)
 	}
 	log.FromContext(ctx).Info("Restored the pool ServiceAccount", "serviceAccount", desired.Name)
-	return nil, nil
+	return nil, false, nil
 }
 
 // D-DEP-11 (SRD MDL-14, BKD-07): tuning rewrites the ConfigMap, never the
 // pod template.
 //
 // ensureDeclaration creates the declaration ConfigMap, or makes pool.json its
-// only key with content poolJSON. An unchanged declaration writes nothing.
-func (r *Reconciler) ensureDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, poolJSON string) (*Problem, error) {
+// only key with content poolJSON. An unchanged declaration writes nothing;
+// wrote is true when pool.json was written. One the endpoint created a
+// moment ago, which the cache has not seen, is retried (createdMeanwhile).
+func (r *Reconciler) ensureDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, poolJSON string) (problem *Problem, retry, wrote bool, err error) {
 	desired := DeclarationConfigMap(ep, poolJSON)
 	existing := &corev1.ConfigMap{}
-	err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
+	err = r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	switch {
 	case apierrors.IsNotFound(err):
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
-				return conflict("ConfigMap", desired.Name, "is not managed by "+config.ManagedBy), nil
+				live := &corev1.ConfigMap{}
+				problem, retry, err := r.createdMeanwhile(ctx, "ConfigMap", client.ObjectKeyFromObject(desired), live,
+					func() bool { return metav1.IsControlledBy(live, ep) },
+					func() *Problem { return notControlled("ConfigMap", live, ep) })
+				return problem, retry, false, err
 			}
-			return nil, fmt.Errorf("creating ConfigMap %q: %w", desired.Name, err)
+			return nil, false, false, fmt.Errorf("creating ConfigMap %q: %w", desired.Name, err)
 		}
 		log.FromContext(ctx).Info("Created the pool declaration", "configMap", desired.Name)
-		return nil, nil
+		return nil, false, true, nil
 	case err != nil:
-		return nil, fmt.Errorf("reading ConfigMap %q: %w", desired.Name, err)
+		return nil, false, false, fmt.Errorf("reading ConfigMap %q: %w", desired.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
-		return notControlled("ConfigMap", existing, ep), nil
+		return notControlled("ConfigMap", existing, ep), false, false, nil
 	}
 	updated := existing.DeepCopy()
 	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)
-	if !maps.Equal(updated.Data, desired.Data) || len(updated.BinaryData) > 0 {
+	declarationChanged := !maps.Equal(updated.Data, desired.Data) || len(updated.BinaryData) > 0
+	if declarationChanged {
 		updated.Data, updated.BinaryData = desired.Data, nil
-		changed = true
 	}
-	if !changed {
-		return nil, nil
+	if !changed && !declarationChanged {
+		return nil, false, false, nil
 	}
 	if err := r.client.Update(ctx, updated); err != nil {
-		return nil, fmt.Errorf("updating ConfigMap %q: %w", desired.Name, err)
+		return nil, false, false, fmt.Errorf("updating ConfigMap %q: %w", desired.Name, err)
 	}
 	log.FromContext(ctx).Info("Updated the pool declaration", "configMap", desired.Name)
-	return nil, nil
+	return nil, false, declarationChanged, nil
 }
 
 // Declared is what an endpoint's declaration ConfigMap holds.
@@ -393,7 +437,8 @@ type Declared struct {
 	// Declared is true when it holds pool.json. A ConfigMap without the key
 	// is a pool withdrawn in place, or being removed.
 	Declared bool
-	// Generation is the generation in pool.json; 0 when there is none.
+	// Generation is the generation in pool.json; 0 when there is none,
+	// math.MaxInt64 for one above that range.
 	Generation int64
 }
 
@@ -423,11 +468,31 @@ func (r *Reconciler) declarationConfigMap(ctx context.Context, ep *pylonv1alpha1
 		return cm, d, nil
 	}
 	d.Declared = true
-	var decl l2.Declaration
+	var decl struct {
+		Generation json.RawMessage `json:"generation"`
+	}
 	if err := json.Unmarshal([]byte(data), &decl); err == nil {
-		d.Generation = decl.Generation
+		d.Generation = readGeneration(decl.Generation)
 	}
 	return cm, d, nil
+}
+
+// readGeneration reads a generation written to pool.json: anything but a
+// non-negative integer (a string, a fraction, a negative number) is 0, and
+// one above math.MaxInt64 (which the operator never writes) saturates there,
+// so l2.GenerationFloor ignores it as implausible.
+func readGeneration(raw json.RawMessage) int64 {
+	var n json.Number
+	if len(raw) == 0 || raw[0] == '"' || json.Unmarshal(raw, &n) != nil {
+		return 0
+	}
+	if g, err := n.Int64(); err == nil {
+		return max(g, 0)
+	}
+	if f, err := n.Float64(); err == nil && f >= math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return 0
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): withdraw by removing the key, not the

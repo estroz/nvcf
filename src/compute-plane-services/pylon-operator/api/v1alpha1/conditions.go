@@ -114,6 +114,12 @@ const (
 	// L2RoutableReasonMember: at least one transport pod is a member of at
 	// least one Stargate replica.
 	L2RoutableReasonMember L2RoutableReason = "Member"
+	// L2RoutableReasonPoolWithdrawnByStargate: a running transport pod
+	// withdrew the pool because a Stargate replica refused the declared
+	// generation as withdrawn (it holds a withdrawal of it). No pod rejoins
+	// until a higher generation is declared; the operator reports it and
+	// does not raise the generation on its own.
+	L2RoutableReasonPoolWithdrawnByStargate L2RoutableReason = "PoolWithdrawnByStargate"
 	// L2RoutableReasonNotAccepted: L2Accepted is False, so no pool runs.
 	L2RoutableReasonNotAccepted L2RoutableReason = "NotAccepted"
 	// L2RoutableReasonScaledToZero: the transport is scaled to zero because

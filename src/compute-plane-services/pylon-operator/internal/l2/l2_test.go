@@ -183,7 +183,7 @@ func TestNextGeneration(t *testing.T) {
 }
 
 // D-DEP-03 (SRD MDL-01): the floor is the higher of status and pool.json,
-// unless pool.json is more than MaxGenerationLead ahead of the clock.
+// each left out when more than MaxGenerationLead ahead of the clock.
 func TestGenerationFloor(t *testing.T) {
 	now := created.Add(time.Hour)
 	ms := now.UnixMilli()
@@ -191,25 +191,29 @@ func TestGenerationFloor(t *testing.T) {
 	tests := []struct {
 		name             string
 		status, declared int64
-		want             int64
-		ignored          bool
+		want             Floor
 	}{
-		{name: "both lost", want: 0},
-		{name: "status only", status: ms, want: ms},
-		{name: "pool.json only", declared: ms, want: ms},
-		{name: "the higher", status: ms, declared: ms + 5, want: ms + 5},
-		{name: "a lower pool.json", status: ms, declared: ms - 5, want: ms},
-		{name: "at the lead", status: ms, declared: ms + lead, want: ms + lead},
-		{name: "beyond the lead", status: ms, declared: ms + lead + 1, want: ms, ignored: true},
-		{name: "MaxInt64", status: ms, declared: math.MaxInt64, want: ms, ignored: true},
+		{name: "both lost", want: Floor{}},
+		{name: "status only", status: ms, want: Floor{Generation: ms}},
+		{name: "pool.json only", declared: ms, want: Floor{Generation: ms}},
+		{name: "the higher", status: ms, declared: ms + 5, want: Floor{Generation: ms + 5}},
+		{name: "a lower pool.json", status: ms, declared: ms - 5, want: Floor{Generation: ms}},
+		{name: "at the lead", status: ms, declared: ms + lead, want: Floor{Generation: ms + lead}},
+		{name: "pool.json beyond the lead", status: ms, declared: ms + lead + 1, want: Floor{Generation: ms, IgnoredDeclared: ms + lead + 1}},
+		{name: "pool.json at MaxInt64", status: ms, declared: math.MaxInt64, want: Floor{Generation: ms, IgnoredDeclared: math.MaxInt64}},
+		{name: "status beyond the lead", status: ms + lead + 1, declared: ms, want: Floor{Generation: ms, IgnoredStatus: ms + lead + 1}},
+		{name: "status at MaxInt64", status: math.MaxInt64, declared: ms, want: Floor{Generation: ms, IgnoredStatus: math.MaxInt64}},
+		{name: "both implausible: a first declaration", status: math.MaxInt64, declared: math.MaxInt64,
+			want: Floor{IgnoredStatus: math.MaxInt64, IgnoredDeclared: math.MaxInt64}},
+		{name: "a negative pool.json is no floor", status: ms, declared: -1, want: Floor{Generation: ms}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ignored := GenerationFloor(tt.status, tt.declared, now)
-			assert.Equal(t, tt.want, got)
-			assert.Equal(t, tt.ignored, ignored)
+			assert.Equal(t, tt.want, GenerationFloor(tt.status, tt.declared, now))
 		})
 	}
+	floor := GenerationFloor(math.MaxInt64, math.MaxInt64, now)
+	assert.Equal(t, now.UnixMilli(), NextGeneration(endpoint(), floor.Generation, true, now), "both implausible: now")
 }
 
 // RenderAt writes the given generation; Render uses the creation time.

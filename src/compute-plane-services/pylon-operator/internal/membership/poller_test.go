@@ -254,6 +254,57 @@ func TestPollerWithoutStart(t *testing.T) {
 	assert.Equal(t, 1, snap.MemberPods())
 }
 
+// D-DEP-13 (SRD MDL-16, PRL-02): after Invalidate no reading from before it
+// counts: the snapshot is gone, a read running at the call is discarded, and
+// the next Latest starts a new read at once.
+func TestPollerInvalidate(t *testing.T) {
+	pylons := newFakePylons(t)
+	pylons.expose("pylon-llama-a", map[string]bool{"sg-0": true})
+	n := newNotified()
+	p := NewPoller(newObserver(t, pylons, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
+	p.Notify = n.notify
+	startPoller(t, p)
+	p.Invalidate(llamaKey) // nothing known yet: no-op
+
+	_, _, _ = p.Latest(context.Background(), llamaKey, target, time.Minute)
+	assert.Equal(t, llamaKey, n.next(t))
+	_, _, ok := p.Latest(context.Background(), llamaKey, target, time.Minute)
+	require.True(t, ok)
+
+	p.Invalidate(llamaKey)
+	_, _, ok = p.Latest(context.Background(), llamaKey, target, time.Minute)
+	assert.False(t, ok, "the old snapshot is gone, although it is not due")
+	assert.Equal(t, llamaKey, n.next(t), "a new read started at once")
+	_, _, ok = p.Latest(context.Background(), llamaKey, target, time.Minute)
+	assert.True(t, ok)
+
+	// A read running at the call is discarded.
+	g := newGate(t)
+	p2 := NewPoller(newObserverWith(t, g, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
+	n2 := newNotified()
+	p2.Notify = n2.notify
+	startPoller(t, p2)
+	_, _, _ = p2.Latest(context.Background(), llamaKey, target, time.Minute)
+	require.Eventually(t, func() bool { return g.waiting.Load() == 1 }, 5*time.Second, time.Millisecond)
+	p2.Invalidate(llamaKey)
+	g.release()
+	require.Eventually(t, func() bool {
+		p2.mu.Lock()
+		defer p2.mu.Unlock()
+		return !p2.targets[llamaKey].running
+	}, 5*time.Second, time.Millisecond)
+	select {
+	case key := <-n2.ch:
+		t.Fatalf("a discarded read notified %v", key)
+	default:
+	}
+	_, _, ok = p2.Latest(context.Background(), llamaKey, target, time.Minute)
+	assert.False(t, ok, "the read begun before Invalidate is not recorded")
+	assert.Equal(t, llamaKey, n2.next(t), "the next read records")
+	_, _, ok = p2.Latest(context.Background(), llamaKey, target, time.Minute)
+	assert.True(t, ok)
+}
+
 func TestPollerSync(t *testing.T) {
 	p := NewPoller(newObserver(t, newFakePylons(t), nil, transportObjects()...))
 	p.Sync = true

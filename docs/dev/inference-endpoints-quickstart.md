@@ -637,10 +637,14 @@ Deleting the endpoint withdraws the pool first (D-DEP-13). The operator's
 `l2.nvidia.com/pool` finalizer holds the deletion while it removes `pool.json`
 from the ConfigMap (and keeps the ConfigMap, because a deleted ConfigMap
 leaves the mounted file in place). Each transport pod sees the file go and
-sends `withdraw` at the declaration's generation. Once no transport pod is a
-member of a Stargate replica, or after the chart's `l2.removalTimeout`
-(2 minutes), the finalizer is released and garbage collection removes the
-Deployment, ServiceAccount and ConfigMap:
+sends `withdraw` at the declaration's generation. Once every transport pod
+has left the pool, or after the chart's `l2.removalTimeout` (2 minutes), the
+finalizer is released and garbage collection removes the Deployment,
+ServiceAccount and ConfigMap. A pod has left when its metrics show it
+withdrew at that generation (`pylon_l2_withdrawn{cause="deleted"}` or
+`{cause="refused"}` with `pylon_l2_withdrawn_generation`), or that it never
+had a declaration (`{cause="undeclared"}`); a Pylon without these gauges has
+left when it is a member of no Stargate replica:
 
 ```bash
 kubectl -n models delete inferenceendpoint test-model --wait=false
@@ -653,9 +657,9 @@ carries a higher generation than the withdrawn pool, and Stargate's tombstone
 for that pool does not refuse it.
 
 Removing the namespace's routing key label withdraws the pool the same way
-while the endpoint stays: the operator removes `pool.json`, records
-`status.l2.withdrawnAt`, keeps the transport running until no pod is a member
-(at most `l2.removalTimeout`), then scales it to zero. `L2Accepted` is False
+while the endpoint stays: the operator removes `pool.json`, records the start
+in `status.l2.withdrawnAt`, keeps the transport running until every pod has
+left the pool (at most `l2.removalTimeout`), then scales it to zero. `L2Accepted` is False
 with reason `NoRoutingKey`, and its message tells how far the withdrawal got.
 When the label comes back, the operator declares the pool again with the
 generation raised to the current time in milliseconds, so the pool rejoins at
@@ -670,8 +674,8 @@ kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.js
 
 The generation never goes down. The operator keeps it in
 `status.l2.generation` and reads it back from `pool.json`, but ignores a
-value there more than an hour ahead of its clock (Warning Event
-`ImplausibleGeneration`). When both are lost, the next declaration is a first
+value in either more than an hour ahead of its clock (Warning Event
+`ImplausibleGeneration`, once when the value is replaced). When both are lost, the next declaration is a first
 declaration again and takes the current time, above the old generation.
 
 Deleting the namespace deletes its endpoints. Their removal creates nothing,
@@ -711,7 +715,8 @@ kubectl -n models describe inferenceendpoint test-model
 | `L2Routable` | `TransportPodsNotRunning` | No transport pod runs, for example after an image pull failure or a crash loop. | Pods and Events in `models`; the imported Pylon image |
 | `L2Routable` | `WaitingForUpstream` | `Ready` is not True, so Pylon waits for the backend before it joins L2. | Fix `Ready` first |
 | `L2Routable` | `Pending` | No transport pod reports a Stargate replica yet. | The chart's `l2.seeds` or `l2.discoverySeed`; transport logs (QUIC connect, certificate, server name) |
-| `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: Stargate refused the announcement. Pylon logs Stargate's reason; no metric carries it. | Transport logs; the issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>` |
+| `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: the announcement is pending or Stargate refused it. The message names the refusal codes (`not_authorized`, `routing_key_conflict`, `stale_incarnation`, `registration_conflict`, `invalid_announcement`, `pool_withdrawn`, `other`); an older Pylon exports none, and its log has Stargate's reason. `L2Accepted` and the `Member` message name the codes too. | The issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>`; transport logs |
+| `L2Routable` | `PoolWithdrawnByStargate` | A transport pod withdrew the pool because Stargate refused the declared generation as withdrawn: some replica withdrew it (for example one that briefly lost its declaration file). No pod rejoins at that generation. The operator reports it with one Warning Event and does not raise the generation on its own. | Remove the namespace's routing key label and restore it once the withdrawal finished, or recreate the endpoint; both declare a higher generation |
 | `L2Routable` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
 | `L2Routable` | `NotAccepted` | `L2Accepted` is False, so no pool runs, or the pool is being withdrawn in place and no pod is known to be a member any more. | Fix `L2Accepted` first |
 | `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running transport pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. The operator reads metrics in the background, so unreachable pods slow down no other endpoint. | Network access from `pylon-operator` to the pods' port 9089 (for example a NetworkPolicy); transport logs |
@@ -730,10 +735,12 @@ ignored.
 The operator also emits Events on the endpoint: one per condition
 transition to True or False (not to Unknown), `PoolWithdrawing` and
 `PoolWithdrawn` during a deletion or an in-place withdrawal, the Warning
-`PoolWithdrawalTimedOut` when a pod was still a member, or could not be read,
-at the removal timeout, the Warning `PoolDeclarationNotRemoved` when
-`pool.json` could not be removed before it, and `PoolRedeclared` when a
-withdrawn pool is declared again with a raised generation.
+`PoolWithdrawalTimedOut` when a pod had not left the pool, or could not be
+read, at the removal timeout, the Warning `PoolDeclarationNotRemoved` when
+`pool.json` could not be removed before it, `PoolRedeclared` when a
+withdrawn pool is declared again with a raised generation, and the Warning
+`ImplausibleGeneration` when a generation the operator did not write is
+replaced.
 
 ### Logs
 

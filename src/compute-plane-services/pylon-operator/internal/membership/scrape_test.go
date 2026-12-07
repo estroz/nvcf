@@ -65,6 +65,7 @@ func TestParse(t *testing.T) {
 	assert.Equal(t, Sample{
 		Stargates: map[string]bool{"region-a/stargate-0": true, "region-a/stargate-1": false, "region-b/stargate-0": true},
 		Joined:    true,
+		Proxy:     true,
 	}, s)
 	assert.Equal(t, []string{"region-a/stargate-0", "region-b/stargate-0"}, s.MemberOf())
 }
@@ -79,12 +80,12 @@ func TestParseVariants(t *testing.T) {
 		{
 			name: "untyped samples without metadata; a series without its label is ignored",
 			text: "pylon_l2_stargate_member 1\npylon_l2_stargate_member{stargate=\"s\"} 1\npylon_l2_joined 0\n",
-			want: Sample{Stargates: map[string]bool{"s": true}},
+			want: Sample{Stargates: map[string]bool{"s": true}, Proxy: true},
 		},
 		{
 			name: "a replica listed twice is a member when either says so",
 			text: "pylon_l2_stargate_member{stargate=\"s\",x=\"a\"} 0\npylon_l2_stargate_member{stargate=\"s\",x=\"b\"} 1\n",
-			want: Sample{Stargates: map[string]bool{"s": true}},
+			want: Sample{Stargates: map[string]bool{"s": true}, Proxy: true},
 		},
 		{
 			name: "legacy registration series are not membership",

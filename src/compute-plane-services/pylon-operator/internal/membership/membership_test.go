@@ -182,8 +182,8 @@ func TestRead(t *testing.T) {
 	snap, err := o.Read(context.Background(), target)
 	require.NoError(t, err)
 	assert.Equal(t, []Pod{
-		{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: Sample{Stargates: map[string]bool{"sg-0": true, "sg-1": false}}},
-		{Name: "pylon-llama-b", Running: true, Scraped: true, Sample: Sample{Stargates: map[string]bool{"sg-1": true}}},
+		{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: Sample{Stargates: map[string]bool{"sg-0": true, "sg-1": false}, Proxy: true}},
+		{Name: "pylon-llama-b", Running: true, Scraped: true, Sample: Sample{Stargates: map[string]bool{"sg-1": true}, Proxy: true}},
 		{Name: "pylon-llama-c", Running: true},
 		{Name: "pylon-llama-d"},
 		{Name: "pylon-llama-e", Running: true},
@@ -268,7 +268,7 @@ func TestReadReusesTheLastReading(t *testing.T) {
 		require.Len(t, snap.Pods, 1)
 		return snap.Pods[0]
 	}
-	member := Sample{Stargates: map[string]bool{"sg-0": true}}
+	member := Sample{Stargates: map[string]bool{"sg-0": true}, Proxy: true}
 	assert.Equal(t, Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: member}, read())
 
 	p.fail("pylon-llama-a")
@@ -287,7 +287,7 @@ func TestReadReusesTheLastReading(t *testing.T) {
 	assert.True(t, read().Scraped)
 	p.fail("pylon-llama-a")
 	c.advance(time.Second)
-	assert.Equal(t, Sample{Stargates: map[string]bool{"sg-0": false}}, read().Sample)
+	assert.Equal(t, Sample{Stargates: map[string]bool{"sg-0": false}, Proxy: true}, read().Sample)
 }
 
 // D-DEP-12 (SRD MDL-15): a single replica whose scrapes fail every other

@@ -262,6 +262,10 @@ func (in *L2Status) DeepCopyInto(out *L2Status) {
 		in, out := &in.WithdrawnAt, &out.WithdrawnAt
 		*out = (*in).DeepCopy()
 	}
+	if in.DeclaredAt != nil {
+		in, out := &in.DeclaredAt, &out.DeclaredAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Features != nil {
 		in, out := &in.Features, &out.Features
 		*out = make([]string, len(*in))

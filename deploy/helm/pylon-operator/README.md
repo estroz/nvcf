@@ -110,6 +110,7 @@ checks types, names, the seed formats and the durations.
 | `pylon.image.pullPolicy` | `IfNotPresent` | Transport container pull policy. `--pylon-image-pull-policy`. |
 | `watchNamespaces` | `[]` | Namespaces to watch. Empty watches all. `--watch-namespaces`, comma-separated. |
 | `transport.replicas` | `1` | Replicas of each transport Deployment, the pool's proxy replicas. `--transport-replicas`. |
+| `transport.terminationGracePeriodSeconds` | `100` | `terminationGracePeriodSeconds` of the transport pods. Keep it above Pylon's shutdown, 95 s with Pylon's defaults (a 90 s drain, then up to 5 s to stop its tasks), so in-flight requests finish on a rollout or scale-down. `--transport-termination-grace-period-seconds`. |
 | `l2.discoverySeed` | `""` | The environment's seed, `http(s)://HOST[:PORT]` of the regional Stargate gRPC ingress. Pylon follows the replica list from it. `--l2-discovery-seed`. |
 | `l2.seeds` | `[]` | Instead of `l2.discoverySeed`, fixed Stargate replicas, `HOST:PORT` or `HOST:PORT=SERVER_NAME`. Local clusters and tests. `--l2-seeds`, comma-separated. |
 | `l2.tlsServerName` | `""` | TLS server name of every `l2.seeds` entry that names none. `--l2-tls-server-name`. |
@@ -237,8 +238,14 @@ its own. Removing the namespace's routing key label and restoring it once
 the withdrawal finished, or recreating the endpoint, declares a higher one.
 A transport pod that has not applied the declared generation (withdrawn at
 an earlier one, or started without a declaration) reads `Pending` for three
-minutes after the declaration was written, then `DeclarationNotApplied` with
-a Warning; a configuration refusal ranks above `Pending`.
+minutes after that generation was declared (`status.l2.declaredAt`; changing
+`spec.l2.features` or `spec.l2.weight` does not restart them), then
+`DeclarationNotApplied` with a Warning; a configuration refusal ranks above
+`Pending`. A pod being deleted is not counted. While another pod is a
+member, `L2Routable` stays True and its message names the pods that have
+not applied the declaration. When the discovery seed refuses the pool's
+credential, no Stargate replica is listed and `L2Routable` is `NotMember`
+with `not_authorized`; the seed is not counted as a Stargate replica.
 
 A deletion or an in-place withdrawal waits until every transport pod has
 left the pool: withdrawn at the generation being withdrawn, or never
@@ -306,6 +313,13 @@ delete it with `kubectl delete crd inferenceendpoints.pylon.nvidia.com`.
 
 Set `installCRDs=false` on first install only when another tool manages the
 CRD.
+
+### Transport grace period
+
+An operator that sets `transport.terminationGracePeriodSeconds` (default 100)
+for the first time, or with a new value, changes every transport pod
+template, so each transport Deployment rolls once. The old pods still stop
+with the 30 s Kubernetes default during that rollout.
 
 ### From the pre-L2 operator
 

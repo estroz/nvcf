@@ -198,6 +198,18 @@ directives here.
   first declaration again and takes the current time, above any tombstone
   of the old pool. `desired_state` is always `active` (see
   `l2.desiredState`); the platform drain (L2Drain) is not implemented.
+- `status.l2.declaredAt` is when the current generation was declared: it
+  moves when the generation changes (a first declaration, or one after a
+  withdrawal), and when it is missing or `withdrawnAt` is set (a lost status
+  write), never on a tuning write (features, weight). The
+  `DeclarationNotApplied` clock and the stale-`withdrawnAt` rule both read
+  it.
+- The transport pods' `terminationGracePeriodSeconds` is
+  `--transport-termination-grace-period-seconds` (default 100), above
+  Pylon's shutdown with its defaults: pylon-lib's
+  `DEFAULT_SHUTDOWN_DRAIN_TIMEOUT` (90 s, which includes the 2 s draining
+  report) and then up to stargate-runtime's `TASK_SHUTDOWN_TIMEOUT` (5 s).
+  Keep it above them when Pylon changes them.
 - `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
   is not supported while Pylon reaches its engine through a ClusterIP Service
   (SDD Q-10); see `l2.supportedFeatures`.
@@ -227,9 +239,9 @@ directives here.
   its routing key label) withdraws a declared pool the same way while the
   endpoint lives. `status.l2.withdrawnAt` records the first attempt to remove
   `pool.json` and starts the bound; it stands while the removal keeps
-  failing, and one from before `status.l2.declaredAt` (when a declaring
-  `pool.json` was last written) belongs to an earlier withdrawal and
-  restarts: the Dynamo operator's rule. The transport keeps running
+  failing, and one from before `status.l2.declaredAt` (when the current
+  generation was declared) belongs to an earlier withdrawal and restarts:
+  the Dynamo operator's rule. The transport keeps running
   (`transport.Reconcile` with `withdrawing`) until the withdrawal settles,
   or `--l2-removal-timeout` after `withdrawnAt`, and is then scaled to zero,
   also when `pool.json` could not be removed (Warning
@@ -268,7 +280,14 @@ not-member answer), `pylon_l2_joined`, `pylon_l2_stargate_replicas{state,refusal
 `pylon_l2_withdrawn{cause}` and `pylon_l2_withdrawn_generation`, pinned by
 Pylon's tests, in both shapes: a Pylon from before the refusal codes exports
 the member series without `refusal` and no withdrawal gauges. A refusal code
-outside pool-link's seven counts as `other`.
+outside pool-link's seven counts as `other`. pool-link reports the
+replica-list seed refusing the pool's credential, while no replica is
+listed, under the key `replica-list seed` (`membership.SeedStatusKey`,
+pool-link's `discovery::SEED_STATUS_KEY`), which Pylon exports as a
+`stargate` label value. It is not a Stargate replica: `Sample.SeedRefusal`
+keeps its code, and `Listed`, `Members`, coverage and `status.l2` never
+count it; its `not_authorized` is a configuration refusal and is named in
+the `L2Routable` message.
 
 Reasons, in order:
 
@@ -290,13 +309,16 @@ Reasons, in order:
   has not applied the declared generation (withdrawn at a lower one, or
   undeclared), for `membership.NotAppliedGrace` (3 minutes) after
   `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
-  Warning; else `WaitingForUpstream` while `Ready` is not True; else
+  Warning (a pod being deleted is not counted: it has a deletionTimestamp
+  and drains); else `WaitingForUpstream` while `Ready` is not True; else
   `Pending` while no pod reports a Stargate replica; else `NotMember`. The
   pods' own L2 state ranks above `WaitingForUpstream`, which is inferred
   from `Ready`; an older Pylon without the gauges never reads as not
   applied. `Member` and `NotMember` messages name the refusal codes the pods
   report, and so does an accepted `L2Accepted`; from an older Pylon
-  `NotMember` points at the pods' logs.
+  `NotMember` points at the pods' logs. The `Member` message also names the
+  pods that have not applied the declared generation, while a sibling is a
+  member.
 - `L2Coverage`: True `AllStargates` when every Stargate replica some pod
   reports counts some pod a member; Unknown `Pending` while `L2Routable` is
   Unknown `Pending`; Unknown `MetricsUnavailable` when a replica lacks a

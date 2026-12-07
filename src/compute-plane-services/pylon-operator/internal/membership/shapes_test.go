@@ -227,7 +227,9 @@ func TestRoutableRefusals(t *testing.T) {
 	v = Routable(snapshot(refusedPod, memberPod), true, redeclared, time.Time{})
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, v.Reason)
 	assert.Equal(t, `1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); `+
-		"Stargate replicas refused 2 announcements: pool_withdrawn (1), routing_key_conflict (1)", v.Message)
+		"Stargate replicas refused 2 announcements: pool_withdrawn (1), routing_key_conflict (1); "+
+		"transport pods pylon-llama-a have not applied the declaration at generation 1796083200001", v.Message,
+		"a pod withdrawn at the generation before is named while a sibling is a member")
 
 	// No member: the codes replace the pointer to the logs.
 	notMember := memberPod
@@ -327,4 +329,77 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 		true, st, written.Add(time.Hour)).Reason)
 	assert.Equal(t, metav1.ConditionFalse, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
 		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: False, as before")
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the replica-list seed's credential
+// refusal (pool-link's SEED_STATUS_KEY) is not a Stargate replica: it is
+// left out of the listed replicas, coverage and status.l2.replicas, and its
+// not_authorized still surfaces in L2Routable.
+func TestSeedRefusalIsNotAStargateReplica(t *testing.T) {
+	text := `# TYPE pylon_l2_stargate_member gauge
+pylon_l2_stargate_member{refusal="not_authorized",stargate="replica-list seed"} 0
+pylon_l2_joined 0
+pylon_l2_withdrawn{cause="deleted"} 0
+pylon_l2_withdrawn{cause="refused"} 0
+pylon_l2_withdrawn{cause="undeclared"} 0
+pylon_l2_withdrawn_generation 0
+`
+	sample, err := Parse(strings.NewReader(text))
+	require.NoError(t, err)
+	assert.Empty(t, sample.Stargates)
+	assert.Nil(t, sample.Refusals)
+	assert.Equal(t, RefusalNotAuthorized, sample.SeedRefusal)
+
+	pod := Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: sample}
+	snap := snapshot(pod)
+	assert.Empty(t, snap.Listed())
+	assert.True(t, snap.ConfigurationRefused())
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-a"}}, snap.Replicas())
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 1, Generation: declared}
+	v := Routable(snap, true, st, time.Time{})
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Equal(t, "No transport pod reports a Stargate replica; the replica-list seed refused the pool's credential, so no Stargate replica is listed: "+
+		"not_authorized (1). Check the pool's service account and namespace in Stargate's issuer registry", v.Message)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snap, false, st, time.Time{}).Reason, "above WaitingForUpstream")
+
+	// Should the seed's entry stand beside listed replicas, they alone
+	// decide coverage.
+	pod.Sample.Stargates = map[string]bool{"region-a/sg-0": true}
+	snap = snapshot(pod)
+	assert.Equal(t, []string{"region-a/sg-0"}, snap.Listed())
+	routable := Routable(snap, true, st, time.Time{})
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, routable.Reason)
+	assert.Contains(t, routable.Message, "the replica-list seed refused the pool's credential")
+	assert.Equal(t, pylonv1alpha1.L2CoverageReasonAllStargates, Coverage(snap, routable).Reason)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-a", MemberOf: 1, Stargates: 1}}, snap.Replicas())
+
+	// Both: the Stargate replicas' refusals, then the seed's.
+	pod.Sample.Stargates = map[string]bool{"region-a/sg-0": false}
+	pod.Sample.Refusals = map[string]string{"region-a/sg-0": RefusalNotAuthorized}
+	assert.Equal(t, "Stargate replicas refused 1 announcement: not_authorized (1); "+
+		"the replica-list seed refused the pool's credential, so no Stargate replica is listed: not_authorized (1)", snapshot(pod).RefusalMessage())
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): pods being deleted are not counted
+// for DeclarationNotApplied, and a pod that has not applied the declaration
+// is named in the Member message while a sibling is a member.
+func TestNotAppliedTerminatingAndNamed(t *testing.T) {
+	written := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 2, Generation: declared, DeclaredAt: written}
+	older := Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{},
+		Withdrawal: &Withdrawal{Cause: WithdrawalDeleted, Generation: declared - 1}}}
+	terminating := older
+	terminating.Terminating = true
+	assert.Empty(t, snapshot(terminating).NotApplied(declared))
+	assert.NotEqual(t, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, Routable(snapshot(terminating), true, st, written.Add(time.Hour)).Reason)
+
+	member := Pod{Name: "pylon-llama-b", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{"sg-0": true}, Withdrawal: &Withdrawal{}}}
+	v := Routable(snapshot(older, member), true, st, written.Add(time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, v.Reason)
+	assert.Equal(t, `1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); transport pods pylon-llama-a have not applied the declaration at generation 1796083200000`, v.Message)
+	assert.NotContains(t, Routable(snapshot(terminating, member), true, st, written.Add(time.Hour)).Message, "have not applied", "a pod being deleted")
+	withdrawing := st
+	withdrawing.Withdrawing, withdrawing.Generation = true, 0
+	assert.NotContains(t, Routable(snapshot(older, member), true, withdrawing, written).Message, "have not applied")
 }

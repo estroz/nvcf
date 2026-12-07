@@ -51,6 +51,7 @@ spec:
             - {{ printf "--watch-namespaces=%s" (join "," .) | quote }}
             {{- end }}
             - {{ printf "--transport-replicas=%d" (int .Values.transport.replicas) | quote }}
+            - {{ printf "--transport-termination-grace-period-seconds=%d" (int .Values.transport.terminationGracePeriodSeconds) | quote }}
             - {{ printf "--probe-interval=%s" .Values.probeInterval | quote }}
             - {{ printf "--scrape-interval=%s" .Values.scrapeInterval | quote }}
             - {{ printf "--max-concurrent-reconciles=%d" (int .Values.maxConcurrentReconciles) | quote }}

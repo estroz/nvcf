@@ -154,10 +154,13 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			}
 		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
-		// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration,
-		// and with a declaration whose earlier status write was lost, so a
-		// withdrawnAt from before it is known as stale.
-		if st.DeclarationWritten || status.DeclaredAt == nil || status.WithdrawnAt != nil {
+		// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15, OBS-11): declaredAt
+		// moves when the declared generation changes (a first declaration
+		// or one after a withdrawal), and with a declaration whose earlier
+		// status write was lost, so a withdrawnAt from before it is known as
+		// stale; never on a tuning write, so tuning does not restart the
+		// DeclarationNotApplied clock.
+		if status.Generation != decl.Declaration.Generation || status.DeclaredAt == nil || status.WithdrawnAt != nil {
 			at := metav1.NewTime(rc.Now().Truncate(time.Second))
 			status.DeclaredAt = &at
 		}

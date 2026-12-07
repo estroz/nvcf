@@ -67,6 +67,11 @@ const (
 	// StargateLabel names the Stargate replica of MemberSeries, for example
 	// region-a/stargate-0.
 	StargateLabel = "stargate"
+	// SeedStatusKey is the StargateLabel value under which pool-link
+	// reports the replica-list seed refusing the pool's credential while no
+	// replica is listed (pool-link discovery::SEED_STATUS_KEY). It is not a
+	// Stargate replica: a Stargate ID has no space.
+	SeedStatusKey = "replica-list seed"
 	// RefusalLabel is the refusal code of a not-member answer; empty
 	// otherwise.
 	RefusalLabel = "refusal"
@@ -150,6 +155,11 @@ type Sample struct {
 	// member, and says why, to its refusal code. Nil from a Pylon without
 	// RefusalLabel.
 	Refusals map[string]string
+	// SeedRefusal is the refusal code of the replica-list seed while it
+	// refuses the pool's credential and no replica is listed
+	// (SeedStatusKey); empty otherwise. The seed is not in Stargates or
+	// Refusals, so it never counts as a Stargate replica.
+	SeedRefusal string
 	// Joined is true once the pod was first a member of a Stargate replica.
 	Joined bool
 	// Proxy is false when the pod exports no L2 series: its pool path has
@@ -235,6 +245,12 @@ func Parse(r io.Reader) (Sample, error) {
 			id := label(m, StargateLabel)
 			v, ok := value(m)
 			if !ok || id == "" {
+				continue
+			}
+			if id == SeedStatusKey {
+				if code := label(m, RefusalLabel); code != "" {
+					s.SeedRefusal = refusalCode(code)
+				}
 				continue
 			}
 			s.Stargates[id] = s.Stargates[id] || v > 0

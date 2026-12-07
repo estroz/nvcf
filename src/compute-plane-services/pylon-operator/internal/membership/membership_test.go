@@ -641,3 +641,23 @@ func TestDescribeCapsStargateIDs(t *testing.T) {
 	}
 	assert.Less(t, len(describe(ids)), 1024)
 }
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a pod being deleted is read as
+// Terminating, so DeclarationNotApplied does not count it while it drains.
+func TestReadMarksTerminatingPods(t *testing.T) {
+	p := newFakePylons(t)
+	p.expose("pylon-llama-a", map[string]bool{"sg-0": true})
+	p.expose("pylon-llama-b", map[string]bool{"sg-0": true})
+	draining := pod("pylon-llama-b", corev1.PodRunning, "10.0.0.2")
+	draining.DeletionTimestamp = ptr.To(metav1.NewTime(time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)))
+	draining.Finalizers = []string{"test.pylon.nvidia.com/hold"}
+	o := newObserver(t, p, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"), draining)...)
+
+	snap, err := o.Read(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, snap.Pods, 2)
+	assert.False(t, snap.Pods[0].Terminating)
+	assert.True(t, snap.Pods[1].Terminating)
+	assert.True(t, snap.Pods[1].Scraped, "a pod being deleted is still read")
+	assert.Equal(t, 2, snap.MemberPods())
+}

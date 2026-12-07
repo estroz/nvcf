@@ -39,6 +39,11 @@ transport:
   # Replicas of each transport Deployment, the L2 pool's proxy replicas.
   # Passed as --transport-replicas.
   replicas: 1
+  # terminationGracePeriodSeconds of the transport pods. Keep it above
+  # Pylon's shutdown, 95 s with Pylon's defaults (a 90 s drain, then up to
+  # 5 s to stop its tasks), so in-flight requests finish on a rollout or
+  # scale-down. Passed as --transport-termination-grace-period-seconds.
+  terminationGracePeriodSeconds: 100
 
 # Platform settings of every L2 pool the operator renders (SDD D-DEP-09).
 # Owners never set them. Each InferenceEndpoint namespace also needs the

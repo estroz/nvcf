@@ -173,6 +173,7 @@ func TestDeploymentGolden(t *testing.T) {
 	ep.Status.GPU = &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10"}
 	cfg := testConfig()
 	cfg.PylonImagePullPolicy = "IfNotPresent"
+	cfg.TransportTerminationGracePeriodSeconds = 100
 
 	got := Deployment(ep, cfg, 2)
 	hash := got.Spec.Template.Annotations[SpecHashAnnotation]
@@ -210,9 +211,10 @@ func TestDeploymentGolden(t *testing.T) {
 					Annotations: map[string]string{"pylon.nvidia.com/transport-spec-hash": hash},
 				},
 				Spec: corev1.PodSpec{
-					ServiceAccountName:           "pylon-llama",
-					AutomountServiceAccountToken: ptr.To(false),
-					EnableServiceLinks:           ptr.To(false),
+					ServiceAccountName:            "pylon-llama",
+					AutomountServiceAccountToken:  ptr.To(false),
+					EnableServiceLinks:            ptr.To(false),
+					TerminationGracePeriodSeconds: ptr.To[int64](100),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
 						RunAsUser:      ptr.To[int64](65532),
@@ -290,6 +292,18 @@ func TestDeclarationMountedWithoutSubPath(t *testing.T) {
 			assert.Nil(t, v.ConfigMap.Optional, v.Name)
 		}
 	}
+}
+
+// D-DEP-09 (SRD MDL-01, PXY-03): the grace period outlasts Pylon's shutdown
+// drain; unset keeps the Kubernetes default. A change rolls the pods once.
+func TestDeploymentTerminationGracePeriod(t *testing.T) {
+	cfg := testConfig()
+	assert.Nil(t, Deployment(endpoint(), cfg, 1).Spec.Template.Spec.TerminationGracePeriodSeconds)
+	before := Deployment(endpoint(), cfg, 1).Spec.Template.Annotations[SpecHashAnnotation]
+	cfg.TransportTerminationGracePeriodSeconds = config.DefaultTransportTerminationGracePeriodSeconds
+	d := Deployment(endpoint(), cfg, 1)
+	assert.Equal(t, ptr.To[int64](100), d.Spec.Template.Spec.TerminationGracePeriodSeconds)
+	assert.NotEqual(t, before, d.Spec.Template.Annotations[SpecHashAnnotation])
 }
 
 func TestDeploymentWithoutCA(t *testing.T) {

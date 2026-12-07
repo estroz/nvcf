@@ -66,6 +66,7 @@ func main() {
 		"probeInterval", cfg.ProbeInterval.String(),
 		"scrapeInterval", cfg.ScrapeInterval.String(),
 		"maxConcurrentReconciles", cfg.MaxConcurrentReconciles,
+		"transportTerminationGracePeriodSeconds", cfg.TransportTerminationGracePeriodSeconds,
 		"leaderElect", cfg.LeaderElect,
 		"l2DiscoverySeed", cfg.L2.DiscoverySeed,
 		"l2Seeds", cfg.L2.Seeds,

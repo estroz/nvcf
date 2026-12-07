@@ -224,6 +224,37 @@ func TestMembershipStepFromPylonMetrics(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): pool-link's replica-list seed
+// refusal, reported under the relay-status key "replica-list seed", is not a
+// Stargate replica: L2Routable is NotMember with its not_authorized code,
+// and neither coverage nor status.l2 counts it.
+func TestMembershipStepSeedRefusal(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	f.pylon.set("# TYPE pylon_l2_stargate_member gauge\n" +
+		"pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n" +
+		"pylon_l2_joined 0\n")
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember",
+		"No transport pod reports a Stargate replica; the replica-list seed refused the pool's credential, so no Stargate replica is listed: "+
+			"not_authorized (1). Check the pool's service account and namespace in Stargate's issuer registry")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotMember")
+	got := f.endpoint().Status.L2
+	assert.Zero(t, got.Stargates)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12"}}, got.Replicas)
+	assert.NotEmpty(t, conditionEvents(f.events(), "NotMember"))
+
+	// A replica is listed and the pod joins it: the seed's entry is gone
+	// (pool-link forgets it), and it would not count if it stayed.
+	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n" +
+		"pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n")
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+	got = f.endpoint().Status.L2
+	assert.Equal(t, int32(1), got.Stargates)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12", MemberOf: 1, Stargates: 1}}, got.Replicas)
+}
+
 func TestMembershipStepWithAFakeSource(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))

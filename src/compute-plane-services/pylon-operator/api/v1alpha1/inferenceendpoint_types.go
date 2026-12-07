@@ -200,9 +200,11 @@ type L2Status struct {
 	// +optional
 	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
 
-	// DeclaredAt is when the operator last wrote a declaring pool.json: the
+	// DeclaredAt is when the operator declared the current generation: the
 	// pool's first declaration, or its declaration after a withdrawal, in
-	// whole seconds.
+	// whole seconds. A tuning write (features, weight) does not move it. A
+	// transport pod that has not applied the declaration three minutes
+	// after it makes L2Routable False with reason DeclarationNotApplied.
 	// +optional
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
 

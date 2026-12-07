@@ -63,9 +63,10 @@ const (
 // ServiceAccounts and declaration ConfigMaps, and watches the L2 CA source
 // and copies and the namespaces' routing key label.
 type transportStep struct {
-	reconciler *transport.Reconciler
-	reader     client.Reader
-	membership MembershipReader
+	reconciler     *transport.Reconciler
+	reader         client.Reader
+	membership     MembershipReader
+	redeclarations *redeclarations
 }
 
 func (s *transportStep) Name() string { return StepTransport }
@@ -140,6 +141,13 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolRedeclared,
 				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
 				transport.DeclarationConfigMapName(ep), decl.Declaration.Generation)
+			// D-DEP-12 (SRD MDL-15, OBS-11): readings from before the
+			// re-declaration show the withdrawn pool; status waits for a
+			// newer one (redeclarations).
+			s.membership.Invalidate(endpointKey(ep))
+			if s.redeclarations != nil {
+				s.redeclarations.open(endpointKey(ep), rc.Now(), decl.Declaration.Generation)
+			}
 		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
 		// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration,

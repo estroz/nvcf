@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -62,7 +63,8 @@ type MembershipReader interface {
 // membershipStep is the membership observer: L2Routable, L2Coverage and the
 // membership part of status.l2 from the transport pods' metrics.
 type membershipStep struct {
-	reader MembershipReader
+	reader         MembershipReader
+	redeclarations *redeclarations
 }
 
 func (s *membershipStep) Name() string { return StepMembership }
@@ -86,13 +88,34 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if rc.Transport != nil {
 		st = *rc.Transport
 	}
-	snap, _, ok := s.reader.Latest(ctx, endpointKey(ep), transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
+	key := endpointKey(ep)
+	snap, _, ok := s.reader.Latest(ctx, key, transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
+	var window redeclared
+	inWindow := false
+	if s.redeclarations != nil {
+		window, inWindow = s.redeclarations.get(key, rc.Now())
+	}
 	if !ok {
+		if inWindow && !meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionL2Routable)) {
+			pending(rc, window, "no read of the transport pods' metrics has completed since then")
+		}
 		rc.RequeueAfter(firstReadRequeue)
 		return nil
 	}
 	ready := meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
 	routable := membership.Routable(snap, ready, st)
+	if inWindow {
+		switch {
+		case routable.Status == metav1.ConditionTrue:
+			s.redeclarations.close(key)
+		case routable.Status == metav1.ConditionUnknown, routable.Reason == pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate:
+		default:
+			pending(rc, window, fmt.Sprintf("the transport pods have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message))
+			s.setCounts(ep, snap)
+			rc.RequeueAfter(min(s.reader.NextScrape(rc.Config.ScrapeInterval), window.at.Add(RedeclarationGrace).Sub(rc.Now())))
+			return nil
+		}
+	}
 	coverage := membership.Coverage(snap, routable)
 	rc.SetL2Routable(routable.Status, routable.Reason, routable.Message)
 	rc.SetL2Coverage(coverage.Status, coverage.Reason, coverage.Message)
@@ -103,13 +126,32 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReason(accepted.Reason), accepted.Message+"; "+refusals)
 		}
 	}
+	s.setCounts(ep, snap)
+	rc.RequeueAfter(s.reader.NextScrape(rc.Config.ScrapeInterval))
+	return nil
+}
+
+// setCounts writes the membership part of status.l2.
+func (s *membershipStep) setCounts(ep *pylonv1alpha1.InferenceEndpoint, snap membership.Snapshot) {
 	if ep.Status.L2 == nil {
 		ep.Status.L2 = &pylonv1alpha1.L2Status{}
 	}
 	ep.Status.L2.Stargates = int32(len(snap.Members()))
 	ep.Status.L2.Replicas = snap.Replicas()
-	rc.RequeueAfter(s.reader.NextScrape(rc.Config.ScrapeInterval))
-	return nil
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): right after a re-declaration
+// L2Routable and L2Coverage are Unknown, not False: no Warning event for a
+// pool Stargate may already serve again.
+//
+// pending reports L2Routable and L2Coverage as Unknown with reason Pending
+// for the re-declaration window w; why says what the latest read shows.
+func pending(rc *ReconcileContext, w redeclared, why string) {
+	rc.SetL2Routable(metav1.ConditionUnknown, pylonv1alpha1.L2RoutableReasonPending,
+		fmt.Sprintf("The pool was declared again at generation %d at %s; %s. L2Routable reports what the pods show once a read shows a member, at the latest at %s",
+			w.generation, w.at.UTC().Format(time.RFC3339), why, w.at.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
+	rc.SetL2Coverage(metav1.ConditionUnknown, pylonv1alpha1.L2CoverageReasonPending,
+		fmt.Sprintf("L2Routable is Unknown with reason %s", pylonv1alpha1.L2RoutableReasonPending))
 }
 
 // SetupWithManager runs a membership.Poller with the manager and enqueues an

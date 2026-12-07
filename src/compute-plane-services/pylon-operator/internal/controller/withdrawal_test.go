@@ -28,6 +28,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -596,4 +598,153 @@ func TestRefusalCodesInStatus(t *testing.T) {
 	assert.True(t, strings.HasSuffix(f.condition(pylonv1alpha1.ConditionL2Routable).Message,
 		"; Stargate replicas refused 1 announcement: not_authorized (1)"))
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "Partial", "")
+}
+
+// conditionEvents returns the Events of condition transitions among events.
+func conditionEvents(events []string, reasons ...string) []string {
+	var out []string
+	for _, e := range events {
+		for _, r := range reasons {
+			if strings.Contains(e, " "+r+" ") {
+				out = append(out, e)
+			}
+		}
+	}
+	return out
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): right after a re-declaration the
+// readings from before are dropped, and until a read shows a member again
+// L2Routable and L2Coverage are Unknown with reason Pending: no Warning for
+// a pool Stargate may already serve. Member and PoolWithdrawnByStargate are
+// reported at once; past RedeclarationGrace the pods' state is reported.
+func TestRedeclarationIsPending(t *testing.T) {
+	const pendingNoRead = "The pool was declared again at generation %d at %s; no read of the transport pods' metrics has completed since then. " +
+		"L2Routable reports what the pods show once a read shows a member, at the latest at %s"
+
+	t.Run("restored after the withdrawal finished", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		m.set(members(map[string]bool{"sg-0": false}))
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		require.Equal(t, int32(0), f.replicas())
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
+		f.events()
+
+		// Declared again: the old readings go; nothing read yet.
+		invalidations := m.invalidations
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(time.Minute)
+		at := f.now
+		assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+		gen := f.declaredGeneration()
+		assert.Equal(t, invalidations+1, m.invalidations)
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
+			fmt.Sprintf(pendingNoRead, gen, at.UTC().Format(time.RFC3339), at.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
+
+		// The pods are starting: still pending, no Warning.
+		m.set(membership.Snapshot{})
+		f.now = f.now.Add(time.Second)
+		assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "the transport pods have not rejoined in the latest read (TransportPodsNotRunning: ")
+		m.set(withdrawn("", 0))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		assert.Empty(t, conditionEvents(f.events(), "TransportPodsNotRunning", "Pending", "NotMember", "NotRoutable"), "no Warning in the window")
+
+		// A member: reported at once, and the window ends.
+		m.set(withdrawn("", 0, "sg-0"))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+		m.set(withdrawn("", 0))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		assert.NotEmpty(t, conditionEvents(f.events(), "NotMember"), "after the window, as before")
+	})
+
+	t.Run("restored before the withdrawal finished", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(5 * time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		assert.Empty(t, conditionEvents(f.events(), "Member", "Pending"), "True is left as it is until a read")
+	})
+
+	t.Run("refused as withdrawn: at once", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(5 * time.Second)
+		f.mustReconcile()
+		m.set(withdrawn("refused", f.declaredGeneration()))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "PoolWithdrawnByStargate", "")
+	})
+
+	t.Run("the grace passes", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		m.set(members(map[string]bool{"sg-0": false}))
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(time.Minute)
+		at := f.now
+		f.mustReconcile()
+		m.set(withdrawn("", 0))
+		f.now = at.Add(RedeclarationGrace - 2*time.Second)
+		assert.Equal(t, reconcile.Result{RequeueAfter: 2 * time.Second}, f.mustReconcile(), "requeued at the end of the window")
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		f.events()
+		f.now = at.Add(RedeclarationGrace)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+		assert.NotEmpty(t, conditionEvents(f.events(), "NotMember"))
+	})
+
+	t.Run("tuning opens no window", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		m.set(withdrawn("", 0))
+		f.mustReconcile()
+		ep := f.endpoint()
+		ep.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](5)}
+		ep.Generation = 2
+		require.NoError(t, f.client.Update(context.Background(), ep))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		assert.Zero(t, m.invalidations)
+	})
+}
+
+func TestRedeclarations(t *testing.T) {
+	r := newRedeclarations()
+	now := testCreated
+	a := types.NamespacedName{Namespace: "a", Name: "x"}
+	b := types.NamespacedName{Namespace: "b", Name: "y"}
+	r.open(a, now, 7)
+	w, ok := r.get(a, now.Add(RedeclarationGrace-time.Nanosecond))
+	assert.True(t, ok)
+	assert.Equal(t, redeclared{at: now, generation: 7}, w)
+	_, ok = r.get(a, now.Add(RedeclarationGrace))
+	assert.False(t, ok, "passed")
+	r.open(a, now, 7)
+	r.open(b, now.Add(RedeclarationGrace), 8)
+	assert.Len(t, r.windows, 1, "a passed window is dropped when another opens")
+	r.close(b)
+	_, ok = r.get(b, now)
+	assert.False(t, ok)
 }

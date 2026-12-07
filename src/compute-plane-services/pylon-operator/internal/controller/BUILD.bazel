@@ -9,6 +9,7 @@ go_library(
         "context.go",
         "membership_step.go",
         "reconciler.go",
+        "redeclaration.go",
         "removal.go",
         "setup.go",
         "steps.go",

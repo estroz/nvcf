@@ -737,12 +737,34 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	waitFor(t, ep, "withdrawn", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotAccepted))
 	})
+	// D-DEP-12 (SRD MDL-15, OBS-11): declared again, the pool is pending,
+	// not unroutable, until a read shows a member: no Warning event.
+	unroutableWarnings := func() int32 {
+		var events corev1.EventList
+		require.NoError(t, k8sClient.List(ctx, &events, client.InNamespace(ns)))
+		var n int32
+		for _, e := range events.Items {
+			switch e.Reason {
+			case "NotMember", "Pending", "TransportPodsNotRunning", "NotRoutable":
+				if e.InvolvedObject.Name == ep.Name && e.Type == corev1.EventTypeWarning {
+					n += e.Count
+				}
+			}
+		}
+		return n
+	}
+	before := unroutableWarnings()
 	setRoutingKey("tenant-b")
+	waitFor(t, ep, "pending after the re-declaration", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, string(pylonv1alpha1.L2RoutableReasonPending))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
+	})
 	last := redeclared(second)
 	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
 	waitFor(t, ep, "routable again", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 	})
+	assert.Equal(t, before, unroutableWarnings(), "no Warning between the re-declaration and the member")
 
 	// A rotated CA reaches the copy through the ConfigMap watch.
 	sourcePatch := client.MergeFrom(source.DeepCopy())

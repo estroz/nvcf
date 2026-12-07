@@ -130,8 +130,9 @@ const (
 	// L2RoutableReasonWaitingForUpstream: Ready is False and no pod is a
 	// member: Pylon waits for the backend before it joins L2.
 	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
-	// L2RoutableReasonPending: the transport pods report no Stargate replica
-	// yet.
+	// L2RoutableReasonPending: status False, the transport pods report no
+	// Stargate replica yet; or status Unknown, the pool was declared again a
+	// moment ago and no read shows a transport pod a member yet.
 	L2RoutableReasonPending L2RoutableReason = "Pending"
 	// L2RoutableReasonNotMember: the transport pods report Stargate replicas,
 	// but none counts a pod a member, for example because Stargate refused
@@ -156,6 +157,9 @@ const (
 	L2CoverageReasonPartial L2CoverageReason = "Partial"
 	// L2CoverageReasonNotRoutable: L2Routable is False.
 	L2CoverageReasonNotRoutable L2CoverageReason = "NotRoutable"
+	// L2CoverageReasonPending: status Unknown, L2Routable is Unknown with
+	// reason Pending: the pool was declared again a moment ago.
+	L2CoverageReasonPending L2CoverageReason = "Pending"
 	// L2CoverageReasonMetricsUnavailable: status Unknown. A transport pod
 	// whose metrics cannot be read may be the member a Stargate replica
 	// lacks, or L2Routable is Unknown.

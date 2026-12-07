@@ -61,18 +61,21 @@ const EventReasonGPUProductChanged = "GPUProductChanged"
 //     and L2Coverage (ScaledToZero, NotAccepted).
 //  5. membership: take the latest background read of the transport pods'
 //     metrics and compute L2Routable, L2Coverage and the membership part of
-//     status.l2 when step 4 set no fast negative.
+//     status.l2 when step 4 set no fast negative; right after step 4
+//     declared the pool again, report them as pending until a read shows a
+//     member (redeclarations).
 //
 // reader reads Namespaces and lists InferenceEndpoints for the transport
 // step's watches; m gives the transport pods' membership, for status and for
 // an in-place withdrawal.
 func DefaultSteps(reader client.Reader, p *prober.Prober, g *gpu.Resolver, t *transport.Reconciler, m MembershipReader) []Step {
+	windows := newRedeclarations()
 	return []Step{
 		&backendStep{reader: reader},
 		&healthStep{prober: p},
 		&gpuStep{resolver: g},
-		&transportStep{reconciler: t, reader: reader, membership: m},
-		&membershipStep{reader: m},
+		&transportStep{reconciler: t, reader: reader, membership: m, redeclarations: windows},
+		&membershipStep{reader: m, redeclarations: windows},
 	}
 }
 

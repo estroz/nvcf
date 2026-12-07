@@ -235,6 +235,10 @@ withdrawn, `L2Routable` is False with reason `PoolWithdrawnByStargate` and a
 Warning Event is emitted once; the operator does not raise the generation on
 its own. Removing the namespace's routing key label and restoring it once
 the withdrawal finished, or recreating the endpoint, declares a higher one.
+A transport pod that has not applied the declared generation (withdrawn at
+an earlier one, or started without a declaration) reads `Pending` for three
+minutes after the declaration was written, then `DeclarationNotApplied` with
+a Warning; a configuration refusal ranks above `Pending`.
 
 A deletion or an in-place withdrawal waits until every transport pod has
 left the pool: withdrawn at the generation being withdrawn, or never

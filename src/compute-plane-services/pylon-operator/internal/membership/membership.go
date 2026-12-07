@@ -238,6 +238,32 @@ func (s Snapshot) RefusedAt(generation int64) []string {
 	return out
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
+// declaration, from its withdrawal gauges.
+//
+// NotApplied returns the running pods, with a known reading, whose
+// withdrawal gauges show they have not applied the declared generation:
+// withdrawn (deleted or refused) at a lower generation, or undeclared. None
+// when generation is 0 (no declaration), or from a Pylon without the gauges.
+func (s Snapshot) NotApplied(generation int64) []string {
+	var out []string
+	for _, p := range s.Pods {
+		w := p.Sample.Withdrawal
+		if generation <= 0 || !p.Running || !p.Known() || w == nil {
+			continue
+		}
+		switch w.Cause {
+		case WithdrawalDeleted, WithdrawalRefused:
+			if w.Generation < generation {
+				out = append(out, p.Name)
+			}
+		case WithdrawalUndeclared:
+			out = append(out, p.Name)
+		}
+	}
+	return out
+}
+
 // ConfigurationRefused reports whether a pod with a known reading reports a
 // configuration refusal (not_authorized, routing_key_conflict,
 // invalid_announcement or registration_conflict): Stargate refuses the pool
@@ -556,24 +582,43 @@ type Verdict[R ~string] struct {
 	Message string
 }
 
+// NotAppliedGrace is how long after the declaration was written
+// (status.l2.declaredAt) a transport pod that has not applied it reads
+// Pending; after it L2Routable is False with reason DeclarationNotApplied.
+const NotAppliedGrace = 3 * time.Minute
+
 // D-DEP-12 (SRD MDL-15, MDL-02): routable means at least one replica is a
 // member of at least one Stargate replica.
 //
 // Routable applies the reasons of L2Routable in order:
-// PoolWithdrawnByStargate when a running pod withdrew because Stargate
-// refused the declared generation (st.Generation) as withdrawn, while the
-// pool is declared; Member when any pod is known to be a member of any
-// Stargate replica, whatever the backend does (Ready False with L2Routable
-// True is the shape of a backend outage), even while a refused pool is
-// withdrawn in place; NotAccepted otherwise while it is withdrawn;
-// TransportPodsNotRunning when no pod runs; Unknown with MetricsUnavailable
-// while a running pod's membership is unknown, since that pod may be the
-// member; WaitingForUpstream while Ready is not True, since Pylon waits for
-// the backend before it joins; Pending while no pod reports a Stargate
-// replica; NotMember otherwise. Member and NotMember messages name the
-// refusal codes the pods report. st is the transport step's State and ready
-// is whether Ready is True.
-func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.L2RoutableReason] {
+//   - PoolWithdrawnByStargate when a running pod withdrew because Stargate
+//     refused the declared generation (st.Generation) as withdrawn, while
+//     the pool is declared;
+//   - Member when any pod is known to be a member of any Stargate replica,
+//     whatever the backend does (Ready False with L2Routable True is the
+//     shape of a backend outage), even while a refused pool is withdrawn in
+//     place;
+//   - NotAccepted otherwise while it is withdrawn;
+//   - TransportPodsNotRunning when no pod runs;
+//   - Unknown with MetricsUnavailable while a running pod's membership is
+//     unknown, since that pod may be the member;
+//   - NotMember when a pod reports a configuration refusal
+//     (Snapshot.ConfigurationRefused): it ranks above every Pending;
+//   - Unknown with Pending while a pod's withdrawal gauges show it has not
+//     applied the declared generation (Snapshot.NotApplied), until
+//     NotAppliedGrace after the declaration was written (st.DeclaredAt; now
+//     when unknown), then False with DeclarationNotApplied;
+//   - WaitingForUpstream while Ready is not True, since Pylon waits for the
+//     backend before it joins;
+//   - Pending while no pod reports a Stargate replica;
+//   - NotMember otherwise.
+//
+// The refusal and the withdrawal gauges rank above WaitingForUpstream: they
+// are what the pods report about their own L2 state, while
+// WaitingForUpstream is inferred from Ready. Member and NotMember messages
+// name the refusal codes the pods report. st is the transport step's State,
+// ready is whether Ready is True and now the reconcile's clock.
+func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
 	members := s.Members()
 	refusals := s.RefusalMessage()
 	var refused []string
@@ -624,14 +669,41 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 			Reason:  pylonv1alpha1.L2RoutableReasonMetricsUnavailable,
 			Message: unknownMessage(s),
 		}
-	case !ready:
+	}
+	listed := s.Listed()
+	if refusals != "" && s.ConfigurationRefused() {
+		return notMemberRefused(listed, refusals)
+	}
+	if pods := s.NotApplied(st.Generation); len(pods) > 0 {
+		written := st.DeclaredAt
+		if written.IsZero() {
+			written = now
+		}
+		until := written.Add(NotAppliedGrace)
+		if now.Before(until) {
+			return Verdict[pylonv1alpha1.L2RoutableReason]{
+				Status: metav1.ConditionUnknown,
+				Reason: pylonv1alpha1.L2RoutableReasonPending,
+				Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
+					"or started without a declaration. L2Routable is False with reason %s if they have not by %s",
+					names(pods), st.Generation, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, until.UTC().Format(time.RFC3339)),
+			}
+		}
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonDeclarationNotApplied,
+			Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d, written at %s: they are withdrawn at an earlier generation "+
+				"or started without a declaration, so the kubelet has not delivered pool.json to them. Check the pods' volumes and events; restarting the pods reads it again",
+				names(pods), st.Generation, written.UTC().Format(time.RFC3339)),
+		}
+	}
+	if !ready {
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionFalse,
 			Reason:  pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
 			Message: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
 		}
 	}
-	listed := s.Listed()
 	if len(listed) == 0 {
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
@@ -641,13 +713,7 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 		}
 	}
 	if refusals != "" {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-			Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member; %s. "+
-				"Check the namespace's routing key, model and service account in Stargate's issuer registry",
-				describe(listed), refusals),
-		}
+		return notMemberRefused(listed, refusals)
 	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
@@ -655,6 +721,17 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member: the announcement is pending or Stargate refused it. "+
 			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry",
 			describe(listed)),
+	}
+}
+
+// notMemberRefused is NotMember with the refusal codes the pods report.
+func notMemberRefused(listed []string, refusals string) Verdict[pylonv1alpha1.L2RoutableReason] {
+	return Verdict[pylonv1alpha1.L2RoutableReason]{
+		Status: metav1.ConditionFalse,
+		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member; %s. "+
+			"Check the namespace's routing key, model and service account in Stargate's issuer registry",
+			describe(listed), refusals),
 	}
 }
 
@@ -679,9 +756,13 @@ func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verd
 	switch routable.Status {
 	case metav1.ConditionTrue:
 	case metav1.ConditionUnknown:
+		reason := pylonv1alpha1.L2CoverageReasonMetricsUnavailable
+		if routable.Reason == pylonv1alpha1.L2RoutableReasonPending {
+			reason = pylonv1alpha1.L2CoverageReasonPending
+		}
 		return Verdict[pylonv1alpha1.L2CoverageReason]{
 			Status:  metav1.ConditionUnknown,
-			Reason:  pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
+			Reason:  reason,
 			Message: fmt.Sprintf("L2Routable is Unknown with reason %s", routable.Reason),
 		}
 	default:

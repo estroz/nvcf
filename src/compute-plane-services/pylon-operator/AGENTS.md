@@ -283,16 +283,34 @@ Reasons, in order:
   `Ready` is False and while the pool is withdrawn in place; else
   `NotAccepted` while it is withdrawn; else `TransportPodsNotRunning` when
   no pod runs; else Unknown `MetricsUnavailable` while a running pod's
-  membership is unknown; else `WaitingForUpstream` while `Ready` is not
-  True; else `Pending` while no pod reports a Stargate replica; else
-  `NotMember`. `Member` and `NotMember` messages name the refusal codes the
-  pods report, and so does an accepted `L2Accepted`; from an older Pylon
+  membership is unknown; else `NotMember` when a pod reports a
+  configuration refusal (`not_authorized`, `routing_key_conflict`,
+  `invalid_announcement`, `registration_conflict`), which ranks above every
+  Pending; else Unknown `Pending` while a pod's withdrawal gauges show it
+  has not applied the declared generation (withdrawn at a lower one, or
+  undeclared), for `membership.NotAppliedGrace` (3 minutes) after
+  `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
+  Warning; else `WaitingForUpstream` while `Ready` is not True; else
+  `Pending` while no pod reports a Stargate replica; else `NotMember`. The
+  pods' own L2 state ranks above `WaitingForUpstream`, which is inferred
+  from `Ready`; an older Pylon without the gauges never reads as not
+  applied. `Member` and `NotMember` messages name the refusal codes the pods
+  report, and so does an accepted `L2Accepted`; from an older Pylon
   `NotMember` points at the pods' logs.
 - `L2Coverage`: True `AllStargates` when every Stargate replica some pod
-  reports counts some pod a member; Unknown `MetricsUnavailable` when a
-  replica lacks a known member while a pod's membership is unknown, or
-  `L2Routable` is Unknown; else `Partial`; `NotRoutable` while `L2Routable`
-  is False.
+  reports counts some pod a member; Unknown `Pending` while `L2Routable` is
+  Unknown `Pending`; Unknown `MetricsUnavailable` when a replica lacks a
+  known member while a pod's membership is unknown, or `L2Routable` is
+  otherwise Unknown; else `Partial`; `NotRoutable` while `L2Routable` is
+  False.
+- Status vocabulary, shared with the Dynamo operator (SDD D-DEP-12): the
+  L2Coverage reasons `AllStargates`, `Partial` and `Pending` (plus
+  `NotRoutable` and `MetricsUnavailable` here); the events `PoolWithdrawing`,
+  `PoolWithdrawn`, `PoolWithdrawalTimedOut`, `PoolRedeclared` and
+  `ImplausibleGeneration` (plus `PoolDeclarationNotRemoved` and
+  `GPUProductChanged` here); a Normal event when a condition becomes True, a
+  Warning when it becomes False or changes reason while False, none for
+  Unknown (`emitConditionEvents`).
 - Right after a re-declaration (the transport step declared a raised
   generation after an in-place withdrawal), readings from before are
   invalidated, and until a read shows a transport pod a member, at most

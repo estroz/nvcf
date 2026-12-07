@@ -305,7 +305,7 @@ func TestFlappingSingleReplicaStaysRoutable(t *testing.T) {
 		}
 		snap, err := o.Read(context.Background(), target)
 		require.NoError(t, err)
-		routable := Routable(snap, true, st)
+		routable := Routable(snap, true, st, time.Time{})
 		assert.Equal(t, metav1.ConditionTrue, routable.Status, "scrape %d", i)
 		assert.Equal(t, metav1.ConditionTrue, Coverage(snap, routable).Status, "scrape %d", i)
 		c.advance(5 * time.Second)
@@ -426,7 +426,7 @@ func TestRoutable(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := Routable(tt.snap, tt.ready, state)
+			v := Routable(tt.snap, tt.ready, state, time.Time{})
 			assert.Equal(t, Verdict[pylonv1alpha1.L2RoutableReason]{Status: tt.status, Reason: tt.reason, Message: tt.msg}, v)
 		})
 	}
@@ -634,7 +634,7 @@ func TestDescribeCapsStargateIDs(t *testing.T) {
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%d-%s", i, long)
 	}
-	v := Coverage(snapshot(running("a", map[string]bool{ids[0]: true})), Routable(snapshot(running("a", map[string]bool{ids[0]: true})), true, state))
+	v := Coverage(snapshot(running("a", map[string]bool{ids[0]: true})), Routable(snapshot(running("a", map[string]bool{ids[0]: true})), true, state, time.Time{}))
 	assert.Less(t, len(v.Message), 1024)
 	for _, r := range describe(ids) {
 		assert.Less(t, r, rune(128), "ASCII")

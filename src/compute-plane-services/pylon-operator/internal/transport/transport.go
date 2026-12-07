@@ -110,6 +110,9 @@ type State struct {
 	// Generation is the generation of the declaration rendered in this
 	// reconcile; 0 without one.
 	Generation int64
+	// DeclaredAt is when the declaration was last written
+	// (status.l2.declaredAt); zero when unknown. The transport step sets it.
+	DeclaredAt time.Time
 	// DeclarationWritten is true when this reconcile wrote pool.json: it
 	// created the declaration ConfigMap or changed its content.
 	DeclarationWritten bool

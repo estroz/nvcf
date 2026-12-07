@@ -216,6 +216,7 @@ rule_verbs() {  # rule_verbs <resource>
 [ "$(rule_verbs serviceaccounts)" = '["create","get","list","patch","watch"]' ] || fail "ServiceAccount verbs: $(rule_verbs serviceaccounts)"
 [ "$(rule_verbs configmaps)" = '["create","get","list","update","watch"]' ] || fail "ConfigMap verbs: $(rule_verbs configmaps)"
 [ "$(rule_verbs namespaces)" = '["get","list","watch"]' ] || fail "Namespace verbs: $(rule_verbs namespaces)"
+[ "$(rule_verbs replicasets)" = '["get","list","watch"]' ] || fail "ReplicaSet verbs (the transport's own pods): $(rule_verbs replicasets)"
 [ "$(rule_verbs inferenceendpoints)" = '["get","list","patch","watch"]' ] || fail "InferenceEndpoint verbs (the finalizer): $(rule_verbs inferenceendpoints)"
 [ "$(rule_verbs secrets)" = '[]' ] || fail "the operator reads no Secret"
 [ "$(yq -r "select(.kind == \"ClusterRoleBinding\") | .subjects[0].namespace" "${default_manifest}")" = "${namespace}" ] ||

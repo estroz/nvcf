@@ -379,10 +379,12 @@ func (s *setupRecorder) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 	return nil
 }
 
-// pylonMetrics serves one exposition for every transport pod.
+// pylonMetrics serves one exposition for every transport pod, or 503 while
+// failing.
 type pylonMetrics struct {
 	*httptest.Server
-	body atomic.Pointer[string]
+	body    atomic.Pointer[string]
+	failing atomic.Bool
 }
 
 func (p *pylonMetrics) set(body string) { p.body.Store(&body) }
@@ -415,6 +417,10 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	pylon := &pylonMetrics{}
 	pylon.set("")
 	pylon.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if pylon.failing.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = fmt.Fprint(w, *pylon.body.Load())
 	}))
 	t.Cleanup(pylon.Close)
@@ -556,14 +562,17 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "l2-ca"}, caCopy))
 	assert.Equal(t, testCA, caCopy.Data[transport.CAKey])
 
-	// A running transport pod reaches the observer through the Pod cache,
-	// which holds only pods with the managed-by label, and the scrape
-	// interval requeue. A pod without that label is never seen.
+	// A running transport pod reaches the observer through the Pod and
+	// ReplicaSet caches, which hold only objects with the managed-by label,
+	// and the scrape interval requeue. Only a pod of a ReplicaSet of the
+	// endpoint's Deployment counts: a pod that carries every label but has
+	// no such owner is ignored, although it reports membership too.
 	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
 	podLabels := transport.PodLabels(ep)
-	impostor := runningPod(t, ns, "pylon-llama-impostor", podLabels)
 	podLabels[config.ManagedByLabel] = config.ManagedBy
-	pod := runningPod(t, ns, "pylon-llama-abc12", podLabels)
+	rs := transportReplicaSet(t, deploy, podLabels)
+	impostor := runningPod(t, ns, "pylon-llama-impostor", podLabels, nil)
+	pod := runningPod(t, ns, "pylon-llama-abc12", podLabels, rs)
 	waitFor(t, ep, "routable and covering through the transport pod's metrics", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, string(pylonv1alpha1.L2CoverageReasonAllStargates))
@@ -686,7 +695,14 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonWithdrawing))
 		assert.Contains(c, got.Finalizers, l2.Finalizer)
 	})
+	// Unreadable metrics do not prove the pod left: the finalizer holds.
+	pylon.failing.Store(true)
+	assert.Never(t, func() bool {
+		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
+		return apierrors.IsNotFound(err)
+	}, 4*time.Second, 200*time.Millisecond, "held while the pod's metrics cannot be read")
 	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\n")
+	pylon.failing.Store(false)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
 		assert.True(c, apierrors.IsNotFound(err), "released once no pod is a member: %v", err)
@@ -695,7 +711,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	// D-PRL-02 (SRD PRL-02): a recreated endpoint has metadata.generation 1
 	// again, but a higher declaration generation. envtest runs no garbage
 	// collector, so its part is played here.
-	for _, obj := range []client.Object{deploy, sa, decl, pod, impostor} {
+	for _, obj := range []client.Object{deploy, rs, sa, decl, pod, impostor} {
 		require.NoError(t, client.IgnoreNotFound(k8sClient.Delete(ctx, obj)))
 	}
 	time.Sleep(time.Until(ep.CreationTimestamp.Add(time.Second)))
@@ -761,14 +777,38 @@ func TestManagerCachesAllNamespaces(t *testing.T) {
 	assert.Equal(t, "tenant-a", ns.GetLabels()[l2.RoutingKeyLabel])
 }
 
-// runningPod creates a pod and reports it running and ready, as the kubelet
-// would.
-func runningPod(t *testing.T, namespace, name string, labels map[string]string) *corev1.Pod {
+// transportReplicaSet creates the ReplicaSet the Deployment controller
+// would, controlled by deploy. envtest runs no controllers.
+func transportReplicaSet(t *testing.T, deploy *appsv1.Deployment, labels map[string]string) *appsv1.ReplicaSet {
+	t.Helper()
+	rs := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: deploy.Name + "-6d5f", Namespace: deploy.Namespace, Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(deploy, appsv1.SchemeGroupVersion.WithKind("Deployment"))},
+		},
+		Spec: appsv1.ReplicaSetSpec{
+			Selector: deploy.Spec.Selector,
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: labels},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "pylon", Image: "nvcr.io/nvidia/pylon:0.16.0"}}},
+			},
+		},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), rs))
+	return rs
+}
+
+// runningPod creates a pod, controlled by owner when it is not nil, and
+// reports it running and ready, as the kubelet would.
+func runningPod(t *testing.T, namespace, name string, labels map[string]string, owner *appsv1.ReplicaSet) *corev1.Pod {
 	t.Helper()
 	ctx := context.Background()
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: labels},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "pylon", Image: "nvcr.io/nvidia/pylon:0.16.0"}}},
+	}
+	if owner != nil {
+		pod.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, appsv1.SchemeGroupVersion.WithKind("ReplicaSet"))}
 	}
 	require.NoError(t, k8sClient.Create(ctx, pod))
 	now := metav1.Now()

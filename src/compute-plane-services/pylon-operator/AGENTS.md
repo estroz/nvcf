@@ -162,36 +162,48 @@ directives here.
   fixtures; update both when pool-link changes the format.
 - The declaration's `generation` is the endpoint's creation time in Unix
   milliseconds, never `metadata.generation`. `desired_state` is always
-  `active` (see `l2.desiredState`); the platform drain (D-DEP-15) is not
+  `active` (see `l2.desiredState`); the platform drain (L2Drain) is not
   implemented.
+- `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
+  is not supported while Pylon reaches its engine through a ClusterIP Service
+  (SDD Q-10); see `l2.supportedFeatures`.
 - Removal: the reconciler adds `l2.nvidia.com/pool` before any pool object
   exists. On deletion it removes `pool.json` from the ConfigMap (and keeps the
-  ConfigMap), waits until no transport pod reports membership or
-  `--l2-removal-timeout` passes, then releases the finalizer.
+  ConfigMap), waits until every running transport pod was scraped in the same
+  pass and is a member of nothing, or until `--l2-removal-timeout` passes,
+  then releases the finalizer. Past the bound nothing holds it: not a member
+  pod, not unreadable metrics, not a failing ConfigMap update.
 
 ## Membership observer
 
 The last step of `DefaultSteps`. On a transport fast negative it does not
-scrape. Otherwise it lists the transport pods by `transport.State.PodLabels`,
-GETs `http://<podIP>:9089/metrics` on every running pod with an IP,
-concurrently with a 2 second timeout, and requeues after `--scrape-interval`
-plus or minus 10 percent. A pod that cannot be scraped counts as a member of
-no Stargate replica (logged at V(1), counted in
-`nvcf_pylon_operator_scrape_failures_total`).
+scrape. Otherwise it reads the transport Deployment (which the endpoint must
+control), its ReplicaSets and their pods (selected by
+`transport.State.PodLabels`, kept only when their controller is one of those
+ReplicaSets), GETs `http://<podIP>:9089/metrics` on every running pod with an
+IP, concurrently with a 2 second timeout, and requeues after
+`--scrape-interval` plus or minus 10 percent. A failed scrape is logged at
+V(1) and counted in `nvcf_pylon_operator_scrape_failures_total`; the pod's
+last good reading stands in for three scrape intervals (`Observer.MaxReuse`),
+after which its membership is unknown.
 
 It reads `pylon_l2_stargate_member{stargate}` (1 while that Stargate replica
 counts the pod a member) and `pylon_l2_joined`, pinned by Pylon's tests.
 
 Reasons, in order:
 
-- `L2Routable`: True `Member` when any pod is a member of any Stargate
-  replica, also while `Ready` is False; else `TransportPodsNotRunning` when no
-  pod runs; else `WaitingForUpstream` while `Ready` is not True; else
-  `Pending` while no pod reports a Stargate replica; else `NotMember`. Pylon
-  exports no refusal reason, so `NotMember` points at the pods' logs.
+- `L2Routable`: True `Member` when any pod is known to be a member of any
+  Stargate replica, also while `Ready` is False; else
+  `TransportPodsNotRunning` when no pod runs; else Unknown
+  `MetricsUnavailable` while a running pod's membership is unknown; else
+  `WaitingForUpstream` while `Ready` is not True; else `Pending` while no pod
+  reports a Stargate replica; else `NotMember`. Pylon exports no refusal
+  reason, so `NotMember` points at the pods' logs.
 - `L2Coverage`: True `AllStargates` when every Stargate replica some pod
-  reports counts some pod a member; else `Partial`; `NotRoutable` while
-  `L2Routable` is False.
+  reports counts some pod a member; Unknown `MetricsUnavailable` when a
+  replica lacks a known member while a pod's membership is unknown, or
+  `L2Routable` is Unknown; else `Partial`; `NotRoutable` while `L2Routable`
+  is False.
 
 `status.l2.stargates` counts the Stargate replicas with a member pod, and
 `status.l2.replicas` lists each pod. `nvcf_pylon_operator_l2_routable{endpoint}`

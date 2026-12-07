@@ -87,8 +87,9 @@ func TestRemovalWaitsForTheWithdrawal(t *testing.T) {
 	assert.NotContains(t, cm.Data, l2.DeclarationKey, "the key is removed")
 	assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer, "held while a pod is a member")
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
-		"The InferenceEndpoint is being deleted and pool.json is removed; 1 of 1 transport pods are still members of 2 Stargate replicas. "+
-			"The finalizer l2.nvidia.com/pool is released when none is, at the latest at "+deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
+		"The InferenceEndpoint is being deleted and pool.json is removed; 1 of 1 transport pods are still members of 2 Stargate replicas, "+
+			"and the metrics of 0 running pods could not be read. The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
+			deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
 	assert.Equal(t, int32(2), f.endpoint().Status.L2.Stargates)
 	events := f.events()
 	require.Len(t, events, 1)
@@ -136,7 +137,112 @@ func TestRemovalBound(t *testing.T) {
 	assert.True(t, f.gone())
 	events := f.events()
 	require.Len(t, events, 1)
-	assert.True(t, strings.HasPrefix(events[0], "Warning PoolWithdrawalTimedOut Transport pods were still members of 1 Stargate replicas 2m0s after the deletion"), events[0])
+	assert.True(t, strings.HasPrefix(events[0], "Warning PoolWithdrawalTimedOut 2m0s after the deletion, transport pods were still members of 1 Stargate replicas"), events[0])
+}
+
+// D-DEP-13 (SRD MDL-16, PRL-02): a pod whose metrics cannot be read may
+// still be a member, so it holds the finalizer until the bound; an earlier
+// reading does not prove it left. A pod that is not running counts as gone.
+func TestRemovalWaitsForUnreadablePods(t *testing.T) {
+	unreadable := membership.Pod{Name: "pylon-llama-a", Running: true}
+	staleNonMember := membership.Pod{Name: "pylon-llama-a", Running: true, Reused: true,
+		Sample: membership.Sample{Stargates: map[string]bool{"sg-0": false}}}
+	for name, p := range map[string]membership.Pod{"unknown": unreadable, "only an earlier reading": staleNonMember} {
+		t.Run(name, func(t *testing.T) {
+			m := &fakeMembership{}
+			f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+			m.set(membership.Snapshot{Pods: []membership.Pod{p}})
+			f.deleted()
+			deletedAt := f.endpoint().DeletionTimestamp.Time
+
+			f.now = deletedAt.Add(time.Minute)
+			assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
+			assert.False(t, f.gone())
+			assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "the metrics of 1 running pods could not be read")
+			f.events()
+
+			f.now = deletedAt.Add(2 * time.Minute)
+			assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+			assert.True(t, f.gone())
+			events := f.events()
+			require.Len(t, events, 1)
+			assert.True(t, strings.HasPrefix(events[0], "Warning PoolWithdrawalTimedOut 2m0s after the deletion, transport pods were still members of 0 Stargate replicas and the metrics of 1 running pods could not be read"), events[0])
+		})
+	}
+
+	t.Run("not running", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		m.set(membership.Snapshot{Pods: []membership.Pod{{Name: "pylon-llama-a"}}})
+		f.deleted()
+		assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+		assert.True(t, f.gone())
+	})
+}
+
+// The same with the real observer: the transport pod's metrics endpoint
+// fails (for example a NetworkPolicy), so nothing proves the pod left.
+func TestRemovalWithUnreachableMetrics(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	f.pylon.set("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n")
+	f.deleted()
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+	f.pylon.failing.Store(true)
+
+	for _, after := range []time.Duration{time.Second, 30 * time.Second, 119 * time.Second} {
+		f.now = deletedAt.Add(after)
+		res := f.mustReconcile()
+		assert.Positive(t, res.RequeueAfter, after)
+		assert.False(t, f.gone(), "held at %s", after)
+	}
+	f.now = deletedAt.Add(2 * time.Minute)
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+}
+
+// D-DEP-13 (SRD MDL-16): a pool.json removal that keeps failing does not
+// hold the finalizer past the bound.
+func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
+	var failing bool
+	f := newFixture(t, withObjects(healthyObjects()...), withInterceptors(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok && failing {
+				return fmt.Errorf("denied by admission policy")
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}))
+	f.deleted()
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+	failing = true
+
+	f.now = deletedAt.Add(time.Minute)
+	_, err := f.reconcile()
+	require.EqualError(t, err, `removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy`)
+	assert.False(t, f.gone())
+
+	f.now = deletedAt.Add(2 * time.Minute)
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+	events := f.events()
+	require.Len(t, events, 2)
+	assert.True(t, strings.HasPrefix(events[0], `Warning PoolDeclarationNotRemoved Could not remove pool.json from ConfigMap "pylon-llama-l2" within 2m0s of the deletion: `+
+		`removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy; released the finalizer`), events[0])
+	assert.True(t, strings.HasPrefix(events[1], "Normal PoolWithdrawn"), events[1])
+}
+
+// A membership read that fails at the bound releases the finalizer too.
+func TestRemovalBoundWhenMembershipCannotBeRead(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	f.deleted()
+	m.err = fmt.Errorf("cache not synced")
+	f.now = f.endpoint().DeletionTimestamp.Add(2 * time.Minute)
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+	events := f.events()
+	require.Len(t, events, 2)
+	assert.True(t, strings.HasPrefix(events[1], "Warning PoolWithdrawalTimedOut Could not read the transport pods' membership 2m0s after the deletion: cache not synced"), events[1])
 }
 
 // A pool that never ran is released at once, and so is one whose pods are

@@ -32,10 +32,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -45,9 +48,16 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
-const testNamespace = "models"
+const (
+	testNamespace = "models"
+	endpointUID   = types.UID("uid-endpoint")
+	deployUID     = types.UID("uid-deploy")
+	replicaSetUID = types.UID("uid-rs")
+)
 
 var podLabels = map[string]string{transport.NameLabel: transport.NameLabelValue, transport.EndpointLabel: "llama"}
+
+var target = Target{Namespace: testNamespace, DeploymentName: "pylon-llama", PodLabels: podLabels, OwnerUID: endpointUID}
 
 // fakePylons serves one exposition per pod name at /<pod>; a pod without
 // one answers 503.
@@ -89,12 +99,56 @@ func (p *fakePylons) expose(pod string, members map[string]bool) {
 	p.mu.Unlock()
 }
 
+// fail makes pod's metrics endpoint answer 503.
+func (p *fakePylons) fail(pod string) {
+	p.mu.Lock()
+	delete(p.texts, pod)
+	p.mu.Unlock()
+}
+
+func controllerRef(kind, name string, uid types.UID) []metav1.OwnerReference {
+	return []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: kind, Name: name, UID: uid, Controller: ptr.To(true)}}
+}
+
+// deployment is the transport Deployment, controlled by the endpoint.
+func deployment() *appsv1.Deployment {
+	return &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{
+		Name: "pylon-llama", Namespace: testNamespace, UID: deployUID, Labels: podLabels,
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "pylon.nvidia.com/v1alpha1", Kind: "InferenceEndpoint", Name: "llama", UID: endpointUID, Controller: ptr.To(true)}},
+	}}
+}
+
+// replicaSet is a ReplicaSet with the transport's labels controlled by the
+// Deployment with UID owner.
+func replicaSet(name string, uid, owner types.UID) *appsv1.ReplicaSet {
+	return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: testNamespace, UID: uid, Labels: podLabels,
+		OwnerReferences: controllerRef("Deployment", "pylon-llama", owner),
+	}}
+}
+
+// pod is a transport pod of the transport's ReplicaSet.
 func pod(name string, phase corev1.PodPhase, ip string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace, Labels: podLabels},
-		Status:     corev1.PodStatus{Phase: phase, PodIP: ip},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: testNamespace, UID: types.UID("uid-" + name), Labels: podLabels,
+			OwnerReferences: controllerRef("ReplicaSet", "pylon-llama-6d5f", replicaSetUID),
+		},
+		Status: corev1.PodStatus{Phase: phase, PodIP: ip},
 	}
 }
+
+func transportObjects(pods ...client.Object) []client.Object {
+	return append([]client.Object{deployment(), replicaSet("pylon-llama-6d5f", replicaSetUID, deployUID)}, pods...)
+}
+
+// clock is a settable clock for MaxReuse.
+type clock struct{ now time.Time }
+
+func (c *clock) Now() time.Time             { return c.now }
+func (c *clock) advance(d time.Duration)    { c.now = c.now.Add(d) }
+func newClock() *clock                      { return &clock{now: time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)} }
+func (c *clock) observe(o *Observer) *clock { o.Now = c.Now; return c }
 
 func newObserver(t *testing.T, p *fakePylons, m *metrics.Metrics, objs ...client.Object) *Observer {
 	t.Helper()
@@ -106,28 +160,25 @@ func newObserver(t *testing.T, p *fakePylons, m *metrics.Metrics, objs ...client
 	return o
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): one scrape per running pod; a pod that
-// cannot be scraped counts as a member of nothing and is counted.
+// D-DEP-12 (SRD MDL-15, OBS-11): one scrape per running pod of the
+// transport.
 func TestRead(t *testing.T) {
 	p := newFakePylons(t)
 	p.expose("pylon-llama-a", map[string]bool{"sg-0": true, "sg-1": false})
 	p.expose("pylon-llama-b", map[string]bool{"sg-1": true})
-	other := pod("pylon-mistral-a", corev1.PodRunning, "10.0.0.9")
-	other.Labels = map[string]string{transport.NameLabel: transport.NameLabelValue, transport.EndpointLabel: "mistral"}
 	m := metrics.New()
 	reg := prometheus.NewRegistry()
 	require.NoError(t, m.Register(reg))
-	o := newObserver(t, p, m,
+	o := newObserver(t, p, m, transportObjects(
 		pod("pylon-llama-b", corev1.PodRunning, "10.0.0.2"),
 		pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"),
 		pod("pylon-llama-c", corev1.PodRunning, "10.0.0.3"),
 		pod("pylon-llama-d", corev1.PodPending, ""),
 		pod("pylon-llama-e", corev1.PodRunning, ""),
 		pod("pylon-llama-old", corev1.PodFailed, "10.0.0.4"),
-		other,
-	)
+	)...)
 
-	snap, err := o.Read(context.Background(), testNamespace, podLabels)
+	snap, err := o.Read(context.Background(), target)
 	require.NoError(t, err)
 	assert.Equal(t, []Pod{
 		{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: Sample{Stargates: map[string]bool{"sg-0": true, "sg-1": false}}},
@@ -138,6 +189,7 @@ func TestRead(t *testing.T) {
 	}, snap.Pods)
 	assert.Equal(t, 4, snap.Running())
 	assert.Equal(t, 2, snap.Unscraped(), "c answered 503 and e has no IP")
+	assert.Equal(t, 2, snap.Unknown(), "neither has an earlier reading")
 	assert.Equal(t, 2, snap.MemberPods())
 	assert.Equal(t, []string{"sg-0", "sg-1"}, snap.Members())
 	assert.Equal(t, []string{"sg-0", "sg-1"}, snap.Listed())
@@ -162,16 +214,145 @@ func TestRead(t *testing.T) {
 	assert.Equal(t, 1.0, failures)
 }
 
-func TestReadListError(t *testing.T) {
+// D-DEP-14 (SRD MDL-17): a pod counts only when its controller is a
+// ReplicaSet the transport Deployment controls, and the endpoint controls
+// that Deployment. A pod that merely carries the labels, and reports itself
+// a member, is ignored.
+func TestReadCountsOnlyTheTransportsPods(t *testing.T) {
+	p := newFakePylons(t)
+	for _, name := range []string{"pylon-llama-a", "impostor-bare", "impostor-foreign-rs", "impostor-other-kind", "impostor-other-deploy"} {
+		p.expose(name, map[string]bool{"sg-0": true})
+	}
+	bare := pod("impostor-bare", corev1.PodRunning, "10.0.0.8")
+	bare.OwnerReferences = nil
+	foreignRS := pod("impostor-foreign-rs", corev1.PodRunning, "10.0.0.8")
+	foreignRS.OwnerReferences = controllerRef("ReplicaSet", "pylon-llama-6d5f", "uid-unknown-rs")
+	otherKind := pod("impostor-other-kind", corev1.PodRunning, "10.0.0.8")
+	otherKind.OwnerReferences = controllerRef("StatefulSet", "pylon-llama-6d5f", replicaSetUID)
+	otherDeploy := pod("impostor-other-deploy", corev1.PodRunning, "10.0.0.8")
+	otherDeploy.OwnerReferences = controllerRef("ReplicaSet", "rogue", "uid-rogue-rs")
+	objs := transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"), bare, foreignRS, otherKind, otherDeploy,
+		replicaSet("rogue", "uid-rogue-rs", "uid-rogue-deploy"))
+	o := newObserver(t, p, nil, objs...)
+
+	snap, err := o.Read(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, snap.Pods, 1)
+	assert.Equal(t, "pylon-llama-a", snap.Pods[0].Name)
+
+	// A Deployment the endpoint does not control, or none, has no pods.
+	foreign := deployment()
+	foreign.OwnerReferences[0].UID = "uid-someone-else"
+	for name, objs := range map[string][]client.Object{
+		"not the endpoint's": append([]client.Object{foreign, replicaSet("pylon-llama-6d5f", replicaSetUID, deployUID)}, pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1")),
+		"no Deployment":      {replicaSet("pylon-llama-6d5f", replicaSetUID, deployUID), pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1")},
+	} {
+		snap, err := newObserver(t, p, nil, objs...).Read(context.Background(), target)
+		require.NoError(t, err, name)
+		assert.Empty(t, snap.Pods, name)
+	}
+}
+
+// A failed scrape is not "not a member": the pod's last good reading stands
+// in for MaxReuse, then its membership is unknown.
+func TestReadReusesTheLastReading(t *testing.T) {
+	p := newFakePylons(t)
+	p.expose("pylon-llama-a", map[string]bool{"sg-0": true})
+	o := newObserver(t, p, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	c := newClock().observe(o)
+	read := func() Pod {
+		t.Helper()
+		snap, err := o.Read(context.Background(), target)
+		require.NoError(t, err)
+		require.Len(t, snap.Pods, 1)
+		return snap.Pods[0]
+	}
+	member := Sample{Stargates: map[string]bool{"sg-0": true}}
+	assert.Equal(t, Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: member}, read())
+
+	p.fail("pylon-llama-a")
+	c.advance(DefaultMaxReuse)
+	got := read()
+	assert.Equal(t, Pod{Name: "pylon-llama-a", Running: true, Reused: true, Sample: member}, got, "the reading of MaxReuse ago stands in")
+	assert.True(t, got.Known())
+
+	c.advance(time.Millisecond)
+	got = read()
+	assert.Equal(t, Pod{Name: "pylon-llama-a", Running: true}, got, "older than MaxReuse: unknown")
+	assert.False(t, got.Known())
+
+	// A fresh reading counts again, and starts a new window.
+	p.expose("pylon-llama-a", map[string]bool{"sg-0": false})
+	assert.True(t, read().Scraped)
+	p.fail("pylon-llama-a")
+	c.advance(time.Second)
+	assert.Equal(t, Sample{Stargates: map[string]bool{"sg-0": false}}, read().Sample)
+}
+
+// D-DEP-12 (SRD MDL-15): a single replica whose scrapes fail every other
+// time stays routable; no flapping.
+func TestFlappingSingleReplicaStaysRoutable(t *testing.T) {
+	p := newFakePylons(t)
+	o := newObserver(t, p, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	c := newClock().observe(o)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 1}
+	for i := range 12 {
+		if i%2 == 0 {
+			p.expose("pylon-llama-a", map[string]bool{"sg-0": true, "sg-1": true})
+		} else {
+			p.fail("pylon-llama-a")
+		}
+		snap, err := o.Read(context.Background(), target)
+		require.NoError(t, err)
+		routable := Routable(snap, true, st)
+		assert.Equal(t, metav1.ConditionTrue, routable.Status, "scrape %d", i)
+		assert.Equal(t, metav1.ConditionTrue, Coverage(snap, routable).Status, "scrape %d", i)
+		c.advance(5 * time.Second)
+	}
+}
+
+func TestReadErrors(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
-	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
-		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
-			return fmt.Errorf("cache not synced")
+	for _, tt := range []struct {
+		name    string
+		funcs   interceptor.Funcs
+		wantErr string
+	}{
+		{
+			name: "Deployment",
+			funcs: interceptor.Funcs{Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return fmt.Errorf("cache not synced")
+			}},
+			wantErr: "reading the transport Deployment: cache not synced",
 		},
-	}).Build()
-	_, err := New(c, nil).Read(context.Background(), testNamespace, podLabels)
-	assert.EqualError(t, err, "listing transport pods: cache not synced")
+		{
+			name: "ReplicaSets",
+			funcs: interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*appsv1.ReplicaSetList); ok {
+					return fmt.Errorf("cache not synced")
+				}
+				return c.List(ctx, list, opts...)
+			}},
+			wantErr: "listing transport ReplicaSets: cache not synced",
+		},
+		{
+			name: "pods",
+			funcs: interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.PodList); ok {
+					return fmt.Errorf("cache not synced")
+				}
+				return c.List(ctx, list, opts...)
+			}},
+			wantErr: "listing transport pods: cache not synced",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(transportObjects()...).WithInterceptorFuncs(tt.funcs).Build()
+			_, err := New(c, nil).Read(context.Background(), target)
+			assert.EqualError(t, err, tt.wantErr)
+		})
+	}
 }
 
 func snapshot(pods ...Pod) Snapshot { return Snapshot{Pods: pods} }
@@ -199,11 +380,26 @@ func TestRoutable(t *testing.T) {
 			msg: `1 of 2 transport pods are members of 1 Stargate replica ("sg-0")`,
 		},
 		{
+			name:   "a member settles it while another pod is unknown",
+			snap:   snapshot(running("a", map[string]bool{"sg-0": true}), running("b", nil)),
+			ready:  true,
+			status: metav1.ConditionTrue, reason: pylonv1alpha1.L2RoutableReasonMember,
+			msg: `1 of 2 transport pods are members of 1 Stargate replica ("sg-0")`,
+		},
+		{
 			name:   "no pod runs",
 			snap:   snapshot(Pod{Name: "a"}),
 			ready:  true,
 			status: metav1.ConditionFalse, reason: pylonv1alpha1.L2RoutableReasonTransportPodsNotRunning,
 			msg: `Transport Deployment "pylon-llama" has no running pods (2 desired)`,
+		},
+		{
+			name:   "membership unknown",
+			snap:   snapshot(running("a", map[string]bool{"sg-0": false}), running("b", nil)),
+			ready:  true,
+			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonMetricsUnavailable,
+			msg: "the metrics of 1 of 2 running transport pods could not be read on port 9089 for several scrape intervals, so their L2 membership is unknown; " +
+				"check that the operator can reach the pods (for example a NetworkPolicy) and the pods' logs",
 		},
 		{
 			name:   "waiting for the backend",
@@ -212,11 +408,11 @@ func TestRoutable(t *testing.T) {
 			msg: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
 		},
 		{
-			name:   "nothing reported yet, one pod not scraped",
-			snap:   snapshot(running("a", map[string]bool{}), running("b", nil)),
+			name:   "nothing reported yet",
+			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
 			status: metav1.ConditionFalse, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods (1 of 2 running pods could not be scraped on port 9089)",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		},
 		{
 			name:   "listed, member of none",
@@ -253,11 +449,24 @@ func TestCoverage(t *testing.T) {
 		Message: `Members of 1 of 6 Stargate replicas; no transport pod is a member of 5 Stargate replicas ("sg-1", "sg-2", "sg-3", and 2 more)`,
 	}, Coverage(partial, member))
 
+	// The pod whose metrics are unknown may be the missing member.
+	unknown := snapshot(running("a", map[string]bool{"sg-0": true, "sg-1": false}), running("b", nil))
+	got := Coverage(unknown, member)
+	assert.Equal(t, metav1.ConditionUnknown, got.Status)
+	assert.Equal(t, pylonv1alpha1.L2CoverageReasonMetricsUnavailable, got.Reason)
+	assert.True(t, strings.HasPrefix(got.Message, `No transport pod is known to be a member of 1 Stargate replica ("sg-1"); the metrics of 1 of 2 running`), got.Message)
+
 	notRoutable := Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionFalse, Reason: pylonv1alpha1.L2RoutableReasonPending}
 	assert.Equal(t, Verdict[pylonv1alpha1.L2CoverageReason]{
 		Status: metav1.ConditionFalse, Reason: pylonv1alpha1.L2CoverageReasonNotRoutable,
 		Message: "L2Routable is False with reason Pending",
 	}, Coverage(split, notRoutable))
+
+	unknownRoutable := Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionUnknown, Reason: pylonv1alpha1.L2RoutableReasonMetricsUnavailable}
+	assert.Equal(t, Verdict[pylonv1alpha1.L2CoverageReason]{
+		Status: metav1.ConditionUnknown, Reason: pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
+		Message: "L2Routable is Unknown with reason MetricsUnavailable",
+	}, Coverage(unknown, unknownRoutable))
 }
 
 func TestEmptySnapshot(t *testing.T) {
@@ -266,6 +475,7 @@ func TestEmptySnapshot(t *testing.T) {
 	assert.Nil(t, s.Listed())
 	assert.Nil(t, s.Replicas())
 	assert.Zero(t, s.Running())
+	assert.Zero(t, s.Unknown())
 }
 
 func TestNextScrapeJitterBounds(t *testing.T) {
@@ -298,6 +508,9 @@ func TestNextScrapeJitterBounds(t *testing.T) {
 func TestDefaults(t *testing.T) {
 	o := New(nil, nil)
 	assert.Equal(t, DefaultTimeout, o.Timeout)
+	assert.Equal(t, 15*time.Second, o.MaxReuse, "three default scrape intervals")
 	assert.NotNil(t, o.Client)
+	assert.WithinDuration(t, time.Now(), o.now(), time.Minute)
+	assert.WithinDuration(t, time.Now(), (&Observer{}).now(), time.Minute)
 	assert.Equal(t, "http://10.0.0.9:9089/metrics", o.MetricsURL(&corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.9"}}))
 }

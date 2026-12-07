@@ -131,6 +131,11 @@ const (
 	// but none counts a pod a member, for example because Stargate refused
 	// the announcement.
 	L2RoutableReasonNotMember L2RoutableReason = "NotMember"
+	// L2RoutableReasonMetricsUnavailable: status Unknown. No pod is known to
+	// be a member, and the metrics of a running transport pod could not be
+	// read for longer than the operator reuses a pod's last reading, so its
+	// membership is unknown.
+	L2RoutableReasonMetricsUnavailable L2RoutableReason = "MetricsUnavailable"
 )
 
 // L2CoverageReason is a reason for the L2Coverage condition.
@@ -145,4 +150,8 @@ const (
 	L2CoverageReasonPartial L2CoverageReason = "Partial"
 	// L2CoverageReasonNotRoutable: L2Routable is False.
 	L2CoverageReasonNotRoutable L2CoverageReason = "NotRoutable"
+	// L2CoverageReasonMetricsUnavailable: status Unknown. A transport pod
+	// whose metrics cannot be read may be the member a Stargate replica
+	// lacks, or L2Routable is Unknown.
+	L2CoverageReasonMetricsUnavailable L2CoverageReason = "MetricsUnavailable"
 )

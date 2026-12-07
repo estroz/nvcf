@@ -349,10 +349,11 @@ func TestManagerOptions(t *testing.T) {
 	assert.True(t, opts.LeaderElectionReleaseOnCancel)
 	assert.Nil(t, opts.Cache.DefaultNamespaces, "all namespaces by default")
 
-	require.Len(t, opts.Cache.ByObject, 4)
+	require.Len(t, opts.Cache.ByObject, 5)
 	managed := labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "pylon-operator"})
 	for _, by := range []cache.ByObject{
 		byObject[*appsv1.Deployment](t, opts.Cache.ByObject),
+		byObject[*appsv1.ReplicaSet](t, opts.Cache.ByObject),
 		byObject[*corev1.Pod](t, opts.Cache.ByObject),
 		byObject[*corev1.ServiceAccount](t, opts.Cache.ByObject),
 	} {

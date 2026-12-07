@@ -115,15 +115,17 @@ func NewReconciler(o Options) *Reconciler {
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
 
 // The patch rule on inferenceendpoints adds and removes the l2.nvidia.com/pool
 // finalizer. The finalizers rule lets owner references set
 // blockOwnerDeletion where the OwnerReferencesPermissionEnforcement admission
-// plugin is enabled. Deployments, Pods and ServiceAccounts are cached only
-// with the managed-by label, and ConfigMaps only with it or in the operator
-// namespace; see config.ManagerOptions.
+// plugin is enabled. ReplicaSets are read to tie transport pods to the
+// transport Deployment. Deployments, ReplicaSets, Pods and ServiceAccounts
+// are cached only with the managed-by label, and ConfigMaps only with it or
+// in the operator namespace; see config.ManagerOptions.
 
 // Reconcile runs the steps for one InferenceEndpoint, patches its status and
 // emits Events for condition transitions. It requeues after the probe

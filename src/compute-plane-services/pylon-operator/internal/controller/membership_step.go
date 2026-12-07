@@ -32,8 +32,8 @@ import (
 // from their Pylon metrics. membership.Observer implements it; tests use a
 // fake metrics source.
 type MembershipReader interface {
-	// Read scrapes the transport pods in namespace selected by podLabels.
-	Read(ctx context.Context, namespace string, podLabels map[string]string) (membership.Snapshot, error)
+	// Read scrapes the pods of the transport t names.
+	Read(ctx context.Context, t membership.Target) (membership.Snapshot, error)
 	// NextScrape returns the delay to the next scrape for interval, with
 	// jitter.
 	NextScrape(interval time.Duration) time.Duration
@@ -63,7 +63,7 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if rc.Transport != nil {
 		st = *rc.Transport
 	}
-	snap, err := s.reader.Read(ctx, ep.Namespace, st.PodLabels)
+	snap, err := s.reader.Read(ctx, transportTarget(ep, st.DeploymentName, st.PodLabels))
 	if err != nil {
 		return err
 	}
@@ -79,4 +79,15 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	ep.Status.L2.Replicas = snap.Replicas()
 	rc.RequeueAfter(s.reader.NextScrape(rc.Config.ScrapeInterval))
 	return nil
+}
+
+// transportTarget names ep's transport for the membership observer: only pods
+// of the Deployment that ep controls are observed.
+func transportTarget(ep *pylonv1alpha1.InferenceEndpoint, deployment string, podLabels map[string]string) membership.Target {
+	return membership.Target{
+		Namespace:      ep.Namespace,
+		DeploymentName: deployment,
+		PodLabels:      podLabels,
+		OwnerUID:       ep.UID,
+	}
 }

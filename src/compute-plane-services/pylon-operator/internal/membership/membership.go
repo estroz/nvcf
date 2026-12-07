@@ -27,6 +27,17 @@ limitations under the License.
 // registration metrics before L2. The removal finalizer (D-DEP-13) uses the
 // same snapshot to see when no transport pod is a member any longer.
 //
+// Only the pods of the endpoint's own transport are observed: pods whose
+// controller is a ReplicaSet controlled by the transport Deployment, which
+// the endpoint controls. A pod that merely carries the transport's labels is
+// ignored, so it can neither make a pool look routable nor hold its removal.
+//
+// A failed scrape is not evidence that a pod left L2. The observer reuses a
+// pod's last good reading for MaxReuse (a few scrape intervals); after that
+// the pod's membership is unknown, and the conditions report Unknown rather
+// than False when no other pod settles them. The removal waits for every
+// running pod to be scraped and found a member of nothing.
+//
 // Design note: "every listed Stargate replica" (L2Coverage) is every
 // Stargate replica some transport pod reports a series for. A replica that
 // no transport pod ever opened a control stream with has no series, so it is
@@ -51,10 +62,13 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
@@ -71,10 +85,27 @@ const (
 	// or removed from each requeue, so the scrapes of many endpoints spread
 	// out.
 	JitterFraction = 0.1
+	// ReuseIntervals is how many scrape intervals a pod's last good reading
+	// stands in for failed scrapes.
+	ReuseIntervals = 3
+	// DefaultMaxReuse is MaxReuse for the default scrape interval.
+	DefaultMaxReuse = ReuseIntervals * 5 * time.Second
 
 	// maxListed caps the Stargate replicas quoted in a message.
 	maxListed = 3
 )
+
+// Target names the transport whose pods are observed.
+type Target struct {
+	// Namespace is the endpoint's namespace.
+	Namespace string
+	// DeploymentName is the transport Deployment.
+	DeploymentName string
+	// PodLabels select the transport pods.
+	PodLabels map[string]string
+	// OwnerUID is the InferenceEndpoint that must control the Deployment.
+	OwnerUID types.UID
+}
 
 // Pod is one transport pod as observed.
 type Pod struct {
@@ -82,12 +113,19 @@ type Pod struct {
 	Name string
 	// Running is true in phase Running.
 	Running bool
-	// Scraped is true when the pod's metrics were read; Sample is empty
-	// otherwise.
+	// Scraped is true when the pod's metrics were read in this observation.
 	Scraped bool
-	// Sample is what the scrape reported.
+	// Reused is true when this scrape failed and Sample is the pod's last
+	// good reading, at most MaxReuse old.
+	Reused bool
+	// Sample is what the pod reported; empty when its membership is
+	// unknown.
 	Sample Sample
 }
+
+// Known reports whether the pod's membership is known, from this scrape or
+// a recent one.
+func (p Pod) Known() bool { return p.Scraped || p.Reused }
 
 // Snapshot is the L2 membership of one endpoint's transport pods.
 type Snapshot struct {
@@ -97,32 +135,31 @@ type Snapshot struct {
 
 // Running is the number of running pods.
 func (s Snapshot) Running() int {
-	n := 0
-	for _, p := range s.Pods {
-		if p.Running {
-			n++
-		}
-	}
-	return n
+	return s.count(func(p Pod) bool { return p.Running })
 }
 
-// Unscraped is the number of running pods whose metrics could not be read.
+// Unscraped is the number of running pods whose metrics could not be read
+// in this observation, whether or not an earlier reading stands in.
 func (s Snapshot) Unscraped() int {
-	n := 0
-	for _, p := range s.Pods {
-		if p.Running && !p.Scraped {
-			n++
-		}
-	}
-	return n
+	return s.count(func(p Pod) bool { return p.Running && !p.Scraped })
+}
+
+// Unknown is the number of running pods whose membership is unknown: their
+// metrics could not be read, and no reading of the last MaxReuse stands in.
+func (s Snapshot) Unknown() int {
+	return s.count(func(p Pod) bool { return p.Running && !p.Known() })
 }
 
 // MemberPods is the number of pods that are a member of at least one
 // Stargate replica.
 func (s Snapshot) MemberPods() int {
+	return s.count(func(p Pod) bool { return len(p.Sample.MemberOf()) > 0 })
+}
+
+func (s Snapshot) count(pred func(Pod) bool) int {
 	n := 0
 	for _, p := range s.Pods {
-		if len(p.Sample.MemberOf()) > 0 {
+		if pred(p) {
 			n++
 		}
 	}
@@ -168,10 +205,17 @@ func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 	return out
 }
 
-// Observer scrapes transport pods. Reader, Client, MetricsURL, Timeout and
-// Rand are injectable for tests.
+// reading is a pod's last good sample and when it was taken.
+type reading struct {
+	sample Sample
+	at     time.Time
+}
+
+// Observer scrapes transport pods. Reader, Client, MetricsURL, Timeout,
+// MaxReuse, Now and Rand are injectable for tests.
 type Observer struct {
-	// Reader lists transport pods.
+	// Reader reads the transport Deployment and lists its ReplicaSets and
+	// pods.
 	Reader client.Reader
 	// Client sends the scrapes.
 	Client *http.Client
@@ -179,10 +223,18 @@ type Observer struct {
 	MetricsURL func(*corev1.Pod) string
 	// Timeout bounds each scrape.
 	Timeout time.Duration
+	// MaxReuse is how long a pod's last good reading stands in for failed
+	// scrapes; ReuseIntervals scrape intervals in the operator.
+	MaxReuse time.Duration
 	// Metrics records scrape failures. Nil disables recording.
 	Metrics *metrics.Metrics
+	// Now is the clock of MaxReuse. Nil is time.Now.
+	Now func() time.Time
 	// Rand returns a number in [0, 1) for the requeue jitter.
 	Rand func() float64
+
+	mu   sync.Mutex
+	last map[types.UID]reading
 }
 
 // New returns an Observer that scrapes pods by IP on transport.MetricsPort.
@@ -192,7 +244,9 @@ func New(reader client.Reader, m *metrics.Metrics) *Observer {
 		Client:     &http.Client{},
 		MetricsURL: PodMetricsURL,
 		Timeout:    DefaultTimeout,
+		MaxReuse:   DefaultMaxReuse,
 		Metrics:    m,
+		Now:        time.Now,
 		Rand:       rand.Float64,
 	}
 }
@@ -222,26 +276,73 @@ func (o *Observer) timeout() time.Duration {
 	return DefaultTimeout
 }
 
-// Read lists the transport pods in namespace selected by podLabels and
-// scrapes every running pod with an IP, concurrently, so one call waits at
-// most one timeout. A pod that cannot be scraped counts as a member of no
-// Stargate replica; the failure is counted and logged at V(1).
-func (o *Observer) Read(ctx context.Context, namespace string, podLabels map[string]string) (Snapshot, error) {
-	var list corev1.PodList
-	if err := o.Reader.List(ctx, &list, client.InNamespace(namespace), client.MatchingLabels(podLabels)); err != nil {
-		return Snapshot{}, fmt.Errorf("listing transport pods: %w", err)
+func (o *Observer) now() time.Time {
+	if o.Now != nil {
+		return o.Now()
 	}
-	items := make([]corev1.Pod, 0, len(list.Items))
-	for _, p := range list.Items {
-		// A Deployment leaves pods in a terminal phase behind after an
-		// eviction.
-		if p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
-			items = append(items, p)
+	return time.Now()
+}
+
+// D-DEP-14 (SRD MDL-17): only the operator's own transport pods count.
+//
+// transportPods lists the pods of t's transport: pods selected by
+// t.PodLabels whose controller is a ReplicaSet controlled by the Deployment
+// t.DeploymentName, which t.OwnerUID controls. Pods in a terminal phase,
+// which a Deployment leaves behind after an eviction, are dropped. No
+// Deployment, or one the endpoint does not control, has no pods.
+func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, error) {
+	deploy := &appsv1.Deployment{}
+	if err := o.Reader.Get(ctx, client.ObjectKey{Namespace: t.Namespace, Name: t.DeploymentName}, deploy); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading the transport Deployment: %w", err)
+	}
+	if ref := metav1.GetControllerOf(deploy); ref == nil || ref.UID != t.OwnerUID {
+		return nil, nil
+	}
+	var sets appsv1.ReplicaSetList
+	if err := o.Reader.List(ctx, &sets, client.InNamespace(t.Namespace), client.MatchingLabels(t.PodLabels)); err != nil {
+		return nil, fmt.Errorf("listing transport ReplicaSets: %w", err)
+	}
+	owned := map[types.UID]struct{}{}
+	for i := range sets.Items {
+		if ref := metav1.GetControllerOf(&sets.Items[i]); ref != nil && ref.UID == deploy.UID {
+			owned[sets.Items[i].UID] = struct{}{}
 		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	var list corev1.PodList
+	if err := o.Reader.List(ctx, &list, client.InNamespace(t.Namespace), client.MatchingLabels(t.PodLabels)); err != nil {
+		return nil, fmt.Errorf("listing transport pods: %w", err)
+	}
+	var out []corev1.Pod
+	for _, p := range list.Items {
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			continue
+		}
+		ref := metav1.GetControllerOf(&p)
+		if ref == nil || ref.Kind != "ReplicaSet" {
+			continue
+		}
+		if _, ok := owned[ref.UID]; ok {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
 
+// Read lists t's transport pods and scrapes every running pod with an IP,
+// concurrently, so one call waits at most one timeout. A pod whose scrape
+// fails keeps its last good reading for MaxReuse; after that its membership
+// is unknown (Pod.Known). Each failure is counted and logged at V(1).
+func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
+	items, err := o.transportPods(ctx, t)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	pods := make([]Pod, len(items))
+	fresh := make([]bool, len(items))
 	var wg sync.WaitGroup
 	for i := range items {
 		pod := &items[i]
@@ -261,15 +362,45 @@ func (o *Observer) Read(ctx context.Context, namespace string, podLabels map[str
 					reason = se.Reason
 				}
 				o.Metrics.IncScrapeFailure(reason)
-				log.FromContext(ctx).V(1).Info("Scraping a transport pod failed; counting it as a member of no Stargate replica",
+				log.FromContext(ctx).V(1).Info("Scraping a transport pod failed; its last reading stands in for a while, then its membership is unknown",
 					"pod", pod.Name, "url", url, "reason", string(reason), "error", err.Error())
 				return
 			}
 			pods[i].Scraped, pods[i].Sample = true, s
+			fresh[i] = true
 		}(i, pod)
 	}
 	wg.Wait()
+	o.remember(items, pods, fresh)
 	return Snapshot{Pods: pods}, nil
+}
+
+// remember stores the fresh readings, fills in the last good reading of a
+// running pod whose scrape failed when it is at most MaxReuse old, and drops
+// readings older than that.
+func (o *Observer) remember(items []corev1.Pod, pods []Pod, fresh []bool) {
+	now := o.now()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.last == nil {
+		o.last = map[types.UID]reading{}
+	}
+	for i := range items {
+		uid := items[i].UID
+		switch {
+		case fresh[i]:
+			o.last[uid] = reading{sample: pods[i].Sample, at: now}
+		case pods[i].Running:
+			if r, ok := o.last[uid]; ok && now.Sub(r.at) <= o.MaxReuse {
+				pods[i].Reused, pods[i].Sample = true, r.sample
+			}
+		}
+	}
+	for uid, r := range o.last {
+		if now.Sub(r.at) > o.MaxReuse {
+			delete(o.last, uid)
+		}
+	}
 }
 
 // Verdict is the computed value of one condition.
@@ -283,12 +414,14 @@ type Verdict[R ~string] struct {
 // member of at least one Stargate replica.
 //
 // Routable applies the reasons of L2Routable in order: Member when any pod
-// is a member of any Stargate replica, whatever the backend does (Ready
-// False with L2Routable True is the shape of a backend outage);
-// TransportPodsNotRunning when no pod runs; WaitingForUpstream while Ready is
-// not True, since Pylon waits for the backend before it joins; Pending while
-// no pod reports a Stargate replica; NotMember otherwise. st is the
-// transport step's State and ready is whether Ready is True.
+// is known to be a member of any Stargate replica, whatever the backend does
+// (Ready False with L2Routable True is the shape of a backend outage);
+// TransportPodsNotRunning when no pod runs; Unknown with MetricsUnavailable
+// while a running pod's membership is unknown, since that pod may be the
+// member; WaitingForUpstream while Ready is not True, since Pylon waits for
+// the backend before it joins; Pending while no pod reports a Stargate
+// replica; NotMember otherwise. st is the transport step's State and ready
+// is whether Ready is True.
 func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.L2RoutableReason] {
 	members := s.Members()
 	switch {
@@ -306,11 +439,17 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 			Message: fmt.Sprintf("Transport Deployment %q has no running pods (%d desired)",
 				st.DeploymentName, st.DesiredReplicas),
 		}
+	case s.Unknown() > 0:
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status:  metav1.ConditionUnknown,
+			Reason:  pylonv1alpha1.L2RoutableReasonMetricsUnavailable,
+			Message: unknownMessage(s),
+		}
 	case !ready:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionFalse,
 			Reason:  pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
-			Message: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2" + unscrapedNote(s),
+			Message: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
 		}
 	}
 	listed := s.Listed()
@@ -319,15 +458,15 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 			Status: metav1.ConditionFalse,
 			Reason: pylonv1alpha1.L2RoutableReasonPending,
 			Message: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. " +
-				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods" + unscrapedNote(s),
+				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		}
 	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
 		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member: the announcement is pending or Stargate refused it. "+
-			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry%s",
-			describe(listed), unscrapedNote(s)),
+			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry",
+			describe(listed)),
 	}
 }
 
@@ -336,10 +475,20 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 //
 // Coverage is True when every Stargate replica a transport pod reports
 // counts at least one transport pod a member. routable is the L2Routable
-// verdict of the same observation; while it is not True, coverage is False
-// with reason NotRoutable.
+// verdict of the same observation: while it is Unknown, coverage is Unknown;
+// while it is False, coverage is False with reason NotRoutable. A replica
+// without a known member while some pod's membership is unknown makes
+// coverage Unknown, since that pod may be its member.
 func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verdict[pylonv1alpha1.L2CoverageReason] {
-	if routable.Status != metav1.ConditionTrue {
+	switch routable.Status {
+	case metav1.ConditionTrue:
+	case metav1.ConditionUnknown:
+		return Verdict[pylonv1alpha1.L2CoverageReason]{
+			Status:  metav1.ConditionUnknown,
+			Reason:  pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
+			Message: fmt.Sprintf("L2Routable is Unknown with reason %s", routable.Reason),
+		}
+	default:
 		return Verdict[pylonv1alpha1.L2CoverageReason]{
 			Status:  metav1.ConditionFalse,
 			Reason:  pylonv1alpha1.L2CoverageReasonNotRoutable,
@@ -357,11 +506,19 @@ func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verd
 			missing = append(missing, id)
 		}
 	}
-	if len(missing) == 0 {
+	switch {
+	case len(missing) == 0:
 		return Verdict[pylonv1alpha1.L2CoverageReason]{
 			Status:  metav1.ConditionTrue,
 			Reason:  pylonv1alpha1.L2CoverageReasonAllStargates,
 			Message: fmt.Sprintf("Every Stargate replica the transport pods report counts one of them a member: %s", describe(listed)),
+		}
+	case s.Unknown() > 0:
+		return Verdict[pylonv1alpha1.L2CoverageReason]{
+			Status: metav1.ConditionUnknown,
+			Reason: pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
+			Message: fmt.Sprintf("No transport pod is known to be a member of %s; %s",
+				describe(missing), unknownMessage(s)),
 		}
 	}
 	return Verdict[pylonv1alpha1.L2CoverageReason]{
@@ -372,12 +529,11 @@ func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verd
 	}
 }
 
-func unscrapedNote(s Snapshot) string {
-	n := s.Unscraped()
-	if n == 0 {
-		return ""
-	}
-	return fmt.Sprintf(" (%d of %d running pods could not be scraped on port %d)", n, s.Running(), transport.MetricsPort)
+// unknownMessage explains a pod whose membership is unknown.
+func unknownMessage(s Snapshot) string {
+	return fmt.Sprintf("the metrics of %d of %d running transport pods could not be read on port %d for several scrape intervals, so their L2 membership is unknown; "+
+		"check that the operator can reach the pods (for example a NetworkPolicy) and the pods' logs",
+		s.Unknown(), s.Running(), transport.MetricsPort)
 }
 
 // describe names Stargate replicas: "2 Stargate replicas (\"a\", \"b\")".

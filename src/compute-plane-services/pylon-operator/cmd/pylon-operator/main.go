@@ -94,6 +94,7 @@ func run(ctx context.Context, cfg config.Config) error {
 
 	t := transport.New(mgr.GetClient(), cfg)
 	o := membership.New(mgr.GetClient(), m)
+	o.MaxReuse = membership.ReuseIntervals * cfg.ScrapeInterval
 	reconciler := controller.NewReconciler(controller.Options{
 		Client:     mgr.GetClient(),
 		Recorder:   mgr.GetEventRecorderFor(eventSource),

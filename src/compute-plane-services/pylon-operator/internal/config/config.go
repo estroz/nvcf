@@ -346,9 +346,10 @@ func (l *L2Config) PylonSeeds() []string {
 // unaffected.
 //
 // The caches of the objects the transport step and the membership observer
-// read are narrowed further: Deployments, Pods and ServiceAccounts to those
-// labelled ManagedByLabel=ManagedBy, which are the transport Deployments,
-// their pods and their ServiceAccounts, and ConfigMaps to the labelled ones
+// read are narrowed further: Deployments, ReplicaSets, Pods and
+// ServiceAccounts to those labelled ManagedByLabel=ManagedBy, which are the
+// transport Deployments, their ReplicaSets and pods (the Deployment copies
+// its template labels to both) and their ServiceAccounts, and ConfigMaps to the labelled ones
 // (declarations and L2 CA copies) plus every ConfigMap of OperatorNamespace,
 // where the L2 CA source lives. No Secret is ever read.
 func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
@@ -370,6 +371,7 @@ func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
 	managed := labels.SelectorFromSet(labels.Set{ManagedByLabel: ManagedBy})
 	opts.Cache.ByObject = map[client.Object]cache.ByObject{
 		&appsv1.Deployment{}:     {Label: managed},
+		&appsv1.ReplicaSet{}:     {Label: managed},
 		&corev1.Pod{}:            {Label: managed},
 		&corev1.ServiceAccount{}: {Label: managed},
 		&corev1.ConfigMap{}:      {Namespaces: c.configMapNamespaces(managed)},

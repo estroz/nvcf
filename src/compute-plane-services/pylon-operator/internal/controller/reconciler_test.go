@@ -133,7 +133,8 @@ func (b *fakeBackend) setModels(ids ...string) {
 // fakePylon serves one Pylon exposition for every transport pod.
 type fakePylon struct {
 	*httptest.Server
-	body atomic.Pointer[string]
+	body    atomic.Pointer[string]
+	failing atomic.Bool
 }
 
 func newFakePylon(t *testing.T) *fakePylon {
@@ -141,6 +142,10 @@ func newFakePylon(t *testing.T) *fakePylon {
 	p := &fakePylon{}
 	p.set("")
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if p.failing.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(*p.body.Load()))
 	}))
 	t.Cleanup(p.Close)
@@ -244,6 +249,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	f.observer = membership.New(c, f.metrics)
 	f.observer.MetricsURL = func(*corev1.Pod) string { return f.pylon.URL + membership.MetricsPath }
 	f.observer.Rand = func() float64 { return 0.5 }
+	f.observer.Now = func() time.Time { return f.now }
 	var m MembershipReader = f.observer
 	if o.membership != nil {
 		m = o.membership
@@ -394,8 +400,12 @@ func namespace(name, routingKey string) *corev1.Namespace {
 }
 
 // readyTransport is the endpoint's transport Deployment with one ready pod.
+// transportUID is the UID of readyTransport.
+const transportUID = types.UID("uid-transport")
+
 func readyTransport() *appsv1.Deployment {
 	d := transport.Deployment(inferenceEndpoint(1), testConfig(), 1)
+	d.UID = transportUID
 	d.Status.Replicas, d.Status.ReadyReplicas = 1, 1
 	return d
 }

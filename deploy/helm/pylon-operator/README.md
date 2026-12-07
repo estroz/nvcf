@@ -226,6 +226,22 @@ for three scrape intervals, after which `L2Routable` and `L2Coverage` turn
 If they stay `Unknown`, check that the operator can reach the transport pods,
 for example through a NetworkPolicy.
 
+A refused announcement shows Stargate's refusal code (`not_authorized`,
+`routing_key_conflict`, `stale_incarnation`, `registration_conflict`,
+`invalid_announcement`, `pool_withdrawn` or `other`) in the `L2Routable` and
+`L2Accepted` messages, from a Pylon that exports it. When a transport pod
+withdrew the pool because Stargate refused the declared generation as
+withdrawn, `L2Routable` is False with reason `PoolWithdrawnByStargate` and a
+Warning Event is emitted once; the operator does not raise the generation on
+its own. Removing the namespace's routing key label and restoring it once
+the withdrawal finished, or recreating the endpoint, declares a higher one.
+
+A deletion or an in-place withdrawal waits until every transport pod has
+left the pool: withdrawn at the generation being withdrawn, or never
+declared, from a Pylon with the withdrawal gauges
+(`pylon_l2_withdrawn{cause}`, `pylon_l2_withdrawn_generation`); a member of
+no Stargate replica from an older Pylon. At most `l2.removalTimeout`.
+
 Scrapes run in the background, never in a reconcile: at most 16 transports
 are read at once, at most 8 pods of one transport at once, 2 seconds per
 scrape and 4 seconds per read. Redirects are not followed, and a response

@@ -15,6 +15,7 @@ go_library(
     deps = [
         "//src/compute-plane-services/pylon-operator/api/v1alpha1",
         "//src/compute-plane-services/pylon-operator/internal/config",
+        "//src/compute-plane-services/pylon-operator/internal/l2",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
         "@io_k8s_apimachinery//pkg/api/equality",
@@ -22,6 +23,7 @@ go_library(
         "@io_k8s_apimachinery//pkg/api/meta",
         "@io_k8s_apimachinery//pkg/api/resource",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",
+        "@io_k8s_apimachinery//pkg/util/intstr",
         "@io_k8s_apimachinery//pkg/util/validation",
         "@io_k8s_sigs_controller_runtime//pkg/client",
         "@io_k8s_sigs_controller_runtime//pkg/log",
@@ -45,6 +47,7 @@ go_test(
     deps = [
         "//src/compute-plane-services/pylon-operator/api/v1alpha1",
         "//src/compute-plane-services/pylon-operator/internal/config",
+        "//src/compute-plane-services/pylon-operator/internal/l2",
         "@com_github_go_logr_logr//funcr",
         "@com_github_stretchr_testify//assert",
         "@com_github_stretchr_testify//require",
@@ -56,6 +59,7 @@ go_test(
         "@io_k8s_apimachinery//pkg/runtime",
         "@io_k8s_apimachinery//pkg/runtime/schema",
         "@io_k8s_apimachinery//pkg/types",
+        "@io_k8s_apimachinery//pkg/util/intstr",
         "@io_k8s_apimachinery//pkg/util/validation",
         "@io_k8s_client_go//kubernetes/scheme",
         "@io_k8s_sigs_controller_runtime//pkg/client",

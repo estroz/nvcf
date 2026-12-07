@@ -1,0 +1,14 @@
+# CI-only values for helm lint/template validation.
+image:
+  repository: example.com/nvcf/pylon-operator
+
+clusterId: spark-ci
+
+pylon:
+  image:
+    repository: example.com/nvcf/pylon
+    tag: "0.15.0"
+
+l2:
+  discoverySeed: https://stargate.l2.example.com:443
+  caConfigMap: l2-ca

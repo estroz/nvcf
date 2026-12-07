@@ -1,15 +1,32 @@
 # Pylon Operator Helm Chart
 
 This directory contains the Helm chart for Pylon Operator, the Kubernetes
-operator that publishes models served in the cluster to the LLM invocation
-plane. The operator source is `src/compute-plane-services/pylon-operator`.
+operator that deploys L2 pools for models served in the cluster. The operator
+source is `src/compute-plane-services/pylon-operator`.
 
 ## Overview
 
 The operator reconciles `InferenceEndpoint` objects
-(`pylon.nvidia.com/v1alpha1`). For each one it probes the backend Service,
-resolves the GPU type from node labels, runs Pylon transport pods that register
-the model with the LLM request router, and reports status.
+(`pylon.nvidia.com/v1alpha1`). Every endpoint is an L2 pool of backend kind
+`openai_http` with Pylon as its pool proxy (L2 SDD 5, D-DEP-03 and D-DEP-09).
+For each one the operator probes the backend Service, resolves the GPU type
+from node labels, and renders the pool in the endpoint's namespace:
+
+- ServiceAccount `pylon-<name>`, the pool's identity: Stargate derives the
+  pool ID `<clusterId>/<namespace>/pylon-<name>` from its projected token
+  (audience `stargate`);
+- ConfigMap `pylon-<name>-l2`, whose only key `pool.json` is the pool
+  declaration (backend kind, features, routing key, model, desired state,
+  weight and generation);
+- a copy of the L2 CA ConfigMap, when one is configured;
+- Deployment `pylon-<name>`, Pylon on the L2 pool path in front of the
+  endpoint's Service: it follows the Stargate replica list from the discovery
+  seed and dials every Stargate replica.
+
+It reports `Ready`, `L2Accepted`, `L2Routable` and `L2Coverage` on the
+endpoint, reading membership from each Pylon's `pylon_l2_stargate_member`
+metric. Deleting an endpoint withdraws its pool before the
+`l2.nvidia.com/pool` finalizer lets garbage collection remove the pool.
 
 The chart installs:
 
@@ -19,24 +36,23 @@ The chart installs:
   and a Role and RoleBinding for leader election Leases and Events in the
   release namespace
 - a Service for the metrics endpoint
-- the cluster credential Secret, unless you supply your own
 
-To run this chart with the LLM gateway stack on a local k3d cluster, see the
+To run the operator on a local k3d cluster, see the
 [Inference Endpoints quickstart](../../../docs/dev/inference-endpoints-quickstart.md).
 
 ## Prerequisites
 
-- Kubernetes cluster and Helm 3.x
-- The LLM gateway stack in the same cluster: the `llm-request-router` chart
-  and the `llm-api-gateway` chart. Transport pods register with the router's
-  gRPC port, `50071` by default.
-- The router in static credentials mode, with an entry for this cluster in its
-  credentials file. See [Cluster credential](#cluster-credential).
-- When a private CA issues the router's TLS certificate, a ConfigMap in the
-  release namespace with that CA in key `ca.crt`. See
-  [Router TLS trust](#router-tls-trust).
+- Kubernetes cluster and Helm 3.x.
+- Stargate (the `llm-request-router` chart) with an issuer registry that
+  trusts this cluster's service account issuer. See
+  [Platform setup](#platform-setup).
+- The L2 CA bundle that signs Stargate's certificates, in key `ca.crt` of a
+  ConfigMap in the release namespace, unless `l2.tlsInsecure` is set for a
+  local cluster.
 - The operator and Pylon images in a registry the cluster can pull from. The
-  chart sets no image repository.
+  chart sets no image repository. Pylon must have the L2 pool path
+  (`--l2-pool-config`, `--l2-token-file`, see
+  `src/libraries/rust/stargate/docs/pylon-pool-path.md`).
 
 ## Install
 
@@ -46,39 +62,41 @@ Create a values file with the required values:
 image:
   repository: <your-registry>/<your-org>/pylon-operator
 clusterId: spark-berlin
-router:
-  grpcAddress: llm-request-router.nvcf.svc.cluster.local:50071
 pylon:
   image:
     repository: <your-registry>/<your-org>/pylon
     tag: <pylon version>
+l2:
+  discoverySeed: https://stargate.l2.example.com:443
+  caConfigMap: l2-ca
+  allowedFeatures: [kv_aware_selection]
 ```
 
 Install the release:
 
 ```bash
+kubectl create namespace pylon-operator
+kubectl -n pylon-operator create configmap l2-ca --from-file=ca.crt=path/to/l2-ca.crt
 helm install pylon-operator pylon-operator \
   --namespace pylon-operator \
-  --create-namespace \
   --values path/to/values.yaml \
   --wait
 ```
-
-With the release name `pylon-operator`, the generated credential Secret is
-`pylon-operator-cluster-credential`, which is also the operator's default. The
-release notes print the commands to read the token and its sha256.
 
 Upgrade and uninstall:
 
 ```bash
 helm upgrade pylon-operator pylon-operator --namespace pylon-operator --values path/to/values.yaml --wait
+kubectl delete inferenceendpoints --all-namespaces --all   # first: see Uninstall
 helm uninstall pylon-operator --namespace pylon-operator
 ```
 
 ## Values
 
-Rendering fails when a required value is empty. `values.schema.json` checks
-types, the `clusterId` and namespace formats and the durations.
+Rendering fails when a required value is empty or the L2 settings break
+Pylon's pool-path rules (exactly one of `l2.discoverySeed` and `l2.seeds`,
+exactly one of `l2.caConfigMap` and `l2.tlsInsecure`). `values.schema.json`
+checks types, names, the seed formats and the durations.
 
 | Key | Default | Description |
 | --- | --- | --- |
@@ -86,22 +104,24 @@ types, the `clusterId` and namespace formats and the durations.
 | `image.tag` | `""` | Operator image tag. Defaults to the chart `appVersion`. A `sha256:` value is used as a digest. |
 | `image.pullPolicy` | `IfNotPresent` | Operator image pull policy. |
 | `imagePullSecrets` | `[]` | Pull Secrets for the operator pod. |
-| `clusterId` | `""` | Cluster name, a DNS label. Required. `--cluster-id`. |
-| `router.grpcAddress` | `""` | Router gRPC address that transport pods register with. Required. `--router-grpc-address`. |
+| `clusterId` | `""` | Cluster name, a DNS label: the `cluster_id` Stargate's issuer registry gives this cluster, and the first segment of every pool ID. Required. `--cluster-id`. |
 | `pylon.image.repository` | `""` | Pylon transport image repository. Required. |
 | `pylon.image.tag` | `""` | Pylon transport image tag or `sha256:` digest. Required. With the repository, `--pylon-image`. |
 | `pylon.image.pullPolicy` | `IfNotPresent` | Transport container pull policy. `--pylon-image-pull-policy`. |
 | `watchNamespaces` | `[]` | Namespaces to watch. Empty watches all. `--watch-namespaces`, comma-separated. |
-| `transport.replicas` | `1` | Replicas of each transport Deployment. `--transport-replicas`. |
-| `transport.initialInputTPS` | `100` | Input tokens per second Pylon assumes until it has measured the backend. `--initial-input-tps`. |
+| `transport.replicas` | `1` | Replicas of each transport Deployment, the pool's proxy replicas. `--transport-replicas`. |
+| `l2.discoverySeed` | `""` | The environment's seed, `http(s)://HOST[:PORT]` of the regional Stargate gRPC ingress. Pylon follows the replica list from it. `--l2-discovery-seed`. |
+| `l2.seeds` | `[]` | Instead of `l2.discoverySeed`, fixed Stargate replicas, `HOST:PORT` or `HOST:PORT=SERVER_NAME`. Local clusters and tests. `--l2-seeds`, comma-separated. |
+| `l2.tlsServerName` | `""` | TLS server name of every `l2.seeds` entry that names none. `--l2-tls-server-name`. |
+| `l2.tlsInsecure` | `false` | Skip Stargate certificate verification (Pylon's `--quic-insecure`). Local k3d clusters only. `--l2-tls-insecure`. |
+| `l2.caConfigMap` | `""` | Existing ConfigMap in the release namespace whose `ca.crt` key holds the L2 CA bundle. `--l2-ca-configmap`. |
+| `l2.inputTPSCapacity` | `100` | Default input tokens per second of a pool replica, passed to Pylon as `--initial-input-tps`. `--l2-input-tps-capacity`. |
+| `l2.allowedFeatures` | `[]` | L2 features owners may turn on in `spec.l2.features`. Empty allows none. `--l2-allowed-features`. |
+| `l2.removalTimeout` | `2m` | Longest wait for a pool to leave L2: before a deleted endpoint's finalizer is released, and before the transport of a pool withdrawn in place is scaled to zero. `--l2-removal-timeout`. |
 | `probeInterval` | `10s` | Backend health probe period. `--probe-interval`. |
-| `scrapeInterval` | `5s` | Transport metrics scrape period. `--scrape-interval`. |
-| `devInsecureTransport` | `false` | Adds `--dev-insecure-transport`, which runs transport pods with `--quic-insecure`. Local k3d clusters only. |
+| `scrapeInterval` | `5s` | Transport metrics scrape period, which refreshes `L2Routable` and `L2Coverage`. `--scrape-interval`. |
+| `maxConcurrentReconciles` | `8` | InferenceEndpoints reconciled at once. Scrapes never hold a worker; the backend health probe does. `--max-concurrent-reconciles`. |
 | `leaderElection.enabled` | `true` | Adds `--leader-elect`. When false, the Deployment uses the `Recreate` strategy. |
-| `credential.existingSecret` | `""` | Existing Secret with the cluster credential. When set, the chart creates no Secret. |
-| `credential.key` | `cluster-token` | Secret key that holds the token. The operator reads only `cluster-token`, so any other value fails the render. |
-| `credential.generate` | `true` | Generate `<fullname>-cluster-credential` when `existingSecret` is empty. |
-| `trustBundle.configMap` | `""` | Existing ConfigMap in the release namespace whose `ca.crt` key holds the router CA bundle. Empty mounts none. `--trust-bundle-configmap`. |
 | `installCRDs` | `true` | Render the `InferenceEndpoint` CRD. |
 | `logLevel` | `info` | `--zap-log-level`. |
 | `extraArgs` | `[]` | Extra operator arguments, appended last. |
@@ -116,84 +136,58 @@ types, the `clusterId` and namespace formats and the durations.
 | `securityContext` | non-root uid 1000, read-only root, drop `ALL` | Container security context. |
 | `nodeSelector`, `tolerations`, `affinity` | empty | Pod scheduling. |
 
-The operator always receives `--cluster-credential-secret` with the Secret name
-the chart resolved. `POD_NAMESPACE`, set from the downward API, gives the
-operator its own namespace (`--operator-namespace`), where it reads the
-credential Secret and the trust bundle ConfigMap.
+`POD_NAMESPACE`, set from the downward API, gives the operator its own
+namespace (`--operator-namespace`), where it reads the L2 CA ConfigMap.
 
-## Cluster credential
+## Platform setup
 
-Transport pods present a bearer token to the router on every registration
-stream. The router stores only the token's sha256 and checks it against the
-cluster id the pod registers under.
+Owners write only the `InferenceEndpoint`, with an optional `spec.l2`
+(`features` and `weight`). The platform supplies the rest:
 
-1. The chart creates Secret `<fullname>-cluster-credential` with key
-   `cluster-token` and a random 48 character value on first install. Upgrades
-   keep the value: the template reads the installed Secret with `lookup`. The
-   Secret carries `helm.sh/resource-policy: keep`, so uninstall leaves it and
-   a reinstall under the same release name reuses it.
-2. The operator reads the Secret in its own namespace and replicates it into
-   each namespace that has an `InferenceEndpoint`, where the transport pods
-   mount it. While the Secret or its `cluster-token` key is missing, the
-   operator emits Warning Events with reason `ClusterCredentialMissing` and
-   creates no transport Deployments.
-3. Add the entry `sha256:<hex SHA-256 of the token>` under the cluster id in
-   the router's worker auth file Secret, key `credentials.yaml` (see the
-   llm-request-router chart README for the format and rotation):
+1. **Routing key.** Label each namespace whose models join L2 with its
+   routing key. Owners cannot change namespace labels. Without the label an
+   endpoint reports `L2Accepted=False` with reason `NoRoutingKey`, and no pool
+   runs. Removing the label from a namespace withdraws its pools in place:
+   `pool.json` goes, and each transport is scaled to zero once no pod is a
+   member (at most `l2.removalTimeout`). Restoring it declares the pools again
+   with a raised generation, so they rejoin at once:
 
    ```bash
-   TOKEN_HASH="sha256:$(kubectl -n pylon-operator get secret pylon-operator-cluster-credential \
-     -o jsonpath='{.data.cluster-token}' | base64 -d | shasum -a 256 | cut -d' ' -f1)"
-   printf 'clusters:\n  spark-berlin:\n    - %s\n' "${TOKEN_HASH}" > credentials.yaml
-   kubectl -n nvcf create secret generic llm-request-router-worker-credentials \
-     --from-file=credentials.yaml
+   kubectl label namespace models l2.nvidia.com/routing-key=tenant-a
    ```
 
-4. Point the router chart at that Secret:
+2. **Issuer registry.** Stargate verifies each pool's projected token against
+   its issuer registry (`src/libraries/rust/stargate/docs/pool-authentication.md`).
+   The entry for this cluster has `cluster_id` equal to `clusterId`, the
+   cluster's service account issuer and JWKS, and for each namespace the
+   routing key above, the models its pools may serve, and one identity per
+   endpoint:
 
    ```yaml
-   llmRequestRouter:
-     auth:
-       workerAuthEndpoint: ""
-       credentialsSecret:
-         name: llm-request-router-worker-credentials
+   namespaces:
+     - name: models
+       models: [test-model]
+       routing_keys: [tenant-a]
+       identities:
+         - service_account: pylon-test-model   # pylon-<InferenceEndpoint name>
+           rights: [serve, publish]
    ```
 
-To supply your own token, create the Secret before installing and set
-`credential.existingSecret`. Tools that render charts without cluster access,
-such as Argo CD, cannot run `lookup` and would generate a new token on every
-render. Use `credential.existingSecret` with them.
+3. **L2 CA.** Put the CA bundle that signs Stargate's certificates in key
+   `ca.crt` of the ConfigMap named by `l2.caConfigMap`, in the release
+   namespace. The operator copies it next to every pool. While it or its key
+   is missing, endpoints report `L2Accepted=False` with reason
+   `CABundleMissing` and no transport Deployment is created or updated.
+   `l2.tlsInsecure` skips verification instead, for local k3d clusters only.
 
-To rotate the token, write the new value into the Secret and update the hash
-in the router's credentials file. Pylon re-reads the token file and the router
-re-reads its credentials file, so no pod restarts are needed.
-
-Until the router trusts the hash, InferenceEndpoints report `Registered=False`
-with reason `RegistrationRejected`.
-
-## Router TLS trust
-
-Transport pods verify the router's TLS certificate on the QUIC tunnel, and on
-the gRPC registration stream when `router.grpcAddress` starts with `https://`.
-A bare `host:port` or an `http://` address is plaintext gRPC, which is what the
-`llm-request-router` chart serves on port `50071`. When a private CA, such as
-the cert-manager issuer of the `llm-request-router` chart, signs that
-certificate, give the pods its CA:
-
-```bash
-kubectl -n pylon-operator create configmap router-ca --from-file=ca.crt=path/to/ca.crt
-```
-
-```yaml
-trustBundle:
-  configMap: router-ca
-```
-
-The operator replicates the ConfigMap next to each transport Deployment and
-mounts it. While it or its `ca.crt` key is missing, the operator emits Warning
-Events with reason `TrustBundleMissing` and creates no transport Deployments.
-`devInsecureTransport` skips verification instead, for local k3d clusters
-only.
+4. **Features.** `l2.allowedFeatures` is the platform's allow-list. A pool
+   announces a feature only when backend kind `openai_http` supports it, the
+   platform allows it and the owner requested it. `L2Accepted` names every
+   requested feature that is dropped, with the reason. `openai_http` pools
+   support `kv_aware_selection`, which works at pool level. They do not
+   support `stateful_responses`: Pylon reaches its engine through a ClusterIP
+   Service and cannot keep a conversation on the engine replica that holds
+   its Responses state.
 
 ## CRD and RBAC
 
@@ -212,11 +206,67 @@ make -C deploy/helm/pylon-operator check-crd  # fail when the chart has drifted
 ```
 
 The ClusterRole is bound cluster-wide even when `watchNamespaces` is set,
-because Nodes are cluster-scoped and the generated role has no namespace
-split. It includes create and update on Secrets, ConfigMaps and Deployments,
-which the operator needs to replicate the credential and trust bundle and to
-run transport Deployments. The operator caches only the Secrets and ConfigMaps
-with the configured names and the Deployments it labels.
+because Nodes and Namespaces are cluster-scoped and the generated role has no
+namespace split. It covers exactly what the operator renders: ServiceAccounts
+(create, patch), ConfigMaps (create, update), Deployments (create, patch,
+delete) and the `patch` of InferenceEndpoints that adds and removes the
+finalizer. It reads ReplicaSets to count only the pods of its own transport
+Deployment. It reads no Secret, and needs no `serviceaccounts/token` because
+the pool token is a projected volume. The operator caches only the
+Deployments, ReplicaSets, Pods, ServiceAccounts and ConfigMaps it labels,
+plus the ConfigMaps of its own namespace.
+
+## Status
+
+The operator scrapes Pylon's metrics (port 9089) on every pod of the
+transport Deployment it rendered; pods of other owners are ignored. A failed
+scrape does not make a pool look withdrawn: a pod's last reading stands in
+for three scrape intervals, after which `L2Routable` and `L2Coverage` turn
+`Unknown` with reason `MetricsUnavailable` unless another pod settles them.
+If they stay `Unknown`, check that the operator can reach the transport pods,
+for example through a NetworkPolicy.
+
+Scrapes run in the background, never in a reconcile: at most 16 transports
+are read at once, at most 8 pods of one transport at once, 2 seconds per
+scrape and 4 seconds per read. Redirects are not followed, and a response
+over 4 MiB is a failed scrape. Pods whose metrics cannot be reached therefore
+delay no other endpoint.
+
+The transport pods' readiness probe (`/ready`) passes once a pod has joined a
+Stargate replica, so a rollout keeps the old pods until the new ones join. A
+permanent refusal, such as a pool identity missing from Stargate's issuer
+registry, stalls the rollout and leaves the old pods serving.
+
+## Uninstall
+
+Every `InferenceEndpoint` carries the `l2.nvidia.com/pool` finalizer, which
+the operator releases after the pool has left L2 (at most
+`l2.removalTimeout`). Delete the endpoints while the operator runs, then
+uninstall. Endpoints deleted without the operator stay in `Terminating` until
+it runs again or someone removes the finalizer by hand. Deleting a namespace
+deletes its endpoints; the removal creates no object, so the terminating
+namespace cannot hold it, and each finalizer goes at most
+`l2.removalTimeout` after the endpoint's deletion.
+
+Deletion propagation:
+
+- Background (the kubectl and client-go default): the D-DEP-13 path. The
+  finalizer keeps the endpoint, so garbage collection leaves the transport up
+  while the operator removes `pool.json` and each pod withdraws the pool.
+  The finalizer goes when every running pod is known to be a member of no
+  Stargate replica, or at `l2.removalTimeout`. A pod whose metrics cannot be
+  read holds it until the timeout.
+- Foreground (`--cascade=foreground`): garbage collection deletes the
+  ConfigMap and the Deployment while the finalizer waits. The pods usually
+  stop before the kubelet removes the file, so the pool leaves through the
+  pods' drain and Stargate's lease, without a withdraw. That is safe: no pod
+  remains to bring the pool back.
+- Orphan (`--cascade=orphan`): the Deployment, ServiceAccount and ConfigMap
+  lose their owner. When garbage collection orphans the ConfigMap before the
+  operator removes `pool.json`, the transport keeps serving the pool. Delete
+  the orphaned objects by hand either way. A recreated endpoint of the same
+  name reports `L2Accepted=False` with reason `ObjectConflict` until they are
+  gone.
 
 ## Upgrade notes
 
@@ -224,8 +274,8 @@ The CRD is a regular template, not a file in the chart's `crds/` directory, so
 `helm upgrade` applies CRD changes.
 
 The CRD carries `helm.sh/resource-policy: keep`. Deleting the CRD deletes every
-`InferenceEndpoint` and, through owner references, every transport Deployment,
-which unpublishes every model. The keep policy prevents that on:
+`InferenceEndpoint` and, through owner references, every pool, which
+unpublishes every model. The keep policy prevents that on:
 
 - `helm uninstall`
 - an upgrade that sets `installCRDs=false`
@@ -236,6 +286,34 @@ delete it with `kubectl delete crd inferenceendpoints.pylon.nvidia.com`.
 
 Set `installCRDs=false` on first install only when another tool manages the
 CRD.
+
+### From the pre-L2 operator
+
+An upgrade from the pre-L2 operator replaces every transport: the new pod
+template runs Pylon on the L2 pool path, so each transport Deployment rolls
+once. Before you upgrade:
+
+1. Label every namespace that has InferenceEndpoints with its routing key
+   (`l2.nvidia.com/routing-key`). The operator scales the existing transport
+   of an endpoint in an unlabelled namespace to zero at once
+   (`L2Accepted=False/NoRoutingKey`), which unpublishes its model.
+2. Register the cluster's issuer, each namespace's routing key and models,
+   and each `pylon-<InferenceEndpoint name>` service account in Stargate's
+   issuer registry, and create the L2 CA ConfigMap.
+
+With both in place the rollout is hitless: the readiness probe keeps the old
+transport pod until the new one has joined Stargate.
+
+The operator no longer writes or reads the replicated cluster credential
+Secrets, and has no RBAC for Secrets. Each copy is owned by the endpoints of
+its namespace and is garbage-collected with the last of them. To remove them
+at once, run this one-off command, with the credential Secret name the old
+release used (`<release>-cluster-credential` by default):
+
+```bash
+kubectl delete secret -A -l app.kubernetes.io/managed-by=pylon-operator \
+  --field-selector metadata.name=pylon-operator-cluster-credential
+```
 
 ## Development
 

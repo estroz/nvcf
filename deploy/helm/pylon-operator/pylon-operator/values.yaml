@@ -15,18 +15,11 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
-# Name of this installation's cluster, a DNS label. Required. Transport pods
-# register under it, and the router's credentials file maps it to the sha256
-# of the cluster credential. Passed as --cluster-id.
+# Name of this installation's cluster, a DNS label. Required. It must be the
+# cluster_id Stargate's issuer registry gives this cluster: the first segment
+# of every pool ID, <clusterId>/<namespace>/pylon-<endpoint>. Passed as
+# --cluster-id.
 clusterId: ""
-
-router:
-  # gRPC address of the LLM request router that transport pods register with.
-  # Required. Passed as --router-grpc-address. A bare host:port or an http://
-  # address is plaintext; only an https:// address uses TLS, verified against
-  # trustBundle.configMap.
-  # Example: llm-request-router.nvcf.svc.cluster.local:50071
-  grpcAddress: ""
 
 pylon:
   # Image of the Pylon transport pods the operator creates. repository and tag
@@ -43,20 +36,54 @@ pylon:
 watchNamespaces: []
 
 transport:
-  # Replicas of each transport Deployment. Passed as --transport-replicas.
+  # Replicas of each transport Deployment, the L2 pool's proxy replicas.
+  # Passed as --transport-replicas.
   replicas: 1
-  # Input tokens per second Pylon assumes for its queue estimate until it has
-  # measured the backend. Passed as --initial-input-tps.
-  initialInputTPS: 100
+
+# Platform settings of every L2 pool the operator renders (SDD D-DEP-09).
+# Owners never set them. Each InferenceEndpoint namespace also needs the
+# label l2.nvidia.com/routing-key, which the platform sets; without it the
+# endpoint reports L2Accepted=False with reason NoRoutingKey.
+l2:
+  # The environment's seed, http(s)://HOST[:PORT] of the regional Stargate
+  # gRPC ingress. Pylon follows the Stargate replica list from it. Set it or
+  # seeds. Passed as --l2-discovery-seed.
+  discoverySeed: ""
+  # Instead of discoverySeed, fixed Stargate replicas, HOST:PORT or
+  # HOST:PORT=SERVER_NAME. For local clusters and tests. Passed as a
+  # comma-separated --l2-seeds.
+  seeds: []
+  # TLS server name of every seeds entry that names none. Passed as
+  # --l2-tls-server-name.
+  tlsServerName: ""
+  # Skip Stargate certificate verification (Pylon's --quic-insecure). Local
+  # k3d clusters only; set it or caConfigMap. Passed as --l2-tls-insecure.
+  tlsInsecure: false
+  # Existing ConfigMap in the release namespace whose ca.crt key holds the L2
+  # CA bundle that signs Stargate's certificates. The operator copies it next
+  # to every pool. Passed as --l2-ca-configmap.
+  caConfigMap: ""
+  # Default input tokens per second of a pool replica, which Stargate's
+  # placement weighs the pool by until Pylon has measured the backend.
+  # Passed as --l2-input-tps-capacity, and to Pylon as --initial-input-tps.
+  inputTPSCapacity: 100
+  # L2 features owners may turn on in spec.l2.features, for example
+  # kv_aware_selection. Empty allows none. Passed as --l2-allowed-features.
+  allowedFeatures: []
+  # Longest wait, after an InferenceEndpoint is deleted, for its pool to
+  # leave L2 before the finalizer is released. Passed as
+  # --l2-removal-timeout.
+  removalTimeout: 2m
 
 # Period of the backend health probe. Passed as --probe-interval.
 probeInterval: 10s
-# Period of the transport pod metrics scrape. Passed as --scrape-interval.
+# Period of the transport pod metrics scrape, which refreshes L2Routable and
+# L2Coverage. Passed as --scrape-interval.
 scrapeInterval: 5s
-
-# Run transport pods with --quic-insecure. For local k3d clusters only.
-# Passed as --dev-insecure-transport.
-devInsecureTransport: false
+# InferenceEndpoints reconciled at once. Scrapes run in the background and
+# never hold a worker; the backend health probe does. Passed as
+# --max-concurrent-reconciles.
+maxConcurrentReconciles: 8
 
 leaderElection:
   # Passed as --leader-elect. The chart creates a Role for Leases in the
@@ -64,34 +91,11 @@ leaderElection:
   # so two operator pods never reconcile at once.
   enabled: true
 
-# T0 cluster credential: the bearer token transport pods present to the router.
-# The operator reads it from a Secret in the release namespace and replicates
-# it into each namespace with an InferenceEndpoint. The router verifies it
-# against the sha256 configured in the llm-request-router chart.
-credential:
-  # Name of an existing Secret in the release namespace that holds the token.
-  # When set, the chart creates no Secret and passes this name as
-  # --cluster-credential-secret.
-  existingSecret: ""
-  # Secret key that holds the token. The operator reads only cluster-token,
-  # so the chart rejects any other value.
-  key: cluster-token
-  # When existingSecret is empty, create Secret <fullname>-cluster-credential
-  # with a random 48 character token on first install. Upgrades keep the
-  # existing value. When false and existingSecret is empty, create that Secret
-  # yourself before installing.
-  generate: true
-
-trustBundle:
-  # Name of an existing ConfigMap in the release namespace whose ca.crt key
-  # holds the CA bundle that signs the router's TLS certificate. The operator
-  # replicates it and mounts it into transport pods. Empty mounts none.
-  # Passed as --trust-bundle-configmap.
-  configMap: ""
-
 # Render the InferenceEndpoint CRD. The CRD carries
 # helm.sh/resource-policy: keep, so turning this off or uninstalling the
-# release leaves the CRD and every InferenceEndpoint in place.
+# release leaves the CRD and every InferenceEndpoint in place. Delete the
+# InferenceEndpoints before uninstalling the operator: their
+# l2.nvidia.com/pool finalizer needs it to withdraw each pool.
 installCRDs: true
 
 # Operator log level. Passed as --zap-log-level: debug, info, error, or an

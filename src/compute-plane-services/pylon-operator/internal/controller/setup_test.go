@@ -161,5 +161,5 @@ func TestDefaultStepsOrder(t *testing.T) {
 	for _, s := range DefaultSteps(nil, nil, nil, nil, nil) {
 		names = append(names, s.Name())
 	}
-	assert.Equal(t, []string{StepBackend, StepHealth, StepGPU, StepTransport, StepRegistrationObserver}, names)
+	assert.Equal(t, []string{StepBackend, StepHealth, StepGPU, StepTransport, StepMembership}, names)
 }

@@ -24,17 +24,27 @@ const (
 	// ConditionReady is True when the Service has ready endpoints and answers
 	// health.path on service.port with the expected model.
 	ConditionReady ConditionType = "Ready"
-	// ConditionTransportReady is True when the transport pods run and Pylon's
-	// reverse tunnel to the router is connected.
-	ConditionTransportReady ConditionType = "TransportReady"
-	// ConditionRegistered is True when the router admitted a registration
-	// stream from at least one transport pod.
-	ConditionRegistered ConditionType = "Registered"
+
+	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three L2 conditions on the
+	// owner's resource.
+
+	// ConditionL2Accepted is True when the pool declaration is valid and
+	// rendered: the ServiceAccount, the declaration ConfigMap and the
+	// transport Deployment are in place. Its message names every requested
+	// feature that the pool does not announce.
+	ConditionL2Accepted ConditionType = "L2Accepted"
+	// ConditionL2Routable is True when at least one transport pod is a member
+	// of at least one Stargate replica, read from Pylon's
+	// pylon_l2_stargate_member metric.
+	ConditionL2Routable ConditionType = "L2Routable"
+	// ConditionL2Coverage is True when every Stargate replica the transport
+	// pods report counts at least one of them a member.
+	ConditionL2Coverage ConditionType = "L2Coverage"
 )
 
 // ConditionTypes lists every condition the operator writes, in display order.
 func ConditionTypes() []ConditionType {
-	return []ConditionType{ConditionReady, ConditionTransportReady, ConditionRegistered}
+	return []ConditionType{ConditionReady, ConditionL2Accepted, ConditionL2Routable, ConditionL2Coverage}
 }
 
 // ReadyReason is a reason for the Ready condition.
@@ -67,52 +77,81 @@ func ReadyFailureReasons() []ReadyReason {
 	}
 }
 
-// TransportReadyReason is a reason for the TransportReady condition.
-type TransportReadyReason string
+// L2AcceptedReason is a reason for the L2Accepted condition.
+type L2AcceptedReason string
 
 const (
-	// TransportReadyReasonPylonConnected: transport pods are ready and at
-	// least one reports a connected reverse tunnel.
-	TransportReadyReasonPylonConnected TransportReadyReason = "PylonConnected"
-	// TransportReadyReasonTunnelNotConnected: no transport pod reports a
-	// connected reverse tunnel.
-	TransportReadyReasonTunnelNotConnected TransportReadyReason = "TunnelNotConnected"
-	// TransportReadyReasonTransportPodsNotRunning: the transport Deployment
-	// has no running pods.
-	TransportReadyReasonTransportPodsNotRunning TransportReadyReason = "TransportPodsNotRunning"
-	// TransportReadyReasonWaitingForUpstream: Ready is False, so Pylon idles.
-	TransportReadyReasonWaitingForUpstream TransportReadyReason = "WaitingForUpstream"
-	// TransportReadyReasonScaledToZero: the transport is scaled to zero
-	// because of a model name mismatch.
-	TransportReadyReasonScaledToZero TransportReadyReason = "ScaledToZero"
-	// TransportReadyReasonPending: the registration observer has not
-	// reported yet.
-	TransportReadyReasonPending TransportReadyReason = "Pending"
+	// L2AcceptedReasonAccepted: the declaration is rendered and announces
+	// every requested feature.
+	L2AcceptedReasonAccepted L2AcceptedReason = "Accepted"
+	// L2AcceptedReasonFeaturesDropped: the declaration is rendered, but a
+	// requested feature is not supported by the backend kind, not allowed by
+	// the platform or not a known feature; the message names each one.
+	L2AcceptedReasonFeaturesDropped L2AcceptedReason = "FeaturesDropped"
+	// L2AcceptedReasonNoRoutingKey: the namespace has no
+	// l2.nvidia.com/routing-key label, or an empty one. No pool is rendered
+	// and an existing transport is scaled to zero.
+	L2AcceptedReasonNoRoutingKey L2AcceptedReason = "NoRoutingKey"
+	// L2AcceptedReasonInvalidDeclaration: the declaration would break a rule
+	// of the pool-link declaration format. No pool is rendered.
+	L2AcceptedReasonInvalidDeclaration L2AcceptedReason = "InvalidDeclaration"
+	// L2AcceptedReasonObjectConflict: an object the pool needs exists under
+	// the same name but is not the operator's.
+	L2AcceptedReasonObjectConflict L2AcceptedReason = "ObjectConflict"
+	// L2AcceptedReasonCABundleMissing: the L2 CA ConfigMap is missing from
+	// the operator namespace or has no ca.crt key, so the transport
+	// Deployment is not created or updated.
+	L2AcceptedReasonCABundleMissing L2AcceptedReason = "CABundleMissing"
+	// L2AcceptedReasonWithdrawing: the endpoint is being deleted; pool.json
+	// is removed and the operator waits for the pool to leave L2.
+	L2AcceptedReasonWithdrawing L2AcceptedReason = "Withdrawing"
 )
 
-// RegisteredReason is a reason for the Registered condition.
-type RegisteredReason string
+// L2RoutableReason is a reason for the L2Routable condition.
+type L2RoutableReason string
 
 const (
-	// RegisteredReasonRegisteredWithRouter: at least one transport pod has an
-	// open registration stream to at least one router.
-	RegisteredReasonRegisteredWithRouter RegisteredReason = "RegisteredWithRouter"
-	// RegisteredReasonPending: a transport pod is still connecting, or the
-	// registration observer has not reported yet.
-	RegisteredReasonPending RegisteredReason = "Pending"
-	// RegisteredReasonRouterUnreachable: the backend is healthy and the pods
-	// run, but no registration stream is open.
-	RegisteredReasonRouterUnreachable RegisteredReason = "RouterUnreachable"
-	// RegisteredReasonRegistrationRejected: the router closed the stream with
-	// unauthenticated or invalid_argument.
-	RegisteredReasonRegistrationRejected RegisteredReason = "RegistrationRejected"
-	// RegisteredReasonWaitingForUpstream: Ready is False, so Pylon opens no
-	// stream.
-	RegisteredReasonWaitingForUpstream RegisteredReason = "WaitingForUpstream"
-	// RegisteredReasonTransportPodsNotRunning: the transport Deployment has
-	// no running pods.
-	RegisteredReasonTransportPodsNotRunning RegisteredReason = "TransportPodsNotRunning"
-	// RegisteredReasonScaledToZero: the transport is scaled to zero because
+	// L2RoutableReasonMember: at least one transport pod is a member of at
+	// least one Stargate replica.
+	L2RoutableReasonMember L2RoutableReason = "Member"
+	// L2RoutableReasonNotAccepted: L2Accepted is False, so no pool runs.
+	L2RoutableReasonNotAccepted L2RoutableReason = "NotAccepted"
+	// L2RoutableReasonScaledToZero: the transport is scaled to zero because
 	// of a model name mismatch.
-	RegisteredReasonScaledToZero RegisteredReason = "ScaledToZero"
+	L2RoutableReasonScaledToZero L2RoutableReason = "ScaledToZero"
+	// L2RoutableReasonTransportPodsNotRunning: no transport pod runs.
+	L2RoutableReasonTransportPodsNotRunning L2RoutableReason = "TransportPodsNotRunning"
+	// L2RoutableReasonWaitingForUpstream: Ready is False and no pod is a
+	// member: Pylon waits for the backend before it joins L2.
+	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
+	// L2RoutableReasonPending: the transport pods report no Stargate replica
+	// yet.
+	L2RoutableReasonPending L2RoutableReason = "Pending"
+	// L2RoutableReasonNotMember: the transport pods report Stargate replicas,
+	// but none counts a pod a member, for example because Stargate refused
+	// the announcement.
+	L2RoutableReasonNotMember L2RoutableReason = "NotMember"
+	// L2RoutableReasonMetricsUnavailable: status Unknown. No pod is known to
+	// be a member, and the metrics of a running transport pod could not be
+	// read for longer than the operator reuses a pod's last reading, so its
+	// membership is unknown.
+	L2RoutableReasonMetricsUnavailable L2RoutableReason = "MetricsUnavailable"
+)
+
+// L2CoverageReason is a reason for the L2Coverage condition.
+type L2CoverageReason string
+
+const (
+	// L2CoverageReasonAllStargates: every Stargate replica the transport
+	// pods report counts at least one of them a member.
+	L2CoverageReasonAllStargates L2CoverageReason = "AllStargates"
+	// L2CoverageReasonPartial: some reported Stargate replica counts no
+	// transport pod a member.
+	L2CoverageReasonPartial L2CoverageReason = "Partial"
+	// L2CoverageReasonNotRoutable: L2Routable is False.
+	L2CoverageReasonNotRoutable L2CoverageReason = "NotRoutable"
+	// L2CoverageReasonMetricsUnavailable: status Unknown. A transport pod
+	// whose metrics cannot be read may be the member a Stargate replica
+	// lacks, or L2Routable is Unknown.
+	L2CoverageReasonMetricsUnavailable L2CoverageReason = "MetricsUnavailable"
 )

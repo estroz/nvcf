@@ -39,6 +39,7 @@ scenarios:
   - {chart: deploy/helm/nvca-operator/nvca-operator, values: nvca-operator.yaml}
   - {chart: deploy/helm/nvcf-pki, values: nvcf-pki-cluster-issuer.yaml}
   - {chart: deploy/helm/openbao/helm, values: openbao.yaml}
+  - {chart: deploy/helm/pylon-operator/pylon-operator, values: pylon-operator.yaml}
   - {chart: deploy/helm/ratelimiter/nvcf-ratelimiter, values: ratelimiter.yaml}
   - {chart: deploy/helm/vanity-gateway/helm-nvcf-vanity-gateway, values: vanity-gateway.yaml}
   - {chart: deploy/helm/worker-callback-proxy/worker-callback-proxy, values: worker-callback-proxy.yaml}

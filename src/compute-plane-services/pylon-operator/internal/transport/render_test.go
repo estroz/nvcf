@@ -20,11 +20,13 @@ package transport
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
@@ -44,19 +46,25 @@ const (
 	testModel         = "meta/llama-3.1-8b-instruct"
 	testHealthPath    = "/v1/health/ready"
 	testImage         = "nvcr.io/nvidia/pylon:0.15.2"
-	testRouter        = "llm-request-router.gateway.svc.cluster.local:50071"
+	testSeed          = "https://stargate.l2.example:443"
+	testCAConfigMap   = "l2-ca"
 	operatorNamespace = "pylon-operator"
 )
 
+var testCreated = metav1.NewTime(time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC))
+
 func testConfig() config.Config {
 	return config.Config{
-		ClusterID:               "spark-berlin",
-		RouterGRPCAddress:       testRouter,
-		PylonImage:              testImage,
-		TransportReplicas:       1,
-		ClusterCredentialSecret: config.DefaultClusterCredentialSecret,
-		OperatorNamespace:       operatorNamespace,
-		InitialInputTPS:         config.DefaultInitialInputTPS,
+		ClusterID:         "spark-berlin",
+		PylonImage:        testImage,
+		TransportReplicas: 1,
+		OperatorNamespace: operatorNamespace,
+		L2: config.L2Config{
+			DiscoverySeed:    testSeed,
+			CAConfigMap:      testCAConfigMap,
+			InputTPSCapacity: config.DefaultInputTPSCapacity,
+			RemovalTimeout:   config.DefaultRemovalTimeout,
+		},
 	}
 }
 
@@ -66,7 +74,7 @@ func endpoint() *pylonv1alpha1.InferenceEndpoint {
 
 func endpointNamed(namespace, name string, uid types.UID) *pylonv1alpha1.InferenceEndpoint {
 	return &pylonv1alpha1.InferenceEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: uid, Generation: 1},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: uid, Generation: 1, CreationTimestamp: testCreated},
 		Spec: pylonv1alpha1.InferenceEndpointSpec{
 			ModelName:          testModel,
 			InferenceAPIFormat: pylonv1alpha1.InferenceAPIFormat{Type: pylonv1alpha1.InferenceAPIFormatChat},
@@ -78,41 +86,50 @@ func endpointNamed(namespace, name string, uid types.UID) *pylonv1alpha1.Inferen
 
 var minimalArgs = []string{
 	"--upstream-http-base-url=http://llama-nim.models.svc.cluster.local:8000",
-	"--stargate-address=llm-request-router.gateway.svc.cluster.local:50071",
-	"--inference-server-id=spark-berlin.models.llama.$(POD_NAME)",
-	"--cluster-id=spark-berlin",
 	"--model-name=meta/llama-3.1-8b-instruct",
-	"--auth-token-file=/var/run/pylon-operator/cluster-token",
-	"--backend-connectivity=reverse",
 	"--upstream-health-path=/v1/health/ready",
-	"--wait-for-upstream",
+	"--upstream-health-wait-ms=86400000",
+	"--l2-pool-config=/etc/pylon/l2/pool.json",
+	"--l2-token-file=/var/run/secrets/l2/token",
+	"--l2-replica-id=$(POD_NAME)",
+	"--l2-discovery-seed=https://stargate.l2.example:443",
+	"--tls-cert-path=/etc/pylon/l2-ca/ca.crt",
 	"--initial-input-tps=100",
 }
 
+// D-DEP-09 (SRD MDL-01, MDL-13, PXY-03): Pylon on the pool path only, with
+// the platform's settings and the pod name as replica ID.
 func TestArgs(t *testing.T) {
 	tests := []struct {
 		name   string
 		mutate func(*pylonv1alpha1.InferenceEndpoint, *config.Config)
 		want   []string
 	}{
-		{name: "required flags only", want: minimalArgs},
+		{name: "discovery seed and CA", want: minimalArgs},
 		{
-			name: "every optional flag",
+			name: "fixed seeds, server name, insecure, concurrency and capacity",
 			mutate: func(ep *pylonv1alpha1.InferenceEndpoint, cfg *config.Config) {
 				ep.Spec.MaxEngineConcurrency = ptr.To[int32](8)
-				cfg.DevInsecureTransport = true
-				cfg.InitialInputTPS = 2200.5
+				cfg.L2.DiscoverySeed = ""
+				cfg.L2.Seeds = []string{"stargate-0.l2.svc:50072", "10.0.0.9:50072=stargate-1"}
+				cfg.L2.TLSServerName = "stargate.l2.test"
+				cfg.L2.CAConfigMap = ""
+				cfg.L2.TLSInsecure = true
+				cfg.L2.InputTPSCapacity = 2200.5
 			},
-			want: append(append([]string{}, minimalArgs[:9]...),
+			want: append(append([]string{}, minimalArgs[:7]...),
+				"--l2-seed=stargate-0.l2.svc:50072=stargate.l2.test",
+				"--l2-seed=10.0.0.9:50072=stargate-1",
+				"--quic-insecure",
 				"--max-engine-concurrency=8",
 				"--initial-input-tps=2200.5",
-				"--quic-insecure",
 			),
 		},
 		{
-			name: "GPU type is not passed to Pylon",
+			name: "neither the GPU type nor the L2 tuning is an argument",
 			mutate: func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) {
 				ep.Status.GPU = &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10", Source: pylonv1alpha1.GPUSourceNodeLabels}
+				ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection"}, Weight: ptr.To[int32](10)}
 			},
 			want: minimalArgs,
 		},
@@ -124,8 +141,8 @@ func TestArgs(t *testing.T) {
 			},
 			want: func() []string {
 				a := append([]string{}, minimalArgs...)
-				a[4] = "--model-name=org/$$(HOME)-model"
-				a[7] = "--upstream-health-path=/health$$"
+				a[1] = "--model-name=org/$$(HOME)-model"
+				a[2] = "--upstream-health-path=/health$$"
 				return a
 			}(),
 		},
@@ -136,22 +153,26 @@ func TestArgs(t *testing.T) {
 			if tt.mutate != nil {
 				tt.mutate(ep, &cfg)
 			}
-			assert.Equal(t, tt.want, Args(ep, cfg))
+			got := Args(ep, cfg)
+			assert.Equal(t, tt.want, got)
+			for _, a := range got {
+				for _, legacy := range []string{"--auth-token", "--stargate-address", "--backend-connectivity", "--cluster-id", "--inference-server-id"} {
+					assert.False(t, strings.HasPrefix(a, legacy), "no legacy registration flag: %s", a)
+				}
+			}
 		})
 	}
 }
 
-// TestDeploymentGolden pins the whole rendered object, with every optional
-// part enabled. A known GPU type renders nothing.
+// TestDeploymentGolden pins the whole rendered object. D-DEP-09 (SRD MDL-13,
+// PSA-08): the pool's ServiceAccount and projected token; D-DEP-11 (SRD
+// MDL-14): the declaration ConfigMap mounted as a directory, by name only.
 func TestDeploymentGolden(t *testing.T) {
 	ep := endpoint()
 	ep.Spec.MaxEngineConcurrency = ptr.To[int32](4)
 	ep.Status.GPU = &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10"}
 	cfg := testConfig()
-	cfg.RouterGRPCAddress = "https://" + testRouter
 	cfg.PylonImagePullPolicy = "IfNotPresent"
-	cfg.TrustBundleConfigMap = "router-ca"
-	cfg.DevInsecureTransport = true
 
 	got := Deployment(ep, cfg, 2)
 	hash := got.Spec.Template.Annotations[SpecHashAnnotation]
@@ -189,6 +210,7 @@ func TestDeploymentGolden(t *testing.T) {
 					Annotations: map[string]string{"pylon.nvidia.com/transport-spec-hash": hash},
 				},
 				Spec: corev1.PodSpec{
+					ServiceAccountName:           "pylon-llama",
 					AutomountServiceAccountToken: ptr.To(false),
 					EnableServiceLinks:           ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
@@ -201,17 +223,18 @@ func TestDeploymentGolden(t *testing.T) {
 						Name:            "pylon",
 						Image:           testImage,
 						ImagePullPolicy: corev1.PullIfNotPresent,
-						Args: append(append([]string{minimalArgs[0], "--stargate-address=https://" + testRouter}, minimalArgs[2:9]...),
+						Args: append(append([]string{}, minimalArgs[:9]...),
 							"--max-engine-concurrency=4",
 							"--initial-input-tps=100",
-							"--quic-insecure",
 						),
 						Env: []corev1.EnvVar{
 							{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
-							{Name: "STARGATE_TLS_CERT_PATH", Value: "/etc/pylon-operator/tls/ca.crt"},
-							{Name: "STARGATE_GRPC_TLS_CA_CERT_PATH", Value: "/etc/pylon-operator/tls/ca.crt"},
 						},
 						Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 9089, Protocol: corev1.ProtocolTCP}},
+						ReadinessProbe: &corev1.Probe{
+							ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/ready", Port: intstr.FromString("metrics")}},
+							PeriodSeconds: 3,
+						},
 						Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{
 							corev1.ResourceCPU:    resource.MustParse("100m"),
 							corev1.ResourceMemory: resource.MustParse("128Mi"),
@@ -224,18 +247,25 @@ func TestDeploymentGolden(t *testing.T) {
 							SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 						},
 						VolumeMounts: []corev1.VolumeMount{
-							{Name: "cluster-credential", MountPath: "/var/run/pylon-operator", ReadOnly: true},
-							{Name: "trust-bundle", MountPath: "/etc/pylon-operator/tls", ReadOnly: true},
+							{Name: "l2-token", MountPath: "/var/run/secrets/l2", ReadOnly: true},
+							{Name: "l2-declaration", MountPath: "/etc/pylon/l2", ReadOnly: true},
+							{Name: "l2-ca", MountPath: "/etc/pylon/l2-ca", ReadOnly: true},
 						},
 					}},
 					Volumes: []corev1.Volume{
-						{Name: "cluster-credential", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
-							SecretName:  "pylon-operator-cluster-credential",
-							Items:       []corev1.KeyToPath{{Key: "cluster-token", Path: "cluster-token"}},
-							DefaultMode: ptr.To[int32](0o444),
+						{Name: "l2-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+							Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{
+								Audience:          "stargate",
+								ExpirationSeconds: ptr.To[int64](3600),
+								Path:              "token",
+							}}},
 						}}},
-						{Name: "trust-bundle", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-							LocalObjectReference: corev1.LocalObjectReference{Name: "router-ca"},
+						{Name: "l2-declaration", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "pylon-llama-l2"},
+							DefaultMode:          ptr.To[int32](0o444),
+						}}},
+						{Name: "l2-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+							LocalObjectReference: corev1.LocalObjectReference{Name: "l2-ca"},
 							DefaultMode:          ptr.To[int32](0o444),
 						}}},
 					},
@@ -246,52 +276,50 @@ func TestDeploymentGolden(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-func TestDeploymentWithoutTrustBundle(t *testing.T) {
+// D-DEP-11 (SRD MDL-14, BKD-07): no mount uses subPath and the declaration
+// volume projects every key, so removing pool.json removes the file.
+func TestDeclarationMountedWithoutSubPath(t *testing.T) {
 	spec := Deployment(endpoint(), testConfig(), 1).Spec.Template.Spec
-	require.Len(t, spec.Containers, 1)
-	c := spec.Containers[0]
-	assert.Equal(t, []corev1.EnvVar{{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}}}, c.Env)
-	assert.Equal(t, []corev1.VolumeMount{{Name: "cluster-credential", MountPath: "/var/run/pylon-operator", ReadOnly: true}}, c.VolumeMounts)
-	require.Len(t, spec.Volumes, 1)
-	assert.Equal(t, "cluster-credential", spec.Volumes[0].Name)
-	assert.Equal(t, minimalArgs, c.Args)
+	for _, m := range spec.Containers[0].VolumeMounts {
+		assert.Empty(t, m.SubPath, m.Name)
+		assert.Empty(t, m.SubPathExpr, m.Name)
+	}
 	for _, v := range spec.Volumes {
-		assert.Nil(t, v.Projected, "no ServiceAccount token volume")
+		if v.ConfigMap != nil {
+			assert.Empty(t, v.ConfigMap.Items, "%s projects every key", v.Name)
+			assert.Nil(t, v.ConfigMap.Optional, v.Name)
+		}
 	}
 }
 
-// TestTrustBundleWithPlaintextRouter checks that a trust bundle with a
-// plaintext registration address sets only the QUIC trust: Pylon refuses a
-// gRPC CA for an address that is not https://.
-func TestTrustBundleWithPlaintextRouter(t *testing.T) {
-	for _, router := range []string{testRouter, "http://" + testRouter} {
-		t.Run(router, func(t *testing.T) {
-			cfg := testConfig()
-			cfg.RouterGRPCAddress = router
-			cfg.TrustBundleConfigMap = "router-ca"
-			spec := Deployment(endpoint(), cfg, 1).Spec.Template.Spec
-			require.Len(t, spec.Containers, 1)
-			c := spec.Containers[0]
-			assert.Equal(t, []corev1.EnvVar{
-				{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
-				{Name: "STARGATE_TLS_CERT_PATH", Value: "/etc/pylon-operator/tls/ca.crt"},
-			}, c.Env)
-			assert.Contains(t, c.VolumeMounts, corev1.VolumeMount{Name: "trust-bundle", MountPath: "/etc/pylon-operator/tls", ReadOnly: true})
-			assert.Empty(t, c.ImagePullPolicy, "the Kubernetes default applies when no pull policy is configured")
-		})
-	}
+func TestDeploymentWithoutCA(t *testing.T) {
+	cfg := testConfig()
+	cfg.L2.CAConfigMap = ""
+	cfg.L2.TLSInsecure = true
+	spec := Deployment(endpoint(), cfg, 1).Spec.Template.Spec
+	c := spec.Containers[0]
+	assert.NotContains(t, c.Args, "--tls-cert-path=/etc/pylon/l2-ca/ca.crt")
+	assert.Contains(t, c.Args, "--quic-insecure")
+	require.Len(t, spec.Volumes, 2)
+	assert.Equal(t, []string{"l2-token", "l2-declaration"}, []string{spec.Volumes[0].Name, spec.Volumes[1].Name})
+	assert.Empty(t, c.ImagePullPolicy, "the Kubernetes default applies when no pull policy is configured")
 }
 
-func TestRouterUsesTLS(t *testing.T) {
-	for addr, want := range map[string]bool{
-		"router.ns.svc:50071":          false,
-		"http://router.ns.svc:50071":   false,
-		"https://router.ns.svc:50071":  true,
-		" https://router.ns.svc:50071": true,
-		"HTTPS://router.ns.svc:50071":  false,
-	} {
-		assert.Equal(t, want, RouterUsesTLS(addr), addr)
-	}
+func TestServiceAccountAndDeclarationConfigMap(t *testing.T) {
+	ep := endpoint()
+	sa := ServiceAccount(ep)
+	assert.Equal(t, "pylon-llama", sa.Name)
+	assert.Equal(t, testNamespace, sa.Namespace)
+	assert.Equal(t, ptr.To(false), sa.AutomountServiceAccountToken)
+	assert.Equal(t, objectLabels(ep), sa.Labels)
+	require.Len(t, sa.OwnerReferences, 1)
+	assert.True(t, metav1.IsControlledBy(sa, ep))
+
+	cm := DeclarationConfigMap(ep, "{}\n")
+	assert.Equal(t, "pylon-llama-l2", cm.Name)
+	assert.Equal(t, map[string]string{"pool.json": "{}\n"}, cm.Data)
+	assert.Equal(t, objectLabels(ep), cm.Labels)
+	assert.True(t, metav1.IsControlledBy(cm, ep))
 }
 
 func TestNames(t *testing.T) {
@@ -319,6 +347,9 @@ func TestNames(t *testing.T) {
 			assert.Empty(t, validation.IsValidLabelValue(label), label)
 			assert.LessOrEqual(t, len(name), 63)
 			assert.Equal(t, name, DeploymentName(endpointNamed("other", tt.endpoint, "other-uid")), "stable")
+			assert.Equal(t, name, ServiceAccountName(ep), "one identity per pool, named like its transport")
+			assert.Equal(t, name+"-l2", DeclarationConfigMapName(ep))
+			assert.Empty(t, validation.IsDNS1123Subdomain(DeclarationConfigMapName(ep)))
 			if tt.wantHashed {
 				assert.True(t, strings.HasPrefix(name, "pylon-"), name)
 				assert.Regexp(t, `-[0-9a-f]{8}$`, name)
@@ -341,6 +372,9 @@ func TestNames(t *testing.T) {
 	assert.NotEqual(t, a, b, "names sharing a long prefix stay distinct")
 }
 
+// D-DEP-11 (SRD MDL-14, BKD-07): what rolls the transport and what does not.
+// The owner's L2 tuning, the routing key and the generation live in the
+// declaration ConfigMap, outside the pod template hash.
 func TestSpecHash(t *testing.T) {
 	base := Deployment(endpoint(), testConfig(), 1).Spec.Template.Annotations[SpecHashAnnotation]
 	assert.Equal(t, base, Deployment(endpoint(), testConfig(), 1).Spec.Template.Annotations[SpecHashAnnotation], "deterministic")
@@ -358,12 +392,12 @@ func TestSpecHash(t *testing.T) {
 		}},
 		{"image", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.PylonImage = "pylon:next" }},
 		{"image pull policy", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.PylonImagePullPolicy = "Always" }},
-		{"router address", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.RouterGRPCAddress = "router:1" }},
-		{"cluster id", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.ClusterID = "other" }},
-		{"insecure transport", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.DevInsecureTransport = true }},
-		{"initial input tps", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.InitialInputTPS = 50 }},
-		{"trust bundle", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.TrustBundleConfigMap = "ca" }},
-		{"credential secret", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.ClusterCredentialSecret = "cred" }},
+		{"discovery seed", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.DiscoverySeed = "https://other:443" }},
+		{"insecure TLS", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) {
+			c.L2.CAConfigMap, c.L2.TLSInsecure = "", true
+		}},
+		{"input TPS capacity", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.InputTPSCapacity = 50 }},
+		{"CA ConfigMap", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.CAConfigMap = "ca" }},
 	}
 	for _, tt := range rolls {
 		t.Run(tt.name+" rolls", func(t *testing.T) {
@@ -386,11 +420,28 @@ func TestSpecHash(t *testing.T) {
 			ep.Status.GPU = &pylonv1alpha1.GPUStatus{Product: "NVIDIA-GB10", Source: pylonv1alpha1.GPUSourceNodeLabels}
 			return 1
 		}},
-		{"GPU source only", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 {
-			ep.Status.GPU = &pylonv1alpha1.GPUStatus{Source: pylonv1alpha1.GPUSourceUnknown}
+		{"generation", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 { ep.Generation = 7; return 1 }},
+		{"creation time", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 {
+			ep.CreationTimestamp = metav1.NewTime(testCreated.Add(time.Hour))
 			return 1
 		}},
-		{"generation", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 { ep.Generation = 7; return 1 }},
+		{"L2 features", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 {
+			ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "stateful_responses"}}
+			return 1
+		}},
+		{"L2 weight", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) int32 {
+			ep.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](5)}
+			return 1
+		}},
+		{"feature allow-list", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 {
+			c.L2.AllowedFeatures = []string{"kv_aware_selection"}
+			return 1
+		}},
+		{"cluster id", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 { c.ClusterID = "other"; return 1 }},
+		{"removal timeout", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 {
+			c.L2.RemovalTimeout = time.Hour
+			return 1
+		}},
 		{"probe interval", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 { c.ProbeInterval = 99; return 1 }},
 	}
 	for _, tt := range keeps {

@@ -9,12 +9,10 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   verbs:
   - create
   - get
   - list
-  - patch
   - update
   - watch
 - apiGroups:
@@ -27,12 +25,23 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - namespaces
   - nodes
   - pods
   - services
   verbs:
   - get
   - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - create
+  - get
+  - list
+  - patch
   - watch
 - apiGroups:
   - apps
@@ -44,7 +53,14 @@ rules:
   - get
   - list
   - patch
-  - update
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - replicasets
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - discovery.k8s.io
@@ -61,6 +77,7 @@ rules:
   verbs:
   - get
   - list
+  - patch
   - watch
 - apiGroups:
   - pylon.nvidia.com
@@ -75,4 +92,3 @@ rules:
   verbs:
   - get
   - patch
-  - update

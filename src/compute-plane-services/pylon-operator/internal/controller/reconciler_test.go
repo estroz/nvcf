@@ -46,9 +46,10 @@ import (
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/config"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/gpu"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
+	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/prober"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/registration"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
@@ -60,21 +61,35 @@ const (
 	testModel         = "meta/llama-3.1-8b-instruct"
 	testHealthPath    = "/v1/health/ready"
 	testGPU           = "NVIDIA-GB10"
-	testToken         = "tok-controller-secret"
+	testRoutingKey    = "tenant-a"
+	testCAConfigMap   = "l2-ca"
 	operatorNamespace = "pylon-operator"
 	probeInterval     = 10 * time.Second
+	scrapeInterval    = 5 * time.Second
 )
+
+// testCreated is the test endpoint's creation time. The fixture's clock
+// starts an hour later, so the pool's first declaration carries
+// testGeneration, that time in Unix milliseconds (D-DEP-03).
+var testCreated = time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+
+const testGeneration = int64(1796346000000)
 
 func testConfig() config.Config {
 	return config.Config{
-		ClusterID:               "spark-berlin",
-		RouterGRPCAddress:       "router.gateway.svc:50071",
-		PylonImage:              "nvcr.io/nvidia/pylon:0.15.2",
-		TransportReplicas:       1,
-		ProbeInterval:           probeInterval,
-		ClusterCredentialSecret: config.DefaultClusterCredentialSecret,
-		OperatorNamespace:       operatorNamespace,
-		InitialInputTPS:         config.DefaultInitialInputTPS,
+		ClusterID:         "spark-berlin",
+		PylonImage:        "nvcr.io/nvidia/pylon:0.15.2",
+		TransportReplicas: 1,
+		ProbeInterval:     probeInterval,
+		ScrapeInterval:    scrapeInterval,
+		OperatorNamespace: operatorNamespace,
+		L2: config.L2Config{
+			DiscoverySeed:    "https://stargate.l2.example:443",
+			CAConfigMap:      testCAConfigMap,
+			InputTPSCapacity: config.DefaultInputTPSCapacity,
+			AllowedFeatures:  []string{l2.FeatureKVAwareSelection},
+			RemovalTimeout:   config.DefaultRemovalTimeout,
+		},
 	}
 }
 
@@ -119,7 +134,8 @@ func (b *fakeBackend) setModels(ids ...string) {
 // fakePylon serves one Pylon exposition for every transport pod.
 type fakePylon struct {
 	*httptest.Server
-	body atomic.Pointer[string]
+	body    atomic.Pointer[string]
+	failing atomic.Bool
 }
 
 func newFakePylon(t *testing.T) *fakePylon {
@@ -127,6 +143,10 @@ func newFakePylon(t *testing.T) *fakePylon {
 	p := &fakePylon{}
 	p.set("")
 	p.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if p.failing.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte(*p.body.Load()))
 	}))
 	t.Cleanup(p.Close)
@@ -143,28 +163,36 @@ type fixture struct {
 	registry   *prometheus.Registry
 	backend    *fakeBackend
 	pylon      *fakePylon
-	observer   *registration.Observer
+	observer   *membership.Observer
+	poller     *membership.Poller
 	reconciler *Reconciler
+	// now is the reconciler's clock.
+	now time.Time
 }
 
 type fixtureOption func(*fixtureOptions)
 
 type fixtureOptions struct {
-	objects           []client.Object
-	interceptors      *interceptor.Funcs
-	steps             func(client.Client, *prober.Prober) []Step
-	config            func(*config.Config)
-	withoutCredential bool
+	objects      []client.Object
+	interceptors *interceptor.Funcs
+	steps        func(client.Client, *prober.Prober) []Step
+	config       func(*config.Config)
+	withoutCA    bool
+	membership   MembershipReader
 }
 
 func withConfig(mutate func(*config.Config)) fixtureOption {
 	return func(o *fixtureOptions) { o.config = mutate }
 }
 
-// withoutCredential leaves the cluster credential Secret out of the
-// operator namespace.
-func withoutCredential() fixtureOption {
-	return func(o *fixtureOptions) { o.withoutCredential = true }
+// withoutCA leaves the L2 CA ConfigMap out of the operator namespace.
+func withoutCA() fixtureOption {
+	return func(o *fixtureOptions) { o.withoutCA = true }
+}
+
+// withMembership replaces the scraping observer with a fake metrics source.
+func withMembership(m MembershipReader) fixtureOption {
+	return func(o *fixtureOptions) { o.membership = m }
 }
 
 func withObjects(objs ...client.Object) fixtureOption {
@@ -191,8 +219,8 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	if o.config != nil {
 		o.config(&cfg)
 	}
-	if !o.withoutCredential {
-		o.objects = append(o.objects, credential())
+	if !o.withoutCA {
+		o.objects = append(o.objects, caSource())
 	}
 	scheme, err := NewScheme()
 	require.NoError(t, err)
@@ -215,22 +243,38 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		registry: prometheus.NewRegistry(),
 		backend:  newFakeBackend(t),
 		pylon:    newFakePylon(t),
+		now:      testCreated.Add(time.Hour),
 	}
 	require.NoError(t, f.metrics.Register(f.registry))
 	p := prober.New(f.metrics)
 	p.BaseURL = func(*pylonv1alpha1.InferenceEndpoint) string { return f.backend.URL }
-	f.observer = registration.New(c, f.metrics)
-	f.observer.MetricsURL = func(*corev1.Pod) string { return f.pylon.URL + registration.MetricsPath }
-	steps := DefaultSteps(c, p, &gpu.Resolver{Reader: c}, transport.New(c, cfg), f.observer)
+	f.observer = membership.New(c, f.metrics)
+	f.observer.MetricsURL = func(*corev1.Pod) string { return f.pylon.URL + membership.MetricsPath }
+	f.observer.Rand = func() float64 { return 0.5 }
+	f.observer.Now = func() time.Time { return f.now }
+	f.poller = membership.NewPoller(f.observer)
+	f.poller.Sync = true
+	var m MembershipReader = f.poller
+	if o.membership != nil {
+		m = o.membership
+		if fm, ok := m.(*fakeMembership); ok && fm.now == nil {
+			fm.now = func() time.Time { return f.now }
+		}
+	}
+	t2 := transport.New(c, cfg)
+	steps := DefaultSteps(c, p, &gpu.Resolver{Reader: c}, t2, m)
 	if o.steps != nil {
 		steps = o.steps(c, p)
 	}
 	f.reconciler = NewReconciler(Options{
-		Client:   c,
-		Recorder: f.recorder,
-		Config:   cfg,
-		Metrics:  f.metrics,
-		Steps:    steps,
+		Client:     c,
+		Recorder:   f.recorder,
+		Config:     cfg,
+		Metrics:    f.metrics,
+		Steps:      steps,
+		Transport:  t2,
+		Membership: m,
+		Now:        func() time.Time { return f.now },
 	})
 	return f
 }
@@ -303,7 +347,10 @@ func (f *fixture) endpointsGauge(condition pylonv1alpha1.ConditionType, status m
 
 func inferenceEndpoint(generation int64) *pylonv1alpha1.InferenceEndpoint {
 	return &pylonv1alpha1.InferenceEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: testName, Namespace: testNamespace, Generation: generation, UID: testUID},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: testName, Namespace: testNamespace, Generation: generation, UID: testUID,
+			CreationTimestamp: metav1.NewTime(testCreated),
+		},
 		Spec: pylonv1alpha1.InferenceEndpointSpec{
 			ModelName:          testModel,
 			InferenceAPIFormat: pylonv1alpha1.InferenceAPIFormat{Type: pylonv1alpha1.InferenceAPIFormatChat},
@@ -341,18 +388,31 @@ func node(name, product string) *corev1.Node {
 	return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{gpu.ProductLabel: product}}}
 }
 
-// credential is the cluster credential Secret in the operator namespace.
-func credential() *corev1.Secret {
-	return &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: config.DefaultClusterCredentialSecret, Namespace: operatorNamespace},
-		Data:       map[string][]byte{transport.CredentialKey: []byte(testToken)},
+// caSource is the L2 CA ConfigMap in the operator namespace.
+func caSource() *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: testCAConfigMap, Namespace: operatorNamespace},
+		Data:       map[string]string{transport.CAKey: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"},
 	}
 }
 
-// readyTransport is the endpoint's transport Deployment with one ready pod,
-// so TransportReady and Registered are left to the registration observer.
+// namespace is a namespace with the routing key label, or without it for an
+// empty key.
+func namespace(name, routingKey string) *corev1.Namespace {
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"kubernetes.io/metadata.name": name}}}
+	if routingKey != "" {
+		ns.Labels[l2.RoutingKeyLabel] = routingKey
+	}
+	return ns
+}
+
+// readyTransport is the endpoint's transport Deployment with one ready pod.
+// transportUID is the UID of readyTransport.
+const transportUID = types.UID("uid-transport")
+
 func readyTransport() *appsv1.Deployment {
 	d := transport.Deployment(inferenceEndpoint(1), testConfig(), 1)
+	d.UID = transportUID
 	d.Status.Replicas, d.Status.ReadyReplicas = 1, 1
 	return d
 }
@@ -360,6 +420,7 @@ func readyTransport() *appsv1.Deployment {
 func healthyObjects() []client.Object {
 	return []client.Object{
 		inferenceEndpoint(1),
+		namespace(testNamespace, testRoutingKey),
 		service(testNamespace, testService),
 		endpointSlice(testNamespace, "llama-nim-abc", testService, "spark-1", true),
 		node("spark-1", testGPU),
@@ -379,26 +440,28 @@ func TestReconcileReadyReasons(t *testing.T) {
 		wantGPU     pylonv1alpha1.GPUStatus
 		wantEvents  []string
 		// wantScaledToZero expects the transport's fast negative instead of
-		// the registration observer's verdict.
+		// the membership observer's verdict.
 		wantScaledToZero bool
 	}{
 		{
 			name:        "service not found",
-			objects:     []client.Object{inferenceEndpoint(1), readyTransport()},
+			objects:     []client.Object{inferenceEndpoint(1), namespace(testNamespace, testRoutingKey), readyTransport()},
 			wantStatus:  metav1.ConditionFalse,
 			wantReason:  pylonv1alpha1.ReadyReasonServiceNotFound,
 			wantMessage: `Service "llama-nim" not found in namespace "models"`,
 			wantGPU:     pylonv1alpha1.GPUStatus{Source: pylonv1alpha1.GPUSourceUnknown},
 			wantEvents: []string{
 				`Warning ServiceNotFound Ready is False: Service "llama-nim" not found in namespace "models"`,
-				"Warning WaitingForUpstream TransportReady is False: Ready is False, so Pylon idles",
-				"Warning WaitingForUpstream Registered is False: Ready is False, so Pylon idles",
+				"Normal Accepted L2Accepted is True: Pool spark-berlin/models/pylon-llama",
+				`Warning TransportPodsNotRunning L2Routable is False: Transport Deployment "pylon-llama" has no running pods`,
+				"Warning NotRoutable L2Coverage is False: L2Routable is False with reason TransportPodsNotRunning",
 			},
 		},
 		{
 			name: "no ready endpoints, GPU still derived from the scheduled pod",
 			objects: []client.Object{
 				inferenceEndpoint(1),
+				namespace(testNamespace, testRoutingKey),
 				service(testNamespace, testService),
 				endpointSlice(testNamespace, "llama-nim-abc", testService, "spark-1", false),
 				node("spark-1", testGPU),
@@ -410,8 +473,9 @@ func TestReconcileReadyReasons(t *testing.T) {
 			wantGPU:     pylonv1alpha1.GPUStatus{Product: testGPU, Source: pylonv1alpha1.GPUSourceNodeLabels, NodeProducts: []string{testGPU}},
 			wantEvents: []string{
 				`Warning NoReadyEndpoints Ready is False: Service "llama-nim" has no ready endpoints for port 8000`,
-				"Warning WaitingForUpstream TransportReady is False",
-				"Warning WaitingForUpstream Registered is False",
+				"Normal Accepted L2Accepted is True",
+				"Warning TransportPodsNotRunning L2Routable is False",
+				"Warning NotRoutable L2Coverage is False",
 				`Normal GPUProductChanged Effective GPU product changed from "" to "NVIDIA-GB10" (source NodeLabels)`,
 			},
 		},
@@ -443,8 +507,9 @@ func TestReconcileReadyReasons(t *testing.T) {
 			wantGPU:     pylonv1alpha1.GPUStatus{Product: testGPU, Source: pylonv1alpha1.GPUSourceNodeLabels, NodeProducts: []string{testGPU}},
 			wantEvents: []string{
 				"Normal HealthProbeSucceeded Ready is True: GET ",
-				"Warning TunnelNotConnected TransportReady is False: No transport pod has a reverse tunnel connected",
-				"Warning Pending Registered is False: Transport pods are starting and opening registration streams",
+				"Normal Accepted L2Accepted is True",
+				"Warning TransportPodsNotRunning L2Routable is False",
+				"Warning NotRoutable L2Coverage is False",
 				`Normal GPUProductChanged Effective GPU product changed from "" to "NVIDIA-GB10" (source NodeLabels)`,
 			},
 		},
@@ -460,7 +525,11 @@ func TestReconcileReadyReasons(t *testing.T) {
 			}
 
 			res := f.mustReconcile()
-			assert.Equal(t, reconcile.Result{RequeueAfter: probeInterval}, res)
+			wantRequeue := scrapeInterval
+			if tt.wantScaledToZero {
+				wantRequeue = probeInterval
+			}
+			assert.Equal(t, reconcile.Result{RequeueAfter: wantRequeue}, res)
 
 			ep := f.endpoint()
 			assert.Equal(t, int64(1), ep.Status.ObservedGeneration)
@@ -471,25 +540,22 @@ func TestReconcileReadyReasons(t *testing.T) {
 			assert.Equal(t, int64(1), ready.ObservedGeneration)
 			require.NotNil(t, ep.Status.GPU)
 			assert.Equal(t, tt.wantGPU, *ep.Status.GPU)
+			assert.Equal(t, metav1.ConditionTrue, f.condition(pylonv1alpha1.ConditionL2Accepted).Status)
 
-			// No transport pod exists, so the observer sees no stream.
-			wantTransport, wantRegistered := "WaitingForUpstream", "WaitingForUpstream"
-			switch {
-			case tt.wantScaledToZero:
-				wantTransport, wantRegistered = "ScaledToZero", "ScaledToZero"
-			case tt.wantStatus == metav1.ConditionTrue:
-				wantTransport, wantRegistered = "TunnelNotConnected", "Pending"
+			// No transport pod exists, so the observer sees none running.
+			wantRoutable := "TransportPodsNotRunning"
+			if tt.wantScaledToZero {
+				wantRoutable = "ScaledToZero"
 			}
-			for ct, reason := range map[pylonv1alpha1.ConditionType]string{
-				pylonv1alpha1.ConditionTransportReady: wantTransport,
-				pylonv1alpha1.ConditionRegistered:     wantRegistered,
-			} {
-				c := f.condition(ct)
-				assert.Equal(t, metav1.ConditionFalse, c.Status, ct)
-				assert.Equal(t, reason, c.Reason, ct)
-			}
-			assert.Equal(t, &pylonv1alpha1.RegistrationStatus{ClusterID: testConfig().ClusterID}, ep.Status.Registration)
-			assert.Empty(t, ep.Status.Servers)
+			routable := f.condition(pylonv1alpha1.ConditionL2Routable)
+			assert.Equal(t, metav1.ConditionFalse, routable.Status)
+			assert.Equal(t, wantRoutable, routable.Reason)
+			coverage := f.condition(pylonv1alpha1.ConditionL2Coverage)
+			assert.Equal(t, metav1.ConditionFalse, coverage.Status)
+			assert.Equal(t, "NotRoutable", coverage.Reason)
+			require.NotNil(t, ep.Status.L2)
+			assert.Zero(t, ep.Status.L2.Stargates)
+			assert.Empty(t, ep.Status.L2.Replicas)
 
 			events := f.events()
 			if tt.wantEvents != nil {
@@ -503,7 +569,7 @@ func TestReconcileReadyReasons(t *testing.T) {
 			}
 
 			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, tt.wantStatus))
-			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionRegistered, metav1.ConditionFalse))
+			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse))
 		})
 	}
 }
@@ -519,10 +585,11 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	f.backend.health.Store(http.StatusServiceUnavailable)
 	f.mustReconcile()
 	events := f.events()
-	require.Len(t, events, 4)
+	require.Len(t, events, 5)
 	assert.True(t, strings.HasPrefix(events[0], "Warning HealthProbeFailed Ready is False"), events[0])
-	assert.True(t, strings.HasPrefix(events[1], "Warning WaitingForUpstream TransportReady is False"), events[1])
-	assert.True(t, strings.HasPrefix(events[2], "Warning WaitingForUpstream Registered is False"), events[2])
+	assert.True(t, strings.HasPrefix(events[1], "Normal Accepted L2Accepted is True"), events[1])
+	assert.True(t, strings.HasPrefix(events[2], "Warning TransportPodsNotRunning L2Routable is False"), events[2])
+	assert.True(t, strings.HasPrefix(events[3], "Warning NotRoutable L2Coverage is False"), events[3])
 	assert.Equal(t, int32(1), patches.Load())
 
 	// Nothing changed: no patch and no Events.
@@ -530,34 +597,29 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	assert.Empty(t, f.events())
 	assert.Equal(t, int32(1), patches.Load())
 
-	// Backend recovers: one Normal Event, and the observer moves on to the
-	// connectivity reasons.
+	// Backend recovers: one Normal Event.
 	f.backend.health.Store(http.StatusOK)
 	f.mustReconcile()
 	events = f.events()
-	require.Len(t, events, 3)
+	require.Len(t, events, 1)
 	assert.True(t, strings.HasPrefix(events[0], "Normal HealthProbeSucceeded Ready is True"), events[0])
-	assert.True(t, strings.HasPrefix(events[1], "Warning TunnelNotConnected TransportReady is False"), events[1])
-	assert.True(t, strings.HasPrefix(events[2], "Warning Pending Registered is False"), events[2])
 	assert.Equal(t, int32(2), patches.Load())
 	assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))
 	assert.Equal(t, 0.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionFalse))
 
 	// A change of reason while False is a transition too. The mismatch
-	// scales the transport to zero, which the transport conditions report;
-	// the next Ready reason restores it and they return to the observer.
+	// scales the transport to zero, which L2Routable reports; the next Ready
+	// reason restores it and it returns to the observer.
 	f.backend.setModels("other")
 	f.mustReconcile()
 	f.backend.health.Store(http.StatusInternalServerError)
 	f.mustReconcile()
 	events = f.events()
-	require.Len(t, events, 6)
+	require.Len(t, events, 4)
 	assert.True(t, strings.HasPrefix(events[0], "Warning ModelNameMismatch"), events[0])
-	assert.True(t, strings.HasPrefix(events[1], "Warning ScaledToZero TransportReady is False"), events[1])
-	assert.True(t, strings.HasPrefix(events[2], "Warning ScaledToZero Registered is False"), events[2])
-	assert.True(t, strings.HasPrefix(events[3], "Warning HealthProbeFailed"), events[3])
-	assert.True(t, strings.HasPrefix(events[4], "Warning WaitingForUpstream TransportReady is False"), events[4])
-	assert.True(t, strings.HasPrefix(events[5], "Warning WaitingForUpstream Registered is False"), events[5])
+	assert.True(t, strings.HasPrefix(events[1], "Warning ScaledToZero L2Routable is False"), events[1])
+	assert.True(t, strings.HasPrefix(events[2], "Warning HealthProbeFailed"), events[2])
+	assert.True(t, strings.HasPrefix(events[3], "Warning TransportPodsNotRunning L2Routable is False"), events[3])
 }
 
 func TestReconcileUpdatesObservedGeneration(t *testing.T) {
@@ -597,7 +659,7 @@ func TestReconcilePreservesOtherConditions(t *testing.T) {
 	f.mustReconcile()
 	got := f.condition("Degraded")
 	assert.Equal(t, "written by another controller", got.Message)
-	assert.Len(t, f.endpoint().Status.Conditions, 4)
+	assert.Len(t, f.endpoint().Status.Conditions, 5)
 }
 
 func TestReconcileSpecGPUWins(t *testing.T) {
@@ -622,7 +684,7 @@ func TestReconcileGPUErrorKeepsPreviousValue(t *testing.T) {
 	objs[0] = ep
 	f := newFixture(t, withObjects(objs...), withInterceptors(interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*metav1.PartialObjectMetadata); ok {
+			if m, ok := obj.(*metav1.PartialObjectMetadata); ok && m.Kind == "Node" {
 				return fmt.Errorf("node cache unavailable")
 			}
 			return c.Get(ctx, key, obj, opts...)
@@ -641,9 +703,11 @@ func TestReconcileNotFoundForgetsMetrics(t *testing.T) {
 	f.mustReconcile()
 	assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))
 
-	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
-	res := f.mustReconcile()
-	assert.Equal(t, reconcile.Result{}, res)
+	// The deletion runs the removal: no transport pod is a member, so the
+	// finalizer goes at once and the endpoint with it.
+	f.deleteEndpoint()
+	f.releasedWithoutMembers()
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.Equal(t, 0.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))
 }
 
@@ -661,13 +725,80 @@ func TestReconcileGetError(t *testing.T) {
 	assert.Contains(t, err.Error(), "reading InferenceEndpoint: apiserver unavailable")
 }
 
-func TestReconcileSkipsDeletingEndpoint(t *testing.T) {
+// A deleting endpoint without the pool finalizer runs no step and is left
+// to its other finalizers.
+func TestReconcileSkipsDeletingEndpointWithoutPoolFinalizer(t *testing.T) {
 	ep := inferenceEndpoint(1)
 	ep.Finalizers = []string{"example.com/keep"}
 	ep.DeletionTimestamp = ptr.To(metav1.Now())
 	f := newFixture(t, withObjects(ep))
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
-	assert.Empty(t, f.endpoint().Status.Conditions)
+	got := f.endpoint()
+	assert.Empty(t, got.Status.Conditions)
+	assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
+}
+
+// D-DEP-13 (SRD MDL-16): the pool finalizer is on the endpoint before any
+// pool object exists, next to other controllers' finalizers.
+func TestReconcileAddsThePoolFinalizer(t *testing.T) {
+	ep := inferenceEndpoint(1)
+	ep.Finalizers = []string{"example.com/keep"}
+	objs := healthyObjects()
+	objs[0] = ep
+	var order []string
+	f := newFixture(t, withObjects(objs...), withInterceptors(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*pylonv1alpha1.InferenceEndpoint); ok {
+				order = append(order, "finalizer")
+				data, err := patch.Data(obj)
+				require.NoError(t, err)
+				assert.Contains(t, string(data), `"resourceVersion"`, "optimistic lock")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			order = append(order, fmt.Sprintf("create %T", obj))
+			return c.Create(ctx, obj, opts...)
+		},
+	}))
+	f.mustReconcile()
+	assert.Equal(t, []string{"example.com/keep", l2.Finalizer}, f.endpoint().Finalizers)
+	require.NotEmpty(t, order)
+	assert.Equal(t, "finalizer", order[0], "before the first pool object")
+
+	order = nil
+	f.mustReconcile()
+	assert.NotContains(t, order, "finalizer", "added once")
+}
+
+func TestReconcileFinalizerPatchErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantResult reconcile.Result
+		wantErr    string
+	}{
+		{name: "conflict", err: conflict(), wantResult: reconcile.Result{RequeueAfter: conflictRetryDelay}},
+		{name: "not found", err: notFound()},
+		{name: "other", err: fmt.Errorf("etcd unavailable"), wantErr: "adding finalizer l2.nvidia.com/pool: etcd unavailable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, withObjects(healthyObjects()...), withInterceptors(interceptor.Funcs{
+				Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
+					return tt.err
+				},
+			}))
+			res, err := f.reconcile()
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tt.wantResult, res)
+			assert.Empty(t, f.endpoint().Status.Conditions, "no step runs before the finalizer is on")
+		})
+	}
 }
 
 func TestReconcileBackendStepErrors(t *testing.T) {
@@ -718,7 +849,7 @@ func TestReconcileStepErrorStillPatchesStatus(t *testing.T) {
 	var ran bool
 	f := newFixture(t, withObjects(inferenceEndpoint(3)), withSteps(
 		stepFunc{name: "first", run: func(_ context.Context, rc *ReconcileContext) error {
-			rc.SetRegistered(metav1.ConditionUnknown, pylonv1alpha1.RegisteredReasonPending, "set before the failure")
+			rc.SetL2Routable(metav1.ConditionUnknown, pylonv1alpha1.L2RoutableReasonPending, "set before the failure")
 			return nil
 		}},
 		stepFunc{name: "boom", run: func(context.Context, *ReconcileContext) error { return fmt.Errorf("exploded") }},
@@ -729,7 +860,7 @@ func TestReconcileStepErrorStillPatchesStatus(t *testing.T) {
 	assert.False(t, ran, "steps after a failure do not run")
 	ep := f.endpoint()
 	assert.Equal(t, int64(0), ep.Status.ObservedGeneration, "observedGeneration moves only after every step succeeds")
-	assert.Equal(t, metav1.ConditionUnknown, f.condition(pylonv1alpha1.ConditionRegistered).Status)
+	assert.Equal(t, metav1.ConditionUnknown, f.condition(pylonv1alpha1.ConditionL2Routable).Status)
 }
 
 func TestReconcileStepsShapeRequeueAndEvents(t *testing.T) {
@@ -739,9 +870,10 @@ func TestReconcileStepsShapeRequeueAndEvents(t *testing.T) {
 			rc.RequeueAfter(2 * time.Second)
 			rc.RequeueAfter(0)
 			rc.Event(corev1.EventTypeNormal, "Custom", "step %s ran", "fast")
-			rc.SetTransportReady(metav1.ConditionTrue, pylonv1alpha1.TransportReadyReasonPylonConnected, "tunnel up")
-			rc.SetRegistered(metav1.ConditionFalse, pylonv1alpha1.RegisteredReasonRouterUnreachable, "no stream")
-			require.NotNil(t, rc.Condition(pylonv1alpha1.ConditionTransportReady))
+			rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonAccepted, "rendered")
+			rc.SetL2Routable(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonNotMember, "refused")
+			rc.SetL2Coverage(metav1.ConditionFalse, pylonv1alpha1.L2CoverageReasonNotRoutable, "not routable")
+			require.NotNil(t, rc.Condition(pylonv1alpha1.ConditionL2Accepted))
 			assert.Nil(t, rc.Condition(pylonv1alpha1.ConditionReady))
 			return nil
 		}},
@@ -749,8 +881,9 @@ func TestReconcileStepsShapeRequeueAndEvents(t *testing.T) {
 	res := f.mustReconcile()
 	assert.Equal(t, 2*time.Second, res.RequeueAfter)
 	assert.ElementsMatch(t, []string{
-		"Normal PylonConnected TransportReady is True: tunnel up",
-		"Warning RouterUnreachable Registered is False: no stream",
+		"Normal Accepted L2Accepted is True: rendered",
+		"Warning NotMember L2Routable is False: refused",
+		"Warning NotRoutable L2Coverage is False: not routable",
 		"Normal Custom step fast ran",
 	}, f.events())
 }

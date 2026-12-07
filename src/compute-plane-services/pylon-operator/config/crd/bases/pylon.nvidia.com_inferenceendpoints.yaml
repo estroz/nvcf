@@ -25,12 +25,12 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
-    - jsonPath: .status.conditions[?(@.type=="Registered")].status
-      name: Registered
+    - jsonPath: .status.conditions[?(@.type=="L2Routable")].status
+      name: Routable
       type: string
-    - description: Routers with an open registration stream
-      jsonPath: .status.registration.routersConnected
-      name: Servers
+    - description: Stargate replicas with a member transport pod
+      jsonPath: .status.l2.stargates
+      name: Stargates
       type: integer
     - jsonPath: .metadata.creationTimestamp
       name: Age
@@ -40,7 +40,7 @@ spec:
       openAPIV3Schema:
         description: |-
           InferenceEndpoint publishes a model served by a Service in this namespace
-          to the LLM invocation plane.
+          to L2 as a pool of backend kind openai_http, with Pylon as its pool proxy.
         properties:
           apiVersion:
             description: |-
@@ -97,6 +97,33 @@ spec:
                 required:
                 - type
                 type: object
+              l2:
+                description: |-
+                  L2 is the owner's L2 tuning of this endpoint's pool. Every
+                  InferenceEndpoint is an L2 pool of backend kind openai_http, so the
+                  section is optional and only tunes it.
+                properties:
+                  features:
+                    description: |-
+                      Features lists the L2 optimization features to turn on, by their
+                      pool-link names, for example kv_aware_selection. The pool announces a
+                      feature only when the backend kind supports it and the platform allows
+                      it as well; L2Accepted names every requested feature that is dropped.
+                    items:
+                      pattern: ^[a-z][a-z0-9_]{0,62}$
+                      type: string
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: set
+                  weight:
+                    description: |-
+                      Weight is the pool's traffic weight in percent, 0 to 100, for a gradual
+                      ramp. Unset means Stargate's default, 100.
+                    format: int32
+                    maximum: 100
+                    minimum: 0
+                    type: integer
+                type: object
               maxEngineConcurrency:
                 description: MaxEngineConcurrency is a concurrency hint for Pylon's
                   queue estimate.
@@ -137,7 +164,7 @@ spec:
             description: InferenceEndpointStatus is the observed state of an InferenceEndpoint.
             properties:
               conditions:
-                description: Conditions are Ready, TransportReady and Registered.
+                description: Conditions are Ready, L2Accepted, L2Routable and L2Coverage.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -220,60 +247,90 @@ spec:
                     - Unknown
                     type: string
                 type: object
+              l2:
+                description: L2 is the endpoint's L2 pool.
+                properties:
+                  features:
+                    description: |-
+                      Features are the features the declaration announces: supported by the
+                      backend kind, allowed by the platform and requested in spec.l2.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  generation:
+                    description: |-
+                      Generation is the generation the operator last declared, in Unix
+                      milliseconds. The first declaration takes the current time, never
+                      below the endpoint's creation time; a declaration after an in-place
+                      withdrawal rises to the current time, at least one above the last.
+                      It never goes down, and it is kept while the pool is withdrawn.
+                    format: int64
+                    type: integer
+                  poolId:
+                    description: |-
+                      PoolID is the pool's identity at Stargate,
+                      <clusterId>/<namespace>/<service account>, derived from the transport
+                      pods' service account token.
+                    type: string
+                  replicas:
+                    description: Replicas has one entry per transport pod, sorted
+                      by pod name.
+                    items:
+                      description: |-
+                        L2ReplicaStatus is one transport pod's L2 membership, from its Pylon
+                        metrics.
+                      properties:
+                        memberOf:
+                          description: |-
+                            MemberOf is the number of Stargate replicas that count this pod a
+                            member.
+                          format: int32
+                          type: integer
+                        pod:
+                          description: Pod is the transport pod name, which is also
+                            its L2 replica ID.
+                          type: string
+                        stargates:
+                          description: |-
+                            Stargates is the number of Stargate replicas this pod reports a control
+                            stream with, member or not.
+                          format: int32
+                          type: integer
+                      required:
+                      - pod
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - pod
+                    x-kubernetes-list-type: map
+                  routingKey:
+                    description: |-
+                      RoutingKey is the routing key the declaration carries, from the
+                      namespace label l2.nvidia.com/routing-key.
+                    type: string
+                  stargates:
+                    description: |-
+                      Stargates is the number of Stargate replicas that count at least one
+                      transport pod a member.
+                    format: int32
+                    type: integer
+                  withdrawnAt:
+                    description: |-
+                      WithdrawnAt is when the operator removed pool.json, in whole seconds:
+                      in place, because the declaration was refused (for example the
+                      namespace lost its routing key label) while the endpoint lives, after
+                      which the transport is scaled to zero once no pod is a member; or on
+                      deletion. Only membership read after it counts. The next declaration
+                      raises the generation and clears it.
+                    format: date-time
+                    type: string
+                type: object
               observedGeneration:
                 description: ObservedGeneration is the metadata.generation this status
                   reflects.
                 format: int64
                 type: integer
-              registration:
-                description: Registration summarises the transport's registration
-                  with the router.
-                properties:
-                  clusterId:
-                    description: ClusterID is the operator's --cluster-id.
-                    type: string
-                  lastRegisteredTime:
-                    description: |-
-                      LastRegisteredTime is when a registration stream was last observed
-                      open.
-                    format: date-time
-                    type: string
-                  routersConnected:
-                    description: |-
-                      RoutersConnected is the number of routers with an open registration
-                      stream from at least one transport pod.
-                    format: int32
-                    type: integer
-                type: object
-              servers:
-                description: Servers lists one entry per transport pod.
-                items:
-                  description: ServerStatus is the per-transport-pod view of one inference
-                    server.
-                  properties:
-                    inferenceServerId:
-                      description: InferenceServerID is <clusterId>.<namespace>.<name>.<replica>.
-                      type: string
-                    pod:
-                      description: Pod is the transport pod name.
-                      type: string
-                    registrationStreams:
-                      description: RegistrationStreams is the number of open registration
-                        streams.
-                      format: int32
-                      type: integer
-                    reverseTunnels:
-                      description: ReverseTunnels is the number of connected reverse
-                        tunnels.
-                      format: int32
-                      type: integer
-                  required:
-                  - inferenceServerId
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - inferenceServerId
-                x-kubernetes-list-type: map
             type: object
         required:
         - spec

@@ -3,79 +3,46 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 */ -}}
 {{- $ns := .Release.Namespace -}}
-{{- $secret := include "pylon-operator.credentialSecretName" . -}}
-{{- $key := .Values.credential.key -}}
-{{- $jsonpath := printf "{.data.%s}" $key -}}
 {{- $exampleNs := "models" -}}
 {{- with .Values.watchNamespaces }}{{ $exampleNs = first . }}{{ end -}}
 Pylon Operator {{ .Chart.AppVersion }} is installed as release {{ .Release.Name }} in namespace {{ $ns }}.
+Every InferenceEndpoint it watches becomes an L2 pool of backend kind
+openai_http, with Pylon as its pool proxy.
 
   Cluster id:           {{ .Values.clusterId }}
-  Router gRPC address:  {{ .Values.router.grpcAddress }}
+{{- if .Values.l2.discoverySeed }}
+  L2 discovery seed:    {{ .Values.l2.discoverySeed }}
+{{- else }}
+  L2 Stargate replicas: {{ join ", " .Values.l2.seeds }}{{ with .Values.l2.tlsServerName }} (TLS server name {{ . }}){{ end }}
+{{- end }}
+{{- if .Values.l2.tlsInsecure }}
+  L2 TLS:               verification disabled (l2.tlsInsecure). For local k3d clusters only.
+{{- else }}
+  L2 CA:                key ca.crt of ConfigMap {{ .Values.l2.caConfigMap }} in namespace {{ $ns }}
+{{- end }}
+  Allowed features:     {{ if .Values.l2.allowedFeatures }}{{ join ", " .Values.l2.allowedFeatures }}{{ else }}none{{ end }}
   Watched namespaces:   {{ if .Values.watchNamespaces }}{{ join ", " .Values.watchNamespaces }}{{ else }}all{{ end }}
-{{- if .Values.devInsecureTransport }}
-  Transport TLS:        verification disabled (--dev-insecure-transport). For local k3d clusters only.
-{{- end }}
 
-Cluster credential
-------------------
-{{- if include "pylon-operator.generateCredential" . }}
-The chart generated Secret {{ $secret }} with key {{ $key }}. Upgrades keep
-its value, and uninstall leaves it in place.
-{{- else if .Values.credential.existingSecret }}
-The operator reads the credential from the existing Secret {{ $secret }}, key {{ $key }}.
-{{- else }}
-The chart created no credential Secret. Create Secret {{ $secret }} with key
-{{ $key }} in namespace {{ $ns }}. Until it exists, the operator emits Warning
-Events with reason ClusterCredentialMissing and creates no transport
-Deployments:
+Platform setup
+--------------
+1. Label each namespace whose models join L2 with its routing key. Owners
+   cannot change namespace labels; without the label an InferenceEndpoint
+   reports L2Accepted=False with reason NoRoutingKey and no pool runs:
 
-  kubectl -n {{ $ns }} create secret generic {{ $secret }} \
-    --from-literal={{ $key }}="$(openssl rand -hex 24)"
-{{- end }}
+     kubectl label namespace {{ $exampleNs }} l2.nvidia.com/routing-key=<routing key>
 
-Read the token:
+2. Stargate's issuer registry must trust this cluster's service account
+   issuer under cluster_id {{ .Values.clusterId }}, and list for the namespace
+   that routing key, the models it may serve, and the service account
+   pylon-<InferenceEndpoint name> with rights serve and publish. The pool ID
+   is {{ .Values.clusterId }}/<namespace>/pylon-<InferenceEndpoint name>.
+{{- if not .Values.l2.tlsInsecure }}
 
-  kubectl -n {{ $ns }} get secret {{ $secret }} -o jsonpath='{{ $jsonpath }}' | base64 -d
+3. Put the L2 CA bundle that signs Stargate's certificates in key ca.crt of
+   ConfigMap {{ .Values.l2.caConfigMap }} in namespace {{ $ns }}. Until it exists,
+   InferenceEndpoints report L2Accepted=False with reason CABundleMissing:
 
-The router stores only its SHA-256 hash, as an entry of the form
-sha256:<64 hex>. Compute and print the entry:
-
-  TOKEN_HASH="sha256:$(kubectl -n {{ $ns }} get secret {{ $secret }} -o jsonpath='{{ $jsonpath }}' | base64 -d | shasum -a 256 | cut -d' ' -f1)"
-  echo "${TOKEN_HASH}"
-
-Add the entry under this cluster id in the llm-request-router worker auth
-file, the Secret named by llmRequestRouter.auth.credentialsSecret.name (key
-credentials.yaml):
-
-  clusters:
-    {{ .Values.clusterId }}:
-      - <TOKEN_HASH>
-
-For example, in the router's namespace:
-
-  printf 'clusters:\n  {{ .Values.clusterId }}:\n    - %s\n' "${TOKEN_HASH}" > credentials.yaml
-  kubectl -n <router-namespace> create secret generic llm-request-router-worker-credentials \
-    --from-file=credentials.yaml
-
-With the llm-gateway-stack chart, pass the entry in clusterCredential.sha256Hashes
-(or as clusterCredential.sha256). During rotation, list the new entry next to
-the old one until transport pods use the new token.
-
-Until the router trusts the hash, InferenceEndpoints report Registered=False
-with reason RegistrationRejected.
-
-Router TLS trust
-----------------
-{{- if .Values.trustBundle.configMap }}
-Transport pods trust the CA bundle in key ca.crt of ConfigMap
-{{ .Values.trustBundle.configMap }} in namespace {{ $ns }}. Until it exists, the
-operator emits Warning Events with reason TrustBundleMissing and creates no
-transport Deployments.
-{{- else }}
-No trust bundle is configured, so transport pods use Pylon's default TLS trust
-for the router. When a private CA issues the router certificate, put the CA in
-key ca.crt of a ConfigMap in namespace {{ $ns }} and set trustBundle.configMap.
+     kubectl -n {{ $ns }} create configmap {{ .Values.l2.caConfigMap }} --from-file=ca.crt=path/to/l2-ca.crt
 {{- end }}
 {{- if not .Values.installCRDs }}
 
@@ -85,7 +52,8 @@ installCRDs is false. Install the InferenceEndpoint CRD
 
 Publish a model
 ---------------
-Create an InferenceEndpoint next to the Service that fronts the backend:
+Create an InferenceEndpoint next to the Service that fronts the backend.
+spec.l2 is optional: the features to turn on and a traffic weight.
 
   apiVersion: pylon.nvidia.com/v1alpha1
   kind: InferenceEndpoint
@@ -101,8 +69,17 @@ Create an InferenceEndpoint next to the Service that fronts the backend:
       port: 8000
     health:
       path: /v1/health/ready
+    l2:
+      features: [kv_aware_selection]
+      weight: 100
 
-Check its status:
+Check its status and its pool declaration:
 
   kubectl get inferenceendpoints -A
   kubectl -n {{ $exampleNs }} describe inferenceendpoint llama-3-1-8b-instruct
+  kubectl -n {{ $exampleNs }} get configmap pylon-llama-3-1-8b-instruct-l2 -o jsonpath='{.data.pool\.json}'
+
+Deleting an InferenceEndpoint withdraws its pool from L2 first, which its
+l2.nvidia.com/pool finalizer waits for (at most {{ .Values.l2.removalTimeout }}). Delete every
+InferenceEndpoint before you uninstall the operator, or their deletion
+waits for it.

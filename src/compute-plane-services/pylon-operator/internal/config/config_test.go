@@ -28,7 +28,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -67,9 +66,10 @@ func valid(t *testing.T, extra ...string) Config {
 	t.Helper()
 	c, err := parse(t, append([]string{
 		"--cluster-id=spark-berlin",
-		"--router-grpc-address=llm-request-router.gateway.svc:50071",
 		"--pylon-image=nvcr.io/example/pylon:1.0",
 		"--operator-namespace=pylon-operator",
+		"--l2-discovery-seed=https://stargate.l2.example:443",
+		"--l2-ca-configmap=l2-ca",
 	}, extra...)...)
 	require.NoError(t, err)
 	return c
@@ -83,10 +83,13 @@ func TestDefaults(t *testing.T) {
 		TransportReplicas:       1,
 		ProbeInterval:           10 * time.Second,
 		ScrapeInterval:          5 * time.Second,
+		MaxConcurrentReconciles: 8,
 		MetricsBindAddress:      metricsserver.DefaultBindAddress,
 		HealthProbeBindAddress:  ":8081",
-		ClusterCredentialSecret: "pylon-operator-cluster-credential",
-		InitialInputTPS:         100,
+		L2: L2Config{
+			InputTPSCapacity: 100,
+			RemovalTimeout:   2 * time.Minute,
+		},
 	}, c)
 }
 
@@ -110,42 +113,56 @@ func TestOperatorNamespaceDefault(t *testing.T) {
 	assert.Equal(t, "explicit", c.OperatorNamespace, "the flag overrides both")
 }
 
+// D-DEP-09 (SRD MDL-13), D-DEP-08 (SRD MDL-12): every platform setting is a flag.
 func TestParseAllFlags(t *testing.T) {
-	c := valid(t,
+	c, err := parse(t,
+		"--cluster-id=spark-berlin",
 		"--pylon-image=nvcr.io/example/pylon:1.0",
 		"--pylon-image-pull-policy=IfNotPresent",
 		"--watch-namespaces= models, team-b,,models ",
 		"--transport-replicas=2",
 		"--probe-interval=30s",
 		"--scrape-interval=2s",
+		"--max-concurrent-reconciles=3",
 		"--metrics-bind-address=:8443",
 		"--health-probe-bind-address=:9440",
 		"--leader-elect",
-		"--dev-insecure-transport",
-		"--cluster-credential-secret=cred",
 		"--operator-namespace=ops",
-		"--trust-bundle-configmap=router-ca",
-		"--initial-input-tps=2200.5",
+		"--l2-seeds=stargate-1.l2.svc:50072=sg-1, stargate-0.l2.svc:50072",
+		"--l2-tls-server-name=stargate.l2.test",
+		"--l2-tls-insecure",
+		"--l2-input-tps-capacity=2200.5",
+		"--l2-allowed-features=stateful_responses,kv_aware_selection",
+		"--l2-removal-timeout=30s",
 	)
+	require.NoError(t, err)
 	require.NoError(t, c.Validate())
 	assert.Equal(t, Config{
 		ClusterID:               "spark-berlin",
-		RouterGRPCAddress:       "llm-request-router.gateway.svc:50071",
 		PylonImage:              "nvcr.io/example/pylon:1.0",
 		PylonImagePullPolicy:    "IfNotPresent",
 		WatchNamespaces:         []string{"models", "team-b"},
 		TransportReplicas:       2,
 		ProbeInterval:           30 * time.Second,
 		ScrapeInterval:          2 * time.Second,
+		MaxConcurrentReconciles: 3,
 		MetricsBindAddress:      ":8443",
 		HealthProbeBindAddress:  ":9440",
 		LeaderElect:             true,
-		DevInsecureTransport:    true,
-		ClusterCredentialSecret: "cred",
 		OperatorNamespace:       "ops",
-		TrustBundleConfigMap:    "router-ca",
-		InitialInputTPS:         2200.5,
+		L2: L2Config{
+			Seeds:            []string{"stargate-0.l2.svc:50072", "stargate-1.l2.svc:50072=sg-1"},
+			TLSServerName:    "stargate.l2.test",
+			TLSInsecure:      true,
+			InputTPSCapacity: 2200.5,
+			AllowedFeatures:  []string{"kv_aware_selection", "stateful_responses"},
+			RemovalTimeout:   30 * time.Second,
+		},
 	}, c)
+	assert.Equal(t, []string{"stargate-0.l2.svc:50072=stargate.l2.test", "stargate-1.l2.svc:50072=sg-1"}, c.L2.PylonSeeds(),
+		"the server name applies to seeds that name none")
+	c.L2.TLSServerName = ""
+	assert.Equal(t, c.L2.Seeds, c.L2.PylonSeeds())
 }
 
 func TestParseRejectsBadReplicas(t *testing.T) {
@@ -166,13 +183,15 @@ func TestValidate(t *testing.T) {
 		{
 			name: "missing required flags",
 			mutate: func(c *Config) {
-				c.ClusterID, c.RouterGRPCAddress, c.PylonImage, c.OperatorNamespace = "", "", "", ""
+				c.ClusterID, c.PylonImage, c.OperatorNamespace = "", "", ""
+				c.L2.DiscoverySeed, c.L2.CAConfigMap = "", ""
 			},
 			wantErr: []string{
 				"--cluster-id is required",
-				"--router-grpc-address is required",
 				"--pylon-image is required",
 				"--operator-namespace is required; set it or POD_NAMESPACE",
+				"set --l2-discovery-seed (the environment's seed) or --l2-seeds",
+				"set --l2-ca-configmap (the L2 CA bundle), or --l2-tls-insecure for a local cluster",
 			},
 		},
 		{
@@ -181,24 +200,93 @@ func TestValidate(t *testing.T) {
 			wantErr: []string{`--operator-namespace "Ops_NS" is not a namespace name`},
 		},
 		{
-			name:    "bad trust bundle name",
-			args:    []string{"--trust-bundle-configmap=Not A Name"},
-			wantErr: []string{`--trust-bundle-configmap "Not A Name" is not a ConfigMap name`},
+			name:    "seed and seeds",
+			args:    []string{"--l2-seeds=stargate:50072"},
+			wantErr: []string{"--l2-discovery-seed and --l2-seeds are exclusive"},
 		},
 		{
-			name:    "zero initial input tps",
-			args:    []string{"--initial-input-tps=0"},
-			wantErr: []string{"--initial-input-tps must be a positive number, got 0"},
+			name:    "seed with a path",
+			args:    []string{"--l2-discovery-seed=https://stargate.l2.example/v2"},
+			wantErr: []string{`--l2-discovery-seed "https://stargate.l2.example/v2": must be http(s)://HOST[:PORT] with no user, path, query or fragment`},
 		},
 		{
-			name:    "NaN initial input tps",
-			mutate:  func(c *Config) { c.InitialInputTPS = math.NaN() },
-			wantErr: []string{"--initial-input-tps must be a positive number, got NaN"},
+			name:    "seed without a scheme",
+			args:    []string{"--l2-discovery-seed=stargate.l2.example:443"},
+			wantErr: []string{`--l2-discovery-seed "stargate.l2.example:443": must be http(s)://HOST[:PORT]`},
 		},
 		{
-			name:    "infinite initial input tps",
-			mutate:  func(c *Config) { c.InitialInputTPS = math.Inf(1) },
-			wantErr: []string{"--initial-input-tps must be a positive number, got +Inf"},
+			name:    "seed without a host",
+			args:    []string{"--l2-discovery-seed=http://:443"},
+			wantErr: []string{"has no host"},
+		},
+		{
+			name:    "unparseable seed",
+			args:    []string{"--l2-discovery-seed=http://[::1"},
+			wantErr: []string{`--l2-discovery-seed "http://[::1"`},
+		},
+		{
+			name: "plaintext seed for development",
+			args: []string{"--l2-discovery-seed=http://stargate.l2.svc:50071"},
+		},
+		{
+			name:    "server name with the discovery seed",
+			args:    []string{"--l2-tls-server-name=stargate"},
+			wantErr: []string{"--l2-tls-server-name applies to --l2-seeds only"},
+		},
+		{
+			name: "bad fixed seeds",
+			mutate: func(c *Config) {
+				c.L2.DiscoverySeed = ""
+				c.L2.Seeds = []string{"stargate", "stargate:0", ":50072", "stargate:50072=Bad Name", "stargate:http"}
+				c.L2.TLSServerName = "Not A Name"
+			},
+			wantErr: []string{
+				`--l2-seeds entry "stargate": must be HOST:PORT or HOST:PORT=SERVER_NAME`,
+				`--l2-seeds entry "stargate:0": port "0" is not 1 to 65535`,
+				`--l2-seeds entry ":50072": has no host`,
+				`--l2-seeds entry "stargate:50072=Bad Name": server name "Bad Name" is not a DNS name`,
+				`--l2-seeds entry "stargate:http": port "http" is not 1 to 65535`,
+				`--l2-tls-server-name "Not A Name" is not a DNS name`,
+			},
+		},
+		{
+			name:    "CA and insecure",
+			args:    []string{"--l2-tls-insecure"},
+			wantErr: []string{"--l2-ca-configmap and --l2-tls-insecure are exclusive"},
+		},
+		{
+			name:    "bad CA ConfigMap name",
+			args:    []string{"--l2-ca-configmap=Not A Name"},
+			wantErr: []string{`--l2-ca-configmap "Not A Name" is not a ConfigMap name`},
+		},
+		{
+			name:    "zero capacity",
+			args:    []string{"--l2-input-tps-capacity=0"},
+			wantErr: []string{"--l2-input-tps-capacity must be a positive number, got 0"},
+		},
+		{
+			name:    "NaN capacity",
+			mutate:  func(c *Config) { c.L2.InputTPSCapacity = math.NaN() },
+			wantErr: []string{"--l2-input-tps-capacity must be a positive number, got NaN"},
+		},
+		{
+			name:    "infinite capacity",
+			mutate:  func(c *Config) { c.L2.InputTPSCapacity = math.Inf(1) },
+			wantErr: []string{"--l2-input-tps-capacity must be a positive number, got +Inf"},
+		},
+		{
+			name:    "bad feature name",
+			args:    []string{"--l2-allowed-features=kv_aware_selection,KV-Aware"},
+			wantErr: []string{`--l2-allowed-features entry "KV-Aware" is not a feature name`},
+		},
+		{
+			name: "a feature this operator does not know is allowed",
+			args: []string{"--l2-allowed-features=from_the_future"},
+		},
+		{
+			name:    "non-positive removal timeout",
+			args:    []string{"--l2-removal-timeout=0s"},
+			wantErr: []string{"--l2-removal-timeout must be positive, got 0s"},
 		},
 		{
 			name:    "cluster id is not a DNS label",
@@ -216,6 +304,11 @@ func TestValidate(t *testing.T) {
 			wantErr: []string{"--transport-replicas must be at least 1, got 0"},
 		},
 		{
+			name:    "no reconcile workers",
+			args:    []string{"--max-concurrent-reconciles=0"},
+			wantErr: []string{"--max-concurrent-reconciles must be at least 1, got 0"},
+		},
+		{
 			name:    "non-positive intervals",
 			args:    []string{"--probe-interval=0s", "--scrape-interval=-1s"},
 			wantErr: []string{"--probe-interval must be positive", "--scrape-interval must be positive"},
@@ -228,11 +321,6 @@ func TestValidate(t *testing.T) {
 			name:    "unknown pull policy",
 			args:    []string{"--pylon-image-pull-policy=ifnotpresent"},
 			wantErr: []string{`--pylon-image-pull-policy must be Always, IfNotPresent or Never, got "ifnotpresent"`},
-		},
-		{
-			name:    "bad secret name",
-			args:    []string{"--cluster-credential-secret=Not A Name"},
-			wantErr: []string{`--cluster-credential-secret "Not A Name"`},
 		},
 	}
 	for _, tt := range tests {
@@ -254,6 +342,8 @@ func TestValidate(t *testing.T) {
 	}
 }
 
+// D-DEP-14 (SRD MDL-17): the operator caches only the objects it renders and
+// the L2 CA source, and no Secret.
 func TestManagerOptions(t *testing.T) {
 	scheme := runtime.NewScheme()
 
@@ -267,30 +357,39 @@ func TestManagerOptions(t *testing.T) {
 	assert.True(t, opts.LeaderElectionReleaseOnCancel)
 	assert.Nil(t, opts.Cache.DefaultNamespaces, "all namespaces by default")
 
-	require.Len(t, opts.Cache.ByObject, 3, "no ConfigMap cache without a trust bundle")
-	managed := labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "pylon-operator"}).String()
-	deployments := byObject[*appsv1.Deployment](t, opts.Cache.ByObject)
-	assert.Equal(t, managed, deployments.Label.String())
-	assert.Nil(t, deployments.Namespaces)
-	pods := byObject[*corev1.Pod](t, opts.Cache.ByObject)
-	assert.Equal(t, managed, pods.Label.String(), "only transport pods")
-	assert.Nil(t, pods.Namespaces)
-	secrets := byObject[*corev1.Secret](t, opts.Cache.ByObject)
-	assert.Equal(t, fields.OneTermEqualSelector("metadata.name", DefaultClusterCredentialSecret).String(), secrets.Field.String())
-	assert.Nil(t, secrets.Namespaces, "every namespace")
+	require.Len(t, opts.Cache.ByObject, 5)
+	managed := labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "pylon-operator"})
+	for _, by := range []cache.ByObject{
+		byObject[*appsv1.Deployment](t, opts.Cache.ByObject),
+		byObject[*appsv1.ReplicaSet](t, opts.Cache.ByObject),
+		byObject[*corev1.Pod](t, opts.Cache.ByObject),
+		byObject[*corev1.ServiceAccount](t, opts.Cache.ByObject),
+	} {
+		assert.Equal(t, managed.String(), by.Label.String())
+		assert.Nil(t, by.Namespaces)
+	}
+	for obj := range opts.Cache.ByObject {
+		_, isSecret := obj.(*corev1.Secret)
+		assert.False(t, isSecret, "no Secret is cached")
+	}
+	configMaps := byObject[*corev1.ConfigMap](t, opts.Cache.ByObject)
+	assert.Equal(t, map[string]cache.Config{
+		cache.AllNamespaces: {LabelSelector: managed},
+		"pylon-operator":    {},
+	}, configMaps.Namespaces, "labelled ConfigMaps everywhere, every ConfigMap of the operator namespace")
 
-	c = valid(t, "--watch-namespaces=models,team-b", "--trust-bundle-configmap=router-ca")
+	c = valid(t, "--watch-namespaces=models,team-b")
 	opts = c.ManagerOptions(scheme)
 	assert.False(t, opts.LeaderElection)
 	require.Len(t, opts.Cache.DefaultNamespaces, 2)
 	assert.Contains(t, opts.Cache.DefaultNamespaces, "models")
 	assert.Contains(t, opts.Cache.DefaultNamespaces, "team-b")
-	secrets = byObject[*corev1.Secret](t, opts.Cache.ByObject)
-	assert.Equal(t, map[string]cache.Config{"models": {}, "team-b": {}, "pylon-operator": {}}, secrets.Namespaces,
-		"the watched namespaces and the operator namespace")
-	configMaps := byObject[*corev1.ConfigMap](t, opts.Cache.ByObject)
-	assert.Equal(t, fields.OneTermEqualSelector("metadata.name", "router-ca").String(), configMaps.Field.String())
-	assert.Equal(t, secrets.Namespaces, configMaps.Namespaces)
+	configMaps = byObject[*corev1.ConfigMap](t, opts.Cache.ByObject)
+	assert.Equal(t, map[string]cache.Config{
+		"models":         {LabelSelector: managed},
+		"team-b":         {LabelSelector: managed},
+		"pylon-operator": {},
+	}, configMaps.Namespaces, "the watched namespaces and the operator namespace")
 }
 
 func byObject[T client.Object](t *testing.T, m map[client.Object]cache.ByObject) cache.ByObject {
@@ -306,9 +405,9 @@ func byObject[T client.Object](t *testing.T, m map[client.Object]cache.ByObject)
 }
 
 func TestFlagValueStrings(t *testing.T) {
-	var nilList *namespaceList
+	var nilList *stringList
 	assert.Equal(t, "", nilList.String())
-	list := namespaceList{"a", "b"}
+	list := stringList{"a", "b"}
 	assert.Equal(t, "a,b", list.String())
 
 	var nilInt *int32Value

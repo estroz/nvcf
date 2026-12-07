@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Publishes the sample backend's model test-model through Pylon Operator.
-# run.sh applies this file with -n, so it carries no namespace.
+# Publishes the sample backend's model test-model to L2 through Pylon
+# Operator: the endpoint is an L2 pool of backend kind openai_http. spec.l2
+# is the owner's only L2 tuning; the routing key comes from the namespace
+# label l2.nvidia.com/routing-key, which run.sh sets. run.sh applies this file
+# with -n, so it carries no namespace.
 apiVersion: pylon.nvidia.com/v1alpha1
 kind: InferenceEndpoint
 metadata:
@@ -18,3 +21,6 @@ spec:
     port: 8000
   health:
     path: /health
+  l2:
+    features: [kv_aware_selection]
+    weight: 100

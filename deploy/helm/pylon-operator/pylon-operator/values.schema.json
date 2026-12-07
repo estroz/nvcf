@@ -63,20 +63,9 @@
         },
         "clusterId": {
             "type": "string",
-            "description": "Name of this installation's cluster, a DNS label. Required",
+            "description": "Name of this installation's cluster, a DNS label: the cluster_id Stargate's issuer registry gives this cluster. Required",
             "pattern": "^$|^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
             "default": ""
-        },
-        "router": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "grpcAddress": {
-                    "type": "string",
-                    "description": "gRPC address of the LLM request router that transport pods register with. Required",
-                    "default": ""
-                }
-            }
         },
         "pylon": {
             "type": "object",
@@ -121,16 +110,72 @@
             "properties": {
                 "replicas": {
                     "type": "integer",
-                    "description": "Replicas of each transport Deployment",
+                    "description": "Replicas of each transport Deployment, the L2 pool's proxy replicas",
                     "minimum": 1,
                     "default": 1
+                }
+            }
+        },
+        "l2": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Platform settings of every L2 pool the operator renders",
+            "properties": {
+                "discoverySeed": {
+                    "type": "string",
+                    "description": "The environment's seed, http(s)://HOST[:PORT] of the regional Stargate gRPC ingress",
+                    "pattern": "^$|^https?://[^/?#@]+/?$",
+                    "default": ""
                 },
-                "initialInputTPS": {
+                "seeds": {
+                    "type": "array",
+                    "description": "Fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME, instead of discoverySeed",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[^=,]+:[0-9]{1,5}(=[^=,]+)?$"
+                    },
+                    "uniqueItems": true,
+                    "default": []
+                },
+                "tlsServerName": {
+                    "type": "string",
+                    "description": "TLS server name of every seeds entry that names none",
+                    "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                    "maxLength": 253,
+                    "default": ""
+                },
+                "tlsInsecure": {
+                    "type": "boolean",
+                    "description": "Skip Stargate certificate verification. Local k3d clusters only",
+                    "default": false
+                },
+                "caConfigMap": {
+                    "type": "string",
+                    "description": "Existing ConfigMap in the release namespace whose ca.crt key holds the L2 CA bundle",
+                    "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                    "maxLength": 253,
+                    "default": ""
+                },
+                "inputTPSCapacity": {
                     "type": ["number", "string"],
-                    "description": "Initial input tokens per second passed to transport pods",
+                    "description": "Default input tokens per second of a pool replica",
                     "exclusiveMinimum": 0,
                     "pattern": "^[0-9]*\\.?[0-9]+$",
                     "default": 100
+                },
+                "allowedFeatures": {
+                    "type": "array",
+                    "description": "L2 features owners may turn on, for example kv_aware_selection",
+                    "items": {
+                        "type": "string",
+                        "pattern": "^[a-z][a-z0-9_]{0,62}$"
+                    },
+                    "uniqueItems": true,
+                    "default": []
+                },
+                "removalTimeout": {
+                    "$ref": "#/definitions/duration",
+                    "description": "Longest wait for a deleted endpoint's pool to leave L2 before the finalizer is released"
                 }
             }
         },
@@ -140,12 +185,13 @@
         },
         "scrapeInterval": {
             "$ref": "#/definitions/duration",
-            "description": "Period of the transport pod metrics scrape"
+            "description": "Period of the transport pod metrics scrape, which refreshes L2Routable and L2Coverage"
         },
-        "devInsecureTransport": {
-            "type": "boolean",
-            "description": "Run transport pods with --quic-insecure. For local k3d clusters only",
-            "default": false
+        "maxConcurrentReconciles": {
+            "type": "integer",
+            "description": "InferenceEndpoints reconciled at once",
+            "minimum": 1,
+            "default": 8
         },
         "leaderElection": {
             "type": "object",
@@ -154,43 +200,6 @@
                 "enabled": {
                     "type": "boolean",
                     "default": true
-                }
-            }
-        },
-        "credential": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "existingSecret": {
-                    "type": "string",
-                    "description": "Existing Secret that holds the cluster credential. When set, the chart creates no Secret",
-                    "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
-                    "maxLength": 253,
-                    "default": ""
-                },
-                "key": {
-                    "type": "string",
-                    "description": "Secret key that holds the cluster credential. The operator reads only cluster-token",
-                    "pattern": "^[-._a-zA-Z0-9]+$",
-                    "default": "cluster-token"
-                },
-                "generate": {
-                    "type": "boolean",
-                    "description": "Generate the credential Secret when existingSecret is empty",
-                    "default": true
-                }
-            }
-        },
-        "trustBundle": {
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "configMap": {
-                    "type": "string",
-                    "description": "Existing ConfigMap in the release namespace whose ca.crt key holds the router CA bundle",
-                    "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
-                    "maxLength": 253,
-                    "default": ""
                 }
             }
         },

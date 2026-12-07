@@ -85,15 +85,13 @@ has_arg_prefix() {
 }
 
 # Default values: every required value is reported at once.
-assert_render_fails "set the required values: image.repository, clusterId, router.grpcAddress, pylon.image.repository, pylon.image.tag"
+assert_render_fails "set the required values: image.repository, clusterId, pylon.image.repository, pylon.image.tag"
 assert_render_fails "set the required values: clusterId" \
   --set image.repository=example.com/pylon-operator \
-  --set router.grpcAddress=router:50071 \
   --set pylon.image.repository=example.com/pylon \
-  --set pylon.image.tag=1.0.0
-assert_render_fails "set the required values: router.grpcAddress" \
-  --values "${ci_values}" \
-  --set-string router.grpcAddress=
+  --set pylon.image.tag=1.0.0 \
+  --set l2.discoverySeed=https://stargate:443 \
+  --set l2.caConfigMap=l2-ca
 assert_render_fails "set the required values: pylon.image.repository" \
   --values "${ci_values}" \
   --set-string pylon.image.repository=
@@ -106,15 +104,41 @@ assert_render_fails "'/watchNamespaces/0': 'Team_A' does not match pattern" \
 assert_render_fails "'/transport/replicas': minimum" \
   --values "${ci_values}" \
   --set transport.replicas=0
-assert_render_fails "'/transport/initialInputTPS'" \
+assert_render_fails "'/maxConcurrentReconciles': minimum" \
   --values "${ci_values}" \
-  --set transport.initialInputTPS=0
-assert_render_fails "credential.key must be cluster-token" \
+  --set maxConcurrentReconciles=0
+# The L2 platform settings follow Pylon's own pool-path rules.
+assert_render_fails "'/l2/inputTPSCapacity'" \
   --values "${ci_values}" \
-  --set credential.key=token
-assert_render_fails "'/trustBundle/configMap': 'Router_CA' does not match pattern" \
+  --set l2.inputTPSCapacity=0
+assert_render_fails "'/l2/caConfigMap': 'L2_CA' does not match pattern" \
   --values "${ci_values}" \
-  --set trustBundle.configMap=Router_CA
+  --set l2.caConfigMap=L2_CA
+assert_render_fails "'/l2/discoverySeed': 'stargate:443' does not match pattern" \
+  --values "${ci_values}" \
+  --set l2.discoverySeed=stargate:443
+assert_render_fails "'/l2/seeds/0': 'stargate' does not match pattern" \
+  --values "${ci_values}" \
+  --set l2.discoverySeed= \
+  --set 'l2.seeds={stargate}'
+assert_render_fails "'/l2/allowedFeatures/0': 'KV-Aware' does not match pattern" \
+  --values "${ci_values}" \
+  --set 'l2.allowedFeatures={KV-Aware}'
+assert_render_fails "set l2.discoverySeed (the environment's Stargate seed) or l2.seeds" \
+  --values "${ci_values}" \
+  --set-string l2.discoverySeed=
+assert_render_fails "l2.discoverySeed and l2.seeds are exclusive" \
+  --values "${ci_values}" \
+  --set 'l2.seeds={stargate:50072}'
+assert_render_fails "l2.tlsServerName applies to l2.seeds only" \
+  --values "${ci_values}" \
+  --set l2.tlsServerName=stargate
+assert_render_fails "set l2.caConfigMap (the L2 CA bundle), or l2.tlsInsecure for a local cluster" \
+  --values "${ci_values}" \
+  --set-string l2.caConfigMap=
+assert_render_fails "l2.caConfigMap and l2.tlsInsecure are exclusive" \
+  --values "${ci_values}" \
+  --set l2.tlsInsecure=true
 
 # CI values render.
 default_manifest="${tmp_dir}/default.yaml"
@@ -122,26 +146,32 @@ render "${default_manifest}"
 default_args="$(args_of "${default_manifest}")"
 
 ci_cluster_id="$(yq -r '.clusterId' "${ci_values}")"
-ci_router="$(yq -r '.router.grpcAddress' "${ci_values}")"
+ci_seed="$(yq -r '.l2.discoverySeed' "${ci_values}")"
+ci_ca="$(yq -r '.l2.caConfigMap' "${ci_values}")"
 ci_pylon_image="$(yq -r '.pylon.image.repository + ":" + .pylon.image.tag' "${ci_values}")"
 ci_image_repo="$(yq -r '.image.repository' "${ci_values}")"
-credential_secret="${release}-cluster-credential"
 
 has_arg "${default_args}" "--cluster-id=${ci_cluster_id}" || fail "missing --cluster-id"
-has_arg "${default_args}" "--router-grpc-address=${ci_router}" || fail "missing --router-grpc-address"
 has_arg "${default_args}" "--pylon-image=${ci_pylon_image}" || fail "missing --pylon-image"
 has_arg "${default_args}" "--pylon-image-pull-policy=IfNotPresent" || fail "missing --pylon-image-pull-policy=IfNotPresent"
 has_arg "${default_args}" "--transport-replicas=1" || fail "missing --transport-replicas=1"
-has_arg "${default_args}" "--initial-input-tps=100" || fail "missing --initial-input-tps=100"
-! has_arg_prefix "${default_args}" "--trust-bundle-configmap" || fail "default must not mount a trust bundle"
+has_arg "${default_args}" "--l2-discovery-seed=${ci_seed}" || fail "missing --l2-discovery-seed"
+has_arg "${default_args}" "--l2-ca-configmap=${ci_ca}" || fail "missing --l2-ca-configmap"
+has_arg "${default_args}" "--l2-input-tps-capacity=100" || fail "missing --l2-input-tps-capacity=100"
+has_arg "${default_args}" "--l2-removal-timeout=2m" || fail "missing --l2-removal-timeout=2m"
+! has_arg_prefix "${default_args}" "--l2-seeds" || fail "default must not render fixed seeds"
+! has_arg_prefix "${default_args}" "--l2-allowed-features" || fail "default must allow no feature"
+! has_arg "${default_args}" "--l2-tls-insecure" || fail "default must verify Stargate's certificate"
 has_arg "${default_args}" "--probe-interval=10s" || fail "missing --probe-interval=10s"
 has_arg "${default_args}" "--scrape-interval=5s" || fail "missing --scrape-interval=5s"
-has_arg "${default_args}" "--cluster-credential-secret=${credential_secret}" || fail "missing --cluster-credential-secret"
+has_arg "${default_args}" "--max-concurrent-reconciles=8" || fail "missing --max-concurrent-reconciles=8"
 has_arg "${default_args}" "--metrics-bind-address=:8080" || fail "missing --metrics-bind-address"
 has_arg "${default_args}" "--health-probe-bind-address=:8081" || fail "missing --health-probe-bind-address"
 has_arg "${default_args}" "--leader-elect" || fail "leader election must be on by default"
 ! has_arg_prefix "${default_args}" "--watch-namespaces" || fail "default must watch all namespaces"
-! has_arg "${default_args}" "--dev-insecure-transport" || fail "default must not disable transport TLS verification"
+for legacy in --router-grpc-address --cluster-credential-secret --trust-bundle-configmap --dev-insecure-transport --initial-input-tps; do
+  ! has_arg_prefix "${default_args}" "${legacy}" || fail "legacy flag ${legacy} must be gone"
+done
 
 [ "$(deployment_field "${default_manifest}" '.spec.replicas')" = "1" ] || fail "operator must run one replica"
 [ "$(deployment_field "${default_manifest}" '.spec.strategy.type')" = "RollingUpdate" ] || fail "leader election should allow RollingUpdate"
@@ -166,26 +196,8 @@ security_context="$(yq -o=json -I=0 "select(.kind == \"Deployment\") | .spec.tem
 [ "$(deployment_field "${default_manifest}" '.spec.template.spec.securityContext.seccompProfile.type')" = "RuntimeDefault" ] ||
   fail "pod must use the RuntimeDefault seccomp profile"
 
-# Generated credential Secret, named exactly as --cluster-credential-secret.
-[ "$(count_kind "${default_manifest}" Secret "${credential_secret}")" = "1" ] || fail "generate=true must render ${credential_secret}"
-token_b64="$(yq -r "select(.kind == \"Secret\") | .data[\"cluster-token\"]" "${default_manifest}")"
-[ "$(printf '%s' "${token_b64}" | base64 -d | tr -d '\n' | wc -c | tr -d ' ')" = "48" ] || fail "generated token must be 48 characters"
-[ "$(yq -r "select(.kind == \"Secret\") | .metadata.annotations[\"helm.sh/resource-policy\"]" "${default_manifest}")" = "keep" ] ||
-  fail "generated credential must survive uninstall"
-
-# Existing Secret: no Secret, and the operator points at it.
-existing_manifest="${tmp_dir}/existing.yaml"
-render "${existing_manifest}" --set credential.existingSecret=my-cluster-token
-existing_args="$(args_of "${existing_manifest}")"
-[ "$(count_kind "${existing_manifest}" Secret)" = "0" ] || fail "existingSecret must not render a Secret"
-has_arg "${existing_args}" "--cluster-credential-secret=my-cluster-token" || fail "existingSecret must reach --cluster-credential-secret"
-
-# generate=false without existingSecret: no Secret, operator uses the default name.
-no_generate_manifest="${tmp_dir}/no-generate.yaml"
-render "${no_generate_manifest}" --set credential.generate=false
-[ "$(count_kind "${no_generate_manifest}" Secret)" = "0" ] || fail "generate=false must not render a Secret"
-has_arg "$(args_of "${no_generate_manifest}")" "--cluster-credential-secret=${credential_secret}" ||
-  fail "generate=false must keep the default Secret name"
+# No static cluster credential: pools authenticate with projected tokens.
+[ "$(count_kind "${default_manifest}" Secret)" = "0" ] || fail "the chart must render no Secret"
 
 # CRD gated by installCRDs, with chart labels and the keep policy.
 crd_name="inferenceendpoints.pylon.nvidia.com"
@@ -199,8 +211,18 @@ render "${no_crd_manifest}" --set installCRDs=false
 [ "$(count_kind "${no_crd_manifest}" CustomResourceDefinition)" = "0" ] || fail "installCRDs=false must not render the CRD"
 
 # RBAC: ClusterRole from config/rbac/role.yaml, bound cluster-wide; leader
-# election Role in the release namespace.
+# election Role in the release namespace. D-DEP-14: exactly what the operator
+# renders, and no Secret.
 [ "$(count_kind "${default_manifest}" ClusterRole "${release}")" = "1" ] || fail "missing ClusterRole"
+rule_verbs() {  # rule_verbs <resource>
+  yq ea -o=json -I=0 "[select(.kind == \"ClusterRole\") | .rules[] | select(.resources[] == \"$1\") | .verbs[]] | sort" "${default_manifest}"
+}
+[ "$(rule_verbs serviceaccounts)" = '["create","get","list","patch","watch"]' ] || fail "ServiceAccount verbs: $(rule_verbs serviceaccounts)"
+[ "$(rule_verbs configmaps)" = '["create","get","list","update","watch"]' ] || fail "ConfigMap verbs: $(rule_verbs configmaps)"
+[ "$(rule_verbs namespaces)" = '["get","list","watch"]' ] || fail "Namespace verbs: $(rule_verbs namespaces)"
+[ "$(rule_verbs replicasets)" = '["get","list","watch"]' ] || fail "ReplicaSet verbs (the transport's own pods): $(rule_verbs replicasets)"
+[ "$(rule_verbs inferenceendpoints)" = '["get","list","patch","watch"]' ] || fail "InferenceEndpoint verbs (the finalizer): $(rule_verbs inferenceendpoints)"
+[ "$(rule_verbs secrets)" = '[]' ] || fail "the operator reads no Secret"
 [ "$(yq -r "select(.kind == \"ClusterRoleBinding\") | .subjects[0].namespace" "${default_manifest}")" = "${namespace}" ] ||
   fail "ClusterRoleBinding must bind the release namespace ServiceAccount"
 lease_verbs="$(yq -o=json -I=0 "select(.kind == \"Role\") | .rules[] | select(.apiGroups[0] == \"coordination.k8s.io\") | .verbs" "${default_manifest}")"
@@ -210,20 +232,25 @@ lease_verbs="$(yq -o=json -I=0 "select(.kind == \"Role\") | .rules[] | select(.a
 [ "$(yq -r "select(.kind == \"Service\") | .spec.ports[0].targetPort" "${default_manifest}")" = "metrics" ] ||
   fail "metrics Service must target the metrics port"
 
-# trustBundle.configMap reaches --trust-bundle-configmap.
-trust_manifest="${tmp_dir}/trust.yaml"
-render "${trust_manifest}" --set trustBundle.configMap=router-ca
-has_arg "$(args_of "${trust_manifest}")" "--trust-bundle-configmap=router-ca" || fail "trustBundle.configMap must reach --trust-bundle-configmap"
+# Local cluster: fixed seeds with a server name, no CA, insecure TLS.
+local_manifest="${tmp_dir}/local.yaml"
+render "${local_manifest}" \
+  --set-string l2.discoverySeed= \
+  --set 'l2.seeds={stargate-0.llm-stack.svc.cluster.local:50072,10.0.0.9:50072=stargate-1}' \
+  --set l2.tlsServerName=stargate.l2.local \
+  --set-string l2.caConfigMap= \
+  --set l2.tlsInsecure=true
+local_args="$(args_of "${local_manifest}")"
+has_arg "${local_args}" "--l2-seeds=stargate-0.llm-stack.svc.cluster.local:50072,10.0.0.9:50072=stargate-1" || fail "l2.seeds must render one comma list"
+has_arg "${local_args}" "--l2-tls-server-name=stargate.l2.local" || fail "l2.tlsServerName must reach --l2-tls-server-name"
+has_arg "${local_args}" "--l2-tls-insecure" || fail "l2.tlsInsecure must reach --l2-tls-insecure"
+! has_arg_prefix "${local_args}" "--l2-discovery-seed" || fail "no discovery seed with fixed seeds"
+! has_arg_prefix "${local_args}" "--l2-ca-configmap" || fail "no CA with insecure TLS"
 
 # watchNamespaces renders one comma-separated flag.
 watch_manifest="${tmp_dir}/watch.yaml"
 render "${watch_manifest}" --set 'watchNamespaces={team-b,team-a}'
 has_arg "$(args_of "${watch_manifest}")" "--watch-namespaces=team-b,team-a" || fail "watchNamespaces must render a comma list"
-
-# devInsecureTransport adds the flag.
-insecure_manifest="${tmp_dir}/insecure.yaml"
-render "${insecure_manifest}" --set devInsecureTransport=true
-has_arg "$(args_of "${insecure_manifest}")" "--dev-insecure-transport" || fail "devInsecureTransport=true must add --dev-insecure-transport"
 
 # Leader election off: no flag and no overlapping rollout.
 no_le_manifest="${tmp_dir}/no-leader-election.yaml"
@@ -233,16 +260,19 @@ render "${no_le_manifest}" --set leaderElection.enabled=false
 
 # A numeric string from --set is accepted for the float flag.
 tps_string_manifest="${tmp_dir}/tps-string.yaml"
-render "${tps_string_manifest}" --set transport.initialInputTPS=12.5
-has_arg "$(args_of "${tps_string_manifest}")" "--initial-input-tps=12.5" || fail "--set transport.initialInputTPS=12.5 must render"
+render "${tps_string_manifest}" --set l2.inputTPSCapacity=12.5
+has_arg "$(args_of "${tps_string_manifest}")" "--l2-input-tps-capacity=12.5" || fail "--set l2.inputTPSCapacity=12.5 must render"
 
 # Other flags follow their values; digests use @.
 tuned_manifest="${tmp_dir}/tuned.yaml"
 render "${tuned_manifest}" \
   --set transport.replicas=2 \
-  --set-json transport.initialInputTPS=2.5 \
+  --set-json l2.inputTPSCapacity=2.5 \
+  --set 'l2.allowedFeatures={kv_aware_selection,stateful_responses}' \
+  --set l2.removalTimeout=30s \
   --set probeInterval=30s \
   --set scrapeInterval=15s \
+  --set maxConcurrentReconciles=2 \
   --set metrics.port=9090 \
   --set healthProbe.port=9091 \
   --set-string pylon.image.tag=sha256:0123456789abcdef \
@@ -251,9 +281,12 @@ render "${tuned_manifest}" \
   --set 'extraArgs={--zap-devel}'
 tuned_args="$(args_of "${tuned_manifest}")"
 has_arg "${tuned_args}" "--transport-replicas=2" || fail "transport.replicas must reach --transport-replicas"
-has_arg "${tuned_args}" "--initial-input-tps=2.5" || fail "transport.initialInputTPS must reach --initial-input-tps"
+has_arg "${tuned_args}" "--l2-input-tps-capacity=2.5" || fail "l2.inputTPSCapacity must reach --l2-input-tps-capacity"
+has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_responses" || fail "l2.allowedFeatures must render a comma list"
+has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"
 has_arg "${tuned_args}" "--probe-interval=30s" || fail "probeInterval must reach --probe-interval"
 has_arg "${tuned_args}" "--scrape-interval=15s" || fail "scrapeInterval must reach --scrape-interval"
+has_arg "${tuned_args}" "--max-concurrent-reconciles=2" || fail "maxConcurrentReconciles must reach --max-concurrent-reconciles"
 has_arg "${tuned_args}" "--metrics-bind-address=:9090" || fail "metrics.port must reach --metrics-bind-address"
 has_arg "${tuned_args}" "--health-probe-bind-address=:9091" || fail "healthProbe.port must reach --health-probe-bind-address"
 has_arg "${tuned_args}" "--pylon-image=$(yq -r '.pylon.image.repository' "${ci_values}")@sha256:0123456789abcdef" ||
@@ -265,16 +298,6 @@ has_arg "${tuned_args}" "--zap-devel" || fail "extraArgs must be appended"
 [ "$(yq -r "select(.kind == \"Service\") | .spec.ports[0].port" "${tuned_manifest}")" = "9090" ] ||
   fail "metrics.port must reach the Service"
 
-# A release name without the chart name prefixes the resources, and the
-# credential Secret follows.
-other_manifest="${tmp_dir}/other-release.yaml"
-helm template spark "${chart_dir}" --namespace "${namespace}" --values "${ci_values}" > "${other_manifest}"
-[ "$(count_kind "${other_manifest}" Secret spark-pylon-operator-cluster-credential)" = "1" ] ||
-  fail "credential Secret must follow the release full name"
-has_arg "$(yq -r 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args[]' "${other_manifest}")" \
-  "--cluster-credential-secret=spark-pylon-operator-cluster-credential" ||
-  fail "--cluster-credential-secret must match the generated Secret name"
-
 # NOTES.txt: helm template does not render it, and helm install --dry-run
 # consults the cluster. Render it offline from a copy of the chart that wraps
 # the notes in a template.
@@ -285,11 +308,12 @@ mv "${notes_chart}/templates/NOTES.txt" "${notes_chart}/files/notes.txt"
 printf 'notes: |\n{{ tpl (.Files.Get "files/notes.txt") . | indent 2 }}\n' > "${notes_chart}/templates/zz-notes.yaml"
 notes="$(helm template "${release}" "${notes_chart}" --namespace "${namespace}" --values "${ci_values}" \
   --show-only templates/zz-notes.yaml | yq -r '.notes')"
-cluster_id="$(yq -r '.clusterId' "${ci_values}")"
-printf '%s\n' "${notes}" | grep -qF 'TOKEN_HASH="sha256:$(kubectl' ||
-  fail "NOTES must print the router hash entry as sha256:<hex>"
-printf '%s\n' "${notes}" | grep -qF "printf 'clusters:\\n  ${cluster_id}:\\n    - %s\\n' \"\${TOKEN_HASH}\" > credentials.yaml" ||
-  fail "NOTES must show the YAML worker auth file for clusterId"
-! printf '%s\n' "${notes}" | grep -qF 'credentials.json' || fail "NOTES must not describe the JSON credentials file"
+printf '%s\n' "${notes}" | grep -qF "kubectl label namespace models l2.nvidia.com/routing-key=<routing key>" ||
+  fail "NOTES must show how to label a namespace with its routing key"
+printf '%s\n' "${notes}" | grep -qF "pylon-<InferenceEndpoint name> with rights serve and publish" ||
+  fail "NOTES must name the pool service account for the issuer registry"
+printf '%s\n' "${notes}" | grep -qF "create configmap ${ci_ca} --from-file=ca.crt=" ||
+  fail "NOTES must show how to create the L2 CA ConfigMap"
+! printf '%s\n' "${notes}" | grep -qiF 'credential' || fail "NOTES must not describe a cluster credential"
 
 echo "pylon-operator render checks passed"

@@ -98,6 +98,41 @@ type InferenceEndpointSpec struct {
 	// GPU optionally overrides the GPU type derived from node labels.
 	// +optional
 	GPU *GPUSpec `json:"gpu,omitempty"`
+
+	// L2 is the owner's L2 tuning of this endpoint's pool. Every
+	// InferenceEndpoint is an L2 pool of backend kind openai_http, so the
+	// section is optional and only tunes it.
+	// +optional
+	L2 *L2Spec `json:"l2,omitempty"`
+}
+
+// L2Spec is what a model owner may tune in the endpoint's L2 pool
+// declaration.
+//
+// D-DEP-08 (SRD MDL-11, MDL-12): the owner writes only features and weight.
+// The operator supplies everything else in the declaration and the pod: the
+// identity, token, discovery seed, CA, routing key (from the namespace label
+// l2.nvidia.com/routing-key), generation, desired state, supported features
+// and component versions. The schema has no field for any of them, so the
+// API server prunes such a field, and refuses it under strict field
+// validation (the kubectl default).
+type L2Spec struct {
+	// Features lists the L2 optimization features to turn on, by their
+	// pool-link names, for example kv_aware_selection. The pool announces a
+	// feature only when the backend kind supports it and the platform allows
+	// it as well; L2Accepted names every requested feature that is dropped.
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern=`^[a-z][a-z0-9_]{0,62}$`
+	// +listType=set
+	// +optional
+	Features []string `json:"features,omitempty"`
+
+	// Weight is the pool's traffic weight in percent, 0 to 100, for a gradual
+	// ramp. Unset means Stargate's default, 100.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	Weight *int32 `json:"weight,omitempty"`
 }
 
 // GPUSource records where status.gpu.product came from.
@@ -133,41 +168,71 @@ type GPUStatus struct {
 	NodeProducts []string `json:"nodeProducts,omitempty"`
 }
 
-// RegistrationStatus summarises the transport's registration with the
-// router, as observed from Pylon's metrics.
-type RegistrationStatus struct {
-	// ClusterID is the operator's --cluster-id.
+// L2Status is the endpoint's L2 pool as the operator rendered it and as the
+// transport pods report it.
+type L2Status struct {
+	// PoolID is the pool's identity at Stargate,
+	// <clusterId>/<namespace>/<service account>, derived from the transport
+	// pods' service account token.
 	// +optional
-	ClusterID string `json:"clusterId,omitempty"`
+	PoolID string `json:"poolId,omitempty"`
 
-	// RoutersConnected is the number of routers with an open registration
-	// stream from at least one transport pod.
+	// RoutingKey is the routing key the declaration carries, from the
+	// namespace label l2.nvidia.com/routing-key.
 	// +optional
-	RoutersConnected int32 `json:"routersConnected"`
+	RoutingKey string `json:"routingKey,omitempty"`
 
-	// LastRegisteredTime is when a registration stream was last observed
-	// open.
+	// Generation is the generation the operator last declared, in Unix
+	// milliseconds. The first declaration takes the current time, never
+	// below the endpoint's creation time; a declaration after an in-place
+	// withdrawal rises to the current time, at least one above the last.
+	// It never goes down, and it is kept while the pool is withdrawn.
 	// +optional
-	LastRegisteredTime *metav1.Time `json:"lastRegisteredTime,omitempty"`
+	Generation int64 `json:"generation,omitempty"`
+
+	// WithdrawnAt is when the operator removed pool.json, in whole seconds:
+	// in place, because the declaration was refused (for example the
+	// namespace lost its routing key label) while the endpoint lives, after
+	// which the transport is scaled to zero once no pod is a member; or on
+	// deletion. Only membership read after it counts. The next declaration
+	// raises the generation and clears it.
+	// +optional
+	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
+
+	// Features are the features the declaration announces: supported by the
+	// backend kind, allowed by the platform and requested in spec.l2.
+	// +listType=atomic
+	// +optional
+	Features []string `json:"features,omitempty"`
+
+	// Stargates is the number of Stargate replicas that count at least one
+	// transport pod a member.
+	// +optional
+	Stargates int32 `json:"stargates"`
+
+	// Replicas has one entry per transport pod, sorted by pod name.
+	// +listType=map
+	// +listMapKey=pod
+	// +optional
+	Replicas []L2ReplicaStatus `json:"replicas,omitempty"`
 }
 
-// ServerStatus is the per-transport-pod view of one inference server.
-type ServerStatus struct {
-	// InferenceServerID is <clusterId>.<namespace>.<name>.<replica>.
+// L2ReplicaStatus is one transport pod's L2 membership, from its Pylon
+// metrics.
+type L2ReplicaStatus struct {
+	// Pod is the transport pod name, which is also its L2 replica ID.
 	// +required
-	InferenceServerID string `json:"inferenceServerId"`
+	Pod string `json:"pod"`
 
-	// Pod is the transport pod name.
+	// MemberOf is the number of Stargate replicas that count this pod a
+	// member.
 	// +optional
-	Pod string `json:"pod,omitempty"`
+	MemberOf int32 `json:"memberOf"`
 
-	// RegistrationStreams is the number of open registration streams.
+	// Stargates is the number of Stargate replicas this pod reports a control
+	// stream with, member or not.
 	// +optional
-	RegistrationStreams int32 `json:"registrationStreams"`
-
-	// ReverseTunnels is the number of connected reverse tunnels.
-	// +optional
-	ReverseTunnels int32 `json:"reverseTunnels"`
+	Stargates int32 `json:"stargates"`
 }
 
 // InferenceEndpointStatus is the observed state of an InferenceEndpoint.
@@ -176,41 +241,31 @@ type InferenceEndpointStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions are Ready, TransportReady and Registered.
+	// Conditions are Ready, L2Accepted, L2Routable and L2Coverage.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
-	// Registration summarises the transport's registration with the router.
-	// +optional
-	Registration *RegistrationStatus `json:"registration,omitempty"`
-
 	// GPU is the effective GPU type.
 	// +optional
 	GPU *GPUStatus `json:"gpu,omitempty"`
 
-	// Servers lists one entry per transport pod.
-	// +listType=map
-	// +listMapKey=inferenceServerId
+	// L2 is the endpoint's L2 pool.
 	// +optional
-	Servers []ServerStatus `json:"servers,omitempty"`
+	L2 *L2Status `json:"l2,omitempty"`
 }
 
-// The SERVERS printer column shows status.registration.routersConnected,
-// because a printer column JSONPath cannot count the entries of
-// status.servers.
-
 // InferenceEndpoint publishes a model served by a Service in this namespace
-// to the LLM invocation plane.
+// to L2 as a pool of backend kind openai_http, with Pylon as its pool proxy.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.spec.modelName`
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu.product`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
-// +kubebuilder:printcolumn:name="Registered",type=string,JSONPath=`.status.conditions[?(@.type=="Registered")].status`
-// +kubebuilder:printcolumn:name="Servers",type=integer,JSONPath=`.status.registration.routersConnected`,description="Routers with an open registration stream"
+// +kubebuilder:printcolumn:name="Routable",type=string,JSONPath=`.status.conditions[?(@.type=="L2Routable")].status`
+// +kubebuilder:printcolumn:name="Stargates",type=integer,JSONPath=`.status.l2.stargates`,description="Stargate replicas with a member transport pod"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type InferenceEndpoint struct {
 	metav1.TypeMeta   `json:",inline"`

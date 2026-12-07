@@ -88,12 +88,11 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if rc.Transport != nil {
 		st = *rc.Transport
 	}
-	key := endpointKey(ep)
-	snap, _, ok := s.reader.Latest(ctx, key, transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
+	snap, _, ok := s.reader.Latest(ctx, endpointKey(ep), transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
 	var window redeclared
 	inWindow := false
 	if s.redeclarations != nil {
-		window, inWindow = s.redeclarations.get(key, rc.Now())
+		window, inWindow = s.redeclarations.get(ep.UID, rc.Now())
 	}
 	if !ok {
 		if inWindow && !meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionL2Routable)) {
@@ -106,8 +105,10 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	routable := membership.Routable(snap, ready, st)
 	if inWindow {
 		switch {
-		case routable.Status == metav1.ConditionTrue:
-			s.redeclarations.close(key)
+		case routable.Status == metav1.ConditionTrue, snap.ConfigurationRefused():
+			// A member, or Stargate saying no for a configuration reason:
+			// conclusive, reported at once.
+			s.redeclarations.close(ep.UID)
 		case routable.Status == metav1.ConditionUnknown, routable.Reason == pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate:
 		default:
 			pending(rc, window, fmt.Sprintf("the transport pods have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message))

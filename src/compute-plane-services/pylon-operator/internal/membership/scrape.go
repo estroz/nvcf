@@ -89,6 +89,14 @@ const (
 	RefusalOther                = "other"
 )
 
+// configurationRefusals are the refusal codes by which Stargate says no for
+// a configuration reason: the pool's identity, routing key, registration or
+// announcement. pool_withdrawn (a tombstone), stale_incarnation and other (a
+// stream that ended) can be transient.
+var configurationRefusals = map[string]struct{}{
+	RefusalNotAuthorized: {}, RefusalRoutingKeyConflict: {}, RefusalInvalidAnnouncement: {}, RefusalRegistrationConflict: {},
+}
+
 // refusalCodes are the codes kept as they are; any other value (a later
 // Pylon, or a tenant's image) counts as RefusalOther, so a pod cannot grow
 // the status messages.

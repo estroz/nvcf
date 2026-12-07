@@ -42,29 +42,32 @@ type redeclared struct {
 // unroutable from readings taken before, or right after, it was declared
 // again.
 //
-// redeclarations remembers, per endpoint, when this process last declared a
-// pool again after an in-place withdrawal, for RedeclarationGrace. The
-// transport step opens a window when it declares a raised generation, and
-// invalidates the endpoint's readings; the membership step reports L2Routable
-// and L2Coverage as Unknown with reason Pending, which emits no event, until
-// a read shows a transport pod a member, Stargate refuses the declared
-// generation as withdrawn, or the grace passes. It is shared by the two
-// steps and safe for concurrent reconciles.
+// redeclarations remembers, per endpoint UID, when this process last
+// declared a pool again after an in-place withdrawal, for
+// RedeclarationGrace. The transport step opens a window when it declares a
+// raised generation, and invalidates the endpoint's readings; it closes the
+// window when it renders no declaration. The membership step reports
+// L2Routable and L2Coverage as Unknown with reason Pending, which emits no
+// event, until a read shows a transport pod a member or a configuration
+// refusal (membership.Snapshot.ConfigurationRefused), Stargate refuses the
+// declared generation as withdrawn, or the grace passes. Keyed by UID, a
+// same-named endpoint recreated within the grace starts without a window.
+// It is shared by the two steps and safe for concurrent reconciles.
 //
 // Design note: the window lives in memory. After an operator restart inside
 // one, the conditions report what the pods show, as before.
 type redeclarations struct {
 	mu      sync.Mutex
-	windows map[types.NamespacedName]redeclared
+	windows map[types.UID]redeclared
 }
 
 func newRedeclarations() *redeclarations {
-	return &redeclarations{windows: map[types.NamespacedName]redeclared{}}
+	return &redeclarations{windows: map[types.UID]redeclared{}}
 }
 
 // open starts key's window at now for generation, and drops windows that
 // have passed.
-func (r *redeclarations) open(key types.NamespacedName, now time.Time, generation int64) {
+func (r *redeclarations) open(key types.UID, now time.Time, generation int64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, w := range r.windows {
@@ -76,7 +79,7 @@ func (r *redeclarations) open(key types.NamespacedName, now time.Time, generatio
 }
 
 // get returns key's window while it lasts at now.
-func (r *redeclarations) get(key types.NamespacedName, now time.Time) (redeclared, bool) {
+func (r *redeclarations) get(key types.UID, now time.Time) (redeclared, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	w, ok := r.windows[key]
@@ -88,7 +91,7 @@ func (r *redeclarations) get(key types.NamespacedName, now time.Time) (redeclare
 }
 
 // close ends key's window.
-func (r *redeclarations) close(key types.NamespacedName) {
+func (r *redeclarations) close(key types.UID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.windows, key)

@@ -298,10 +298,15 @@ Reasons, in order:
   invalidated, and until a read shows a transport pod a member, at most
   `RedeclarationGrace` (1 minute), both conditions are Unknown with reason
   `Pending` instead of False, which emits no Warning event; a True
-  `L2Routable` is left as it is until the first read. `Member` and
-  `PoolWithdrawnByStargate` are reported at once and end the window. The
-  window is in memory (`redeclarations`, shared by the two steps), so an
-  operator restart inside it reports what the pods show.
+  `L2Routable` is left as it is until the first read. `Member`, a
+  configuration refusal (`not_authorized`, `routing_key_conflict`,
+  `invalid_announcement` or `registration_conflict`, with its Warning) and
+  `PoolWithdrawnByStargate` are reported at once; the first two end the
+  window. Rendering no declaration (the label removed again) ends it too.
+  The window is in memory (`redeclarations`, shared by the two steps, keyed
+  by the endpoint's UID, so a same-named endpoint recreated within the
+  minute starts without one), and an operator restart inside it reports
+  what the pods show.
 
 `status.l2.stargates` counts the Stargate replicas with a member pod, and
 `status.l2.replicas` lists each pod. `nvcf_pylon_operator_l2_routable{endpoint}`

@@ -134,8 +134,12 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	status.PoolID = l2.PoolID(rc.Config.ClusterID, ep.Namespace, transport.ServiceAccountName(ep))
 	switch {
 	case decl == nil:
-		// The generation stays: the next declaration rises above it.
+		// The generation stays: the next declaration rises above it. A
+		// re-declaration window ends: the pool is not declared.
 		status.RoutingKey, status.Features = "", nil
+		if s.redeclarations != nil {
+			s.redeclarations.close(ep.UID)
+		}
 	case st.Problem == nil:
 		if withdrawn {
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolRedeclared,
@@ -146,7 +150,7 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			// newer one (redeclarations).
 			s.membership.Invalidate(endpointKey(ep))
 			if s.redeclarations != nil {
-				s.redeclarations.open(endpointKey(ep), rc.Now(), decl.Declaration.Generation)
+				s.redeclarations.open(ep.UID, rc.Now(), decl.Declaration.Generation)
 			}
 		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)

@@ -181,6 +181,21 @@ func TestNotLeftRefusedAtAndRefusals(t *testing.T) {
 	assert.Equal(t, "Stargate replicas refused 3 announcements: not_authorized (1), pool_withdrawn (2)", s.RefusalMessage())
 	assert.Empty(t, snapshot(left, member).RefusalMessage())
 	assert.Equal(t, "Stargate replicas refused 1 announcement: not_authorized (1)", snapshot(codes).RefusalMessage())
+
+	// Configuration refusals end a re-declaration window; pool_withdrawn,
+	// stale_incarnation and other may pass.
+	assert.True(t, s.ConfigurationRefused())
+	assert.False(t, snapshot(left, member, refused).ConfigurationRefused())
+	for code, want := range map[string]bool{
+		"not_authorized": true, "routing_key_conflict": true, "invalid_announcement": true, "registration_conflict": true,
+		"pool_withdrawn": false, "stale_incarnation": false, "other": false,
+	} {
+		p := codes
+		p.Sample.Refusals = map[string]string{"sg-0": code}
+		assert.Equal(t, want, snapshot(p).ConfigurationRefused(), code)
+		p.Scraped = false
+		assert.False(t, snapshot(p).ConfigurationRefused(), "an unknown reading proves nothing: %s", code)
+	}
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod

@@ -238,6 +238,24 @@ func (s Snapshot) RefusedAt(generation int64) []string {
 	return out
 }
 
+// ConfigurationRefused reports whether a pod with a known reading reports a
+// configuration refusal (not_authorized, routing_key_conflict,
+// invalid_announcement or registration_conflict): Stargate refuses the pool
+// for a reason that does not pass on its own.
+func (s Snapshot) ConfigurationRefused() bool {
+	for _, p := range s.Pods {
+		if !p.Known() {
+			continue
+		}
+		for _, code := range p.Sample.Refusals {
+			if _, ok := configurationRefusals[code]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a refused announcement surfaces
 // with Stargate's refusal code.
 //

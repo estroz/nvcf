@@ -692,6 +692,70 @@ func TestRedeclarationIsPending(t *testing.T) {
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "PoolWithdrawnByStargate", "")
 	})
 
+	// Stargate refusing the pool for a configuration reason is conclusive:
+	// reported at once with its Warning, and the window ends. A pool_withdrawn
+	// refusal (the old tombstone) stays pending.
+	t.Run("configuration refusal: at once", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		m.set(members(map[string]bool{"sg-0": false}))
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(time.Minute)
+		f.mustReconcile()
+		f.events()
+
+		refused := func(code string) membership.Snapshot {
+			snap := withdrawn("", 0)
+			snap.Pods[0].Sample.Refusals = map[string]string{"sg-0": code}
+			return snap
+		}
+		m.set(refused("pool_withdrawn"))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+
+		m.set(refused("routing_key_conflict"))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "routing_key_conflict (1)")
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+		assert.NotEmpty(t, conditionEvents(f.events(), "NotMember"), "with its Warning")
+
+		// The window is over: a later non-member read is reported as it is.
+		m.set(withdrawn("", 0))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	})
+
+	t.Run("withdrawn again within the grace", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, _ := withdrawnInPlace(t, m)
+		m.set(members(map[string]bool{"sg-0": false}))
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		f.setRoutingKey(testRoutingKey)
+		f.now = f.now.Add(time.Minute)
+		f.mustReconcile()
+		m.set(withdrawn("", 0))
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+
+		// The label goes again: no declaration, so no window; the hold
+		// reports NotAccepted.
+		f.setRoutingKey("")
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.now = f.now.Add(2 * time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "NoRoutingKey", "")
+	})
+
 	t.Run("the grace passes", func(t *testing.T) {
 		m := &fakeMembership{}
 		f, _ := withdrawnInPlace(t, m)
@@ -730,11 +794,42 @@ func TestRedeclarationIsPending(t *testing.T) {
 	})
 }
 
+// The window belongs to an endpoint's UID: a same-named endpoint recreated
+// within the grace starts without it.
+func TestRedeclarationWindowFollowsTheUID(t *testing.T) {
+	windows := newRedeclarations()
+	windows.open("uid-old", testCreated.Add(time.Hour), testGeneration)
+	step := &membershipStep{reader: snapshotReader{snap: withdrawn("", 0), at: testCreated.Add(time.Hour + time.Second)}, redeclarations: windows}
+	run := func(uid types.UID) metav1.Condition {
+		ep := inferenceEndpoint(1)
+		ep.UID = uid
+		rc := newReconcileContext(ep, testConfig())
+		rc.clock = func() time.Time { return testCreated.Add(time.Hour + time.Second) }
+		rc.SetReady(metav1.ConditionTrue, pylonv1alpha1.ReadyReasonHealthProbeSucceeded, "ok")
+		require.NoError(t, step.Run(context.Background(), rc))
+		return *rc.Condition(pylonv1alpha1.ConditionL2Routable)
+	}
+	assert.Equal(t, "Pending", run("uid-old").Reason, "the endpoint that was declared again")
+	assert.Equal(t, "NotMember", run(testUID).Reason, "recreated under the same name")
+}
+
+// snapshotReader is a MembershipReader that always has snap, read at at.
+type snapshotReader struct {
+	snap membership.Snapshot
+	at   time.Time
+}
+
+func (r snapshotReader) Latest(context.Context, types.NamespacedName, membership.Target, time.Duration) (membership.Snapshot, time.Time, bool) {
+	return r.snap, r.at, true
+}
+func (snapshotReader) NextScrape(interval time.Duration) time.Duration { return interval }
+func (snapshotReader) Forget(types.NamespacedName)                     {}
+func (snapshotReader) Invalidate(types.NamespacedName)                 {}
+
 func TestRedeclarations(t *testing.T) {
 	r := newRedeclarations()
 	now := testCreated
-	a := types.NamespacedName{Namespace: "a", Name: "x"}
-	b := types.NamespacedName{Namespace: "b", Name: "y"}
+	a, b := types.UID("uid-a"), types.UID("uid-b")
 	r.open(a, now, 7)
 	w, ok := r.get(a, now.Add(RedeclarationGrace-time.Nanosecond))
 	assert.True(t, ok)

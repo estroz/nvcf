@@ -22,21 +22,37 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/source"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
-// MembershipReader reads the L2 membership of an endpoint's transport pods
-// from their Pylon metrics. membership.Observer implements it; tests use a
-// fake metrics source.
+// firstReadRequeue is the requeue delay while an endpoint's first membership
+// read is still running. The read's completion enqueues the endpoint too.
+const firstReadRequeue = time.Second
+
+// MembershipReader gives the L2 membership of an endpoint's transport pods
+// from their Pylon metrics without waiting on the network.
+// membership.Poller implements it; tests use a fake metrics source.
 type MembershipReader interface {
-	// Read scrapes the pods of the transport t names.
-	Read(ctx context.Context, t membership.Target) (membership.Snapshot, error)
+	// Latest returns the latest completed snapshot of key's transport t and
+	// when its read began; ok is false before the first. It starts a new
+	// read in the background when the last began maxAge ago or longer.
+	Latest(ctx context.Context, key types.NamespacedName, t membership.Target, maxAge time.Duration) (snap membership.Snapshot, at time.Time, ok bool)
 	// NextScrape returns the delay to the next scrape for interval, with
 	// jitter.
 	NextScrape(interval time.Duration) time.Duration
+	// Forget drops what the reader knows about an endpoint that is gone.
+	Forget(key types.NamespacedName)
 }
 
 // membershipStep is the membership observer: L2Routable, L2Coverage and the
@@ -51,9 +67,10 @@ func (s *membershipStep) Name() string { return StepMembership }
 // pylon_l2_stargate_member, refreshed every scrape interval.
 //
 // Run leaves both conditions to a fast negative of the transport step.
-// Otherwise it scrapes the transport pods and asks for the next reconcile
-// within the scrape interval, with jitter, so status follows membership
-// while the endpoint exists.
+// Otherwise it takes the latest snapshot of the transport pods and asks for
+// the next reconcile within the scrape interval, with jitter, so status
+// follows membership while the endpoint exists. Before the first read
+// completes it leaves both conditions as they are.
 func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if _, ok := rc.TransportFastNegative(); ok {
 		return nil
@@ -63,9 +80,10 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	if rc.Transport != nil {
 		st = *rc.Transport
 	}
-	snap, err := s.reader.Read(ctx, transportTarget(ep, st.DeploymentName, st.PodLabels))
-	if err != nil {
-		return err
+	snap, _, ok := s.reader.Latest(ctx, endpointKey(ep), transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
+	if !ok {
+		rc.RequeueAfter(firstReadRequeue)
+		return nil
 	}
 	ready := meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
 	routable := membership.Routable(snap, ready, st)
@@ -79,6 +97,43 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	ep.Status.L2.Replicas = snap.Replicas()
 	rc.RequeueAfter(s.reader.NextScrape(rc.Config.ScrapeInterval))
 	return nil
+}
+
+// SetupWithManager runs a membership.Poller with the manager and enqueues an
+// endpoint whenever a read of its transport completes.
+func (s *membershipStep) SetupWithManager(_ context.Context, mgr ctrl.Manager, b *builder.Builder) error {
+	p, ok := s.reader.(*membership.Poller)
+	if !ok {
+		return nil
+	}
+	if err := mgr.Add(p); err != nil {
+		return err
+	}
+	b.WatchesRawSource(source.Channel(completedReads(p), &handler.EnqueueRequestForObject{}))
+	return nil
+}
+
+// completedReadsBuffer is the number of completed reads waiting to be
+// enqueued.
+const completedReadsBuffer = 1024
+
+// completedReads makes p send the endpoint of every completed read on the
+// returned channel. When the channel is full the endpoint is dropped: its
+// periodic requeue picks the snapshot up instead.
+func completedReads(p *membership.Poller) <-chan event.GenericEvent {
+	events := make(chan event.GenericEvent, completedReadsBuffer)
+	p.Notify = func(key types.NamespacedName) {
+		ep := &pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		select {
+		case events <- event.GenericEvent{Object: ep}:
+		default:
+		}
+	}
+	return events
+}
+
+func endpointKey(ep *pylonv1alpha1.InferenceEndpoint) types.NamespacedName {
+	return types.NamespacedName{Namespace: ep.Namespace, Name: ep.Name}
 }
 
 // transportTarget names ep's transport for the membership observer: only pods

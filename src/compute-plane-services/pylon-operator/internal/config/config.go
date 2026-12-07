@@ -61,6 +61,10 @@ const (
 	DefaultScrapeInterval = 5 * time.Second
 	// DefaultHealthProbeBindAddress serves /healthz and /readyz.
 	DefaultHealthProbeBindAddress = ":8081"
+	// DefaultMaxConcurrentReconciles is how many InferenceEndpoints are
+	// reconciled at once. A reconcile probes the backend over HTTP, so one
+	// unreachable backend must not hold every worker.
+	DefaultMaxConcurrentReconciles = 8
 	// DefaultInputTPSCapacity is the default --l2-input-tps-capacity: the
 	// input tokens per second Pylon assumes for a model until it has measured
 	// the backend, passed as --initial-input-tps. 100 is the value NVCF
@@ -112,6 +116,9 @@ type Config struct {
 	// ScrapeInterval is the period of the transport metrics scrape, which
 	// refreshes L2Routable and L2Coverage.
 	ScrapeInterval time.Duration
+	// MaxConcurrentReconciles is how many InferenceEndpoints are reconciled
+	// at once.
+	MaxConcurrentReconciles int
 	// MetricsBindAddress is where the manager serves metrics; "0" disables.
 	MetricsBindAddress string
 	// HealthProbeBindAddress is where the manager serves health probes.
@@ -168,6 +175,7 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.Var((*int32Value)(&c.TransportReplicas), "transport-replicas", "Replicas of each transport Deployment.")
 	fs.DurationVar(&c.ProbeInterval, "probe-interval", DefaultProbeInterval, "Period of the backend health probe.")
 	fs.DurationVar(&c.ScrapeInterval, "scrape-interval", DefaultScrapeInterval, "Period of the transport pod metrics scrape, which refreshes L2Routable and L2Coverage.")
+	fs.IntVar(&c.MaxConcurrentReconciles, "max-concurrent-reconciles", DefaultMaxConcurrentReconciles, "InferenceEndpoints reconciled at once.")
 	fs.StringVar(&c.MetricsBindAddress, "metrics-bind-address", metricsserver.DefaultBindAddress, "Address the metrics endpoint binds to. Use 0 to disable it.")
 	fs.StringVar(&c.HealthProbeBindAddress, "health-probe-bind-address", DefaultHealthProbeBindAddress, "Address the health probe endpoint binds to.")
 	fs.BoolVar(&c.LeaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")
@@ -229,6 +237,9 @@ func (c *Config) Validate() error {
 	}
 	if c.ScrapeInterval <= 0 {
 		errs = append(errs, fmt.Errorf("--scrape-interval must be positive, got %s", c.ScrapeInterval))
+	}
+	if c.MaxConcurrentReconciles < 1 {
+		errs = append(errs, fmt.Errorf("--max-concurrent-reconciles must be at least 1, got %d", c.MaxConcurrentReconciles))
 	}
 	errs = append(errs, c.L2.validate()...)
 	return errors.Join(errs...)

@@ -149,7 +149,7 @@ func TestTransportStepRendersThePool(t *testing.T) {
 	assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue))
 
 	// The endpoint goes away: its transport series goes with it.
-	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	f.deleteEndpoint()
 	f.mustReconcile()
 	f.mustReconcile()
 	_, ok = f.transportReplicasReady("models/llama")

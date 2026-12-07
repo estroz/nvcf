@@ -192,7 +192,16 @@ func (f *fixture) reconcile(ep *pylonv1alpha1.InferenceEndpoint) State {
 
 func (f *fixture) reconcileWith(ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) State {
 	f.t.Helper()
-	st, err := f.r.Reconcile(f.ctx(), ep, decl)
+	st, err := f.r.Reconcile(f.ctx(), ep, decl, false)
+	require.NoError(f.t, err)
+	return st
+}
+
+// reconcileWithdrawing reconciles ep without a declaration while its pool is
+// withdrawn in place.
+func (f *fixture) reconcileWithdrawing(ep *pylonv1alpha1.InferenceEndpoint) State {
+	f.t.Helper()
+	st, err := f.r.Reconcile(f.ctx(), ep, nil, true)
 	require.NoError(f.t, err)
 	return st
 }
@@ -533,7 +542,9 @@ func TestReconcileCreatesScaledToZero(t *testing.T) {
 }
 
 // D-DEP-08 (SRD MDL-12): a refused declaration renders no pool; a transport
-// rendered earlier is scaled to zero, and nothing else is written.
+// rendered earlier is scaled to zero, and nothing else is written. The
+// caller withdraws the pool first (TestRemoveDeclaration); this reconciler
+// only holds the replicas while it does.
 func TestReconcileWithoutDeclaration(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
 	ep := endpoint()
@@ -548,23 +559,102 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 		Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
 	}, verdict)
 
-	// Rendered, then refused (the routing key label was removed).
+	// Rendered, then refused (the routing key label was removed). While the
+	// pool is withdrawn the transport keeps running and nothing is written.
 	f.reconcile(ep)
 	f.setReadyReplicas(ep, 1)
 	before := f.configMap(testNamespace, "pylon-llama-l2").Data
 	f.takeWrites()
+	st = f.reconcileWithdrawing(ep)
+	assert.Empty(t, f.takeWrites())
+	assert.Equal(t, int32(1), *f.deployment(ep).Spec.Replicas)
+	assert.True(t, st.NotAccepted)
+	assert.True(t, st.Withdrawing)
+	assert.False(t, st.ScaledDown)
+	_, ok = st.FastNegative()
+	assert.False(t, ok, "membership is the observer's to judge while the pods withdraw")
+
+	// Withdrawn: scaled to zero once; the declaration is the caller's.
 	st = f.reconcileWith(ep, nil)
 	assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
 	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
 	assert.Equal(t, int32(1), st.ReadyReplicas)
-	assert.Equal(t, before, f.configMap(testNamespace, "pylon-llama-l2").Data, "no withdrawal: the pods stop and the lease expires")
-	f.reconcileWith(ep, nil)
+	assert.True(t, st.ScaledDown)
+	assert.False(t, st.Withdrawing)
+	assert.Equal(t, before, f.configMap(testNamespace, "pylon-llama-l2").Data)
+	st = f.reconcileWith(ep, nil)
 	assert.Empty(t, f.takeWrites())
+	assert.False(t, st.ScaledDown)
+
+	// Withdrawing never scales a transport up.
+	st = f.reconcileWithdrawing(ep)
+	assert.Empty(t, f.takeWrites())
+	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
+	assert.False(t, st.Withdrawing)
+	_, ok = st.FastNegative()
+	assert.True(t, ok)
 
 	// Accepted again: back to the configured count.
 	st = f.reconcile(ep)
 	assert.False(t, st.NotAccepted)
 	assert.Equal(t, int32(1), *f.deployment(ep).Spec.Replicas)
+
+	// A model name mismatch scales to zero even while withdrawing.
+	setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
+	f.takeWrites()
+	st = f.reconcileWithdrawing(ep)
+	assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
+	assert.False(t, st.Withdrawing)
+	assert.True(t, st.ScaledToZero)
+}
+
+// D-DEP-03 (SRD MDL-01): Declaration reads back what the ConfigMap holds,
+// the floor of the next generation.
+func TestDeclaration(t *testing.T) {
+	f := newFixture(t, testConfig(), caSource())
+	ep := endpoint()
+	got, err := f.r.Declaration(f.ctx(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, Declared{}, got, "none yet")
+
+	decl := declare(t, ep)
+	f.reconcileWith(ep, decl)
+	got, err = f.r.Declaration(f.ctx(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, Declared{Exists: true, Declared: true, Generation: decl.Declaration.Generation}, got)
+
+	_, err = f.r.RemoveDeclaration(f.ctx(), ep)
+	require.NoError(t, err)
+	got, err = f.r.Declaration(f.ctx(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, Declared{Exists: true}, got, "withdrawn in place")
+
+	cm := f.configMap(testNamespace, "pylon-llama-l2")
+	cm.Data = map[string]string{l2.DeclarationKey: "not json"}
+	require.NoError(t, f.client.Update(context.Background(), cm))
+	got, err = f.r.Declaration(f.ctx(), ep)
+	require.NoError(t, err)
+	assert.Equal(t, Declared{Exists: true, Declared: true}, got, "an unreadable generation is no floor")
+
+	other := endpointNamed(testNamespace, "mistral", "uid-mistral")
+	foreign := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "pylon-mistral-l2", Namespace: testNamespace},
+		Data:       map[string]string{l2.DeclarationKey: `{"generation":99}`},
+	}
+	require.NoError(t, f.client.Create(context.Background(), foreign))
+	got, err = f.r.Declaration(f.ctx(), other)
+	require.NoError(t, err)
+	assert.Equal(t, Declared{}, got, "not the endpoint's")
+
+	f.fail = func(o, kind, _ string) error {
+		if o == "get" && kind == "Declaration" {
+			return fmt.Errorf("apiserver says no")
+		}
+		return nil
+	}
+	_, err = f.r.Declaration(f.ctx(), ep)
+	assert.ErrorContains(t, err, "apiserver says no")
 }
 
 // D-DEP-09 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02): the L2 CA comes from the
@@ -926,7 +1016,7 @@ func TestReconcileErrors(t *testing.T) {
 				}
 				return nil
 			}
-			st, err := f.r.Reconcile(f.ctx(), ep, declare(t, ep))
+			st, err := f.r.Reconcile(f.ctx(), ep, declare(t, ep), false)
 			require.Error(t, err)
 			assert.EqualError(t, err, tt.wantErr)
 			assert.Equal(t, "pylon-llama", st.DeploymentName)
@@ -1000,6 +1090,10 @@ func TestFastNegative(t *testing.T) {
 			name:  "not accepted",
 			state: State{DeploymentName: "d", NotAccepted: true},
 			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
+		},
+		{
+			name:  "withdrawing is the observer's to judge",
+			state: State{DeploymentName: "d", NotAccepted: true, Withdrawing: true, DesiredReplicas: 1},
 		},
 		{
 			name:  "scaled to zero comes first",

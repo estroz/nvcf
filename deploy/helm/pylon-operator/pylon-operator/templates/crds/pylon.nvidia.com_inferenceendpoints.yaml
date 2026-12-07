@@ -268,8 +268,11 @@ spec:
                     x-kubernetes-list-type: atomic
                   generation:
                     description: |-
-                      Generation is the declaration's generation: the endpoint's creation
-                      time in Unix milliseconds.
+                      Generation is the generation the operator last declared. It starts at
+                      the endpoint's creation time in Unix milliseconds and rises to the
+                      current time when the pool is declared again after an in-place
+                      withdrawal; it never goes down. It is kept while the pool is
+                      withdrawn.
                     format: int64
                     type: integer
                   poolId:
@@ -320,6 +323,15 @@ spec:
                       transport pod a member.
                     format: int32
                     type: integer
+                  withdrawnAt:
+                    description: |-
+                      WithdrawnAt is when the operator withdrew the pool in place: the
+                      declaration was refused (for example the namespace lost its routing
+                      key label) while the endpoint lives, so pool.json was removed and the
+                      transport is scaled to zero once no pod is a member. The next
+                      declaration raises the generation and clears it.
+                    format: date-time
+                    type: string
                 type: object
               observedGeneration:
                 description: ObservedGeneration is the metadata.generation this status

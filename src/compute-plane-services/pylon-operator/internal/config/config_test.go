@@ -80,11 +80,12 @@ func TestDefaults(t *testing.T) {
 	c, err := parse(t)
 	require.NoError(t, err)
 	assert.Equal(t, Config{
-		TransportReplicas:      1,
-		ProbeInterval:          10 * time.Second,
-		ScrapeInterval:         5 * time.Second,
-		MetricsBindAddress:     metricsserver.DefaultBindAddress,
-		HealthProbeBindAddress: ":8081",
+		TransportReplicas:       1,
+		ProbeInterval:           10 * time.Second,
+		ScrapeInterval:          5 * time.Second,
+		MaxConcurrentReconciles: 8,
+		MetricsBindAddress:      metricsserver.DefaultBindAddress,
+		HealthProbeBindAddress:  ":8081",
 		L2: L2Config{
 			InputTPSCapacity: 100,
 			RemovalTimeout:   2 * time.Minute,
@@ -122,6 +123,7 @@ func TestParseAllFlags(t *testing.T) {
 		"--transport-replicas=2",
 		"--probe-interval=30s",
 		"--scrape-interval=2s",
+		"--max-concurrent-reconciles=3",
 		"--metrics-bind-address=:8443",
 		"--health-probe-bind-address=:9440",
 		"--leader-elect",
@@ -136,17 +138,18 @@ func TestParseAllFlags(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.Validate())
 	assert.Equal(t, Config{
-		ClusterID:              "spark-berlin",
-		PylonImage:             "nvcr.io/example/pylon:1.0",
-		PylonImagePullPolicy:   "IfNotPresent",
-		WatchNamespaces:        []string{"models", "team-b"},
-		TransportReplicas:      2,
-		ProbeInterval:          30 * time.Second,
-		ScrapeInterval:         2 * time.Second,
-		MetricsBindAddress:     ":8443",
-		HealthProbeBindAddress: ":9440",
-		LeaderElect:            true,
-		OperatorNamespace:      "ops",
+		ClusterID:               "spark-berlin",
+		PylonImage:              "nvcr.io/example/pylon:1.0",
+		PylonImagePullPolicy:    "IfNotPresent",
+		WatchNamespaces:         []string{"models", "team-b"},
+		TransportReplicas:       2,
+		ProbeInterval:           30 * time.Second,
+		ScrapeInterval:          2 * time.Second,
+		MaxConcurrentReconciles: 3,
+		MetricsBindAddress:      ":8443",
+		HealthProbeBindAddress:  ":9440",
+		LeaderElect:             true,
+		OperatorNamespace:       "ops",
 		L2: L2Config{
 			Seeds:            []string{"stargate-0.l2.svc:50072", "stargate-1.l2.svc:50072=sg-1"},
 			TLSServerName:    "stargate.l2.test",
@@ -299,6 +302,11 @@ func TestValidate(t *testing.T) {
 			name:    "zero replicas",
 			args:    []string{"--transport-replicas=0"},
 			wantErr: []string{"--transport-replicas must be at least 1, got 0"},
+		},
+		{
+			name:    "no reconcile workers",
+			args:    []string{"--max-concurrent-reconciles=0"},
+			wantErr: []string{"--max-concurrent-reconciles must be at least 1, got 0"},
 		},
 		{
 			name:    "non-positive intervals",

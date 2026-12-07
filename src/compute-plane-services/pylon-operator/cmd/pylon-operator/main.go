@@ -65,6 +65,7 @@ func main() {
 		"watchNamespaces", cfg.WatchNamespaces,
 		"probeInterval", cfg.ProbeInterval.String(),
 		"scrapeInterval", cfg.ScrapeInterval.String(),
+		"maxConcurrentReconciles", cfg.MaxConcurrentReconciles,
 		"leaderElect", cfg.LeaderElect,
 		"l2DiscoverySeed", cfg.L2.DiscoverySeed,
 		"l2Seeds", cfg.L2.Seeds,
@@ -95,14 +96,15 @@ func run(ctx context.Context, cfg config.Config) error {
 	t := transport.New(mgr.GetClient(), cfg)
 	o := membership.New(mgr.GetClient(), m)
 	o.MaxReuse = membership.ReuseIntervals * cfg.ScrapeInterval
+	p := membership.NewPoller(o)
 	reconciler := controller.NewReconciler(controller.Options{
 		Client:     mgr.GetClient(),
 		Recorder:   mgr.GetEventRecorderFor(eventSource),
 		Config:     cfg,
 		Metrics:    m,
-		Steps:      controller.DefaultSteps(mgr.GetClient(), prober.New(m), &gpu.Resolver{Reader: mgr.GetClient()}, t, o),
+		Steps:      controller.DefaultSteps(mgr.GetClient(), prober.New(m), &gpu.Resolver{Reader: mgr.GetClient()}, t, p),
 		Transport:  t,
-		Membership: o,
+		Membership: p,
 	})
 	if err := reconciler.SetupWithManager(ctx, mgr); err != nil {
 		return err

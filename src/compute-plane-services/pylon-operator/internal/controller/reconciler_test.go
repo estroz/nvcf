@@ -163,6 +163,7 @@ type fixture struct {
 	backend    *fakeBackend
 	pylon      *fakePylon
 	observer   *membership.Observer
+	poller     *membership.Poller
 	reconciler *Reconciler
 	// now is the reconciler's clock.
 	now time.Time
@@ -250,9 +251,14 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 	f.observer.MetricsURL = func(*corev1.Pod) string { return f.pylon.URL + membership.MetricsPath }
 	f.observer.Rand = func() float64 { return 0.5 }
 	f.observer.Now = func() time.Time { return f.now }
-	var m MembershipReader = f.observer
+	f.poller = membership.NewPoller(f.observer)
+	f.poller.Sync = true
+	var m MembershipReader = f.poller
 	if o.membership != nil {
 		m = o.membership
+		if fm, ok := m.(*fakeMembership); ok && fm.now == nil {
+			fm.now = func() time.Time { return f.now }
+		}
 	}
 	t2 := transport.New(c, cfg)
 	steps := DefaultSteps(c, p, &gpu.Resolver{Reader: c}, t2, m)
@@ -698,7 +704,7 @@ func TestReconcileNotFoundForgetsMetrics(t *testing.T) {
 
 	// The deletion runs the removal: no transport pod is a member, so the
 	// finalizer goes at once and the endpoint with it.
-	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	f.deleteEndpoint()
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.Equal(t, 0.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))

@@ -142,6 +142,57 @@ func TestGeneration(t *testing.T) {
 	assert.EqualError(t, err, "InferenceEndpoint y/x has no creation time")
 }
 
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the generation
+// starts at the creation time, rises to now after an in-place withdrawal,
+// strictly above the last one, and never goes down.
+func TestNextGeneration(t *testing.T) {
+	ep := endpoint()
+	base := created.UnixMilli()
+	later := created.Add(time.Hour)
+	tests := []struct {
+		name      string
+		recorded  int64
+		withdrawn bool
+		now       time.Time
+		want      int64
+	}{
+		{name: "first declaration", now: later, want: base},
+		{name: "declared, recorded", recorded: base, now: later, want: base},
+		{name: "a raised generation is kept", recorded: base + 5000, now: later, want: base + 5000},
+		{name: "a lower record is ignored", recorded: 1, now: later, want: base},
+		{name: "after a withdrawal: now", recorded: base, withdrawn: true, now: later, want: later.UnixMilli()},
+		{name: "after a withdrawal, status lost: now", withdrawn: true, now: later, want: later.UnixMilli()},
+		{name: "after a withdrawal, clock behind: one above", recorded: later.UnixMilli(), withdrawn: true, now: created, want: later.UnixMilli() + 1},
+		{name: "after a withdrawal, same millisecond: one above", recorded: later.UnixMilli(), withdrawn: true, now: later, want: later.UnixMilli() + 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, NextGeneration(ep, tt.recorded, tt.withdrawn, tt.now))
+		})
+	}
+	assert.Zero(t, NextGeneration(&pylonv1alpha1.InferenceEndpoint{}, 7, true, later), "no creation time")
+}
+
+// RenderAt writes the given generation; Render uses the creation time.
+func TestRenderAt(t *testing.T) {
+	ep := endpoint()
+	got, refusal := RenderAt(ep, teamA, nil, created.UnixMilli()+42)
+	require.Nil(t, refusal)
+	assert.Equal(t, created.UnixMilli()+42, got.Declaration.Generation)
+	assert.Contains(t, got.JSON, `"generation":1796342400042}`)
+
+	for _, gen := range []int64{0, -1} {
+		got, refusal = RenderAt(ep, teamA, nil, gen)
+		assert.Nil(t, got)
+		require.NotNil(t, refusal)
+		assert.Equal(t, pylonv1alpha1.L2AcceptedReasonInvalidDeclaration, refusal.Reason)
+	}
+	// The routing key is checked first.
+	_, refusal = RenderAt(ep, nil, nil, 0)
+	require.NotNil(t, refusal)
+	assert.Equal(t, pylonv1alpha1.L2AcceptedReasonNoRoutingKey, refusal.Reason)
+}
+
 // D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-16 (SRD BKD-05): the rendered
 // declaration, byte for byte.
 func TestRenderGolden(t *testing.T) {

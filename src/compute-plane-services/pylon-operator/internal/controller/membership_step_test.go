@@ -72,35 +72,50 @@ func transportPod(name string) []client.Object {
 }
 
 // fakeMembership is a fake metrics source: it returns the snapshots it is
-// given, the last one again once they run out, and counts its calls.
+// given, the last one again once they run out, and counts its calls. Each
+// read began at now, the fixture's clock, unless startedAt is set.
 type fakeMembership struct {
 	mu        sync.Mutex
 	snapshots []membership.Snapshot
-	err       error
+	// unread: no read has completed yet.
+	unread    bool
+	startedAt time.Time
+	now       func() time.Time
 	calls     int
+	forgotten []types.NamespacedName
 }
 
-func (m *fakeMembership) Read(_ context.Context, t membership.Target) (membership.Snapshot, error) {
+func (m *fakeMembership) Latest(_ context.Context, key types.NamespacedName, t membership.Target, _ time.Duration) (membership.Snapshot, time.Time, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
-	if t.Namespace != testNamespace || t.DeploymentName != "pylon-llama" || t.PodLabels[transport.EndpointLabel] != testName || t.OwnerUID != testUID {
-		return membership.Snapshot{}, fmt.Errorf("unexpected target %+v", t)
+	if key != testKey || t.Namespace != testNamespace || t.DeploymentName != "pylon-llama" || t.PodLabels[transport.EndpointLabel] != testName || t.OwnerUID != testUID {
+		panic(fmt.Sprintf("unexpected target %v %+v", key, t))
 	}
-	if m.err != nil {
-		return membership.Snapshot{}, m.err
+	if m.unread {
+		return membership.Snapshot{}, time.Time{}, false
+	}
+	at := m.startedAt
+	if at.IsZero() {
+		at = m.now()
 	}
 	if len(m.snapshots) == 0 {
-		return membership.Snapshot{}, nil
+		return membership.Snapshot{}, at, true
 	}
 	s := m.snapshots[0]
 	if len(m.snapshots) > 1 {
 		m.snapshots = m.snapshots[1:]
 	}
-	return s, nil
+	return s, at, true
 }
 
 func (m *fakeMembership) NextScrape(interval time.Duration) time.Duration { return interval }
+
+func (m *fakeMembership) Forget(key types.NamespacedName) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.forgotten = append(m.forgotten, key)
+}
 
 func (m *fakeMembership) set(snapshots ...membership.Snapshot) {
 	m.mu.Lock()
@@ -198,10 +213,14 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 	assert.Zero(t, f.endpoint().Status.L2.Stargates)
 	assert.Empty(t, f.endpoint().Status.L2.Replicas)
 
-	m.err = fmt.Errorf("cache not synced")
+	// Before the first read completes the conditions stay as they are and
+	// the endpoint is looked at again within a second.
 	f.backend.setModels(testModel)
-	_, err := f.reconcile()
-	require.EqualError(t, err, "step membership: cache not synced")
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	m.unread = true
+	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02): a failed scrape is not "not a member". A
@@ -253,4 +272,21 @@ func TestMembershipStepIgnoresPodsOutsideTheTransport(t *testing.T) {
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "TransportPodsNotRunning", "")
 	assert.Empty(t, f.endpoint().Status.L2.Replicas)
+}
+
+// A completed read enqueues its endpoint; a full queue drops it without
+// blocking the Poller.
+func TestCompletedReads(t *testing.T) {
+	p := membership.NewPoller(nil)
+	events := completedReads(p)
+	p.Notify(testKey)
+	e := <-events
+	assert.Equal(t, testKey, client.ObjectKeyFromObject(e.Object))
+	for range completedReadsBuffer + 1 {
+		p.Notify(testKey)
+	}
+	assert.Len(t, events, completedReadsBuffer)
+
+	// Only a Poller runs with the manager.
+	assert.NoError(t, (&membershipStep{reader: &fakeMembership{}}).SetupWithManager(context.Background(), nil, nil))
 }

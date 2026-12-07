@@ -69,17 +69,23 @@ const (
 //     pool back (D-PRL-02).
 //  2. Until the bound (--l2-removal-timeout from the deletion) it requeues,
 //     reporting L2Accepted False with reason Withdrawing, while any
-//     transport pod may still be a member: a pod scraped in this pass and
-//     found a member, or a running pod whose metrics could not be read in
-//     this pass (an earlier reading does not prove it left).
+//     transport pod may still be a member: no read of the pods' metrics has
+//     completed since the deletion, or the latest found a pod that is a
+//     member, or a running pod whose metrics it could not get (an earlier
+//     reading does not prove a pod left). The reads run in the background
+//     (membership.Poller), so the wait never blocks a worker.
 //  3. It releases the finalizer. Owner references then garbage-collect the
 //     Deployment, the ServiceAccount and the ConfigMap.
 //
 // The transport is left running until the release, since only running pods
 // can withdraw. A pod that is not running, or gone, counts as no member.
-// Once the bound has passed nothing holds the finalizer: neither a member
-// pod, nor unreadable metrics, nor a ConfigMap update that keeps failing
-// (for example one an admission policy denies).
+// The bound is measured from the deletionTimestamp and checked before
+// anything else, so once it has passed nothing holds the finalizer: neither
+// a member pod, nor unreadable metrics, nor a ConfigMap update that keeps
+// failing (for example one an admission policy denies). The flow creates
+// nothing, so a namespace being deleted, which refuses new objects, cannot
+// stop it: a ConfigMap the namespace controller deleted first counts as
+// withdrawn.
 //
 // Design note: the flow assumes background deletion, the kubectl and
 // client-go default: the finalizer keeps the endpoint, so garbage collection
@@ -96,12 +102,12 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 	if !controllerutil.ContainsFinalizer(ep, l2.Finalizer) {
 		return ctrl.Result{}, nil
 	}
+	// The bound comes first and depends on nothing but the deletion: no
+	// failing write and no unreadable pod can move it.
 	deadline := ep.DeletionTimestamp.Add(r.config.L2.RemovalTimeout)
 	now := r.now()
 	expired := !now.Before(deadline)
-	var members []string
-	unscraped := 0
-	var readErr error
+	w := withdrawal{fresh: true}
 	if r.transport != nil && r.membership != nil {
 		removed, err := r.transport.RemoveDeclaration(ctx, ep)
 		switch {
@@ -117,35 +123,26 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				"Removed %s from ConfigMap %q; waiting until no transport pod is a member of a Stargate replica, at the latest until %s",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), deadline.UTC().Format(time.RFC3339))
 		}
-		snap, err := r.membership.Read(ctx, transportTarget(ep, transport.DeploymentName(ep), transport.PodLabels(ep)))
-		if err != nil {
-			if !expired {
-				return ctrl.Result{}, err
-			}
-			readErr = err
-		}
-		members, unscraped = snap.Members(), snap.Unscraped()
-		if !expired && (len(members) > 0 || unscraped > 0) {
+		w = readWithdrawal(ctx, r.membership, ep, ep.DeletionTimestamp.Time, r.config.ScrapeInterval)
+		if !expired && !w.settled() {
 			original := ep.DeepCopy()
 			rc := newReconcileContext(ep, r.config)
+			rc.clock = r.now
 			rc.SetL2Accepted(metav1.ConditionFalse, pylonv1alpha1.L2AcceptedReasonWithdrawing,
-				fmt.Sprintf("The InferenceEndpoint is being deleted and %s is removed; %d of %d transport pods are still members of %d Stargate replicas, "+
-					"and the metrics of %d running pods could not be read. The finalizer %s is released when every pod is known to be a member of none, at the latest at %s",
-					l2.DeclarationKey, snap.MemberPods(), len(snap.Pods), len(members), unscraped, l2.Finalizer, deadline.UTC().Format(time.RFC3339)))
-			if ep.Status.L2 == nil {
-				ep.Status.L2 = &pylonv1alpha1.L2Status{}
+				fmt.Sprintf("The InferenceEndpoint is being deleted and %s is removed; %s. The finalizer %s is released when every pod is known to be a member of none, at the latest at %s",
+					l2.DeclarationKey, w.progress("the deletion"), l2.Finalizer, deadline.UTC().Format(time.RFC3339)))
+			if w.fresh {
+				if ep.Status.L2 == nil {
+					ep.Status.L2 = &pylonv1alpha1.L2Status{}
+				}
+				ep.Status.L2.Stargates = int32(len(w.members))
+				ep.Status.L2.Replicas = w.snap.Replicas()
 			}
-			ep.Status.L2.Stargates = int32(len(members))
-			ep.Status.L2.Replicas = snap.Replicas()
 			if err := r.patchStatus(ctx, original, ep); err != nil {
 				return r.metadataPatchFailed(ctx, key, fmt.Errorf("patching status: %w", err))
 			}
 			r.metrics.SetEndpointConditions(key.String(), ep.Status.Conditions)
-			wait := r.membership.NextScrape(r.config.ScrapeInterval)
-			if left := deadline.Sub(now); wait <= 0 || left < wait {
-				wait = left
-			}
-			return ctrl.Result{RequeueAfter: wait}, nil
+			return ctrl.Result{RequeueAfter: w.requeue(r.membership, r.config.ScrapeInterval, now, deadline)}, nil
 		}
 	}
 
@@ -155,19 +152,19 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 		return r.metadataPatchFailed(ctx, key, fmt.Errorf("removing finalizer %s: %w", l2.Finalizer, err))
 	}
 	switch {
-	case readErr != nil:
+	case !w.fresh:
 		r.recorder.Eventf(ep, corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"Could not read the transport pods' membership %s after the deletion: %v; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			r.config.L2.RemovalTimeout, readErr, l2.Finalizer)
-	case len(members) > 0 || unscraped > 0:
+			"No read of the transport pods' membership completed within %s of the deletion; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
+			r.config.L2.RemovalTimeout, l2.Finalizer)
+	case !w.settled():
 		r.recorder.Eventf(ep, corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
 			"%s after the deletion, transport pods were still members of %d Stargate replicas and the metrics of %d running pods could not be read; "+
 				"released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			r.config.L2.RemovalTimeout, len(members), unscraped, l2.Finalizer)
+			r.config.L2.RemovalTimeout, len(w.members), w.unscraped, l2.Finalizer)
 	default:
 		r.recorder.Eventf(ep, corev1.EventTypeNormal, EventReasonPoolWithdrawn,
 			"No transport pod is a member of a Stargate replica; released the finalizer %s", l2.Finalizer)
 	}
-	log.FromContext(ctx).Info("Released the finalizer", "finalizer", l2.Finalizer, "stillMemberOf", len(members), "unscrapedPods", unscraped)
+	log.FromContext(ctx).Info("Released the finalizer", "finalizer", l2.Finalizer, "freshRead", w.fresh, "stillMemberOf", len(w.members), "unscrapedPods", w.unscraped)
 	return ctrl.Result{}, nil
 }

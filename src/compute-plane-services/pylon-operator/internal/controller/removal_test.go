@@ -40,16 +40,26 @@ import (
 )
 
 // deleted reconciles the endpoint once, so the pool and the finalizer exist,
-// then deletes it; the API server only marks it deleted at f.now.
+// then deletes it.
 func (f *fixture) deleted() {
 	f.t.Helper()
 	f.mustReconcile()
 	ep := f.endpoint()
 	require.Contains(f.t, ep.Finalizers, l2.Finalizer)
 	require.Contains(f.t, f.declaration(), `"generation":1796342400000`)
-	require.NoError(f.t, f.client.Delete(context.Background(), ep))
-	require.False(f.t, f.endpoint().DeletionTimestamp.IsZero())
+	f.deleteEndpoint()
 	f.events()
+}
+
+// deleteEndpoint deletes the endpoint. The fake API server marks it deleted
+// at the wall clock, so the fixture's clock moves there: membership reads
+// then begin after the deletion.
+func (f *fixture) deleteEndpoint() {
+	f.t.Helper()
+	require.NoError(f.t, f.client.Delete(context.Background(), f.endpoint()))
+	ep := f.endpoint()
+	require.False(f.t, ep.DeletionTimestamp.IsZero())
+	f.now = ep.DeletionTimestamp.Time
 }
 
 func (f *fixture) gone() bool {
@@ -231,18 +241,34 @@ func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[1], "Normal PoolWithdrawn"), events[1])
 }
 
-// A membership read that fails at the bound releases the finalizer too.
-func TestRemovalBoundWhenMembershipCannotBeRead(t *testing.T) {
+// D-DEP-13 (SRD MDL-16, PRL-02): only a read that began after the deletion
+// counts, and none completing by the bound does not hold the finalizer.
+func TestRemovalWaitsForAFreshRead(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
 	f.deleted()
-	m.err = fmt.Errorf("cache not synced")
-	f.now = f.endpoint().DeletionTimestamp.Add(2 * time.Minute)
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+
+	// A non-member reading from before the deletion proves nothing.
+	m.startedAt = deletedAt.Add(-time.Second)
+	f.now = deletedAt.Add(time.Second)
+	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+	assert.False(t, f.gone())
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "Withdrawing",
+		"The InferenceEndpoint is being deleted and pool.json is removed; no read of the transport pods' metrics has completed since the deletion. "+
+			"The finalizer l2.nvidia.com/pool is released when every pod is known to be a member of none, at the latest at "+
+			deletedAt.Add(2*time.Minute).UTC().Format(time.RFC3339))
+	f.events()
+
+	// No read completes at all: held until the bound, then released.
+	m.unread = true
+	f.now = deletedAt.Add(2*time.Minute - 500*time.Millisecond)
+	assert.Equal(t, reconcile.Result{RequeueAfter: 500 * time.Millisecond}, f.mustReconcile())
+	f.now = deletedAt.Add(2 * time.Minute)
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.True(t, f.gone())
-	events := f.events()
-	require.Len(t, events, 2)
-	assert.True(t, strings.HasPrefix(events[1], "Warning PoolWithdrawalTimedOut Could not read the transport pods' membership 2m0s after the deletion: cache not synced"), events[1])
+	assert.Equal(t, []string{"Warning PoolWithdrawalTimedOut No read of the transport pods' membership completed within 2m0s of the deletion; " +
+		"released the finalizer l2.nvidia.com/pool, so the pool leaves L2 when the pods stop and Stargate's lease expires"}, f.events())
 }
 
 // A pool that never ran is released at once, and so is one whose pods are
@@ -255,7 +281,7 @@ func TestRemovalWithoutMembers(t *testing.T) {
 	f := newFixture(t, withObjects(objs...))
 	f.mustReconcile()
 	assert.Equal(t, []string{"example.com/keep", l2.Finalizer}, f.endpoint().Finalizers)
-	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	f.deleteEndpoint()
 	f.events()
 
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
@@ -268,16 +294,6 @@ func TestRemovalWithoutMembers(t *testing.T) {
 }
 
 func TestRemovalErrors(t *testing.T) {
-	t.Run("membership read", func(t *testing.T) {
-		m := &fakeMembership{}
-		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
-		f.deleted()
-		m.err = fmt.Errorf("cache not synced")
-		_, err := f.reconcile()
-		require.EqualError(t, err, "cache not synced")
-		assert.Contains(t, f.endpoint().Finalizers, l2.Finalizer)
-	})
-
 	t.Run("declaration update", func(t *testing.T) {
 		var failing bool
 		f := newFixture(t, withObjects(healthyObjects()...), withInterceptors(interceptor.Funcs{
@@ -345,9 +361,9 @@ func TestRemovalWithoutAPool(t *testing.T) {
 	ep.Finalizers = []string{l2.Finalizer}
 	f := newFixture(t, withObjects(ep), withSteps())
 	f.reconciler.transport, f.reconciler.membership = nil, nil
-	require.NoError(t, f.client.Delete(context.Background(), f.endpoint()))
+	f.deleteEndpoint()
 	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
 	assert.True(t, f.gone())
 }
 
-var _ MembershipReader = &membership.Observer{}
+var _ MembershipReader = &membership.Poller{}

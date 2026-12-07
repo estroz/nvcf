@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -509,8 +510,114 @@ func TestDefaults(t *testing.T) {
 	o := New(nil, nil)
 	assert.Equal(t, DefaultTimeout, o.Timeout)
 	assert.Equal(t, 15*time.Second, o.MaxReuse, "three default scrape intervals")
+	assert.Equal(t, DefaultMaxParallel, o.MaxParallel)
+	assert.Equal(t, 2*DefaultTimeout, o.Deadline)
+	assert.Equal(t, DefaultMaxParallel, (&Observer{}).maxParallel())
+	assert.Equal(t, DefaultDeadline, (&Observer{}).deadline())
+	assert.Equal(t, DefaultMaxInFlight, NewPoller(o).MaxInFlight)
 	assert.NotNil(t, o.Client)
 	assert.WithinDuration(t, time.Now(), o.now(), time.Minute)
 	assert.WithinDuration(t, time.Now(), (&Observer{}).now(), time.Minute)
 	assert.Equal(t, "http://10.0.0.9:9089/metrics", o.MetricsURL(&corev1.Pod{Status: corev1.PodStatus{PodIP: "10.0.0.9"}}))
+}
+
+// newObserverWith is newObserver with a handler of its own for every pod.
+func newObserverWith(t *testing.T, h http.Handler, objs ...client.Object) *Observer {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	scheme := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(scheme))
+	o := New(fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), nil)
+	o.MetricsURL = func(pod *corev1.Pod) string { return srv.URL + "/" + pod.Name }
+	return o
+}
+
+// The tenant controls /metrics, so a redirect is a failed scrape and is
+// never followed.
+func TestReadFollowsNoRedirect(t *testing.T) {
+	var followed atomic.Bool
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		followed.Store(true)
+		_, _ = w.Write([]byte("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n"))
+	}))
+	t.Cleanup(elsewhere.Close)
+	o := newObserverWith(t, http.RedirectHandler(elsewhere.URL+"/internal", http.StatusFound),
+		transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	snap, err := o.Read(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, snap.Pods, 1)
+	assert.False(t, snap.Pods[0].Scraped)
+	assert.Equal(t, 1, snap.Unscraped())
+	assert.False(t, followed.Load(), "the redirect is not followed")
+}
+
+// D-DEP-12 (SRD OBS-11): one transport's pods are scraped at most
+// MaxParallel at once.
+func TestReadBoundsParallelScrapes(t *testing.T) {
+	var mu sync.Mutex
+	inFlight, peak := 0, 0
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		inFlight++
+		peak = max(peak, inFlight)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
+		_, _ = w.Write([]byte("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n"))
+	})
+	var pods []client.Object
+	for i := range 12 {
+		pods = append(pods, pod(fmt.Sprintf("pylon-llama-%02d", i), corev1.PodRunning, "10.0.0.1"))
+	}
+	o := newObserverWith(t, h, transportObjects(pods...)...)
+	o.MaxParallel = 3
+	snap, err := o.Read(context.Background(), target)
+	require.NoError(t, err)
+	assert.Equal(t, 12, snap.MemberPods())
+	assert.LessOrEqual(t, peak, 3)
+	assert.Positive(t, peak)
+}
+
+// D-DEP-12 (SRD OBS-11): one Read ends at its deadline however many pods
+// hang; a pod not scraped by then is a failed scrape.
+func TestReadDeadline(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	h := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	})
+	var pods []client.Object
+	for i := range 4 {
+		pods = append(pods, pod(fmt.Sprintf("pylon-llama-%02d", i), corev1.PodRunning, "10.0.0.1"))
+	}
+	o := newObserverWith(t, h, transportObjects(pods...)...)
+	m := metrics.New()
+	o.Metrics = m
+	o.MaxParallel = 1
+	o.Timeout = time.Minute
+	o.Deadline = 100 * time.Millisecond
+	start := time.Now()
+	snap, err := o.Read(context.Background(), target)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 5*time.Second)
+	assert.Equal(t, 4, snap.Unscraped())
+	reg := prometheus.NewRegistry()
+	require.NoError(t, m.Register(reg))
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	var failures float64
+	for _, f := range families {
+		if f.GetName() == "nvcf_pylon_operator_scrape_failures_total" {
+			for _, s := range f.GetMetric() {
+				failures += s.GetCounter().GetValue()
+			}
+		}
+	}
+	assert.Equal(t, 4.0, failures, "each pod counts one failure")
 }

@@ -65,6 +65,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 )
@@ -265,6 +266,35 @@ func Generation(ep *pylonv1alpha1.InferenceEndpoint) (int64, error) {
 	return ms, nil
 }
 
+// D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): a generation that
+// rises on every re-declaration after an in-place withdrawal.
+//
+// NextGeneration is the generation of ep's next declaration. It starts at
+// the creation time in Unix milliseconds and never goes below recorded, the
+// generation the operator last declared (status.l2.generation; 0 when the
+// status is lost, which falls back to the creation time). When the pool was
+// withdrawn in place since (withdrawn), it rises to now in Unix
+// milliseconds, and above recorded in any case, so Stargate's tombstone for
+// the withdrawn generation lets the replicas rejoin at once. It is 0 for an
+// endpoint without a creation time, which RenderAt refuses.
+//
+// Design note: when the status is lost while a raised generation is
+// declared, the next declaration falls back to the creation time, which
+// lowers it. Stargate then refuses the pool only while it holds a tombstone
+// at or above the creation time (a withdrawal in the last hold period), as
+// the SDD accepts for this case.
+func NextGeneration(ep *pylonv1alpha1.InferenceEndpoint, recorded int64, withdrawn bool, now time.Time) int64 {
+	base, err := Generation(ep)
+	if err != nil {
+		return 0
+	}
+	base = max(base, recorded)
+	if withdrawn {
+		return max(now.UnixMilli(), base+1)
+	}
+	return base
+}
+
 // PoolID is the pool's identity at Stargate: <cluster>/<namespace>/<service
 // account>, which Stargate derives from the pool token (D-SEC-05).
 func PoolID(clusterID, namespace, serviceAccount string) string {
@@ -282,6 +312,17 @@ func PoolID(clusterID, namespace, serviceAccount string) string {
 // name, no generation, a weight outside 0 to 100, or more than
 // MaxDeclarationBytes.
 func Render(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]string, allowed []string) (*Rendered, *Refusal) {
+	generation, err := Generation(ep)
+	if err != nil {
+		generation = 0
+	}
+	return RenderAt(ep, namespaceLabels, allowed, generation)
+}
+
+// RenderAt is Render with the declaration's generation given, as
+// NextGeneration computes it. A generation below 1 refuses the declaration
+// as InvalidDeclaration: the endpoint has no creation time.
+func RenderAt(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]string, allowed []string, generation int64) (*Rendered, *Refusal) {
 	routingKey, ok := namespaceLabels[RoutingKeyLabel]
 	if !ok || routingKey == "" {
 		return nil, &Refusal{
@@ -296,9 +337,8 @@ func Render(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]stri
 	if strings.TrimSpace(ep.Spec.ModelName) == "" {
 		return invalid("spec.modelName is blank; a pool declaration needs a model name")
 	}
-	generation, err := Generation(ep)
-	if err != nil {
-		return invalid("%v", err)
+	if generation < 1 {
+		return invalid("InferenceEndpoint %s/%s has no creation time", ep.Namespace, ep.Name)
 	}
 	var requested []string
 	var weight *int32

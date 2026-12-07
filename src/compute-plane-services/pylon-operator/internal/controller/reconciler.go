@@ -155,6 +155,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	original := ep.DeepCopy()
 	rc := newReconcileContext(ep, r.config)
+	rc.clock = r.now
 	stepErr := r.runSteps(ctx, rc)
 	if stepErr == nil {
 		ep.Status.ObservedGeneration = ep.Generation
@@ -187,9 +188,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	return ctrl.Result{RequeueAfter: rc.requeueAfter}, nil
 }
 
-// forget drops the metrics of an endpoint that no longer exists.
+// forget drops the metrics and the membership snapshots of an endpoint that
+// no longer exists.
 func (r *Reconciler) forget(key types.NamespacedName) {
 	r.metrics.ForgetEndpoint(key.String())
+	if r.membership != nil {
+		r.membership.Forget(key)
+	}
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): the finalizer is on the endpoint before any

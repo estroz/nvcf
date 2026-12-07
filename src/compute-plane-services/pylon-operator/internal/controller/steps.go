@@ -52,23 +52,26 @@ const EventReasonGPUProductChanged = "GPUProductChanged"
 //  2. health: compute Ready.
 //  3. gpu: compute status.gpu.
 //  4. transport: render the pool declaration from the spec, the namespace's
-//     routing key label and the platform's feature allow-list; write the
+//     routing key label and the platform's feature allow-list, with a
+//     generation raised after an in-place withdrawal; write the
 //     ServiceAccount, the declaration ConfigMap, the L2 CA copy and the
-//     transport Deployment; set L2Accepted and the declaration part of
-//     status.l2; record ReconcileContext.Transport; and set the fast
-//     negatives of L2Routable and L2Coverage (ScaledToZero, NotAccepted).
-//  5. membership: scrape the transport pods' metrics and compute L2Routable,
-//     L2Coverage and the membership part of status.l2 when step 4 set no
-//     fast negative.
+//     transport Deployment, or withdraw a refused pool in place; set
+//     L2Accepted and the declaration part of status.l2; record
+//     ReconcileContext.Transport; and set the fast negatives of L2Routable
+//     and L2Coverage (ScaledToZero, NotAccepted).
+//  5. membership: take the latest background read of the transport pods'
+//     metrics and compute L2Routable, L2Coverage and the membership part of
+//     status.l2 when step 4 set no fast negative.
 //
 // reader reads Namespaces and lists InferenceEndpoints for the transport
-// step's watches; m reads the transport pods' membership.
+// step's watches; m gives the transport pods' membership, for status and for
+// an in-place withdrawal.
 func DefaultSteps(reader client.Reader, p *prober.Prober, g *gpu.Resolver, t *transport.Reconciler, m MembershipReader) []Step {
 	return []Step{
 		&backendStep{reader: reader},
 		&healthStep{prober: p},
 		&gpuStep{resolver: g},
-		&transportStep{reconciler: t, reader: reader},
+		&transportStep{reconciler: t, reader: reader, membership: m},
 		&membershipStep{reader: m},
 	}
 }

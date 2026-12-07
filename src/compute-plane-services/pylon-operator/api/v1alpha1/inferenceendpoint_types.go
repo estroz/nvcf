@@ -182,10 +182,21 @@ type L2Status struct {
 	// +optional
 	RoutingKey string `json:"routingKey,omitempty"`
 
-	// Generation is the declaration's generation: the endpoint's creation
-	// time in Unix milliseconds.
+	// Generation is the generation the operator last declared. It starts at
+	// the endpoint's creation time in Unix milliseconds and rises to the
+	// current time when the pool is declared again after an in-place
+	// withdrawal; it never goes down. It is kept while the pool is
+	// withdrawn.
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
+
+	// WithdrawnAt is when the operator withdrew the pool in place: the
+	// declaration was refused (for example the namespace lost its routing
+	// key label) while the endpoint lives, so pool.json was removed and the
+	// transport is scaled to zero once no pod is a member. The next
+	// declaration raises the generation and clears it.
+	// +optional
+	WithdrawnAt *metav1.Time `json:"withdrawnAt,omitempty"`
 
 	// Features are the features the declaration announces: supported by the
 	// backend kind, allowed by the platform and requested in spec.l2.

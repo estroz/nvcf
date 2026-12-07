@@ -90,6 +90,11 @@ const (
 	ReuseIntervals = 3
 	// DefaultMaxReuse is MaxReuse for the default scrape interval.
 	DefaultMaxReuse = ReuseIntervals * 5 * time.Second
+	// DefaultMaxParallel bounds the pods of one transport scraped at once.
+	DefaultMaxParallel = 8
+	// DefaultDeadline bounds one Read: listing and every scrape. A pod not
+	// scraped by then counts as a failed scrape.
+	DefaultDeadline = 2 * DefaultTimeout
 
 	// maxListed caps the Stargate replicas quoted in a message.
 	maxListed = 3
@@ -223,6 +228,10 @@ type Observer struct {
 	MetricsURL func(*corev1.Pod) string
 	// Timeout bounds each scrape.
 	Timeout time.Duration
+	// MaxParallel bounds the pods scraped at once in one Read.
+	MaxParallel int
+	// Deadline bounds one Read.
+	Deadline time.Duration
 	// MaxReuse is how long a pod's last good reading stands in for failed
 	// scrapes; ReuseIntervals scrape intervals in the operator.
 	MaxReuse time.Duration
@@ -238,17 +247,27 @@ type Observer struct {
 }
 
 // New returns an Observer that scrapes pods by IP on transport.MetricsPort.
+// Its HTTP client follows no redirect: a pod's /metrics is the tenant's
+// code, and must not send the operator anywhere else.
 func New(reader client.Reader, m *metrics.Metrics) *Observer {
 	return &Observer{
-		Reader:     reader,
-		Client:     &http.Client{},
-		MetricsURL: PodMetricsURL,
-		Timeout:    DefaultTimeout,
-		MaxReuse:   DefaultMaxReuse,
-		Metrics:    m,
-		Now:        time.Now,
-		Rand:       rand.Float64,
+		Reader:      reader,
+		Client:      NoRedirectClient(),
+		MetricsURL:  PodMetricsURL,
+		Timeout:     DefaultTimeout,
+		MaxParallel: DefaultMaxParallel,
+		Deadline:    DefaultDeadline,
+		MaxReuse:    DefaultMaxReuse,
+		Metrics:     m,
+		Now:         time.Now,
+		Rand:        rand.Float64,
 	}
+}
+
+// NoRedirectClient is an HTTP client that returns a redirect response as is,
+// which the scrape then refuses as a non-2xx status.
+func NoRedirectClient() *http.Client {
+	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 // PodMetricsURL is http://<pod IP>:<transport.MetricsPort>/metrics.
@@ -274,6 +293,20 @@ func (o *Observer) timeout() time.Duration {
 		return o.Timeout
 	}
 	return DefaultTimeout
+}
+
+func (o *Observer) maxParallel() int {
+	if o.MaxParallel > 0 {
+		return o.MaxParallel
+	}
+	return DefaultMaxParallel
+}
+
+func (o *Observer) deadline() time.Duration {
+	if o.Deadline > 0 {
+		return o.Deadline
+	}
+	return DefaultDeadline
 }
 
 func (o *Observer) now() time.Time {
@@ -333,16 +366,21 @@ func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, e
 }
 
 // Read lists t's transport pods and scrapes every running pod with an IP,
-// concurrently, so one call waits at most one timeout. A pod whose scrape
-// fails keeps its last good reading for MaxReuse; after that its membership
-// is unknown (Pod.Known). Each failure is counted and logged at V(1).
+// at most MaxParallel at once and within Deadline overall; a pod not
+// scraped by then counts as a failed scrape. A pod whose scrape fails keeps
+// its last good reading for MaxReuse; after that its membership is unknown
+// (Pod.Known). Each failure is counted and logged at V(1). Read blocks on
+// the network: the operator calls it from a Poller, never from a reconcile.
 func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, o.deadline())
+	defer cancel()
 	items, err := o.transportPods(ctx, t)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	pods := make([]Pod, len(items))
 	fresh := make([]bool, len(items))
+	slots := make(chan struct{}, o.maxParallel())
 	var wg sync.WaitGroup
 	for i := range items {
 		pod := &items[i]
@@ -353,6 +391,13 @@ func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 		wg.Add(1)
 		go func(i int, pod *corev1.Pod) {
 			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				o.Metrics.IncScrapeFailure(metrics.ScrapeFailureTimeout)
+				return
+			}
 			url := o.MetricsURL(pod)
 			s, err := o.scrape(ctx, url)
 			if err != nil {
@@ -415,12 +460,13 @@ type Verdict[R ~string] struct {
 //
 // Routable applies the reasons of L2Routable in order: Member when any pod
 // is known to be a member of any Stargate replica, whatever the backend does
-// (Ready False with L2Routable True is the shape of a backend outage);
-// TransportPodsNotRunning when no pod runs; Unknown with MetricsUnavailable
-// while a running pod's membership is unknown, since that pod may be the
-// member; WaitingForUpstream while Ready is not True, since Pylon waits for
-// the backend before it joins; Pending while no pod reports a Stargate
-// replica; NotMember otherwise. st is the transport step's State and ready
+// (Ready False with L2Routable True is the shape of a backend outage), even
+// while a refused pool is withdrawn in place; NotAccepted otherwise while it
+// is withdrawn; TransportPodsNotRunning when no pod runs; Unknown with
+// MetricsUnavailable while a running pod's membership is unknown, since that
+// pod may be the member; WaitingForUpstream while Ready is not True, since
+// Pylon waits for the backend before it joins; Pending while no pod reports
+// a Stargate replica; NotMember otherwise. st is the transport step's State and ready
 // is whether Ready is True.
 func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.L2RoutableReason] {
 	members := s.Members()
@@ -431,6 +477,13 @@ func Routable(s Snapshot, ready bool, st transport.State) Verdict[pylonv1alpha1.
 			Reason: pylonv1alpha1.L2RoutableReasonMember,
 			Message: fmt.Sprintf("%d of %d transport pods are members of %s",
 				s.MemberPods(), len(s.Pods), describe(members)),
+		}
+	case st.Withdrawing:
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
+			Message: "L2Accepted is False and the pool is withdrawn; no transport pod is known to be a member, " +
+				"and the transport is scaled to zero once none may be",
 		}
 	case s.Running() == 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{

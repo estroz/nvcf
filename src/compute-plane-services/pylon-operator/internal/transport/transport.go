@@ -33,7 +33,8 @@ limitations under the License.
 //     subPath and is not part of the pod template, so tuning never rolls
 //     the pods.
 //   - D-DEP-13 (SRD MDL-16, PRL-02): RemoveDeclaration removes pool.json
-//     from the ConfigMap and keeps the ConfigMap.
+//     from the ConfigMap and keeps the ConfigMap; a refused pool keeps its
+//     transport running (withdrawing) until the pods have withdrawn.
 //   - D-DEP-14 (SRD MDL-17, SVC-04, SVC-06): idempotent writes, only to
 //     objects that carry the managed-by label and the endpoint's owner
 //     reference; a same-named object that does not is reported, never
@@ -42,6 +43,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 
@@ -90,8 +92,15 @@ type State struct {
 	// ModelNameMismatch.
 	ScaledToZero bool
 	// NotAccepted is true when no declaration was rendered: no pool objects
-	// are written and an existing transport is scaled to zero.
+	// are written and an existing transport is scaled to zero, unless
+	// Withdrawing.
 	NotAccepted bool
+	// Withdrawing is true while a pool withdrawn in place keeps its
+	// transport running, so its pods can withdraw before it is scaled to
+	// zero.
+	Withdrawing bool
+	// ScaledDown is true when this reconcile scaled the transport to zero.
+	ScaledDown bool
 	// Problem is set when the pool could not be rendered.
 	Problem *Problem
 }
@@ -113,7 +122,7 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
 				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
 		}, true
-	case s.NotAccepted:
+	case s.NotAccepted && !s.Withdrawing:
 		return FastNegative{
 			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
 			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
@@ -143,20 +152,23 @@ func (r *Reconciler) Config() config.Config {
 // Reconcile brings the pool of ep to its desired state and reports it. ep is
 // the reconcile's working copy: the Ready condition is the one computed
 // earlier in the same reconcile. decl is the rendered declaration, or nil
-// when it was refused.
+// when it was refused. withdrawing, with no declaration, keeps a running
+// transport from being scaled to zero while the pool is withdrawn in place;
+// it never scales one up.
 //
 // The objects are written in order: ServiceAccount, declaration ConfigMap,
 // L2 CA copy, Deployment, so a new pod always finds its identity and
 // declaration. The Deployment is created before the backend exists, since
-// Pylon waits for the upstream. With no declaration nothing is created, and
-// an existing Deployment is scaled to zero without a withdrawal: its pods
-// stop and the pool's lease expires, so a later declaration with the same
-// generation is not fenced. On a Problem the Deployment is neither created
-// nor updated, except that it is still scaled to zero.
-func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (State, error) {
+// Pylon waits for the upstream. With no declaration nothing is created; the
+// caller withdraws a rendered pool in place first (RemoveDeclaration, with
+// withdrawing set until no pod is a member), and an existing Deployment is
+// then scaled to zero. On a Problem the Deployment is neither created nor
+// updated, except that it is still scaled to zero.
+func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered, withdrawing bool) (State, error) {
 	mismatch := scaledToZero(ep)
+	holding := decl == nil && withdrawing && !mismatch
 	replicas := r.config.TransportReplicas
-	if mismatch || decl == nil {
+	if mismatch || (decl == nil && !holding) {
 		replicas = 0
 	}
 	desired := Deployment(ep, r.config, replicas)
@@ -193,8 +205,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 					return st, err
 				}
 				log.FromContext(ctx).Info("Scaled the transport Deployment to zero", "modelNameMismatch", mismatch, "declared", decl != nil)
-				st.DesiredReplicas = 0
+				st.DesiredReplicas, st.ScaledDown = 0, true
 			}
+			st.Withdrawing = holding && st.DesiredReplicas > 0
 		}
 		return st, nil
 	}
@@ -351,6 +364,43 @@ func (r *Reconciler) ensureDeclaration(ctx context.Context, ep *pylonv1alpha1.In
 	}
 	log.FromContext(ctx).Info("Updated the pool declaration", "configMap", desired.Name)
 	return nil, nil
+}
+
+// Declared is what an endpoint's declaration ConfigMap holds.
+type Declared struct {
+	// Exists is true when the ConfigMap exists and the endpoint controls it.
+	Exists bool
+	// Declared is true when it holds pool.json. A ConfigMap without the key
+	// is a pool withdrawn in place, or being removed.
+	Declared bool
+	// Generation is the generation in pool.json; 0 when there is none.
+	Generation int64
+}
+
+// Declaration reads the endpoint's declaration ConfigMap. One the endpoint
+// does not control counts as absent.
+func (r *Reconciler) Declaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (Declared, error) {
+	cm := &corev1.ConfigMap{}
+	if err := r.client.Get(ctx, client.ObjectKey{Namespace: ep.Namespace, Name: DeclarationConfigMapName(ep)}, cm); err != nil {
+		if apierrors.IsNotFound(err) {
+			return Declared{}, nil
+		}
+		return Declared{}, fmt.Errorf("reading ConfigMap %q: %w", DeclarationConfigMapName(ep), err)
+	}
+	if !metav1.IsControlledBy(cm, ep) {
+		return Declared{}, nil
+	}
+	d := Declared{Exists: true}
+	data, ok := cm.Data[l2.DeclarationKey]
+	if !ok {
+		return d, nil
+	}
+	d.Declared = true
+	var decl l2.Declaration
+	if err := json.Unmarshal([]byte(data), &decl); err == nil {
+		d.Generation = decl.Generation
+	}
+	return d, nil
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): withdraw by removing the key, not the

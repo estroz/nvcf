@@ -82,6 +82,15 @@ type ReconcileContext struct {
 
 	requeueAfter time.Duration
 	events       []pendingEvent
+	clock        func() time.Time
+}
+
+// Now is the reconcile's clock.
+func (rc *ReconcileContext) Now() time.Time {
+	if rc.clock != nil {
+		return rc.clock()
+	}
+	return time.Now()
 }
 
 type pendingEvent struct {

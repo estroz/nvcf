@@ -7,6 +7,7 @@ go_library(
     name = "membership",
     srcs = [
         "membership.go",
+        "poller.go",
         "scrape.go",
     ],
     importpath = "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership",
@@ -38,6 +39,7 @@ go_test(
     name = "membership_test",
     srcs = [
         "membership_test.go",
+        "poller_test.go",
         "scrape_test.go",
     ],
     embed = [":membership"],

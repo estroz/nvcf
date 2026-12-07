@@ -121,19 +121,20 @@ var knownFeatures = []string{
 // supportedFeatures is the static support table of backend kind openai_http
 // with Pylon as its pool proxy:
 //   - kv_aware_selection: Stargate keeps a conversation on the pool that
-//     served its first turn; the pool only has to serve it, which any engine
-//     with a prefix cache benefits from.
-//   - stateful_responses: Pylon forwards Responses requests unchanged, so a
-//     pool whose engine keeps Responses state can serve stateful requests.
-//     Whether the engine does is the owner's knowledge, which is why the
-//     owner turns it on.
+//     served its first turn. That works at pool level, whatever the pool does
+//     inside, and any engine with a prefix cache benefits from it.
 //
-// Not supported: token_input (needs the Dynamo frontend's nvext token_data
-// handling), mid_stream_migration and rendered_requests (P2, implemented by
-// no pool proxy).
+// Not supported:
+//   - stateful_responses: Pylon reaches its engine through a ClusterIP
+//     Service (D-DEP-09), so it cannot keep a conversation on the engine
+//     replica that holds its Responses state; with per-replica stores, a
+//     previous_response_id would be lost on another replica (SDD D-PXY-08,
+//     Appendix B Q-10). Coordinator decision 2026-12-06.
+//   - token_input: needs the Dynamo frontend's nvext token_data handling.
+//   - mid_stream_migration and rendered_requests: P2, implemented by no pool
+//     proxy.
 var supportedFeatures = map[string]bool{
-	FeatureKVAwareSelection:  true,
-	FeatureStatefulResponses: true,
+	FeatureKVAwareSelection: true,
 }
 
 // KnownFeature reports whether name is one of pool-link's feature names.
@@ -240,10 +241,10 @@ type Refusal struct {
 	Message string
 }
 
-// D-DEP-15 (SRD MDL-07, DSC-11) is out of scope of this slice: no L2Drain
-// resource exists yet. A platform drain is added here, as the one source of
-// the declaration's desired state (draining with a deadline); until then
-// every declaration is active, with no drain deadline.
+// desiredState is the one source of the declaration's desired state. The
+// platform drain (L2Drain) is not implemented in this slice; when it is, it
+// is added here (draining with a deadline). Until then every declaration is
+// active, with no drain deadline.
 func desiredState() string {
 	return desiredStateActive
 }

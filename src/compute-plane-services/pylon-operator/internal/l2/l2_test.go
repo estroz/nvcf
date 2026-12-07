@@ -66,20 +66,37 @@ func TestFeatures(t *testing.T) {
 			wantEnabled: []string{}, wantDropped: []DroppedFeature{{FeatureKVAwareSelection, DropNotAllowed}}},
 		{
 			name:        "all three sets",
-			requested:   []string{FeatureStatefulResponses, FeatureTokenInput, "from_the_future", FeatureKVAwareSelection, FeatureStatefulResponses},
+			requested:   []string{FeatureMidStreamMigration, FeatureTokenInput, "from_the_future", FeatureKVAwareSelection, FeatureMidStreamMigration},
 			allowed:     []string{FeatureKVAwareSelection, FeatureTokenInput},
 			wantEnabled: []string{FeatureKVAwareSelection},
 			wantDropped: []DroppedFeature{
-				{FeatureStatefulResponses, DropNotAllowed},
+				{FeatureMidStreamMigration, DropUnsupported},
 				{FeatureTokenInput, DropUnsupported},
 				{"from_the_future", DropUnknown},
 			},
 		},
 		{
-			name:        "announced in pool-link order",
-			requested:   []string{FeatureStatefulResponses, FeatureKVAwareSelection},
+			name:        "not allowed by the platform",
+			requested:   []string{FeatureKVAwareSelection},
+			allowed:     []string{FeatureTokenInput},
+			wantEnabled: []string{},
+			wantDropped: []DroppedFeature{{FeatureKVAwareSelection, DropNotAllowed}},
+		},
+		{
+			// Coordinator decision: Pylon reaches its engine through a
+			// ClusterIP Service, so it cannot keep Responses state on one
+			// engine replica (SDD Q-10).
+			name:        "stateful_responses is not supported behind a ClusterIP Service",
+			requested:   []string{FeatureStatefulResponses},
 			allowed:     all,
-			wantEnabled: []string{FeatureKVAwareSelection, FeatureStatefulResponses},
+			wantEnabled: []string{},
+			wantDropped: []DroppedFeature{{FeatureStatefulResponses, DropUnsupported}},
+		},
+		{
+			name:        "a feature requested twice is announced once",
+			requested:   []string{FeatureKVAwareSelection, FeatureKVAwareSelection},
+			allowed:     all,
+			wantEnabled: []string{FeatureKVAwareSelection},
 		},
 		{
 			name:        "P2 features are supported by no openai_http pool",
@@ -133,13 +150,13 @@ func TestRenderGolden(t *testing.T) {
 	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{FeatureStatefulResponses, FeatureKVAwareSelection, FeatureTokenInput}, Weight: ptr.To[int32](40)}
 	got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection, FeatureStatefulResponses})
 	require.Nil(t, refusal)
-	want := `{"backend_kind":"openai_http","features":["kv_aware_selection","stateful_responses"],"routing_key":"tenant-a",` +
+	want := `{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",` +
 		`"models":[{"name":"meta/llama-3.1-8b-instruct<&>"}],"desired_state":"active","weight":40,"generation":1796342400000}` + "\n"
 	assert.Equal(t, want, got.JSON)
-	assert.Equal(t, []DroppedFeature{{FeatureTokenInput, DropUnsupported}}, got.Dropped)
+	assert.Equal(t, []DroppedFeature{{FeatureStatefulResponses, DropUnsupported}, {FeatureTokenInput, DropUnsupported}}, got.Dropped)
 	assert.Equal(t, Declaration{
 		BackendKind:  "openai_http",
-		Features:     []string{FeatureKVAwareSelection, FeatureStatefulResponses},
+		Features:     []string{FeatureKVAwareSelection},
 		RoutingKey:   "tenant-a",
 		Models:       []Model{{Name: "meta/llama-3.1-8b-instruct<&>"}},
 		DesiredState: "active",
@@ -162,8 +179,8 @@ func TestRenderGolden(t *testing.T) {
 	assert.Contains(t, z.JSON, `"weight":0,`)
 }
 
-// The desired state has one source, which a platform drain (D-DEP-15, out of
-// scope) will extend.
+// The desired state has one source, which a platform drain (not implemented
+// here) will extend.
 func TestDesiredStateIsActive(t *testing.T) {
 	assert.Equal(t, "active", desiredState())
 }

@@ -701,6 +701,7 @@ func TestReconcileConflicts(t *testing.T) {
 	foreignCA := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: testCAConfigMap, Namespace: testNamespace}}
 	foreignDeployment := Deployment(endpoint(), testConfig(), 1)
 	foreignDeployment.OwnerReferences[0].UID = "someone-else"
+	foreignDeployment.OwnerReferences[0].Name = "someone-else"
 	tests := []struct {
 		name    string
 		objects []client.Object
@@ -740,6 +741,20 @@ func TestReconcileConflicts(t *testing.T) {
 			if tt.objects[0] == foreignDecl {
 				assert.Equal(t, "users-own", f.configMap(testNamespace, "pylon-llama-l2").Data["pool.json"])
 			}
+		})
+	}
+
+	// Recreated under the same name before garbage collection removed the
+	// previous endpoint's pool.
+	previous := endpointNamed(testNamespace, testName, "uid-previous")
+	for _, obj := range []client.Object{Deployment(previous, testConfig(), 1), ServiceAccount(previous), DeclarationConfigMap(previous, "{}")} {
+		t.Run(kindOf(obj)+" of the previous endpoint", func(t *testing.T) {
+			f := newFixture(t, testConfig(), caSource(), obj)
+			st := f.reconcile(endpoint())
+			require.NotNil(t, st.Problem)
+			assert.Equal(t, pylonv1alpha1.L2AcceptedReasonObjectConflict, st.Problem.Reason)
+			assert.Equal(t, fmt.Sprintf(`%s %q still belongs to a deleted InferenceEndpoint of the same name; the pool is rendered once garbage collection removes it`,
+				kindOf(obj), obj.GetName()), st.Problem.Message)
 		})
 	}
 

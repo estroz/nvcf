@@ -171,7 +171,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		existing = nil
 	}
 	if existing != nil && !metav1.IsControlledBy(existing, ep) {
-		st.Problem = conflict("Deployment", desired.Name, "is not controlled by this InferenceEndpoint")
+		st.Problem = notControlled("Deployment", existing, ep)
 		return st, nil
 	}
 
@@ -254,6 +254,21 @@ func conflict(kind, name, why string) *Problem {
 	}
 }
 
+// notControlled is the Problem of an object with the pool's name that ep
+// does not control. When an endpoint of the same name controls it, that
+// endpoint was deleted and this one recreated before garbage collection
+// removed the old pool, which clears by itself.
+func notControlled(kind string, obj metav1.Object, ep *pylonv1alpha1.InferenceEndpoint) *Problem {
+	if ref := metav1.GetControllerOf(obj); ref != nil && ref.Kind == endpointKind && ref.Name == ep.Name && ref.UID != ep.UID {
+		return &Problem{
+			Reason: pylonv1alpha1.L2AcceptedReasonObjectConflict,
+			Message: fmt.Sprintf("%s %q still belongs to a deleted InferenceEndpoint of the same name; the pool is rendered once garbage collection removes it",
+				kind, obj.GetName()),
+		}
+	}
+	return conflict(kind, obj.GetName(), "is not controlled by this InferenceEndpoint")
+}
+
 // D-DEP-09 (SRD PSA-08), D-DEP-14 (SRD MDL-17): the pool's identity, owned by
 // the endpoint.
 //
@@ -279,7 +294,7 @@ func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1
 		return nil, fmt.Errorf("reading ServiceAccount %q: %w", desired.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
-		return conflict("ServiceAccount", desired.Name, "is not controlled by this InferenceEndpoint"), nil
+		return notControlled("ServiceAccount", existing, ep), nil
 	}
 	updated := existing.DeepCopy()
 	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)
@@ -320,7 +335,7 @@ func (r *Reconciler) ensureDeclaration(ctx context.Context, ep *pylonv1alpha1.In
 		return nil, fmt.Errorf("reading ConfigMap %q: %w", desired.Name, err)
 	}
 	if !metav1.IsControlledBy(existing, ep) {
-		return conflict("ConfigMap", desired.Name, "is not controlled by this InferenceEndpoint"), nil
+		return notControlled("ConfigMap", existing, ep), nil
 	}
 	updated := existing.DeepCopy()
 	changed := mergeLabels(&updated.ObjectMeta, desired.Labels)

@@ -110,6 +110,15 @@ pub(super) async fn run(args: Args) -> Result<()> {
         );
     }
     // D-SEC-02 (SRD SEC-L2-02, PSA-01): say so before anything connects, not at the first call.
+    if let Some(pool) = plan.backend_tunnel.pool()
+        && pool.declaration.is_none()
+    {
+        warn!(
+            declaration = %pool.declaration_path,
+            "the L2 pool declaration file does not exist; starting withdrawn: announcing nothing \
+             until a valid declaration appears (D-PRL-02)"
+        );
+    }
     if let Some(seed) = plan
         .backend_tunnel
         .pool()
@@ -242,7 +251,8 @@ enum BackendTunnelStartup {
 /// The projected-token pool path's inputs, checked and with its files read at startup.
 pub(crate) struct PoolPathStartup {
     pub(crate) declaration_path: String,
-    pub(crate) declaration: PoolDeclaration,
+    /// `None` when the file did not exist at startup: Pylon starts withdrawn (D-PRL-02).
+    pub(crate) declaration: Option<PoolDeclaration>,
     pub(crate) token_file: String,
     pub(crate) replicas: PoolReplicas,
     pub(crate) replica_id: String,
@@ -632,7 +642,13 @@ fn pool_path_from_args(
         .or_else(|| nonblank_env(lookup, POD_UID_ENV))
         .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
         .unwrap_or_else(|| args.inference_server_id.clone());
-    let declaration = load_pool_declaration(std::path::Path::new(pool_config), &replica_id)?;
+    // D-PRL-02 (SRD PRL-02, DSC-07): a missing file starts the replica withdrawn (an operator
+    // withdrew the pool, or has not written the declaration yet); an invalid one fails startup.
+    let declaration = match load_pool_declaration(std::path::Path::new(pool_config), &replica_id) {
+        Ok(declaration) => Some(declaration),
+        Err(error) if error.is_not_found() => None,
+        Err(error) => return Err(error.into()),
+    };
     Ok(Some(PoolPathStartup {
         declaration_path: pool_config.to_owned(),
         declaration,
@@ -1200,7 +1216,10 @@ fn registration_config_from_plan(
 // no state, so Stargate never offers it; say so at startup instead of leaving a quiet gap.
 /// Warns for each declared model that Pylon's model source did not produce at startup.
 fn warn_undeclared_or_unserved_models(pool: &PoolPathStartup, served: &[String]) {
-    for model in &pool.declaration.models {
+    let Some(declaration) = &pool.declaration else {
+        return;
+    };
+    for model in &declaration.models {
         if !served.contains(&model.name) {
             warn!(
                 model = %model.name,
@@ -1607,6 +1626,25 @@ mod tests {
     }
 
     // D-PXY-01 (SRD PXY-01): seeds become replica targets (SNI from the name or the host), the
+    // D-PRL-02 (SRD PRL-02, DSC-07): a declaration file missing at startup starts the replica
+    // withdrawn; one that exists but is invalid still fails startup.
+    #[test]
+    fn a_missing_declaration_starts_withdrawn_and_an_invalid_one_fails() {
+        let files = PoolFiles::new();
+        let mut args = files.args();
+        args.extend(strings(&["--l2-seed", "127.0.0.1:50073"]));
+        std::fs::remove_file(files.path("pool.json")).unwrap();
+        let plan = try_plan(&args, &[]).unwrap();
+        assert!(plan.backend_tunnel.pool().unwrap().declaration.is_none());
+
+        std::fs::write(files.path("pool.json"), r#"{"models": []}"#).unwrap();
+        let Err(error) = try_plan(&args, &[]) else {
+            panic!("an invalid declaration should fail startup");
+        };
+        assert!(error.contains("invalid L2 pool declaration"), "{error}");
+        assert!(error.contains("at least one model"), "{error}");
+    }
+
     // replica ID falls back to the pod's identity, and the declaration is read at startup.
     #[test]
     fn pool_path_resolves_seeds_replica_id_trust_and_declaration() {
@@ -1636,8 +1674,9 @@ mod tests {
         );
         assert_eq!(pool.replica_id, "uid-1");
         assert!(matches!(pool.tls, TlsTrust::Roots(ref roots) if roots.len() == 1));
-        assert_eq!(pool.declaration.models[0].name, "model-a");
-        assert_eq!(pool.declaration.routing_key.as_deref(), Some("team-a"));
+        let declaration = pool.declaration.as_ref().expect("the declaration was read");
+        assert_eq!(declaration.models[0].name, "model-a");
+        assert_eq!(declaration.routing_key.as_deref(), Some("team-a"));
         assert_eq!(pool.token_file, files.path("token"));
 
         let replica_id = |env: &[(&str, &str)], extra: &[&str]| {

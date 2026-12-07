@@ -112,17 +112,19 @@
 //!   and retried on a sibling replica.
 //! - SDD 3.6, D-PRL-02 (PRL-02, DSC-07), the withdraw fence: after a withdraw Pylon closes its
 //!   tunnels, stops the discovery follower and stays up, unready, but keeps watching its
-//!   declaration file. A file that comes back with a `generation` strictly above the withdrawn one
-//!   (any generation, after a withdrawal without one, as pool-link and Stargate order them) goes to
-//!   `RelayRole::set_declaration` once the withdrawn tunnels have drained (so the pool is never
-//!   announced again on a dying tunnel), which rejoins: Pylon dials its tunnels again (a new run of
-//!   the supervisor or the tunnel set, and of the follower) and readiness waits for a new first
-//!   join (D-PXY-05). A file with an equal, lower or no generation leaves the pool withdrawn,
-//!   logged once: Stargate would refuse it (its tombstone for the withdrawn generation, or the
-//!   incarnation fence), and a restart announces it. The tunnels' run ends whenever the relay role
-//!   is withdrawn, also when pool-link withdrew it on a Stargate replica's `pool withdrawn`
-//!   refusal; Pylon then waits until the `withdraw` pool-link sent on the other control streams was
-//!   answered, so the Stargate replicas without the tombstone drop the pool too.
+//!   declaration file. A file that comes back at a generation that would rejoin
+//!   (`RelayRole::would_rejoin`: strictly above the withdrawn one, or any generation after a
+//!   withdrawal without one) goes to `RelayRole::set_declaration` once the withdrawn tunnels have
+//!   drained (so the pool is never announced again on a dying tunnel), which rejoins: Pylon dials
+//!   its tunnels again (a new run of the supervisor or the tunnel set, and of the follower) and
+//!   readiness waits for a new first join (D-PXY-05). A file with an equal, lower or no generation
+//!   leaves the pool withdrawn, logged once. The tunnels' run ends whenever the relay role is
+//!   withdrawn, also when pool-link withdrew it on a Stargate replica's `pool withdrawn` refusal;
+//!   Pylon then waits with `RelayRole::await_withdrawn` until the `withdraw` pool-link sent on the
+//!   other control streams was answered, and closes the tunnels only if the role is still
+//!   withdrawn: a declaration recreated during that wait is applied to the live tunnels, which are
+//!   kept. A declaration file missing at startup starts the replica withdrawn; it joins when a
+//!   valid declaration appears. `pylon_l2_withdrawn_generation` shows the withdrawal.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets
 //!   it both ways ([`crate::StartupReadiness::set_ready`]), for the engine's state and the
 //!   replica's shutdown.

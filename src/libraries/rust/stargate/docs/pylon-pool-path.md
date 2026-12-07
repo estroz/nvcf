@@ -47,7 +47,8 @@ both. Startup fails when:
 - neither or both of `--l2-discovery-seed` and `--l2-seed` are set;
 - the seed URL is invalid, or its trust bundle cannot be read;
 - neither or both of `--tls-cert-path` and `--quic-insecure` are set;
-- the declaration file is missing or invalid.
+- the declaration file is invalid (a missing file starts the replica
+  withdrawn instead, see [Withdraw](#withdraw)).
 
 On the pool path Pylon opens no listener and makes no registration call. Its
 only gRPC call is WatchStargates v2 to the discovery seed.
@@ -225,6 +226,7 @@ Membership stays visible to operators per Stargate replica:
 | --- | --- | --- |
 | `pylon_l2_stargate_member` | `stargate` (the Stargate replica ID) | 1 while that Stargate replica counts this replica a member, else 0; the series goes when the relay role forgets the replica |
 | `pylon_l2_joined` | none | 1 once this replica was first a member; from then readiness follows Pylon's own state |
+| `pylon_l2_withdrawn_generation` | none | 0 while the pool is announced (serving or draining); the withdrawn declaration's generation while withdrawn; -1 while withdrawn without a generation, also while a replica started without a declaration file waits for one ([Withdraw](#withdraw)) |
 
 A withdrawn Pylon closes its tunnels and has no other ingress on this path,
 so it turns unready until it rejoins ([Withdraw](#withdraw)); the SDD keeps a
@@ -283,12 +285,22 @@ withdrawn generation: it refuses this replica's next announcement with
 (the relay role's phase becomes `Withdrawn` with Stargate's reason) and sends
 `withdraw` at that generation on its other control streams, so Stargate
 replicas without the tombstone (restarted or new) drop the pool too. Pylon
-waits until those were answered (at most the withdraw timeout, 5 s), then
-closes its tunnels; it does not redial, and it rejoins as above when its file
-comes back with a higher generation. Every Stargate replica that took a
+waits until those were answered (pool-link's `await_withdrawn`, at most the
+withdraw timeout, 5 s), then closes its tunnels; it does not redial, and it
+rejoins as above when its file comes back with a higher generation. If the
+file comes back with a higher generation during that wait, Pylon applies it
+at once and keeps the tunnels: they announce the recreated declaration, and
+nothing is closed or redialed. Every Stargate replica that took a
 `withdraw` reports this replica `NotMember` with the reason `pool withdrawn`;
 readiness ignores it (the replica is withdrawn), and
 `pylon_l2_stargate_member` shows 0 until the series goes with the tunnel.
+
+A replica whose `--l2-pool-config` file does not exist at startup starts
+withdrawn: it dials nothing, announces nothing and is unready
+(`pylon_l2_withdrawn_generation` is -1). When a valid declaration appears, it
+joins, with or without a `generation`, and readiness follows the first-join
+rule. A file that exists but is invalid still fails startup. This lets a pod
+restart while its pool is withdrawn (its declaration removed) without failing.
 
 ## Not Covered Yet
 

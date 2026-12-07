@@ -157,7 +157,9 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
   `L2Routable=False/NotAccepted` and the transport at 0 replicas. Restored:
   accepted and routable again.
 - `InferenceEndpoint` deleted (D-DEP-13): `pool.json` is removed from the
-  ConfigMap first, the endpoint goes once no transport pod is a member, the
+  ConfigMap first; the endpoint is gone within 100 seconds, well before the
+  operator's 120 second removal bound, and carries the Event `PoolWithdrawn`
+  and no `PoolWithdrawalTimedOut`, so its pods withdrew the pool; the
   transport Deployment is garbage-collected and `GET /v1/models` no longer
   lists `test-model`.
 

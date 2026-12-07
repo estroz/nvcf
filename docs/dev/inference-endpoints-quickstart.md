@@ -445,10 +445,12 @@ The `InferenceEndpoint` fields:
   reads the `nvidia.com/gpu.product` label of the backend's nodes. k3d nodes
   have no such label, so the `GPU` column stays empty.
 - Optional `l2.features`: L2 features to turn on, by pool-link name. The pool
-  announces a feature only when backend kind `openai_http` supports it
-  (`kv_aware_selection`, `stateful_responses`) and the platform allows it
-  (`l2.allowedFeatures` of the chart). `L2Accepted` names every requested
-  feature that is dropped.
+  announces a feature only when backend kind `openai_http` supports it and
+  the platform allows it (`l2.allowedFeatures` of the chart). `L2Accepted`
+  names every requested feature that is dropped. `openai_http` pools support
+  `kv_aware_selection`; not `stateful_responses`, because Pylon reaches its
+  engine through a ClusterIP Service and cannot keep a conversation on one
+  engine replica.
 - Optional `l2.weight`: the pool's traffic weight, 0 to 100, for a gradual
   ramp. Unset means 100.
 
@@ -685,17 +687,25 @@ kubectl -n models describe inferenceendpoint test-model
 | `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: Stargate refused the announcement. Pylon logs Stargate's reason; no metric carries it. | Transport logs; the issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>` |
 | `L2Routable` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. | Fix `modelName` |
 | `L2Routable` | `NotAccepted` | `L2Accepted` is False, so no pool runs. | Fix `L2Accepted` first |
+| `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running transport pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. | Network access from `pylon-operator` to the pods' port 9089 (for example a NetworkPolicy); transport logs |
 | `L2Coverage` | `AllStargates` | True. Every Stargate replica a transport pod reports counts some transport pod a member. | |
 | `L2Coverage` | `Partial` | Some reported Stargate replica counts no transport pod a member. The message names them. | Transport logs for those replicas |
 | `L2Coverage` | `NotRoutable` | `L2Routable` is False. | Fix `L2Routable` first |
+| `L2Coverage` | `MetricsUnavailable` | Unknown. `L2Routable` is Unknown, or a reported replica has no known member while a pod's metrics cannot be read. | As for `L2Routable` |
 
 `L2Coverage` counts only the Stargate replicas the transport pods know: a
 replica that no pod ever reached has no membership series.
 
+The operator counts only the pods of the transport Deployment it rendered,
+through their ReplicaSet; a pod that merely carries the transport's labels is
+ignored.
+
 The operator also emits Events on the endpoint: one per condition
-transition, `PoolWithdrawing` and `PoolWithdrawn` during a deletion, and the
-Warning `PoolWithdrawalTimedOut` when a pod was still a member at the removal
-timeout.
+transition to True or False (not to Unknown), `PoolWithdrawing` and
+`PoolWithdrawn` during a deletion, the Warning `PoolWithdrawalTimedOut` when
+a pod was still a member, or could not be read, at the removal timeout, and
+the Warning `PoolDeclarationNotRemoved` when `pool.json` could not be removed
+before it.
 
 ### Logs
 

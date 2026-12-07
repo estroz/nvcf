@@ -177,10 +177,13 @@ Owners write only the `InferenceEndpoint`, with an optional `spec.l2`
    `l2.tlsInsecure` skips verification instead, for local k3d clusters only.
 
 4. **Features.** `l2.allowedFeatures` is the platform's allow-list. A pool
-   announces a feature only when backend kind `openai_http` supports it
-   (`kv_aware_selection`, `stateful_responses`), the platform allows it and
-   the owner requested it. `L2Accepted` names every requested feature that is
-   dropped, with the reason.
+   announces a feature only when backend kind `openai_http` supports it, the
+   platform allows it and the owner requested it. `L2Accepted` names every
+   requested feature that is dropped, with the reason. `openai_http` pools
+   support `kv_aware_selection`, which works at pool level. They do not
+   support `stateful_responses`: Pylon reaches its engine through a ClusterIP
+   Service and cannot keep a conversation on the engine replica that holds
+   its Responses state.
 
 ## CRD and RBAC
 
@@ -203,10 +206,26 @@ because Nodes and Namespaces are cluster-scoped and the generated role has no
 namespace split. It covers exactly what the operator renders: ServiceAccounts
 (create, patch), ConfigMaps (create, update), Deployments (create, patch,
 delete) and the `patch` of InferenceEndpoints that adds and removes the
-finalizer. It reads no Secret, and needs no `serviceaccounts/token` because
+finalizer. It reads ReplicaSets to count only the pods of its own transport
+Deployment. It reads no Secret, and needs no `serviceaccounts/token` because
 the pool token is a projected volume. The operator caches only the
-Deployments, Pods, ServiceAccounts and ConfigMaps it labels, plus the
-ConfigMaps of its own namespace.
+Deployments, ReplicaSets, Pods, ServiceAccounts and ConfigMaps it labels,
+plus the ConfigMaps of its own namespace.
+
+## Status
+
+The operator scrapes Pylon's metrics (port 9089) on every pod of the
+transport Deployment it rendered; pods of other owners are ignored. A failed
+scrape does not make a pool look withdrawn: a pod's last reading stands in
+for three scrape intervals, after which `L2Routable` and `L2Coverage` turn
+`Unknown` with reason `MetricsUnavailable` unless another pod settles them.
+If they stay `Unknown`, check that the operator can reach the transport pods,
+for example through a NetworkPolicy.
+
+The transport pods' readiness probe (`/ready`) passes once a pod has joined a
+Stargate replica, so a rollout keeps the old pods until the new ones join. A
+permanent refusal, such as a pool identity missing from Stargate's issuer
+registry, stalls the rollout and leaves the old pods serving.
 
 ## Uninstall
 
@@ -215,6 +234,26 @@ the operator releases after the pool has left L2 (at most
 `l2.removalTimeout`). Delete the endpoints while the operator runs, then
 uninstall. Endpoints deleted without the operator stay in `Terminating` until
 it runs again or someone removes the finalizer by hand.
+
+Deletion propagation:
+
+- Background (the kubectl and client-go default): the D-DEP-13 path. The
+  finalizer keeps the endpoint, so garbage collection leaves the transport up
+  while the operator removes `pool.json` and each pod withdraws the pool.
+  The finalizer goes when every running pod is known to be a member of no
+  Stargate replica, or at `l2.removalTimeout`. A pod whose metrics cannot be
+  read holds it until the timeout.
+- Foreground (`--cascade=foreground`): garbage collection deletes the
+  ConfigMap and the Deployment while the finalizer waits. The pods usually
+  stop before the kubelet removes the file, so the pool leaves through the
+  pods' drain and Stargate's lease, without a withdraw. That is safe: no pod
+  remains to bring the pool back.
+- Orphan (`--cascade=orphan`): the Deployment, ServiceAccount and ConfigMap
+  lose their owner. When garbage collection orphans the ConfigMap before the
+  operator removes `pool.json`, the transport keeps serving the pool. Delete
+  the orphaned objects by hand either way. A recreated endpoint of the same
+  name reports `L2Accepted=False` with reason `ObjectConflict` until they are
+  gone.
 
 ## Upgrade notes
 
@@ -235,9 +274,33 @@ delete it with `kubectl delete crd inferenceendpoints.pylon.nvidia.com`.
 Set `installCRDs=false` on first install only when another tool manages the
 CRD.
 
+### From the pre-L2 operator
+
 An upgrade from the pre-L2 operator replaces every transport: the new pod
-template runs Pylon on the pool path, so each transport Deployment rolls once,
-and the replicated cluster credential Secrets are no longer written or read.
+template runs Pylon on the L2 pool path, so each transport Deployment rolls
+once. Before you upgrade:
+
+1. Label every namespace that has InferenceEndpoints with its routing key
+   (`l2.nvidia.com/routing-key`). The operator scales the existing transport
+   of an endpoint in an unlabelled namespace to zero at once
+   (`L2Accepted=False/NoRoutingKey`), which unpublishes its model.
+2. Register the cluster's issuer, each namespace's routing key and models,
+   and each `pylon-<InferenceEndpoint name>` service account in Stargate's
+   issuer registry, and create the L2 CA ConfigMap.
+
+With both in place the rollout is hitless: the readiness probe keeps the old
+transport pod until the new one has joined Stargate.
+
+The operator no longer writes or reads the replicated cluster credential
+Secrets, and has no RBAC for Secrets. Each copy is owned by the endpoints of
+its namespace and is garbage-collected with the last of them. To remove them
+at once, run this one-off command, with the credential Secret name the old
+release used (`<release>-cluster-credential` by default):
+
+```bash
+kubectl delete secret -A -l app.kubernetes.io/managed-by=pylon-operator \
+  --field-selector metadata.name=pylon-operator-cluster-credential
+```
 
 ## Development
 

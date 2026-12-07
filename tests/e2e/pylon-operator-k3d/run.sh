@@ -65,6 +65,12 @@ readonly POOL_SERVICE_ACCOUNT="pylon-${ENDPOINT}"
 readonly DECLARATION_CONFIGMAP="pylon-${ENDPOINT}-l2"
 readonly ROUTING_KEY_LABEL="l2.nvidia.com/routing-key"
 readonly POOL_FINALIZER="l2.nvidia.com/pool"
+# The operator's l2.removalTimeout, and the time within which a deleted
+# endpoint must be gone for its pool to count as withdrawn rather than
+# released at the bound: the kubelet's ConfigMap refresh (about a minute),
+# Pylon's two file reads and the operator's next scrape fit well within it.
+readonly REMOVAL_TIMEOUT_SECONDS=120
+readonly WITHDRAW_DEADLINE_SECONDS=100
 readonly TRANSPORT_SELECTOR="app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=${ENDPOINT}"
 readonly OPERATOR_SELECTOR="app.kubernetes.io/instance=${OPERATOR_RELEASE}"
 
@@ -347,6 +353,18 @@ transport_deployment_gone() {
   fi
   LAST_OBSERVED="deployment ${TRANSPORT_DEPLOYMENT} not found"
   return 0
+}
+
+# pool_withdrawn UID: the operator released the finalizer of the endpoint
+# with UID because no transport pod was a member any more (Event
+# PoolWithdrawn, D-DEP-13), not because the removal bound expired (Event
+# PoolWithdrawalTimedOut).
+pool_withdrawn() {
+  local withdrawn timed_out
+  withdrawn="$(kc -n "${E2E_MODELS_NAMESPACE}" get events --field-selector "involvedObject.uid=$1,reason=PoolWithdrawn" -o name 2>/dev/null | grep -c . || true)"
+  timed_out="$(kc -n "${E2E_MODELS_NAMESPACE}" get events --field-selector "involvedObject.uid=$1,reason=PoolWithdrawalTimedOut" -o name 2>/dev/null | grep -c . || true)"
+  LAST_OBSERVED="Events for ${1}: PoolWithdrawn=${withdrawn:-0} PoolWithdrawalTimedOut=${timed_out:-0}"
+  [ "${withdrawn:-0}" -ge 1 ] && [ "${timed_out:-0}" -eq 0 ]
 }
 
 endpoint_gone() {
@@ -786,7 +804,7 @@ l2:
   tlsInsecure: ${insecure}
   caConfigMap: "${ca}"
   allowedFeatures: [kv_aware_selection]
-  removalTimeout: 2m
+  removalTimeout: ${REMOVAL_TIMEOUT_SECONDS}s
 scrapeInterval: 3s
 EOF
   log "helm upgrade --install ${OPERATOR_RELEASE} (namespace ${E2E_OPERATOR_NAMESPACE}), L2 seed ${seed:-${seeds}}, tlsInsecure=${insecure}"
@@ -990,9 +1008,14 @@ main() {
 
   section "Failure path: endpoint deleted (D-DEP-13)"
   ensure_context
+  local uid
+  uid="$(kc -n "${E2E_MODELS_NAMESPACE}" get inferenceendpoint "${ENDPOINT}" -o jsonpath='{.metadata.uid}')"
   kc -n "${E2E_MODELS_NAMESPACE}" delete inferenceendpoint "${ENDPOINT}" --wait=false >/dev/null
   expect "endpoint deleted: pool.json removed, ConfigMap kept until the finalizer goes" "${T}" declaration_key_removed || true
-  expect "endpoint deleted: InferenceEndpoint gone once the pool left L2" "${T}" endpoint_gone || true
+  # Gone well before the ${REMOVAL_TIMEOUT_SECONDS}s bound, so the pods withdrew the pool.
+  expect "endpoint deleted: InferenceEndpoint gone within ${WITHDRAW_DEADLINE_SECONDS}s, before the removal bound" \
+    "${WITHDRAW_DEADLINE_SECONDS}" endpoint_gone || true
+  expect "endpoint deleted: Event PoolWithdrawn, not PoolWithdrawalTimedOut" 30 pool_withdrawn "${uid}" || true
   expect "endpoint deleted: transport Deployment garbage-collected" "${T}" transport_deployment_gone || true
   expect "endpoint deleted: GET /v1/models no longer lists ${MODEL}" "${T}" models_omit_test_model || true
   step_done

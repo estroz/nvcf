@@ -133,6 +133,9 @@ type Pod struct {
 	Name string
 	// Running is true in phase Running.
 	Running bool
+	// Terminating is true when the pod is being deleted (it has a
+	// deletionTimestamp), still running through its shutdown drain.
+	Terminating bool
 	// Scraped is true when the pod's metrics were read in this observation.
 	Scraped bool
 	// Reused is true when this scrape failed and Sample is the pod's last
@@ -243,13 +246,14 @@ func (s Snapshot) RefusedAt(generation int64) []string {
 //
 // NotApplied returns the running pods, with a known reading, whose
 // withdrawal gauges show they have not applied the declared generation:
-// withdrawn (deleted or refused) at a lower generation, or undeclared. None
-// when generation is 0 (no declaration), or from a Pylon without the gauges.
+// withdrawn (deleted or refused) at a lower generation, or undeclared. Pods
+// being deleted are not counted: they leave whatever they report. None when
+// generation is 0 (no declaration), or from a Pylon without the gauges.
 func (s Snapshot) NotApplied(generation int64) []string {
 	var out []string
 	for _, p := range s.Pods {
 		w := p.Sample.Withdrawal
-		if generation <= 0 || !p.Running || !p.Known() || w == nil {
+		if generation <= 0 || !p.Running || p.Terminating || !p.Known() || w == nil {
 			continue
 		}
 		switch w.Cause {
@@ -273,6 +277,9 @@ func (s Snapshot) ConfigurationRefused() bool {
 		if !p.Known() {
 			continue
 		}
+		if _, ok := configurationRefusals[p.Sample.SeedRefusal]; ok {
+			return true
+		}
 		for _, code := range p.Sample.Refusals {
 			if _, ok := configurationRefusals[code]; ok {
 				return true
@@ -292,6 +299,7 @@ func (s Snapshot) ConfigurationRefused() bool {
 // codes are bounded, so the message is.
 func (s Snapshot) RefusalMessage() string {
 	byCode := map[string]int{}
+	seed := map[string]int{}
 	total := 0
 	for _, p := range s.Pods {
 		if !p.Known() {
@@ -301,9 +309,25 @@ func (s Snapshot) RefusalMessage() string {
 			byCode[code]++
 			total++
 		}
+		if p.Sample.SeedRefusal != "" {
+			seed[p.Sample.SeedRefusal]++
+		}
+	}
+	seedMessage := ""
+	if len(seed) > 0 {
+		codes := make([]string, 0, len(seed))
+		for code := range seed {
+			codes = append(codes, code)
+		}
+		sort.Strings(codes)
+		parts := make([]string, 0, len(codes))
+		for _, code := range codes {
+			parts = append(parts, fmt.Sprintf("%s (%d)", code, seed[code]))
+		}
+		seedMessage = "the replica-list seed refused the pool's credential, so no Stargate replica is listed: " + strings.Join(parts, ", ")
 	}
 	if total == 0 {
-		return ""
+		return seedMessage
 	}
 	codes := make([]string, 0, len(byCode))
 	for code := range byCode {
@@ -318,7 +342,11 @@ func (s Snapshot) RefusalMessage() string {
 	if total == 1 {
 		noun = "announcement"
 	}
-	return fmt.Sprintf("Stargate replicas refused %d %s: %s", total, noun, strings.Join(parts, ", "))
+	msg := fmt.Sprintf("Stargate replicas refused %d %s: %s", total, noun, strings.Join(parts, ", "))
+	if seedMessage != "" {
+		msg += "; " + seedMessage
+	}
+	return msg
 }
 
 // Replicas is status.l2.replicas: one entry per pod, sorted by pod name.
@@ -511,7 +539,7 @@ func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 	var wg sync.WaitGroup
 	for i := range items {
 		pod := &items[i]
-		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning}
+		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning, Terminating: pod.DeletionTimestamp != nil}
 		if !pods[i].Running || pod.Status.PodIP == "" {
 			continue
 		}
@@ -644,6 +672,9 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		if refusals != "" {
 			msg += "; " + refusals
 		}
+		if pods := s.NotApplied(st.Generation); len(pods) > 0 && !st.Withdrawing {
+			msg += fmt.Sprintf("; transport pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
+		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionTrue,
 			Reason:  pylonv1alpha1.L2RoutableReasonMember,
@@ -726,6 +757,14 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 
 // notMemberRefused is NotMember with the refusal codes the pods report.
 func notMemberRefused(listed []string, refusals string) Verdict[pylonv1alpha1.L2RoutableReason] {
+	if len(listed) == 0 {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+			Message: fmt.Sprintf("No transport pod reports a Stargate replica; %s. "+
+				"Check the pool's service account and namespace in Stargate's issuer registry", refusals),
+		}
+	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,

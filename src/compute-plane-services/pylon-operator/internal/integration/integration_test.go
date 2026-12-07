@@ -1002,6 +1002,20 @@ func TestWithdrawalGauges(t *testing.T) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
 	})
 
+	// The replica-list seed refuses the pool's credential, so no Stargate
+	// replica is listed: NotMember with not_authorized, and the seed's key
+	// is no Stargate replica.
+	pylon.set("pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n" +
+		"pylon_l2_joined 1\npylon_l2_withdrawn{cause=\"deleted\"} 0\npylon_l2_withdrawn_generation 0\n")
+	waitFor(t, ep, "the seed's refusal", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotMember))
+		if cond := meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Routable)); assert.NotNil(c, cond) {
+			assert.Contains(c, cond.Message, "the replica-list seed refused the pool's credential, so no Stargate replica is listed: not_authorized (1)")
+		}
+		assert.Zero(c, got.Status.L2.Stargates)
+		assert.Equal(c, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12"}}, got.Status.L2.Replicas)
+	})
+
 	// Refused as withdrawn at the declared generation: reported, not raised.
 	pylon.set(pylonGauges(false, "pool_withdrawn", "refused", generation))
 	waitFor(t, ep, "PoolWithdrawnByStargate", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {

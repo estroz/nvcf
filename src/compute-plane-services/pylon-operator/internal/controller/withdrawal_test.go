@@ -897,3 +897,54 @@ func TestDeclarationNotApplied(t *testing.T) {
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 }
+
+// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-13 (SRD MDL-16): the three minutes
+// count from when the current generation was declared (status.l2.declaredAt);
+// a tuning write (features, weight) does not restart them. While a sibling
+// is a member, the pod that has not applied the declaration is named in the
+// Member message.
+func TestDeclarationNotAppliedClockIgnoresTuning(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(withdrawn("deleted", testGeneration-1))
+	f.mustReconcile()
+	declaredAt := f.endpoint().Status.L2.DeclaredAt
+	require.NotNil(t, declaredAt)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+
+	for i, weight := range []int32{40, 20} {
+		ep := f.endpoint()
+		ep.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To(weight)}
+		ep.Generation = int64(i + 2)
+		require.NoError(t, f.client.Update(context.Background(), ep))
+		f.now = declaredAt.Add(time.Duration(i+1) * time.Minute)
+		f.mustReconcile()
+		assert.Contains(t, f.declaration(), fmt.Sprintf(`"weight":%d,`, weight))
+		got := f.endpoint().Status.L2
+		assert.Equal(t, testGeneration, got.Generation)
+		require.NotNil(t, got.DeclaredAt)
+		assert.True(t, got.DeclaredAt.Equal(declaredAt), "a tuning write does not move declaredAt")
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	}
+	f.now = declaredAt.Add(membership.NotAppliedGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "DeclarationNotApplied", "")
+	assert.Len(t, conditionEvents(f.events(), "DeclarationNotApplied"), 1)
+
+	// A sibling joins: Member, naming the pod that still has not applied it.
+	snap := withdrawn("deleted", testGeneration-1)
+	snap.Pods = append(snap.Pods, withdrawn("", 0, "sg-0").Pods[0])
+	snap.Pods[1].Name = "pylon-llama-b"
+	m.set(snap)
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
+		fmt.Sprintf(`1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); transport pods pylon-llama-a have not applied the declaration at generation %d`, testGeneration))
+
+	// Being deleted, it is not named.
+	snap.Pods[0].Terminating = true
+	m.set(snap)
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", `1 of 2 transport pods are members of 1 Stargate replica ("sg-0")`)
+}

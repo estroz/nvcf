@@ -504,11 +504,16 @@ func readGeneration(raw json.RawMessage) int64 {
 // would leave the last mounted file in place. prior is what the ConfigMap
 // held before the call: without an error, prior.Declared means this call
 // removed the key. A missing ConfigMap, one without the key and one the
-// endpoint does not control are left alone.
-func (r *Reconciler) RemoveDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (prior Declared, err error) {
+// endpoint does not control are left alone. beforeUpdate, when not nil, runs
+// just before the update that removes the key, so it also runs for an update
+// the API server applies although the client sees it fail.
+func (r *Reconciler) RemoveDeclaration(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, beforeUpdate func()) (prior Declared, err error) {
 	cm, prior, err := r.declarationConfigMap(ctx, ep)
 	if err != nil || !prior.Declared {
 		return prior, err
+	}
+	if beforeUpdate != nil {
+		beforeUpdate()
 	}
 	updated := cm.DeepCopy()
 	delete(updated.Data, l2.DeclarationKey)

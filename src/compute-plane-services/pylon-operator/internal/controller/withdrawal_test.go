@@ -433,6 +433,7 @@ func TestInPlaceWithdrawalErrors(t *testing.T) {
 	_, err = f.reconcile()
 	require.EqualError(t, err, `step transport: removing pool.json from ConfigMap "pylon-llama-l2": denied by admission policy`)
 	assert.Equal(t, int32(1), f.replicas(), "not scaled down before the bound")
+	assert.Equal(t, 1, m.invalidations, "invalidated before the update, also when it fails")
 	require.NotNil(t, f.endpoint().Status.L2.WithdrawnAt, "the bound starts at the first attempt")
 	assert.True(t, f.endpoint().Status.L2.WithdrawnAt.Time.Equal(start))
 	f.now = start.Add(time.Minute)

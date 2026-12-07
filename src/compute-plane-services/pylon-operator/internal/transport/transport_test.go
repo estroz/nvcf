@@ -644,7 +644,7 @@ func TestDeclaration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, Declared{Exists: true, Declared: true, Generation: decl.Declaration.Generation}, got)
 
-	_, err = f.r.RemoveDeclaration(f.ctx(), ep)
+	_, err = f.r.RemoveDeclaration(f.ctx(), ep, nil)
 	require.NoError(t, err)
 	got, err = f.r.Declaration(f.ctx(), ep)
 	require.NoError(t, err)
@@ -1266,21 +1266,21 @@ func TestRemoveDeclaration(t *testing.T) {
 	require.NoError(t, f.client.Update(context.Background(), cm))
 	f.takeWrites()
 
-	prior, err := f.r.RemoveDeclaration(f.ctx(), ep)
+	prior, err := f.r.RemoveDeclaration(f.ctx(), ep, nil)
 	require.NoError(t, err)
 	assert.Equal(t, Declared{Exists: true, Declared: true, Generation: declare(t, ep).Declaration.Generation}, prior, "removed by this call")
 	assert.Equal(t, []string{"update ConfigMap models/pylon-llama-l2"}, f.takeWrites())
 	cm = f.configMap(testNamespace, "pylon-llama-l2")
 	assert.Equal(t, map[string]string{"note": "kept"}, cm.Data, "the ConfigMap stays; only pool.json goes")
 
-	prior, err = f.r.RemoveDeclaration(f.ctx(), ep)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), ep, nil)
 	require.NoError(t, err)
 	assert.Equal(t, Declared{Exists: true}, prior, "idempotent")
 	assert.Empty(t, f.takeWrites())
 
 	// Missing, or not the endpoint's: nothing to do.
 	other := endpointNamed(testNamespace, "mistral", "uid-mistral")
-	prior, err = f.r.RemoveDeclaration(f.ctx(), other)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), other, nil)
 	require.NoError(t, err)
 	assert.Equal(t, Declared{}, prior)
 	foreign := &corev1.ConfigMap{
@@ -1289,7 +1289,7 @@ func TestRemoveDeclaration(t *testing.T) {
 	}
 	require.NoError(t, f.client.Create(context.Background(), foreign))
 	f.takeWrites()
-	prior, err = f.r.RemoveDeclaration(f.ctx(), other)
+	prior, err = f.r.RemoveDeclaration(f.ctx(), other, nil)
 	require.NoError(t, err)
 	assert.Equal(t, Declared{}, prior)
 	assert.Empty(t, f.takeWrites())
@@ -1303,7 +1303,7 @@ func TestRemoveDeclaration(t *testing.T) {
 			}
 			return nil
 		}
-		_, err = f.r.RemoveDeclaration(f.ctx(), ep)
+		_, err = f.r.RemoveDeclaration(f.ctx(), ep, nil)
 		assert.ErrorContains(t, err, "apiserver says no", op)
 	}
 }

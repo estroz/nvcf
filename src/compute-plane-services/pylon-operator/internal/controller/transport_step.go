@@ -253,7 +253,7 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 	w := &inPlaceWithdrawal{start: start, deadline: start.Add(rc.Config.L2.RemovalTimeout)}
 	expired := !now.Before(w.deadline)
 	if current.Declared {
-		prior, err := s.reconciler.RemoveDeclaration(ctx, ep)
+		prior, err := s.reconciler.RemoveDeclaration(ctx, ep, func() { s.membership.Invalidate(endpointKey(ep)) })
 		switch {
 		case err != nil && !expired:
 			return nil, err
@@ -262,7 +262,6 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 			w.notRemoved = err
 		case prior.Declared:
 			w.removed = true
-			s.membership.Invalidate(endpointKey(ep))
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
 				"Removed %s from ConfigMap %q: %s; waiting until every transport pod has left the pool, at the latest until %s, then scaling the transport to zero",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))

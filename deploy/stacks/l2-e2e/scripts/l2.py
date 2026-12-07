@@ -120,6 +120,29 @@ DOCKERFILE = STACK_DIR / "docker/Dockerfile"
 DYNAMO_DOCKERFILE = STACK_DIR / "docker/Dockerfile.dynamo"
 DYNAMO_REPO = "dynamo"
 
+# Operator mode (`up --operators`): both pools are deployed by the new operators instead of the
+# l2-pool test chart. The Pylon Operator is built from this tree (Bazel does not analyse its
+# image target, so docker/Dockerfile.pylon-operator is the fallback); the Dynamo operator from
+# the dynamo checkout (deploy/operator).
+PYLON_OPERATOR_SRC = REPO_ROOT / "src/compute-plane-services/pylon-operator"
+PYLON_OPERATOR_CHART = REPO_ROOT / "deploy/helm/pylon-operator/pylon-operator"
+PYLON_OPERATOR_DOCKERFILE = STACK_DIR / "docker/Dockerfile.pylon-operator"
+PYLON_OPERATOR_REPO = "pylon-operator"
+DYNAMO_OPERATOR_REPO = "dynamo-operator"
+OPERATOR_REPOS = (PYLON_OPERATOR_REPO, DYNAMO_OPERATOR_REPO)
+PYLON_OPERATOR_NS = "pylon-operator"
+DYNAMO_OPERATOR_NS = "dynamo-system"
+OPERATOR_CA_CONFIGMAP = "l2-ca"
+ROUTING_KEY_LABEL = "l2.nvidia.com/routing-key"
+L2_FINALIZER = "l2.nvidia.com/pool"
+# Owner resource names are the cluster names, so the identities the operators choose are
+# `pylon-<endpoint>` (Pylon Operator) and `<dgd>-l2` (Dynamo operator).
+# The image tag is not a version, so the graph names the Dynamo runtime version of the harness's image
+# (the dynamo checkout's pyproject version).
+DYNAMO_RUNTIME_VERSION = os.environ.get("L2_DYNAMO_RUNTIME_VERSION", "1.8.0")
+BACKEND_NAME = "mock-dynamo"      # the Service the InferenceEndpoint of pool-pylon points at
+BACKEND_PORT = 8090
+
 
 class Cluster:
     """Static description of one k3d cluster in the topology."""
@@ -795,6 +818,8 @@ def build_all_images(prune: bool = False) -> dict:
     imgs = build_images()
     if get_dyn_pool() == "dynamo":
         imgs = record_images({DYNAMO_REPO: build_dynamo_image()})
+    if operators_mode():
+        imgs = build_operator_images()
     if prune:
         prune_build_cache()
     return imgs
@@ -830,7 +855,8 @@ def prune_build_cache() -> None:
 
 def required_images() -> list:
     """The image repositories the current mode deploys."""
-    return [*IMAGES.values(), OTEL_REPO, *([DYNAMO_REPO] if get_dyn_pool() == "dynamo" else [])]
+    return [*IMAGES.values(), OTEL_REPO, *([DYNAMO_REPO] if get_dyn_pool() == "dynamo" else []),
+            *(OPERATOR_REPOS if operators_mode() else [])]
 
 
 def images_missing() -> list:
@@ -842,7 +868,7 @@ def images_missing() -> list:
     recorded = json.loads(images_file().read_text())
     missing = [repo for repo in required_images() if repo not in recorded]
     for repo, ref in recorded.items():
-        digest = ref.partition("@")[2]
+        digest = split_ref(ref)[1]  # a digest, or a tag for the operator images
         req = urllib.request.Request(
             f"http://127.0.0.1:{host_port}/v2/{repo}/manifests/{digest}", method="HEAD",
             headers={"Accept": MANIFEST_ACCEPT})
@@ -1102,6 +1128,9 @@ def pool_identity(c: Cluster, mode: str | None = None) -> str:
     registrations, `<cluster>/<namespace>/<service account>` for projected
     ones (D-SEC-05 (SRD PSA-08): the pool ID replaces the announced cluster id)."""
     mode = mode or get_auth_mode()
+    if mode != "legacy" and operators_mode():
+        # operator mode: the identity is the operator's (`pylon-<endpoint>` or `<dgd>-l2`)
+        return f"{c.name}/{NAMESPACE}/{operator_service_account(c)}"
     return c.name if mode == "legacy" else f"{c.name}/{NAMESPACE}/{POOL_SERVICE_ACCOUNT}"
 
 
@@ -1231,6 +1260,362 @@ def deploy_pool(c: Cluster, imgs: dict) -> None:
          "--wait", "--timeout", "5m", "-f", write_values(c.name, pool_values(c, imgs, seed_ip)))
 
 
+# --------------------------------------------------------------------------
+# Operator mode (`up --operators`): both pools through the operators
+# --------------------------------------------------------------------------
+#
+# pool-pylon: the Pylon Operator and an InferenceEndpoint over a mock-dynamo Service (the
+# operator renders the pool: ServiceAccount, declaration ConfigMap, Pylon transport Deployment).
+# pool-dyn: the Dynamo operator and a DynamoGraphDeployment with spec.l2 (a frontend plus a CPU
+# mocker). The platform labels the namespace with the routing key, and Stargate's issuer registry
+# names the identities the operators chose: `pylon-<endpoint>` and `<dgd>-l2`.
+
+
+def operators_file() -> Path:
+    return STATE_DIR / "operators"
+
+
+def operators_mode() -> bool:
+    """True when the pools run through the operators (recorded by `up --operators`)."""
+    return operators_file().exists()
+
+
+def set_operators_mode(on: bool) -> None:
+    ensure_state_dir()
+    if on:
+        operators_file().write_text("1\n")
+    else:
+        operators_file().unlink(missing_ok=True)
+
+
+def owner_kind(c: Cluster) -> str:
+    """The owner resource of a pool in operator mode: the InferenceEndpoint (Pylon) or the DGD."""
+    return "dynamographdeployment" if pool_kind(c) == "dynamo" else "inferenceendpoint"
+
+
+def operator_service_account(c: Cluster) -> str:
+    """The pool identity the operator chose: `pylon-<endpoint>` or `<dgd>-l2` (the owner is named
+    after the cluster)."""
+    return f"{c.name}-l2" if pool_kind(c) == "dynamo" else f"pylon-{c.name}"
+
+
+def pool_pod_selector(c: Cluster) -> str:
+    """Label selector of a pool's proxy Pods in operator mode: the Pylon transport pods of the
+    endpoint, or the DGD's frontend pods (the proxy; the mocker pods are not part of L2)."""
+    if pool_kind(c) == "dynamo":
+        return f"nvidia.com/dynamo-graph-deployment-name={c.name},nvidia.com/dynamo-component-type=frontend"
+    return f"app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint={c.name}"
+
+
+def pool_pod_items(c: Cluster) -> list:
+    """The live (not terminating) proxy Pod objects of a pool in operator mode, by name."""
+    out = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(c),
+                             "-o", "json").stdout)
+    return sorted((p for p in out["items"] if not p["metadata"].get("deletionTimestamp")),
+                  key=lambda p: p["metadata"]["name"])
+
+
+def pool_pods(c: Cluster) -> list:
+    """Names of a pool's proxy Pods. Chart mode: the StatefulSet Pods `<pool>-<i>-0`. Operator
+    mode: whatever the Deployment runs now (names are generated), sorted."""
+    if not operators_mode():
+        return [f"{c.name}-{i}-0" for i in range(c.backends)]
+    return [p["metadata"]["name"] for p in pool_pod_items(c)]
+
+
+def server_id(c: Cluster, pod: dict | str) -> str:
+    """The replica ID a pool Pod announces (Stargate's `x-inference-server-id`). Chart mode:
+    `<pool>-<i>`. Pylon Operator: the pod name. Dynamo operator: the Pod UID."""
+    if not operators_mode():
+        return str(pod["metadata"]["name"] if isinstance(pod, dict) else pod).rpartition("-")[0]
+    if pool_kind(c) != "dynamo":
+        return pod["metadata"]["name"] if isinstance(pod, dict) else pod
+    if isinstance(pod, dict):
+        return pod["metadata"]["uid"]
+    return kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o", "jsonpath={.metadata.uid}").stdout.strip()
+
+
+def is_pool_server(c: Cluster, sid: str | None) -> bool:
+    """True when `sid` (an `x-inference-server-id`) is the replica ID of one of pool `c`'s proxies."""
+    if not sid:
+        return False
+    if not operators_mode():
+        return sid.startswith(c.name)
+    return sid in server_ids(c).values()
+
+
+def server_ids(c: Cluster) -> dict:
+    """{pod name: replica ID} of a pool's live proxy Pods."""
+    if not operators_mode():
+        return {pod: server_id(c, pod) for pod in pool_pods(c)}
+    return {p["metadata"]["name"]: server_id(c, p) for p in pool_pod_items(c)}
+
+
+def pod_uids(c: Cluster) -> dict:
+    """{pod name: UID} of the live proxy Pods of a pool, whatever the mode."""
+    if not operators_mode():
+        out = {}
+        for pod in pool_pods(c):
+            out[pod] = kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o",
+                               "jsonpath={.metadata.uid}").stdout.strip()
+        return out
+    return {p["metadata"]["name"]: p["metadata"]["uid"] for p in pool_pod_items(c)}
+
+
+def tagged_ref(repo: str, tag: str) -> str:
+    return f"{REGISTRY_CONTAINER}:{REGISTRY_PORT_IN_NETWORK}/{repo}:{tag}"
+
+
+def push_tagged(local: str, repo: str) -> str:
+    """Push a local image under a tag derived from its registry digest (the operator charts take
+    repository:tag, not a digest) and return the in-network reference. A rebuild gets a new tag,
+    so a node that cached the old image never serves it."""
+    host_port = registry_host_port()
+    staging = f"127.0.0.1:{host_port}/{repo}:{IMAGE_TAG}"
+    run(["docker", "tag", local, staging])
+    run(["docker", "push", staging], capture=False)
+    digest = registry_digest(host_port, repo, IMAGE_TAG)
+    tag = "d" + digest.partition(":")[2][:12]
+    final = f"127.0.0.1:{host_port}/{repo}:{tag}"
+    run(["docker", "tag", local, final])
+    run(["docker", "push", final], capture=False)
+    return tagged_ref(repo, tag)
+
+
+def build_operator_images() -> dict:
+    """Build the Pylon Operator (docker/Dockerfile.pylon-operator, the Bazel image target does not
+    analyse in this tree) and the Dynamo operator (`docker build` in deploy/operator of
+    L2_DYNAMO_SRC with the named context its Dockerfile needs; `make docker-build` passes none and
+    fails), push both to the registry and record them in images.json."""
+    require_tools("docker")
+    if not docker_exists("container", REGISTRY_CONTAINER):
+        raise L2Error(f"{REGISTRY_CONTAINER} is missing; run `l2.py up` first")
+    out = {}
+    t0 = time.time()
+    log(f"docker build {PYLON_OPERATOR_REPO} from {PYLON_OPERATOR_SRC}")
+    local = f"l2e2e-{PYLON_OPERATOR_REPO}:local"
+    run(["docker", "build", "-f", PYLON_OPERATOR_DOCKERFILE, "-t", local, PYLON_OPERATOR_SRC], capture=False)
+    out[PYLON_OPERATOR_REPO] = push_tagged(local, PYLON_OPERATOR_REPO)
+    log(f"  {PYLON_OPERATOR_REPO} -> {out[PYLON_OPERATOR_REPO]} ({time.time() - t0:.0f}s)")
+    t0 = time.time()
+    op_dir = DYNAMO_SRC / "deploy/operator"
+    if not (op_dir / "Dockerfile").is_file():
+        raise L2Error(f"{op_dir} has no Dockerfile; set L2_DYNAMO_SRC to a dynamo checkout")
+    log(f"docker build {DYNAMO_OPERATOR_REPO} from {op_dir}")
+    local = f"l2e2e-{DYNAMO_OPERATOR_REPO}:local"
+    run(["docker", "build", "--build-context", f"compliance={DYNAMO_SRC / 'container/compliance'}",
+         "-t", local, op_dir], capture=False)
+    out[DYNAMO_OPERATOR_REPO] = push_tagged(local, DYNAMO_OPERATOR_REPO)
+    log(f"  {DYNAMO_OPERATOR_REPO} -> {out[DYNAMO_OPERATOR_REPO]} ({time.time() - t0:.0f}s)")
+    return record_images(out)
+
+
+def split_ref(ref: str) -> tuple:
+    """(repository, tag-or-digest) of an in-network image reference by tag or digest."""
+    if "@" in ref:
+        repo, _, digest = ref.partition("@")
+        return repo, digest
+    repo, _, tag = ref.rpartition(":")
+    return repo, tag
+
+
+def apply_json(context: str, manifest: dict) -> None:
+    """kubectl apply a manifest, retrying while the API server or an admission webhook starts."""
+    text = json.dumps(manifest)
+    last = ""
+    for attempt in range(20):
+        r = kubectl(context, "apply", "-f", "-", input_text=text, check=False)
+        if r.returncode == 0:
+            return
+        last = r.stderr.strip()[-600:]
+        time.sleep(3)
+    raise L2Error(f"kubectl apply failed in {context}: {last}")
+
+
+def label_namespace(c: Cluster, key: str | None = ROUTING_KEY) -> None:
+    """The platform labels each pool namespace with its routing key (D-DEP-08); an owner cannot."""
+    kubectl(c.context, "label", "namespace", NAMESPACE, "--overwrite",
+            f"{ROUTING_KEY_LABEL}={key}" if key else f"{ROUTING_KEY_LABEL}-")
+
+
+def backend_manifests(imgs: dict) -> list:
+    """The mock backend of the InferenceEndpoint: one mock-dynamo Deployment and its Service (the
+    operator's endpoint is a Service, not a sidecar). Same arguments as the chart's mock."""
+    labels = {"app.kubernetes.io/name": BACKEND_NAME, HARNESS_LABEL: "true"}
+    return [
+        {"apiVersion": "apps/v1", "kind": "Deployment",
+         "metadata": {"name": BACKEND_NAME, "namespace": NAMESPACE, "labels": labels},
+         "spec": {"replicas": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": BACKEND_NAME}},
+                  "template": {"metadata": {"labels": labels}, "spec": {
+                      "automountServiceAccountToken": False,
+                      "securityContext": {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000,
+                                          "seccompProfile": {"type": "RuntimeDefault"}},
+                      "containers": [{
+                          "name": "mock-dynamo", "image": imgs["mock-dynamo"], "imagePullPolicy": "IfNotPresent",
+                          "args": [f"--http-listen-addr=0.0.0.0:{BACKEND_PORT}", f"--model-name={MODEL}",
+                                   "--num-tokens=600", "--token-delay-ms=20"],
+                          "ports": [{"name": "http", "containerPort": BACKEND_PORT}],
+                          "readinessProbe": {"httpGet": {"path": "/health", "port": "http"}, "periodSeconds": 3},
+                          "resources": {"requests": {"cpu": "50m", "memory": "64Mi"},
+                                        "limits": {"cpu": "1", "memory": "512Mi"}},
+                          "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                              "capabilities": {"drop": ["ALL"]}}}]}}}},
+        {"apiVersion": "v1", "kind": "Service",
+         "metadata": {"name": BACKEND_NAME, "namespace": NAMESPACE, "labels": labels},
+         "spec": {"selector": {"app.kubernetes.io/name": BACKEND_NAME},
+                  "ports": [{"name": "http", "port": BACKEND_PORT, "targetPort": "http"}]}},
+    ]
+
+
+def inference_endpoint(c: Cluster, l2: dict | None = None) -> dict:
+    """The InferenceEndpoint of pool-pylon: the owner's whole input is the model, the Service and
+    optionally spec.l2 (features, weight). Identity, token, seed, CA, routing key and generation
+    are the operator's."""
+    spec = {"modelName": MODEL, "inferenceAPIFormat": {"type": "chat"},
+            "service": {"name": BACKEND_NAME, "port": BACKEND_PORT}, "health": {"path": "/health"},
+            "maxEngineConcurrency": 25}
+    if l2 is not None:
+        spec["l2"] = l2
+    return {"apiVersion": "pylon.nvidia.com/v1alpha1", "kind": "InferenceEndpoint",
+            "metadata": {"name": c.name, "namespace": NAMESPACE, "labels": {HARNESS_LABEL: "true"}},
+            "spec": spec}
+
+
+def pylon_operator_values(c: Cluster, imgs: dict, seed: str | None = None, seeds: list | None = None,
+                          replicas: int | None = None) -> dict:
+    """Helm values of the Pylon Operator for pool-pylon. `seed` is the regional gRPC ingress (the
+    environment's one seed, D-DSC-02); `seeds` instead gives fixed `HOST:PORT=SNI` replicas (the
+    coverage scenario)."""
+    op_repo, op_tag = split_ref(imgs[PYLON_OPERATOR_REPO])
+    py_repo, py_tag = split_ref(imgs["pylon"])
+    seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == c.seed_region))
+    l2 = {"caConfigMap": OPERATOR_CA_CONFIGMAP, "inputTPSCapacity": 1000, "allowedFeatures": []}
+    if seeds:
+        l2["seeds"] = seeds
+    else:
+        l2["discoverySeed"] = seed or f"http://{seed_ip}:50071"
+    return {"image": {"repository": op_repo, "tag": op_tag, "pullPolicy": "IfNotPresent"},
+            "clusterId": c.name,
+            "pylon": {"image": {"repository": py_repo, "tag": py_tag, "pullPolicy": "IfNotPresent"}},
+            "watchNamespaces": [NAMESPACE],
+            "transport": {"replicas": replicas if replicas is not None else c.backends},
+            "l2": l2, "logLevel": "debug" if os.environ.get("L2_OPERATOR_DEBUG") else "info"}
+
+
+def install_pylon_operator(c: Cluster, imgs: dict, **kw) -> None:
+    kubectl(c.context, "create", "namespace", PYLON_OPERATOR_NS, check=False)
+    apply_manifest(c.context, ["-n", PYLON_OPERATOR_NS, "create", "configmap", OPERATOR_CA_CONFIGMAP,
+                               f"--from-file=ca.crt={STATE_DIR / 'ca.crt'}"])
+    helm(c.context, "upgrade", "--install", "pylon-operator", PYLON_OPERATOR_CHART, "-n", PYLON_OPERATOR_NS,
+         "--wait", "--timeout", "3m", "-f", write_values(f"{c.name}-pylon-operator",
+                                                          pylon_operator_values(c, imgs, **kw)))
+
+
+def dynamo_operator_values(c: Cluster, imgs: dict, seed: str | None = None) -> dict:
+    op_repo, op_tag = split_ref(imgs[DYNAMO_OPERATOR_REPO])
+    seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == c.seed_region))
+    return {
+        # the platform chart passes this to its operator subchart; standalone it has no default
+        "discoveryBackend": "kubernetes",
+        "controllerManager": {"manager": {
+            "image": {"repository": op_repo, "tag": op_tag, "pullPolicy": "IfNotPresent"},
+            "resources": {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}}}},
+        "l2": {"discoverySeed": seed or f"http://{seed_ip}:50071", "clusterID": c.name,
+               "defaultInputTPSCapacity": "1000", "allowedFeatures": [],
+               "withdrawalTimeout": "2m", "statusInterval": "5s"},
+        "metricsService": {"enabled": False},
+    }
+
+
+def install_dynamo_operator(c: Cluster, imgs: dict, **kw) -> None:
+    kubectl(c.context, "create", "namespace", DYNAMO_OPERATOR_NS, check=False)
+    chart = DYNAMO_SRC / "deploy/helm/charts/platform/components/operator"
+    helm(c.context, "upgrade", "--install", "dynamo-operator", chart, "-n", DYNAMO_OPERATOR_NS,
+         "--wait", "--timeout", "5m", "--set-file", f"l2.tls.caBundle={STATE_DIR / 'ca.crt'}",
+         "-f", write_values(f"{c.name}-dynamo-operator", dynamo_operator_values(c, imgs, **kw)))
+
+
+def dynamo_graph(c: Cluster, imgs: dict, l2: dict | None = None, replicas: int = 1) -> dict:
+    """The DynamoGraphDeployment of pool-dyn: a frontend (the L2 proxy once spec.l2 is set) and a
+    CPU mocker, both of the harness's Dynamo image, the tokenizer files from a ConfigMap on both.
+    The owner sets only spec.l2 (models, features, weight, session affinity); the operator wires
+    the frontend."""
+    image = imgs[DYNAMO_REPO]
+    model_mount = {"name": "model", "mountPath": f"/models/{MODEL}", "readOnly": True}
+    model_volume = {"name": "model", "configMap": {"name": MODEL_CONFIGMAP}}
+    common_env = [{"name": "HOME", "value": "/tmp"}, {"name": "RUST_LOG", "value": "info"},
+                  {"name": "NO_COLOR", "value": "1"}]
+    spec = {"components": [
+        {"name": "Frontend", "type": "frontend", "replicas": replicas, "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
+         "podTemplate": {"spec": {
+             "volumes": [model_volume],
+             "containers": [{"name": "main", "image": image, "imagePullPolicy": "IfNotPresent",
+                             "env": common_env + [{"name": "DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "value": "15"}],
+                             "volumeMounts": [model_mount],
+                             "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
+                                           "limits": {"cpu": "1", "memory": "1Gi"}}}]}}},
+        {"name": "decode", "type": "decode", "replicas": 1, "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
+         "podTemplate": {"spec": {
+             "volumes": [model_volume],
+             "containers": [{"name": "main", "image": image, "imagePullPolicy": "IfNotPresent",
+                             "command": ["python3", "-m", "dynamo.mocker"],
+                             "args": [f"--model-path=/models/{MODEL}", f"--model-name={MODEL}",
+                                      "--speedup-ratio=0.3", "--max-num-seqs=64"],
+                             "env": common_env,
+                             "volumeMounts": [model_mount],
+                             "resources": {"requests": {"cpu": "100m", "memory": "128Mi"},
+                                           "limits": {"cpu": "1", "memory": "512Mi"}}}]}}},
+    ]}
+    if l2 is not None:
+        spec["l2"] = l2
+    return {"apiVersion": "nvidia.com/v1beta1", "kind": "DynamoGraphDeployment",
+            "metadata": {"name": c.name, "namespace": NAMESPACE, "labels": {HARNESS_LABEL: "true"}},
+            "spec": spec}
+
+
+def owner_json(c: Cluster) -> dict:
+    """The owner resource of a pool (its status holds the L2 conditions)."""
+    return json.loads(kubectl(c.context, "-n", NAMESPACE, "get", owner_kind(c), c.name, "-o", "json").stdout)
+
+
+def owner_conditions(c: Cluster) -> dict:
+    """{type: {status, reason, message}} of the owner's conditions."""
+    return {x["type"]: x for x in owner_json(c).get("status", {}).get("conditions", [])}
+
+
+def wait_owner_conditions(c: Cluster, want: dict, timeout: float) -> dict:
+    """Wait until each condition in `want` ({type: status}) holds; returns the conditions."""
+    deadline = time.time() + timeout
+    conds = {}
+    while time.time() < deadline:
+        with contextlib.suppress(Exception):
+            conds = owner_conditions(c)
+            if all(conds.get(t, {}).get("status") == v for t, v in want.items()):
+                return conds
+        time.sleep(2)
+    raise L2Error(f"{c.name}: conditions {want} not reached in {timeout:.0f}s; last "
+                  f"{ {t: (x.get('status'), x.get('reason')) for t, x in conds.items()} }")
+
+
+def deploy_pool_operator(c: Cluster, imgs: dict) -> None:
+    """Install the pool's operator and create its owner resource (operator mode)."""
+    label_namespace(c)
+    if pool_kind(c) == "dynamo":
+        log(f"{c.name}: Dynamo operator and DynamoGraphDeployment with spec.l2 (identity {operator_service_account(c)})")
+        ensure_model_configmap(c)
+        install_dynamo_operator(c, imgs)
+        apply_json(c.context, dynamo_graph(c, imgs, l2={}))
+    else:
+        log(f"{c.name}: Pylon Operator and InferenceEndpoint over {BACKEND_NAME} "
+            f"(identity {operator_service_account(c)}, {c.backends} transport replicas)")
+        apply_json(c.context, {"apiVersion": "v1", "kind": "List", "items": backend_manifests(imgs)})
+        kubectl(c.context, "-n", NAMESPACE, "rollout", "status", f"deployment/{BACKEND_NAME}", "--timeout=120s",
+                timeout=140)
+        install_pylon_operator(c, imgs)
+        apply_json(c.context, inference_endpoint(c, {}))
+    wait_owner_conditions(c, {"L2Accepted": "True"}, 180)
+
+
 REGISTRY_MOUNT = "/etc/stargate/issuer-registry"
 REGISTRY_CONFIGMAP = "l2-issuer-registry"
 
@@ -1331,7 +1716,10 @@ def deploy_all() -> None:
     for c, peer in zip(L2_CLUSTERS, reversed(L2_CLUSTERS)):
         deploy_l2(c, imgs, peer, registry_path if get_auth_mode() == "projected" else None)
     for c in POOL_CLUSTERS:
-        deploy_pool(c, imgs)
+        if operators_mode():
+            deploy_pool_operator(c, imgs)
+        else:
+            deploy_pool(c, imgs)
     log(f"deploy finished in {time.time() - t0:.0f}s")
 
 
@@ -1379,7 +1767,8 @@ def build_issuer_registry(entries: list, discovery_entries: list = ()) -> dict:
             "name": NAMESPACE,
             "models": [MODEL],
             "routing_keys": [ROUTING_KEY],
-            "identities": [{"service_account": POOL_SERVICE_ACCOUNT, "rights": ["serve", "publish"]}],
+            "identities": [{"service_account": e.get("service_account", POOL_SERVICE_ACCOUNT),
+                            "rights": ["serve", "publish"]}],
         }],
     } for e in entries]}
 
@@ -1445,7 +1834,11 @@ def write_issuer_registry() -> Path:
             jwks = json.loads(kubectl(c.context, "get", "--raw", "/openid/v1/jwks").stdout)
             if disc["issuer"] != c.issuer:
                 log(f"WARNING {c.name}: issuer is {disc['issuer']}, expected {c.issuer}")
-            found.append({"cluster_id": c.name, "region": c.region, "issuer": disc["issuer"], "jwks": jwks})
+            entry = {"cluster_id": c.name, "region": c.region, "issuer": disc["issuer"], "jwks": jwks}
+            if c.role == "pool" and operators_mode():
+                # the identity the operator chose for this pool's owner resource
+                entry["service_account"] = operator_service_account(c)
+            found.append(entry)
         return found
     entries = read(POOL_CLUSTERS)
     entries_l2 = read(L2_CLUSTERS) if l2_path() else []
@@ -1672,6 +2065,15 @@ def cmd_up(args) -> None:
         raise L2Error(f"openssl not found ({OPENSSL})")
     t0 = time.time()
     ensure_state_dir()
+    if args.operators:
+        # Operator mode is the L2 pool path with projected tokens, and pool-dyn is a Dynamo graph.
+        if args.auth == "legacy" or args.pool_path == "grpc" or args.dyn_pool == "pylon":
+            raise L2Error("--operators needs --auth projected, --pool-path l2 and --dyn-pool dynamo "
+                          "(its defaults)")
+        args.auth, args.pool_path, args.dyn_pool = "projected", "l2", "dynamo"
+        set_operators_mode(True)
+    elif operators_mode():
+        set_operators_mode(False)  # a plain `up` converges the chart deployment
     if args.auth:
         set_auth_mode(args.auth)
     if args.pool_path:
@@ -1809,6 +2211,7 @@ def cmd_down(args) -> None:
     auth_mode_file().unlink(missing_ok=True)
     pool_path_file().unlink(missing_ok=True)
     dyn_pool_file().unlink(missing_ok=True)
+    operators_file().unlink(missing_ok=True)
     for c in POOL_CLUSTERS:
         generation_file(c).unlink(missing_ok=True)
     for what in left:
@@ -1953,7 +2356,7 @@ def cmd_smoke(args) -> None:
                                  messages=first_turn(f"hinted {uuid.uuid4().hex}"),
                                  headers={"x-stargate-last-cluster-id": pid})
                         if chat_ok(r) and r["headers"].get("x-stargate-cluster-id") == pid \
-                                and (r["headers"].get("x-inference-server-id") or "").startswith(dc.name) \
+                                and is_pool_server(dc, r["headers"].get("x-inference-server-id")) \
                                 and (r["usage"] or {}).get("completion_tokens") == 16:
                             ok_hint += 1
                     print(f"  {c.name}/{pod}: Dynamo pool {pid}: {ok_hint}/3 hinted requests served by it; "
@@ -3993,6 +4396,11 @@ def main(argv=None) -> int:
                     help="after building, delete the harness's cargo target cache (about 1.2 GB) to free "
                          "Docker VM disk; the next changed build recompiles from scratch")
     up.add_argument("--no-deploy", action="store_true", help="stop after cluster creation and images")
+    up.add_argument("--operators", action="store_true",
+                    help="deploy both pools through the operators instead of the l2-pool test chart: the Pylon "
+                         "Operator and an InferenceEndpoint (pool-pylon), the Dynamo operator and a "
+                         "DynamoGraphDeployment with spec.l2 (pool-dyn). Implies --auth projected, --pool-path l2 "
+                         "and --dyn-pool dynamo. Switching an existing chart deployment is not supported: `down` first.")
     up.add_argument("--auth", choices=AUTH_MODES, default=None,
                     help="pool authentication: legacy (stargate-dev-auth worker tokens, default) or "
                          "projected (issuer registry + projected service-account tokens; needs a "

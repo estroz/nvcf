@@ -134,8 +134,15 @@ class TopologyTest(unittest.TestCase):
 
     def test_pool_identity_per_auth_mode(self):
         pc = l2.BY_NAME["pool-pylon"]
-        self.assertEqual(l2.pool_identity(pc, "legacy"), "pool-pylon")
-        self.assertEqual(l2.pool_identity(pc, "projected"), "pool-pylon/l2-e2e/pool-proxy")
+        with mock.patch.object(l2, "operators_mode", lambda: False):
+            self.assertEqual(l2.pool_identity(pc, "legacy"), "pool-pylon")
+            self.assertEqual(l2.pool_identity(pc, "projected"), "pool-pylon/l2-e2e/pool-proxy")
+        # operator mode: the identity the operator chose, `pylon-<endpoint>` or `<dgd>-l2`
+        with mock.patch.object(l2, "operators_mode", lambda: True), \
+                mock.patch.object(l2, "get_dyn_pool", lambda: "dynamo"):
+            self.assertEqual(l2.pool_identity(pc, "projected"), "pool-pylon/l2-e2e/pylon-pool-pylon")
+            self.assertEqual(l2.pool_identity(l2.BY_NAME["pool-dyn"], "projected"), "pool-dyn/l2-e2e/pool-dyn-l2")
+            self.assertEqual(l2.pool_identity(pc, "legacy"), "pool-pylon")
 
 
 class ParserTest(unittest.TestCase):
@@ -581,7 +588,7 @@ class DynamoPoolTest(unittest.TestCase):
 
     def test_up_refuses_the_option_without_the_l2_path(self):
         args = mock.Mock(auth=None, pool_path=None, dyn_pool="dynamo", skip_images=True, prune_build_cache=False,
-                         no_deploy=True)
+                         no_deploy=True, operators=False)
         with mock.patch.object(l2, "require_tools", lambda *a: None), \
                 mock.patch.object(l2, "OPENSSL", "/bin/sh"):
             with self.assertRaises(l2.L2Error) as cm:

@@ -130,7 +130,10 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				"Removed %s from ConfigMap %q; waiting until every transport pod has left the pool, at the latest until %s",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), deadline.UTC().Format(time.RFC3339))
 		}
-		generation := withdrawnGeneration(ep, prior.Generation, now)
+		generation, replaced := withdrawnGeneration(ep, prior.Generation, now)
+		if replaced > 0 {
+			r.recorder.Event(ep, corev1.EventTypeWarning, EventReasonImplausibleGeneration, implausibleStatusMessage(replaced, generation))
+		}
 		w = readWithdrawal(ctx, r.membership, ep, freshAfter(ep.DeletionTimestamp.Time), r.config.ScrapeInterval, generation)
 		if !expired && !w.settled() {
 			rc := newReconcileContext(ep, r.config)

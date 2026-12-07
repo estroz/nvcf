@@ -508,6 +508,18 @@ func TestImplausibleGenerationInTheStatus(t *testing.T) {
 	f.setRoutingKey("")
 	f.mustReconcile()
 	assert.Equal(t, testGeneration, f.endpoint().Status.L2.Generation)
+	assert.Contains(t, fmt.Sprint(f.events()), fmt.Sprintf(`Warning ImplausibleGeneration Ignored generation %d in status.l2.generation: `+
+		`more than 1h0m0s ahead of the operator's clock, so the operator did not write it; withdrawing generation %d`, int64(math.MaxInt64), testGeneration))
+	f.mustReconcile()
+	assert.NotContains(t, fmt.Sprint(f.events()), "ImplausibleGeneration", "once")
+
+	// The same on deletion.
+	ep = f.endpoint()
+	ep.Status.L2.Generation = math.MaxInt64
+	require.NoError(t, f.client.Status().Update(context.Background(), ep))
+	f.deleteEndpoint()
+	f.mustReconcile()
+	assert.Contains(t, fmt.Sprint(f.events()), "Warning ImplausibleGeneration Ignored generation 9223372036854775807 in status.l2.generation")
 }
 
 // D-DEP-13 (SRD MDL-16, PRL-02): the in-place withdrawal reads the

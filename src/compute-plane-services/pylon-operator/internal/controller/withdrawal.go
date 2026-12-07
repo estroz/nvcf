@@ -114,9 +114,10 @@ func (w withdrawal) requeue(reader MembershipReader, interval time.Duration, now
 // withdrawnGeneration is the generation a pool is withdrawn at: the higher
 // of status.l2.generation and the generation pool.json held (declared), each
 // left out when implausible (l2.GenerationFloor). It carries the value into
-// status, so it outlives the key. 0 when unknown: no pod's withdrawal then
-// matches it, and the withdrawal waits for its bound.
-func withdrawnGeneration(ep *pylonv1alpha1.InferenceEndpoint, declared int64, now time.Time) int64 {
+// status, so it outlives the key; replaced is the implausible status value
+// this replaced, 0 when none. generation is 0 when unknown: no pod's
+// withdrawal then matches it, and the withdrawal waits for its bound.
+func withdrawnGeneration(ep *pylonv1alpha1.InferenceEndpoint, declared int64, now time.Time) (generation, replaced int64) {
 	if ep.Status.L2 == nil {
 		ep.Status.L2 = &pylonv1alpha1.L2Status{}
 	}
@@ -124,5 +125,12 @@ func withdrawnGeneration(ep *pylonv1alpha1.InferenceEndpoint, declared int64, no
 	if floor.IgnoredStatus > 0 || floor.Generation > ep.Status.L2.Generation {
 		ep.Status.L2.Generation = floor.Generation
 	}
-	return floor.Generation
+	return floor.Generation, floor.IgnoredStatus
+}
+
+// implausibleStatusMessage is the ImplausibleGeneration message of a status
+// generation replaced by a withdrawal.
+func implausibleStatusMessage(replaced, generation int64) string {
+	return fmt.Sprintf("Ignored generation %d in status.l2.generation: more than %s ahead of the operator's clock, so the operator did not write it; withdrawing generation %d",
+		replaced, l2.MaxGenerationLead, generation)
 }

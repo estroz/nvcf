@@ -239,7 +239,10 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 		return nil, nil
 	}
 	now := rc.Now()
-	generation := withdrawnGeneration(ep, current.Generation, now)
+	generation, replaced := withdrawnGeneration(ep, current.Generation, now)
+	if replaced > 0 {
+		rc.Event(corev1.EventTypeWarning, EventReasonImplausibleGeneration, "%s", implausibleStatusMessage(replaced, generation))
+	}
 	start := now.Truncate(time.Second)
 	if at := status.WithdrawnAt; at != nil && (status.DeclaredAt == nil || !at.Before(status.DeclaredAt)) {
 		start = at.Time

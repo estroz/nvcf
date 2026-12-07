@@ -843,3 +843,57 @@ func TestRedeclarations(t *testing.T) {
 	_, ok = r.get(b, now)
 	assert.False(t, ok)
 }
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a transport pod whose withdrawal
+// gauges show it has not applied the declared generation reads Unknown with
+// reason Pending, without an event, for three minutes after
+// status.l2.declaredAt; then L2Routable is False with reason
+// DeclarationNotApplied and a Warning. A configuration refusal is reported
+// at once, and an older Pylon without the gauges reads as before.
+func TestDeclarationNotApplied(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(withdrawn("deleted", testGeneration-1))
+	f.mustReconcile()
+	declaredAt := f.endpoint().Status.L2.DeclaredAt
+	require.NotNil(t, declaredAt)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "Transport pods pylon-llama-a have not applied the declaration at generation 1796346000000 yet")
+	assert.Empty(t, conditionEvents(f.events(), "Pending", "NotRoutable", "DeclarationNotApplied"), "no event for Unknown")
+
+	f.now = declaredAt.Add(membership.NotAppliedGrace - time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	f.now = declaredAt.Add(membership.NotAppliedGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "DeclarationNotApplied", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+	events := f.events()
+	assert.Len(t, conditionEvents(events, "DeclarationNotApplied"), 1)
+	assert.True(t, strings.HasPrefix(conditionEvents(events, "DeclarationNotApplied")[0], "Warning DeclarationNotApplied L2Routable is False: "))
+
+	// The pod applies it and joins: True, with a Normal event.
+	m.set(withdrawn("", 0, "sg-0"))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	assert.NotEmpty(t, conditionEvents(f.events(), "Member"))
+
+	// A configuration refusal ranks above Pending.
+	snap := withdrawn("undeclared", 0)
+	snap.Pods = append(snap.Pods, withdrawn("", 0).Pods[0])
+	snap.Pods[1].Name = "pylon-llama-b"
+	snap.Pods[1].Sample.Refusals = map[string]string{"sg-0": "not_authorized"}
+	m.set(snap)
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "not_authorized (1)")
+
+	// An older Pylon without the gauges: as before.
+	m.set(members(map[string]bool{"sg-0": false}))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+}

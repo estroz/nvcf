@@ -165,6 +165,7 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		status.Generation = decl.Declaration.Generation
 		status.Features = append([]string(nil), decl.Declaration.Features...)
 		status.WithdrawnAt = nil
+		st.DeclaredAt = status.DeclaredAt.Time
 	}
 
 	switch {

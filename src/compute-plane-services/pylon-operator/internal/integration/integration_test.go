@@ -993,6 +993,14 @@ func TestWithdrawalGauges(t *testing.T) {
 	})
 	require.Positive(t, generation)
 
+	// Withdrawn at an earlier generation while declared: the pod has not
+	// applied the declaration yet, which reads Pending for three minutes.
+	pylon.set(pylonGauges(false, "", "deleted", generation-1))
+	waitFor(t, ep, "not applied yet: Pending", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, string(pylonv1alpha1.L2RoutableReasonPending))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
+	})
+
 	// Refused as withdrawn at the declared generation: reported, not raised.
 	pylon.set(pylonGauges(false, "pool_withdrawn", "refused", generation))
 	waitFor(t, ep, "PoolWithdrawnByStargate", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {

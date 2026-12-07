@@ -132,8 +132,13 @@ const (
 	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
 	// L2RoutableReasonPending: status False, the transport pods report no
 	// Stargate replica yet; or status Unknown, the pool was declared again a
-	// moment ago and no read shows a transport pod a member yet.
+	// moment ago and no read shows a transport pod a member yet, or a pod has
+	// not applied the declared generation yet.
 	L2RoutableReasonPending L2RoutableReason = "Pending"
+	// L2RoutableReasonDeclarationNotApplied: a transport pod has not applied
+	// the declared generation (withdrawn at an earlier one, or started
+	// without a declaration) three minutes after the declaration was written.
+	L2RoutableReasonDeclarationNotApplied L2RoutableReason = "DeclarationNotApplied"
 	// L2RoutableReasonNotMember: the transport pods report Stargate replicas,
 	// but none counts a pod a member, for example because Stargate refused
 	// the announcement.
@@ -158,7 +163,7 @@ const (
 	// L2CoverageReasonNotRoutable: L2Routable is False.
 	L2CoverageReasonNotRoutable L2CoverageReason = "NotRoutable"
 	// L2CoverageReasonPending: status Unknown, L2Routable is Unknown with
-	// reason Pending: the pool was declared again a moment ago.
+	// reason Pending.
 	L2CoverageReasonPending L2CoverageReason = "Pending"
 	// L2CoverageReasonMetricsUnavailable: status Unknown. A transport pod
 	// whose metrics cannot be read may be the member a Stargate replica

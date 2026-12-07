@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -209,7 +210,7 @@ func TestRoutableRefusals(t *testing.T) {
 	memberPod := Pod{Name: "pylon-llama-b", Running: true, Scraped: true, Sample: Sample{Proxy: true,
 		Stargates: map[string]bool{"sg-0": true, "sg-1": false}, Refusals: map[string]string{"sg-1": "routing_key_conflict"}, Withdrawal: &Withdrawal{}}}
 
-	v := Routable(snapshot(refusedPod, memberPod), true, st)
+	v := Routable(snapshot(refusedPod, memberPod), true, st, time.Time{})
 	assert.Equal(t, metav1.ConditionFalse, v.Status)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate, v.Reason)
 	assert.Equal(t, "Transport pods pylon-llama-a withdrew the pool because Stargate refused generation 1796083200000 as withdrawn "+
@@ -220,10 +221,10 @@ func TestRoutableRefusals(t *testing.T) {
 	// Withdrawing, or at another generation: not reported.
 	withdrawing := st
 	withdrawing.Withdrawing = true
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, withdrawing).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, withdrawing, time.Time{}).Reason)
 	redeclared := st
 	redeclared.Generation = declared + 1
-	v = Routable(snapshot(refusedPod, memberPod), true, redeclared)
+	v = Routable(snapshot(refusedPod, memberPod), true, redeclared, time.Time{})
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, v.Reason)
 	assert.Equal(t, `1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); `+
 		"Stargate replicas refused 2 announcements: pool_withdrawn (1), routing_key_conflict (1)", v.Message)
@@ -231,7 +232,7 @@ func TestRoutableRefusals(t *testing.T) {
 	// No member: the codes replace the pointer to the logs.
 	notMember := memberPod
 	notMember.Sample.Stargates = map[string]bool{"sg-1": false}
-	v = Routable(snapshot(notMember), true, st)
+	v = Routable(snapshot(notMember), true, st, time.Time{})
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
 	assert.Equal(t, `The transport pods report 1 Stargate replica ("sg-1"), but none counts a pod a member; `+
 		"Stargate replicas refused 1 announcement: routing_key_conflict (1). Check the namespace's routing key, model and service account in Stargate's issuer registry", v.Message)
@@ -243,5 +244,87 @@ func TestRoutableRefusals(t *testing.T) {
 		p.Name = fmt.Sprintf("pylon-llama-%d", i)
 		pods = append(pods, p)
 	}
-	assert.Contains(t, Routable(snapshot(pods...), true, st).Message, "Transport pods pylon-llama-0, pylon-llama-1, pylon-llama-2 and 2 more withdrew")
+	assert.Contains(t, Routable(snapshot(pods...), true, st, time.Time{}).Message, "Transport pods pylon-llama-0, pylon-llama-1, pylon-llama-2 and 2 more withdrew")
+}
+
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
+// declared generation reads Pending for NotAppliedGrace after the
+// declaration was written, then DeclarationNotApplied; configuration
+// refusals rank above it; a Pylon without the withdrawal gauges is
+// unaffected.
+func TestRoutableDeclarationNotApplied(t *testing.T) {
+	written := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 2, Generation: declared, DeclaredAt: written}
+	pod := func(name string, w *Withdrawal, refusals map[string]string) Pod {
+		stargates := map[string]bool{}
+		for id := range refusals {
+			stargates[id] = false
+		}
+		return Pod{Name: name, Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: stargates, Refusals: refusals, Withdrawal: w}}
+	}
+	older := pod("pylon-llama-a", &Withdrawal{Cause: WithdrawalDeleted, Generation: declared - 1}, nil)
+	undeclared := pod("pylon-llama-b", &Withdrawal{Cause: WithdrawalUndeclared}, nil)
+
+	assert.Equal(t, []string{"pylon-llama-a", "pylon-llama-b"}, snapshot(older, undeclared).NotApplied(declared))
+	assert.Empty(t, snapshot(older, undeclared).NotApplied(0), "no declaration")
+	assert.Empty(t, snapshot(pod("c", &Withdrawal{Cause: WithdrawalDeleted, Generation: declared}, nil)).NotApplied(declared), "withdrawn at the generation")
+	assert.Empty(t, snapshot(pod("c", &Withdrawal{}, nil)).NotApplied(declared), "announced")
+	oldPylon := Pod{Name: "pylon-llama-c", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{"sg-0": false}}}
+	assert.Empty(t, snapshot(oldPylon).NotApplied(declared), "no gauges")
+
+	v := Routable(snapshot(older, undeclared), true, st, written.Add(2*time.Minute))
+	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Equal(t, "Transport pods pylon-llama-a, pylon-llama-b have not applied the declaration at generation 1796083200000 yet: they are withdrawn at an earlier generation "+
+		"or started without a declaration. L2Routable is False with reason DeclarationNotApplied if they have not by 2026-12-07T12:03:00Z", v.Message)
+	c := Coverage(snapshot(older, undeclared), v)
+	assert.Equal(t, metav1.ConditionUnknown, c.Status)
+	assert.Equal(t, pylonv1alpha1.L2CoverageReasonPending, c.Reason)
+
+	v = Routable(snapshot(older, undeclared), true, st, written.Add(NotAppliedGrace))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, v.Reason)
+	assert.Contains(t, v.Message, "have not applied the declaration at generation 1796083200000, written at 2026-12-07T12:00:00Z")
+	assert.Equal(t, pylonv1alpha1.L2CoverageReasonNotRoutable, Coverage(snapshot(older), v).Reason)
+
+	unknownWritten := st
+	unknownWritten.DeclaredAt = time.Time{}
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(older), true, unknownWritten, written.Add(time.Hour)).Reason, "an unknown write time counts from now")
+
+	// Above: a member, and a withdrawal Stargate refused at the generation.
+	member := pod("pylon-llama-m", &Withdrawal{}, nil)
+	member.Sample.Stargates = map[string]bool{"sg-0": true}
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(older, member), true, st, written.Add(time.Hour)).Reason)
+	refused := pod("pylon-llama-r", &Withdrawal{Cause: WithdrawalRefused, Generation: declared}, nil)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate, Routable(snapshot(older, refused), true, st, written).Reason)
+
+	// A configuration refusal ranks above Pending; a transient one does not.
+	conflict := pod("pylon-llama-k", &Withdrawal{}, map[string]string{"sg-0": RefusalRoutingKeyConflict})
+	v = Routable(snapshot(older, conflict), true, st, written.Add(time.Minute))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "routing_key_conflict (1)")
+	tombstone := pod("pylon-llama-t", &Withdrawal{}, map[string]string{"sg-0": RefusalPoolWithdrawn})
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(older, tombstone), true, st, written.Add(time.Minute)).Reason)
+
+	// The pods' own L2 state ranks above WaitingForUpstream, which is
+	// inferred from Ready.
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(conflict), false, st, written).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(older), false, st, written).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, Routable(snapshot(oldPylon), false, st, written).Reason)
+
+	// Withdrawing: not a declaration to apply.
+	withdrawing := st
+	withdrawing.Withdrawing = true
+	withdrawing.Generation = 0
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotAccepted, Routable(snapshot(older), true, withdrawing, written.Add(time.Hour)).Reason)
+
+	// An older Pylon reads as before.
+	v = Routable(snapshot(oldPylon), true, st, written.Add(time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "Stargate's reason is in the transport pods' logs")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
+		true, st, written.Add(time.Hour)).Reason)
+	assert.Equal(t, metav1.ConditionFalse, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
+		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: False, as before")
 }

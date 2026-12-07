@@ -102,7 +102,7 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return nil
 	}
 	ready := meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
-	routable := membership.Routable(snap, ready, st)
+	routable := membership.Routable(snap, ready, st, rc.Now())
 	if inWindow {
 		switch {
 		case routable.Status == metav1.ConditionTrue, snap.ConfigurationRefused():

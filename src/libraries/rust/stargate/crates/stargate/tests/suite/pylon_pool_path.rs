@@ -1923,6 +1923,16 @@ async fn a_late_withdraw_does_not_evict_a_replica_at_the_next_generation() {
     fixture.shutdown().await;
 }
 
+/// Stargate B's tunnel liveness in the tests that hold its datagrams back: a 10 s QUIC idle
+/// timeout, well above the 2.5 s delay, so neither end idles the tunnel out before a delayed ack
+/// arrives, also under CPU load.
+fn slow_ack_liveness(config: &mut stargate::runtime::StargateRuntimeConfig) {
+    config.proxy_transport.quic.reverse_tunnel_liveness = ReverseTunnelLiveness {
+        keep_alive_interval: Duration::from_millis(300),
+        max_idle_timeout: Duration::from_secs(10),
+    };
+}
+
 /// A UDP relay between one pool proxy and a Stargate replica's reverse listener that can hold
 /// back Stargate's datagrams: with a delay set, each one from Stargate reaches the proxy that
 /// much later, so Stargate's acks arrive late while the proxy's frames still go through at once.
@@ -2013,7 +2023,8 @@ impl Drop for DelayingRelay {
 async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
     const ACK_DELAY: Duration = Duration::from_millis(2500);
     let fixture = Fixture::start("sg-pool-fan-out-a", &[""]).await;
-    let stargate_b = build_l2_stargate("sg-pool-fan-out-b", &fixture.issuer, |_| {});
+    // B's datagrams are held back 2.5 s: its QUIC idle timeout must outlast that under load.
+    let stargate_b = build_l2_stargate("sg-pool-fan-out-b", &fixture.issuer, slow_ack_liveness);
     let relay = DelayingRelay::start(stargate_b.reverse_addr).await;
     let b_stargate = stargate_b
         .runtime
@@ -2118,7 +2129,12 @@ async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recreation_during_the_refusal_wait_keeps_the_tunnels() {
     let fixture = Fixture::start("sg-pool-refusal-rejoin-a", &[""]).await;
-    let stargate_b = build_l2_stargate("sg-pool-refusal-rejoin-b", &fixture.issuer, |_| {});
+    // B's datagrams are held back 2.5 s: its QUIC idle timeout must outlast that under load.
+    let stargate_b = build_l2_stargate(
+        "sg-pool-refusal-rejoin-b",
+        &fixture.issuer,
+        slow_ack_liveness,
+    );
     let relay = DelayingRelay::start(stargate_b.reverse_addr).await;
     let b_stargate = stargate_b
         .runtime
@@ -2203,10 +2219,11 @@ async fn a_recreation_during_the_refusal_wait_keeps_the_tunnels() {
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08, MDL-02): a replica whose declaration file
-// does not exist at startup starts withdrawn: it dials and announces nothing, is unready, and
-// `pylon_l2_withdrawn_generation` reads -1. An invalid file keeps it so. When a valid declaration
-// appears it joins and serves (the gauge reads 0); a later deletion withdraws it at the file's
-// generation, which the gauge then shows.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08, MDL-02): a replica whose declaration file
+// does not exist at startup starts withdrawn (pool-link's undeclared role): it dials and announces
+// nothing, is unready, and `pylon_l2_withdrawn{cause="undeclared"}` is 1. An invalid file keeps it
+// so. When a valid declaration appears it joins and serves (every cause 0, generation 0); a later
+// deletion withdraws it at the file's generation (`cause="deleted"` 1, generation N).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appears() {
     let fixture = Fixture::start("sg-pool-late-declaration", &[""]).await;
@@ -2222,15 +2239,24 @@ async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appe
         },
     )
     .await;
-    let gauge = |value: &str| format!("pylon_l2_withdrawn_generation {value}\n");
-    let has_gauge = |value: &str| metrics.gather_text().unwrap().contains(&gauge(value));
-
-    eventually("the gauge shows the withdrawal", || async {
-        if has_gauge("-1") {
+    // The withdrawal series: (deleted, refused, undeclared) and the generation.
+    let withdrawal_is = |deleted: u8, refused: u8, undeclared: u8, generation: u64| {
+        let text = metrics.gather_text().unwrap();
+        let expected = [
+            format!("pylon_l2_withdrawn{{cause=\"deleted\"}} {deleted}\n"),
+            format!("pylon_l2_withdrawn{{cause=\"refused\"}} {refused}\n"),
+            format!("pylon_l2_withdrawn{{cause=\"undeclared\"}} {undeclared}\n"),
+            format!("pylon_l2_withdrawn_generation {generation}\n"),
+        ];
+        if expected.iter().all(|sample| text.contains(sample)) {
             Ok(())
         } else {
-            Err(metrics.gather_text().unwrap())
+            Err(text)
         }
+    };
+
+    eventually("withdrawn, undeclared", || async {
+        withdrawal_is(0, 0, 1, 0)
     })
     .await;
     for _ in 0..5 {
@@ -2258,16 +2284,21 @@ async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appe
     let result = fixture.chat("after-the-declaration-appeared").await;
     result.assert_complete();
     assert_eq!(result.served_by.as_deref(), Some("replica-a"));
-    assert!(has_gauge("0"), "{}", metrics.gather_text().unwrap());
+    withdrawal_is(0, 0, 0, 0).unwrap();
+    let member = format!(
+        "pylon_l2_stargate_member{{refusal=\"\",stargate=\"{}\"}} 1",
+        fixture.stargate_id
+    );
+    assert!(
+        metrics.gather_text().unwrap().contains(&member),
+        "{member}: {}",
+        metrics.gather_text().unwrap()
+    );
 
     std::fs::remove_file(&declaration).unwrap();
     fixture.wait_offered("the pool withdrawn", &[]).await;
-    eventually("the gauge shows the withdrawn generation", || async {
-        if has_gauge(&FENCED.to_string()) {
-            Ok(())
-        } else {
-            Err(metrics.gather_text().unwrap())
-        }
+    eventually("withdrawn, deleted at N", || async {
+        withdrawal_is(1, 0, 0, FENCED)
     })
     .await;
     fixture.shutdown().await;
@@ -2884,9 +2915,11 @@ async fn a_joined_replica_stays_ready_through_a_stargate_and_list_outage() {
     .await;
     replica.wait_ready().await;
     wait_offered_by(&c, "replica-a", true).await;
-    let member_series = r#"pylon_l2_stargate_member{stargate="region-c/sg-c"}"#;
+    // One series per Stargate replica, its refusal empty while a member (D-DEP-12).
+    let member = r#"pylon_l2_stargate_member{refusal="",stargate="region-c/sg-c"} 1"#;
+    let still_member = r#"stargate="region-c/sg-c"} 1"#;
     let text = metrics.gather_text().unwrap();
-    assert!(text.contains(&format!("{member_series} 1")), "{text}");
+    assert!(text.contains(member), "{text}");
     assert!(text.contains("pylon_l2_joined 1"), "{text}");
 
     // Stargate C, the only Stargate replica and the seed, goes away.
@@ -2910,7 +2943,7 @@ async fn a_joined_replica_stays_ready_through_a_stargate_and_list_outage() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let text = metrics.gather_text().unwrap();
-    assert!(!text.contains(&format!("{member_series} 1")), "{text}");
+    assert!(!text.contains(still_member), "{text}");
 
     // Pylon's own state still counts.
     replica

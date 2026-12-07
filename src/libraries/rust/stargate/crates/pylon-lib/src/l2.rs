@@ -55,7 +55,8 @@
 //!   admitted model advertised active, so its health check and canaries pass) and the replica
 //!   is neither shutting down nor withdrawn. A Stargate or discovery outage never makes the pool
 //!   unready (D-DSC-04). Membership per Stargate replica is exported as
-//!   `pylon_l2_stargate_member{stargate}`, and `pylon_l2_joined` shows the first join.
+//!   `pylon_l2_stargate_member{stargate, refusal}`, and `pylon_l2_joined` shows the first join
+//!   (`metrics.rs` lists every pool path metric).
 //! - SDD 3.5, D-PXY-06 (PXY-09, MDL-08), SDD 3.6, D-PRL-02 (PRL-02, DSC-07): SIGTERM reports
 //!   every model `draining`, then drains the tunnels, within Pylon's drain timing; Pylon's
 //!   `DrainCounters` summarize it ([`PoolProxyHandle::shutdown`]).
@@ -123,8 +124,10 @@
 //!   Pylon then waits with `RelayRole::await_withdrawn` until the `withdraw` pool-link sent on the
 //!   other control streams was answered, and closes the tunnels only if the role is still
 //!   withdrawn: a declaration recreated during that wait is applied to the live tunnels, which are
-//!   kept. A declaration file missing at startup starts the replica withdrawn; it joins when a
-//!   valid declaration appears. `pylon_l2_withdrawn_generation` shows the withdrawal.
+//!   kept. A declaration file missing at startup starts the replica withdrawn
+//!   (`RelayRole::builder_undeclared`); it joins when a valid declaration appears.
+//!   `pylon_l2_withdrawn{cause}` and `pylon_l2_withdrawn_generation` show the withdrawal, read
+//!   from `RelayRole::withdrawal`.
 //! - Design note (D-PXY-05): the legacy `StartupReadiness` never turns back; the pool path sets
 //!   it both ways ([`crate::StartupReadiness::set_ready`]), for the engine's state and the
 //!   replica's shutdown.
@@ -133,6 +136,7 @@
 //!   serves nothing and turns unready.
 
 mod load;
+mod metrics;
 mod proxy;
 
 pub use crate::quic_http_tunnel::PylonTunnelHandler;

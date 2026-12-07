@@ -1395,6 +1395,29 @@ def push_tagged(local: str, repo: str) -> str:
     return tagged_ref(repo, tag)
 
 
+PYLON_OPERATOR_BAZEL_TARGET = "//src/compute-plane-services/pylon-operator:image_load"
+PYLON_OPERATOR_BAZEL_IMAGE = "src/compute-plane-services/pylon-operator:latest"  # what image_load loads into Docker
+
+
+def build_pylon_operator_image() -> str:
+    """The Pylon Operator image: `bazel run <image_load>` (the tree's own build), and only when Bazel is
+    missing or fails, docker/Dockerfile.pylon-operator, saying why. L2_PYLON_OPERATOR_BUILD=docker skips
+    Bazel. Returns the local image tag."""
+    t0 = time.time()
+    if os.environ.get("L2_PYLON_OPERATOR_BUILD") != "docker" and shutil.which("bazel"):
+        log(f"bazel run {PYLON_OPERATOR_BAZEL_TARGET}")
+        r = run(["bazel", "run", PYLON_OPERATOR_BAZEL_TARGET], check=False, cwd=REPO_ROOT, timeout=1500)
+        if r.returncode == 0:
+            log(f"  built with Bazel in {time.time() - t0:.0f}s")
+            return PYLON_OPERATOR_BAZEL_IMAGE
+        tail = " | ".join((r.stderr or r.stdout or "").strip().splitlines()[-3:])
+        log(f"  Bazel failed ({r.returncode}): {tail[-400:]}; falling back to {PYLON_OPERATOR_DOCKERFILE.name}")
+    log(f"docker build {PYLON_OPERATOR_REPO} from {PYLON_OPERATOR_SRC}")
+    local = f"l2e2e-{PYLON_OPERATOR_REPO}:local"
+    run(["docker", "build", "-f", PYLON_OPERATOR_DOCKERFILE, "-t", local, PYLON_OPERATOR_SRC], capture=False)
+    return local
+
+
 def build_operator_images() -> dict:
     """Build the Pylon Operator (docker/Dockerfile.pylon-operator, the Bazel image target does not
     analyse in this tree) and the Dynamo operator (`docker build` in deploy/operator of
@@ -1405,9 +1428,7 @@ def build_operator_images() -> dict:
         raise L2Error(f"{REGISTRY_CONTAINER} is missing; run `l2.py up` first")
     out = {}
     t0 = time.time()
-    log(f"docker build {PYLON_OPERATOR_REPO} from {PYLON_OPERATOR_SRC}")
-    local = f"l2e2e-{PYLON_OPERATOR_REPO}:local"
-    run(["docker", "build", "-f", PYLON_OPERATOR_DOCKERFILE, "-t", local, PYLON_OPERATOR_SRC], capture=False)
+    local = build_pylon_operator_image()
     out[PYLON_OPERATOR_REPO] = push_tagged(local, PYLON_OPERATOR_REPO)
     log(f"  {PYLON_OPERATOR_REPO} -> {out[PYLON_OPERATOR_REPO]} ({time.time() - t0:.0f}s)")
     t0 = time.time()
@@ -4520,6 +4541,7 @@ class PodTrack:
                                  "-o", "json").stdout)
         return {p["metadata"]["name"]: {
             "uid": p["metadata"]["uid"], "deleting": bool(p["metadata"].get("deletionTimestamp")),
+            "ready": any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", [])),
             "restarts": sum(cs.get("restartCount", 0) for cs in p["status"].get("containerStatuses", []))}
             for p in out["items"]}
 
@@ -4575,6 +4597,26 @@ def cond_text(conds: dict, types=("L2Accepted", "L2Routable", "L2Coverage")) -> 
     return ", ".join(f"{t}={conds[t][0]}/{conds[t][1]}" for t in types if t in conds)
 
 
+def pool_sa_uid(c: Cluster) -> str:
+    """UID of the pool's ServiceAccount (the identity Stargate's registry binds), '' when it does not exist.
+    A token is bound to this UID, so a ServiceAccount that is deleted and created again invalidates every
+    Pod that runs as the old one (D-DEP-13: the identity must outlive an in-place release)."""
+    return kubectl(c.context, "-n", NAMESPACE, "get", "serviceaccount", operator_service_account(c), "-o",
+                   "jsonpath={.metadata.uid}", check=False).stdout.strip()
+
+
+# Warnings a pool that is coming back must not raise: after a re-declaration the conditions read Unknown
+# (Pending) until a member reads or a configuration refusal, never False (D-DEP-12).
+FLICKER_REASONS = ("NotMember", "Pending", "TransportPodsNotRunning", "NoReplicas", "NotRoutable")
+
+
+def flicker_events(events: list, wall_from: float, wall_until: float) -> list:
+    """Warning events with a reason in FLICKER_REASONS between two wall-clock times (event times have
+    one-second resolution, so one second of slack on each side)."""
+    return [e for e in events if e["type"] == "Warning" and e["reason"] in FLICKER_REASONS
+            and wall_from - 1.0 <= e["time"] <= wall_until + 1.0]
+
+
 def scenario_op_status(args) -> None:
     """Operator check: the owner's status conditions L2Accepted, L2Routable and L2Coverage reach True
     (D-DEP-12), with status.l2 naming the pool, the routing key and the generation the operator chose.
@@ -4609,6 +4651,19 @@ def scenario_op_status(args) -> None:
                       "reported as inconclusive")
                 continue
             problems.append(f"{pool.name}: {t} is {status}/{reason} after {OP_CONDITION_BOUND_S:.0f}s")
+        # one vocabulary on both operators (D-DEP-12): Accepted, Member, AllStargates when all is well
+        for t, want in (("L2Accepted", "Accepted"), ("L2Routable", "Member"), ("L2Coverage", "AllStargates")):
+            got = conds.get(t, (None, None))[1]
+            if conds.get(t, (None,))[0] == "True" and got != want:
+                problems.append(f"{pool.name}: {t} is True with reason {got}, the shared vocabulary says {want}")
+        if pool_kind(pool) != "dynamo":
+            # the transport must outlive Pylon's drain (D-DEP-09): a grace period of at least 100 s
+            graces = {p["metadata"]["name"]: p["spec"].get("terminationGracePeriodSeconds") for p in pool_pod_items(pool)}
+            dep_grace = kubectl(pool.context, "-n", NAMESPACE, "get", "deployment", f"pylon-{pool.name}", "-o",
+                                "jsonpath={.spec.template.spec.terminationGracePeriodSeconds}").stdout.strip()
+            print(f"    terminationGracePeriodSeconds: Deployment {dep_grace}, Pods {graces}")
+            if not dep_grace or int(dep_grace) < 100 or any((g or 0) < 100 for g in graces.values()) or not graces:
+                problems.append(f"{pool.name}: transport terminationGracePeriodSeconds {dep_grace} / {graces}, expected at least 100")
         gen = state.get("generation")
         decl = declaration_json(pool)
         if not isinstance(gen, int) or gen <= 0:
@@ -4760,6 +4815,7 @@ def pool_withdraw_operator_once(args) -> None:
         raise L2Error(f"pool-withdraw: {pool.name} has no status.l2.generation yet: {state0}")
     ids0 = server_ids(pool)
     before = PodTrack(pool).snapshot()
+    sa0 = pool_sa_uid(pool)
     problems, say = [], []
     t_del = t_drop = t_decl_gone = t_owner_gone = t_pod_going = t_zero = None
     wall_del = wall_drop = None
@@ -4846,6 +4902,7 @@ def pool_withdraw_operator_once(args) -> None:
             ev_gone = [e for e in owner_events(pool) if e["time"] >= wall_del - 2]
             # ---- re-declare ---------------------------------------------------------------
             t_restore = time.monotonic()
+            wall_restore = time.time()
             if via == "delete":
                 if pool_kind(pool) == "dynamo":
                     apply_json(pool.context, dynamo_graph(pool, imgs, l2={}))
@@ -4863,6 +4920,7 @@ def pool_withdraw_operator_once(args) -> None:
                 t_rejoin = watcher.first(watcher.all_equal(pool.backends), t_restore)
                 time.sleep(1)
             restore["rejoin"] = (t_rejoin - t_restore) if t_rejoin else None
+            wall_rejoin = wall_restore + (t_rejoin - t_restore) if t_rejoin else time.time()
             if t_rejoin:
                 wait_owner_conditions(pool, {"L2Accepted": "True"}, 60)
                 # A Dynamo graph's mocker may still be starting after a recreation: wait for the pool to
@@ -4910,6 +4968,12 @@ def pool_withdraw_operator_once(args) -> None:
                         break
                     time.sleep(3)
             restore["events"] = [e for e in owner_events(pool) if e["time"] >= wall_del - 2]
+            restore["sa"] = pool_sa_uid(pool)
+            # no Warning for a pool that is coming back: not before it is a member again, nor (looser) before the
+            # conditions are True again
+            restore["flicker"] = flicker_events(restore["events"], wall_restore, wall_rejoin)
+            restore["flicker_to_true"] = flicker_events(restore["events"], wall_restore, wall_rejoin + (restore.get("conds_settled") or 0) + 6)
+            restore["wall_restore_rel"] = (wall_restore - wall_del)
         finally:
             # leave the pool declared whatever happened above
             with contextlib.suppress(Exception):
@@ -5012,6 +5076,24 @@ def pool_withdraw_operator_once(args) -> None:
         problems.append(f"the re-declared generation {gen1} is not recent")
     if isinstance(restore.get("decl"), dict) and restore["decl"].get("generation") != gen1:
         problems.append(f"pool.json generation {restore['decl'].get('generation')} differs from status.l2.generation {gen1}")
+    if via != "delete":
+        # the pool identity outlives an in-place release (D-DEP-13): the ServiceAccount is the same object
+        say_sa = f"ServiceAccount {operator_service_account(pool)} UID {sa0[:8]} -> {(restore.get('sa') or '')[:8]}"
+        print(f"  {say_sa}; Warning events between the re-declaration and the pool being a member again: "
+              f"{[(e['reason']) for e in restore.get('flicker', [])] or 'none'}; until the conditions were True: "
+              f"{[(e['reason']) for e in restore.get('flicker_to_true', [])] or 'none'}")
+        if not sa0 or restore.get("sa") != sa0:
+            problems.append(f"the pool's ServiceAccount changed across the in-place withdrawal: {sa0!r} -> {restore.get('sa')!r}")
+        if restore.get("flicker"):
+            problems.append("Warning event(s) raised for a pool that was coming back: "
+                            + "; ".join(f"{e['reason']}: {e['message'][:120]}" for e in restore["flicker"][:3]))
+        if via == "label" and pool_kind(pool) == "dynamo":
+            # the frontend's readiness is sticky: it never turns unready across the label round trip
+            bad = [(round(t - t_del, 1), n) for t, snap in track.samples if t >= t_del for n, v in snap.items()
+                   if n in before and not v["deleting"] and not v.get("ready", True)]
+            print(f"  the frontend Pod's readiness across the round trip: {'Ready throughout' if not bad else f'not Ready at {bad[:3]}'}")
+            if bad:
+                problems.append(f"the frontend Pod was not Ready during the label round trip: {bad[:3]}")
     if restore.get("rejoin") is not None and restore.get("conds_settled") is None:
         final = restore.get("state", {}).get("conditions", {})
         unknown = all(final.get(t, ("",))[0] in ("True", "Unknown") for t in ("L2Accepted", "L2Routable", "L2Coverage"))
@@ -5045,19 +5127,143 @@ def pool_withdraw_operator_once(args) -> None:
     log(f"scenario pool-withdraw ({via}, {pool.name}) PASSED")
 
 
+def set_registry(c: Cluster, doc: dict) -> None:
+    """Replace the issuer registry ConfigMap of an L2 cluster and restart its Stargate replicas, so that the next
+    handshake of every proxy is judged by it (Stargate reads the file at start and on change; the restart avoids
+    waiting for the kubelet's volume refresh)."""
+    path = STATE_DIR / f"registry-{c.name}.json"
+    path.write_text(json.dumps(doc, indent=2) + "\n")
+    apply_manifest(c.context, ["-n", NAMESPACE, "create", "configmap", REGISTRY_CONFIGMAP, f"--from-file=registry.json={path}"])
+    kubectl(c.context, "-n", NAMESPACE, "rollout", "restart", "deployment/llm-request-router")
+    kubectl(c.context, "-n", NAMESPACE, "rollout", "status", "deployment/llm-request-router", "--timeout=240s", timeout=260)
+
+
+def restart_pool_pods(c: Cluster) -> list:
+    """Delete the pool's proxy Pods; returns their names."""
+    old = pool_pods(c)
+    for pod in old:
+        kubectl(c.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=false", check=False)
+    return old
+
+
+def wait_pods_replaced(c: Cluster, old: list, timeout: float = 240) -> None:
+    """Wait until none of `old` runs any more and the pool has all its proxy Pods Ready again."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        items = [p for p in pool_pod_items(c)]
+        ready = [p for p in items if any(x["type"] == "Ready" and x["status"] == "True" for x in p["status"].get("conditions", []))]
+        if len(ready) == c.backends and not {p["metadata"]["name"] for p in items} & set(old):
+            return
+        time.sleep(2)
+    raise L2Error(f"{c.name}: the proxy Pods were not replaced and Ready within {timeout:.0f}s")
+
+
+def scenario_op_partial(args) -> None:
+    """Operator check (D-DEP-12): L2Coverage reads `Partial` on both operators when a listed Stargate replica
+    refuses the pool. The issuer registry of the Stargate region that is not the pool's seed loses the pool's
+    cluster (that region then refuses its tokens: not_authorized), the pool Pods are restarted so that they handshake again, and the
+    owners must report L2Routable True (`Member`: the other region counts them) and L2Coverage `Partial`, with the refusal
+    code in the messages when present. The registry is then restored, the Pods restarted again, and
+    both owners must read `AllStargates`."""
+    require_operators("op-partial")
+    wait_fleet(TOTAL_BACKENDS, 90)
+    doc = json.loads((STATE_DIR / "issuer-registry.json").read_text())
+    pools = op_pools(args)
+    # The refusing Stargate region is the one that is not the pool's seed: a pool whose seed refuses its credential
+    # learns no replica list at all (that is NotMember, not Partial). pool-dyn seeds from region a, pool-pylon from b.
+    refusing = {}
+    for c in pools:
+        refusing.setdefault(next(x for x in L2_CLUSTERS if x.region != c.seed_region), []).append(c.name)
+    problems, seen = [], {}
+    try:
+        for reg_cluster, names in refusing.items():
+            partial = dict(doc)
+            partial["clusters"] = [c for c in doc["clusters"] if c["cluster_id"] not in names]
+            set_registry(reg_cluster, partial)
+        t0 = time.monotonic()
+        olds = {c.name: restart_pool_pods(c) for c in pools}
+        for c in pools:
+            wait_pods_replaced(c, olds[c.name])
+        for c in pools:
+            end = time.monotonic() + 240
+            conds = {}
+            while time.monotonic() < end:
+                with contextlib.suppress(Exception):
+                    conds = owner_conditions(c)
+                    cov = conds.get("L2Coverage", {})
+                    if cov.get("reason") == "Partial":
+                        break
+                time.sleep(3)
+            seen[c.name] = {t: (x.get("status"), x.get("reason"), x.get("message", "")) for t, x in conds.items()}
+            counts = {}
+            for reg_cluster, names in refusing.items():
+                if c.name in names:
+                    counts[reg_cluster.name] = fleet_metric_on(reg_cluster, metric_extractor("pool_members", pool_identity(c)))
+            print(f"  {c.name}: members of the pool on the refusing Stargate region {counts} (-1: no series)")
+            if any(v > 0 for v in counts.values()):
+                problems.append(f"{c.name}: the refusing Stargate region counts the pool a member: {counts}")
+            rel = time.monotonic() - t0
+            r, cov = seen[c.name].get("L2Routable", (None,) * 3), seen[c.name].get("L2Coverage", (None,) * 3)
+            print(f"  {c.name}: after {rel:.0f}s L2Routable={r[0]}/{r[1]}, L2Coverage={cov[0]}/{cov[1]}")
+            print(f"    L2Routable: {r[2][:300]}")
+            print(f"    L2Coverage: {cov[2][:300]}")
+            if cov[1] != "Partial":
+                problems.append(f"{c.name}: L2Coverage is {cov[0]}/{cov[1]} with one Stargate replica refusing, expected Partial")
+            if r[0] != "True":
+                problems.append(f"{c.name}: L2Routable is {r[0]}/{r[1]} while two Stargate replicas count the pool a member")
+            text = r[2] + cov[2]
+            if "not_authorized" not in text:
+                print(f"    NOTE the refusal code not_authorized is not in the messages of {c.name}")
+    finally:
+        for reg_cluster in refusing:
+            set_registry(reg_cluster, doc)
+        t1 = time.monotonic()
+        olds = {c.name: restart_pool_pods(c) for c in pools}
+    for c in pools:
+        wait_pods_replaced(c, olds[c.name])
+    for c in pools:
+        end = time.monotonic() + 240
+        conds = {}
+        while time.monotonic() < end:
+            with contextlib.suppress(Exception):
+                conds = owner_conditions(c)
+                if conds.get("L2Coverage", {}).get("reason") == "AllStargates" and conds.get("L2Routable", {}).get("status") == "True":
+                    break
+            time.sleep(3)
+        cov = conds.get("L2Coverage", {})
+        print(f"  {c.name}: registry restored, Pods restarted: L2Coverage={cov.get('status')}/{cov.get('reason')} after {time.monotonic() - t1:.0f}s")
+        if cov.get("reason") != "AllStargates":
+            problems.append(f"{c.name}: L2Coverage is {cov.get('status')}/{cov.get('reason')} after the registry was restored, expected AllStargates")
+    wait_fleet(TOTAL_BACKENDS, 120)
+    for c in pools:
+        counts = fleet_metric(metric_extractor("pool_members", pool_identity(c)))
+        if any(v != c.backends for v in counts.values()):
+            problems.append(f"{c.name}: after the restore not every Stargate replica counts {c.backends} members: {counts}")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("op-partial: " + "; ".join(problems[:3]))
+    log("scenario op-partial PASSED")
+
+
 def scenario_op_frontend_start(args) -> None:
-    """Operator observation (known gap, a fix is coming): a Dynamo frontend that starts while its pool.json is
-    absent may crash-loop until the withdrawal finishes. The routing-key label is removed (the operator removes
-    pool.json at once and keeps the frontend's L2 wiring until the pool has left Stargate), the frontend Pod is
-    deleted right away, and the replacement's states and restarts are printed until the withdrawal finished or
-    120 s passed. Then the label returns and the pool must rejoin. The behaviour is recorded, not asserted; only
-    the recovery at the end is."""
+    """Operator check (D-DEP-13, D-DEP-10): a Dynamo frontend Pod that starts while the pool is withdrawn.
+
+    The routing-key label is removed (the operator removes pool.json at once and keeps the frontend wiring until the
+    pool has left L2), the frontend Pod is deleted 3 s later, so its replacement starts while pool.json is absent (a
+    frontend started then may exit until the withdrawal finishes, a known gap: its states and restarts are printed,
+    not asserted), and the label returns. Asserted: the pool rejoins by itself within 150 s; the pool's ServiceAccount
+    is the same object as before (its UID unchanged, so no token of a deleted account is left in any Pod); at the end
+    exactly the expected frontend Pods run, all Ready, none stuck or restarting; and the Pod stays Ready for 20 s
+    after the round trip."""
     require_operators("op-frontend-start")
     pool = BY_NAME["pool-dyn"]
     pool_id = pool_identity(pool)
     wait_fleet(TOTAL_BACKENDS, 90)
     old = list(pool_pods(pool))
-    timeline = []
+    sa0 = pool_sa_uid(pool)
+    timeline, problems = [], []
+    track = PodTrack(pool)
     with FleetWatcher(interval=0.2, extract=metric_extractor("pool_members", pool_id)) as watcher:
         try:
             t0 = time.monotonic()
@@ -5066,23 +5272,14 @@ def scenario_op_frontend_start(args) -> None:
             kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", *old, "--wait=false")
             last = None
             while time.monotonic() < t0 + 120:
-                items = json.loads(kubectl(pool.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(pool),
-                                           "-o", "json").stdout)["items"]
-                view = []
-                for p in items:
-                    if p["metadata"].get("deletionTimestamp"):
-                        continue
-                    cs = (p["status"].get("containerStatuses") or [{}])[0]
-                    waiting = (cs.get("state") or {}).get("waiting", {}).get("reason")
-                    view.append((p["metadata"]["name"][-5:], p["status"].get("phase"), waiting or
-                                 ("running" if (cs.get("state") or {}).get("running") else "other"),
-                                 cs.get("restartCount", 0), bool(cs.get("ready"))))
+                snap = track.snapshot()
+                view = [(n[-5:], v["restarts"], v["ready"]) for n, v in sorted(snap.items()) if not v["deleting"]]
                 if view != last:
                     timeline.append((round(time.monotonic() - t0, 1), view))
                     last = view
                 st = owner_state(pool)
                 withdrawn = watcher.first(watcher.all_equal(-1), t0) is not None
-                if withdrawn and "l2.nvidia.com/pool" not in st.get("finalizers", []) and view and all(v[4] for v in view):
+                if withdrawn and L2_FINALIZER not in st.get("finalizers", []) and view and all(v[2] for v in view):
                     break
                 time.sleep(2)
             logs = ""
@@ -5091,7 +5288,7 @@ def scenario_op_frontend_start(args) -> None:
                                                 check=False).stdout)
                 logs += ANSI_RE.sub("", kubectl(pool.context, "-n", NAMESPACE, "logs", p, "--previous", "--tail=30",
                                                 check=False).stdout)
-            err = [l[:220] for l in logs.splitlines() if re.search(r"pool\.json|declaration|No such file|missing|panic|exit", l, re.I)]
+            err = [l[:220] for l in logs.splitlines() if re.search(r"pool\.json|declaration|No such file|Unauthorized|panic", l, re.I)]
         finally:
             label_namespace(pool)
         t1 = time.monotonic()
@@ -5101,38 +5298,57 @@ def scenario_op_frontend_start(args) -> None:
             time.sleep(2)
         stuck = None
         if back is None:
-            # The pool did not come back by itself. Record why, then replace the stuck Pods so the stack is usable.
-            pods = json.loads(kubectl(pool.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(pool),
-                                      "-o", "json").stdout)["items"]
-            stuck = []
-            for p in pods:
-                ready = any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))
-                if ready:
-                    continue
-                name = p["metadata"]["name"]
-                tail = ANSI_RE.sub("", kubectl(pool.context, "-n", NAMESPACE, "logs", name, "--tail=3", check=False).stdout)
-                stuck.append((name, p["spec"].get("serviceAccountName"), p["metadata"]["creationTimestamp"],
-                              [l[:200] for l in tail.splitlines()[-1:]]))
-            sa_created = kubectl(pool.context, "-n", NAMESPACE, "get", "serviceaccount", f"{pool.name}-l2", "-o",
-                                 "jsonpath={.metadata.creationTimestamp}", check=False).stdout.strip()
-            stuck.append(("ServiceAccount " + f"{pool.name}-l2 created", sa_created))
-            for entry in stuck[:-1]:
+            # not recovered by itself: record why, then replace the stuck Pods so the stack stays usable
+            stuck = [(n, v["restarts"], v["ready"]) for n, v in track.snapshot().items() if not v["ready"]]
+            for entry in stuck:
                 kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", entry[0], "--wait=false", check=False)
             t2 = time.monotonic()
             while time.monotonic() < t2 + 240 and back is None:
                 back = watcher.first(watcher.all_equal(pool.backends), t2)
                 time.sleep(2)
-    print(f"  deleted {old} 3s after the label was removed; the replacement's states (seconds, [(pod, phase, state, restarts, ready)]):")
+        # the end state: the rollout (a re-wired frontend replaces the plain one) must finish, all Ready
+        end = time.monotonic() + 180
+        final = {}
+        while time.monotonic() < end:
+            final = {n: v for n, v in track.snapshot().items() if not v["deleting"]}
+            if len(final) == pool.backends and all(v["ready"] for v in final.values()):
+                break
+            time.sleep(2)
+        # stays Ready for 20 s
+        flips = []
+        t3 = time.monotonic()
+        before_restarts = {n: v["restarts"] for n, v in final.items()}
+        while time.monotonic() < t3 + 20:
+            snap = {n: v for n, v in track.snapshot().items() if not v["deleting"]}
+            flips += [(round(time.monotonic() - t3, 1), n) for n, v in snap.items() if not v["ready"]]
+            time.sleep(2)
+        after_restarts = {n: v["restarts"] for n, v in track.snapshot().items() if not v["deleting"]}
+    sa1 = pool_sa_uid(pool)
+    print(f"  deleted {old} 3s after the label was removed; the replacement's states (seconds, [(pod, restarts, ready)]):")
     for rel, view in timeline[:25]:
         print(f"    {rel:6.1f}s {view}")
     print(f"  frontend log lines about the declaration: {err[-4:] if err else 'none'}")
-    print(f"  the label returned; the pool rejoined {(back - t1) if back else float('nan'):.1f}s later")
-    if stuck is not None:
-        print(f"  NOT recovered by itself within 150 s of the label returning; stuck Pods and the ServiceAccount: {stuck}")
-        raise L2Error("op-frontend-start: the pool did not rejoin by itself after the label returned (a Pod that started "
-                      "while the pool was withdrawn crash-looped, and the one wired after the re-declaration holds a "
-                      f"token of the old ServiceAccount): {stuck}")
-    log("scenario op-frontend-start observed (not asserted); pool recovered")
+    print(f"  the label returned; the pool rejoined {(back - t1) if back else float('nan'):.1f}s later"
+          + (f" (NOT by itself within 150 s; stuck Pods {stuck} were replaced)" if stuck else ""))
+    print(f"  ServiceAccount {operator_service_account(pool)} UID {sa0[:8]} -> {sa1[:8]}; end state {sorted((n[-5:], v['ready']) for n, v in final.items())}; "
+          f"not Ready in the following 20 s: {flips or 'never'}; restarts {before_restarts} -> {after_restarts}")
+    if stuck:
+        problems.append(f"the pool did not rejoin by itself within 150 s after the label returned (stuck Pods {stuck})")
+    if back is None:
+        problems.append("the pool did not rejoin at all")
+    if not sa0 or sa1 != sa0:
+        problems.append(f"the pool's ServiceAccount changed: {sa0!r} -> {sa1!r}")
+    if len(final) != pool.backends or not all(v["ready"] for v in final.values()):
+        problems.append(f"the end state is not {pool.backends} Ready frontend Pod(s): {sorted((n, v['ready']) for n, v in final.items())}")
+    if flips:
+        problems.append(f"the frontend Pod turned unready after the round trip: {flips[:3]}")
+    if before_restarts != after_restarts:
+        problems.append(f"a frontend container restarted after the round trip: {before_restarts} -> {after_restarts}")
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error("op-frontend-start: " + "; ".join(problems[:3]))
+    log("scenario op-frontend-start PASSED")
 
 
 NOLABEL_NS = "l2-e2e-nolabel"
@@ -5144,7 +5360,7 @@ def scenario_op_no_label(args) -> None:
     L2Accepted=False with reason NoRoutingKey and no pool anywhere. Uses a second namespace that the operators
     watch, so the live pools are untouched. Then the platform labels it with a key Stargate's issuer registry
     does not bind to that namespace: the operator declares the pool, Stargate refuses it, and L2Routable must not
-    be True. The refusal's reason is not in the owner's status (known gap: a metric is coming); what the status
+    be True and names the refusal code not_authorized in its message; what the status
     and the proxy's log show is printed."""
     require_operators("op-no-label")
     imgs = load_images()
@@ -5202,20 +5418,26 @@ def scenario_op_no_label(args) -> None:
                 problems.append(f"{pool.name}: a pool of the unlabelled namespace is in Stargate: {leaked}")
             # label it with a key the registry does not bind to this namespace
             kubectl(pool.context, "label", "namespace", NOLABEL_NS, "--overwrite", f"{ROUTING_KEY_LABEL}={ROUTING_KEY}")
-            end, conds = time.monotonic() + 90, {}
+            # Stargate's refusal is named by its bounded code in L2Routable (D-DEP-12): not_authorized
+            end, conds, t_lab = time.monotonic() + 150, {}, time.monotonic()
+            t_code = None
             while time.monotonic() < end:
                 conds = cond(NOLABEL_NAME)
-                if conds.get("L2Accepted", (None,))[0] == "True" and conds.get("L2Routable", (None,))[0] in ("False", "Unknown"):
-                    time.sleep(10)
-                    conds = cond(NOLABEL_NAME)
+                msg = (conds.get("L2Routable", ("", "", ""))[2] + " " + str(conds.get("L2Routable", ("", ""))[1]))
+                if "not_authorized" in msg or "NotAuthorized" in msg:
+                    t_code = time.monotonic() - t_lab
                     break
-                time.sleep(2)
+                time.sleep(3)
             print(f"  {pool.name}: labelled, namespace not in Stargate's registry: "
                   + ", ".join(f"{t}={conds.get(t, ('-', '-'))[0]}/{conds.get(t, ('-', '-', ''))[1]}"
                               for t in ("L2Accepted", "L2Routable", "L2Coverage")))
             print(f"    L2Routable message: {conds.get('L2Routable', ('', '', ''))[2][:300]}")
             if conds.get("L2Routable", (None,))[0] == "True":
                 problems.append(f"{pool.name}: L2Routable is True for a pool Stargate must refuse (namespace not in the registry)")
+            print(f"    L2Routable names the refusal code not_authorized after {t_code if t_code is not None else float('nan'):.1f}s")
+            if t_code is None:
+                problems.append(f"{pool.name}: L2Routable never named the refusal code not_authorized within 150 s: "
+                                f"{conds.get('L2Routable')}")
             # the proxy's log: the transport Pod of the endpoint, or the graph's frontend; Stargate's refusal
             # shows there (pool-link and Pylon log why a pool token or announcement was refused), if anywhere
             selector = (f"nvidia.com/dynamo-graph-deployment-name={NOLABEL_NAME},nvidia.com/dynamo-component-type=frontend"
@@ -5234,7 +5456,6 @@ def scenario_op_no_label(args) -> None:
             print(f"    proxy log, refusal lines: {lines[-3:] if lines else 'none'}")
             if not lines:
                 print(f"    proxy log, last lines: {[l[:200] for l in logs.splitlines()[-3:]]}")
-            print("    (known gap: the refusal reason is in the proxy log only; the owner's status says NotMember/Pending)")
         finally:
             with contextlib.suppress(Exception):
                 kubectl(pool.context, "delete", "namespace", NOLABEL_NS, "--wait=true", "--timeout=180s", timeout=200)
@@ -5281,7 +5502,8 @@ SCENARIOS = {
     "op-label": (op_withdraw_all("label"), "operator mode: removing and restoring the routing-key label withdraws and re-declares (higher generation, no restart)"),
     "op-label-late": (op_withdraw_all("label-late"), "operator mode: the label returns after the operator scaled the transport to zero"),
     "op-spec": (op_withdraw_all("spec"), "operator mode: removing spec.l2 of the DynamoGraphDeployment withdraws in place"),
-    "op-frontend-start": (scenario_op_frontend_start, "operator mode: a Dynamo frontend started while pool.json is absent (observation of a known gap)"),
+    "op-frontend-start": (scenario_op_frontend_start, "operator mode: a Dynamo frontend started while pool.json is absent; the pool recovers, the ServiceAccount is unchanged"),
+    "op-partial": (scenario_op_partial, "operator mode: L2Coverage Partial on both operators when a Stargate replica refuses the pool"),
     "op-no-label": (scenario_op_no_label, "operator mode: no routing-key label gives L2Accepted=False NoRoutingKey"),
     "stargate-restart": (scenario_stargate_restart, "delete a Stargate Pod; pools redial through the replica list (L2 path)"),
     "conversation": (scenario_conversation, "turns of a conversation land on one pool across replicas and regions (L2 path)"),

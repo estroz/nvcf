@@ -1445,13 +1445,13 @@ def label_namespace(c: Cluster, key: str | None = ROUTING_KEY) -> None:
             f"{ROUTING_KEY_LABEL}={key}" if key else f"{ROUTING_KEY_LABEL}-")
 
 
-def backend_manifests(imgs: dict) -> list:
+def backend_manifests(imgs: dict, namespace: str = NAMESPACE) -> list:
     """The mock backend of the InferenceEndpoint: one mock-dynamo Deployment and its Service (the
     operator's endpoint is a Service, not a sidecar). Same arguments as the chart's mock."""
     labels = {"app.kubernetes.io/name": BACKEND_NAME, HARNESS_LABEL: "true"}
     return [
         {"apiVersion": "apps/v1", "kind": "Deployment",
-         "metadata": {"name": BACKEND_NAME, "namespace": NAMESPACE, "labels": labels},
+         "metadata": {"name": BACKEND_NAME, "namespace": namespace, "labels": labels},
          "spec": {"replicas": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": BACKEND_NAME}},
                   "template": {"metadata": {"labels": labels}, "spec": {
                       "automountServiceAccountToken": False,
@@ -1468,7 +1468,7 @@ def backend_manifests(imgs: dict) -> list:
                           "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                               "capabilities": {"drop": ["ALL"]}}}]}}}},
         {"apiVersion": "v1", "kind": "Service",
-         "metadata": {"name": BACKEND_NAME, "namespace": NAMESPACE, "labels": labels},
+         "metadata": {"name": BACKEND_NAME, "namespace": namespace, "labels": labels},
          "spec": {"selector": {"app.kubernetes.io/name": BACKEND_NAME},
                   "ports": [{"name": "http", "port": BACKEND_PORT, "targetPort": "http"}]}},
     ]
@@ -3581,19 +3581,36 @@ def scenario_replica_shutdown(args) -> None:
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline:
             if surge:
-                # the replacement joined (one more) or, if it was slower than the drain, the victim left (one less)
-                marks = [watcher.first(watcher.all_equal(pool.backends + d), t_del) for d in (1, -1)]
-                dip = dip or min((m for m in marks if m is not None), default=None)
+                # The Stargate replicas do not agree during the handover: a draining victim leaves some
+                # replicas' count at once and others' when its connection closes, while the replacement joins
+                # them all within a second or two, so the counts go 2, 3 or 1 per replica and back to 2. Any
+                # change shows the handover; it is over when every replica counts 2 again.
+                dip = dip or watcher.first(lambda snap: any(v is not None and v != pool.backends for v in snap.values()),
+                                           t_del)
+                if dip is not None and time.monotonic() > t_del + 15:
+                    churn_end = max((t for t, snap in watcher.samples if t >= t_del and any(
+                        v is not None and v != pool.backends for v in snap.values())), default=dip)
+                    recovered = watcher.first(watcher.all_equal(pool.backends), churn_end)
+                    if recovered is not None:
+                        break
             else:
                 dip = dip or watcher.first(watcher.all_equal(pool.backends - 1), t_del)
-            if dip is not None:
-                recovered = watcher.first(watcher.all_equal(pool.backends), dip)
-                if recovered is not None and (not surge or time.monotonic() > t_del + 15):
-                    break
+                if dip is not None:
+                    recovered = watcher.first(watcher.all_equal(pool.backends), dip)
+                    if recovered is not None:
+                        break
             time.sleep(1)
         streams.join()
         time.sleep(3)
         settled = [snap for _, snap in watcher.samples[-3:]]
+        replacement = None
+        if surge:
+            # the replacement (a Pod the Deployment created under a new name) is a member of every Stargate
+            # replica, read from Pylon's own metric as well as Stargate's
+            fresh = [p_ for p_ in pool_pods(pool) if p_ not in ids]
+            if len(fresh) == 1:
+                proof = pylon_proof(pool, fresh[0])
+                replacement = (fresh[0], proof["joined"], sorted(k for k, v in proof["stargate_members"].items() if v == 1))
         new_uid = kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim_pod, "-o",
                           "jsonpath={.metadata.uid}", check=False).stdout.strip()
         if surge:
@@ -3614,10 +3631,12 @@ def scenario_replica_shutdown(args) -> None:
     long_ok = [r for r in streams.results if streams.completed(r)]
     victim_long = [r for r in streams.results if r["server"] == victim_id]
     stream_seconds = LONG_STREAM_TOKENS * 0.020
-    print(f"  members of {pool_id}: 2 -> {'3 (replacement joined while the victim drains)' if surge else '1'} "
-          f"on every replica at "
-          f"{(dip - t_del) if dip else float('nan'):.1f}s, back to 2 at "
+    print(f"  members of {pool_id}: " + ("the handover (the replacement under a new name joins while the victim drains; "
+          "replicas count 1, 2 or 3 meanwhile) started at " if surge else "2 -> 1 on every replica at ")
+          + f"{(dip - t_del) if dip else float('nan'):.1f}s, every replica back to 2 at "
           f"{(recovered - t_del) if recovered else float('nan'):.1f}s after the delete")
+    if surge:
+        print(f"  replacement {replacement}")
     late = sorted(round(r[0] - t_del, 1) for r in on_victim)
     print(f"  victim /ready turned 503 {ready_503 if ready_503 is not None else float('nan'):.1f}s after the delete")
     print(f"  victim-served requests in the window (s after the delete): {late}")
@@ -3638,10 +3657,12 @@ def scenario_replica_shutdown(args) -> None:
     if ready_503 is None:
         problems.append("the victim's /ready never turned 503 within 10 s of the delete")
     if dip is None:
-        problems.append(f"stargate_pool_members for {pool_id} never changed to {pool.backends + 1 if surge else pool.backends - 1} "
-                        "(or, in operator mode, to one fewer) on every replica")
+        problems.append(f"stargate_pool_members for {pool_id} never changed on any replica after the delete"
+                        if surge else f"stargate_pool_members for {pool_id} never dropped to {pool.backends - 1} on every replica")
     if recovered is None:
-        problems.append("the replacement did not join every Stargate replica within 150 s")
+        problems.append("the pool's members did not settle at the target on every Stargate replica within 150 s")
+    if surge and (replacement is None or not replacement[1] or len(replacement[2]) != TOTAL_STARGATE_REPLICAS):
+        problems.append(f"the replacement is not a member of every Stargate replica (Pylon's view): {replacement}")
     if on_victim:
         problems.append(f"{len(on_victim)} request(s) started after the delete were served by the victim")
     if len(on_sibling) < MIN_SIBLING_REQUESTS:
@@ -3652,6 +3673,8 @@ def scenario_replica_shutdown(args) -> None:
     if not settled_at(settled, pool.backends, TOTAL_STARGATE_REPLICAS):
         problems.append(f"members did not settle at {pool.backends}: {settled}")
     if problems:
+        for rel, snap in membership_changes(watcher.samples, t_del, t_del + 40)[:30]:
+            print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
         for p_ in problems:
             print("FAIL", p_)
         raise L2Error("replica-shutdown: " + "; ".join(problems))
@@ -5039,6 +5062,10 @@ def scenario_op_no_label(args) -> None:
                 kind = "dynamographdeployment"
             else:
                 install_pylon_operator(pool, imgs, watch=[NAMESPACE, NOLABEL_NS])
+                # the backend the endpoint points at, so the only thing wrong with the pool is its namespace
+                apply_json(pool.context, {"apiVersion": "v1", "kind": "List", "items": backend_manifests(imgs, NOLABEL_NS)})
+                kubectl(pool.context, "-n", NOLABEL_NS, "rollout", "status", f"deployment/{BACKEND_NAME}",
+                        "--timeout=120s", timeout=140)
                 owner.update({"kind": "InferenceEndpoint", "metadata": {"name": NOLABEL_NAME, "namespace": NOLABEL_NS},
                               "spec": {"modelName": MODEL, "inferenceAPIFormat": {"type": "chat"},
                                        "service": {"name": BACKEND_NAME, "port": BACKEND_PORT},
@@ -5090,8 +5117,12 @@ def scenario_op_no_label(args) -> None:
                 container = "pylon" if not dynamo else "main"
                 logs = ANSI_RE.sub("", kubectl(pool.context, "-n", NOLABEL_NS, "logs", p["metadata"]["name"], "-c", container,
                                                "--tail=400", check=False).stdout)
-                lines = [l for l in logs.splitlines() if re.search(r"refus|reject|denied|unauthor|not allowed|forbidden", l, re.I)]
-                print(f"    proxy log, refusal lines: {lines[-2:] if lines else 'none'}")
+                lines = [l[:260] for l in logs.splitlines()
+                         if re.search(r"refus|denied|unauthor|not allowed|forbidden|not bound|unknown namespace", l, re.I)
+                         or re.search(r"\b(WARN|ERROR)\b", l)]
+                print(f"    proxy log, refusal and warning lines: {lines[-3:] if lines else 'none'}")
+                if not lines:
+                    print(f"    proxy log, last lines: {[l[:200] for l in logs.splitlines()[-3:]]}")
             print("    (known gap: the refusal reason is in the proxy log only; the owner's status says NotMember/Pending)")
         finally:
             with contextlib.suppress(Exception):

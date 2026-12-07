@@ -220,13 +220,27 @@ coalescing window; a heartbeat follows the ack's `heartbeatMs`.
   replicas unready at once (D-DSC-04). The tunnels and the list keep
   reconnecting in the background.
 
-Membership stays visible to operators per Stargate replica:
+Membership and the withdrawal stay visible to operators, in the shape the
+Dynamo frontend exports (`dynamo_frontend_l2_*`), so an operator reads both
+pool proxies alike (D-PXY-05, D-PRL-02, D-DEP-12):
 
-| Metric | Labels | Meaning |
-| --- | --- | --- |
-| `pylon_l2_stargate_member` | `stargate` (the Stargate replica ID) | 1 while that Stargate replica counts this replica a member, else 0; the series goes when the relay role forgets the replica |
-| `pylon_l2_joined` | none | 1 once this replica was first a member; from then readiness follows Pylon's own state |
-| `pylon_l2_withdrawn_generation` | none | 0 while the pool is announced (serving or draining); the withdrawn declaration's generation while withdrawn; -1 while withdrawn without a generation, also while a replica started without a declaration file waits for one ([Withdraw](#withdraw)) |
+| Metric | Labels | Series | Meaning |
+| --- | --- | --- | --- |
+| `pylon_l2_stargate_member` | `stargate` (the Stargate replica ID), `refusal` | one per Stargate replica the relay role has a status for | 1 while that Stargate replica counts this replica a member, else 0; `refusal` is the bounded code of a not-member reason, empty otherwise; the series goes when the relay role forgets the replica, or is replaced when its refusal changes |
+| `pylon_l2_stargate_replicas` | `state`, `refusal` | ten, present at 0 from the pool path's start | Stargate replicas by what they make of this replica: `joining`, `member` and `unresponsive` with an empty refusal; `not_member` with each refusal code |
+| `pylon_l2_joined` | none | one | 1 once this replica was first a member; from then readiness follows Pylon's own state |
+| `pylon_l2_withdrawn` | `cause` | three, present at 0 from the pool path's start | 1 for why the pool is withdrawn on this replica, 0 for the other causes; all 0 while it is announced. `deleted`: this replica read the declaration's deletion and sent `withdraw`; `refused`: a Stargate replica refused the announcement with `pool withdrawn`; `undeclared`: no declaration file yet |
+| `pylon_l2_withdrawn_generation` | none | one | The generation the pool is withdrawn at (Unix milliseconds); 0 while it is announced, or withdrawn without a generation |
+
+The refusal codes are pool-link's (`control::REFUSAL_CODES`): `pool_withdrawn`,
+`not_authorized`, `routing_key_conflict`, `stale_incarnation`,
+`registration_conflict`, `invalid_announcement` and `other`. Withdrawn without
+a generation is `pylon_l2_withdrawn{cause=...} == 1` with
+`pylon_l2_withdrawn_generation == 0`. `sum(pylon_l2_stargate_member)` counts
+the Stargate replicas that count this replica a member, and
+`sum by (state) (pylon_l2_stargate_replicas)` counts them by state whatever
+the refusal. The `stargate` label is bounded by the environment's Stargate
+replicas; every other label takes a fixed set of values.
 
 A withdrawn Pylon closes its tunnels and has no other ingress on this path,
 so it turns unready until it rejoins ([Withdraw](#withdraw)); the SDD keeps a
@@ -293,13 +307,16 @@ at once and keeps the tunnels: they announce the recreated declaration, and
 nothing is closed or redialed. Every Stargate replica that took a
 `withdraw` reports this replica `NotMember` with the reason `pool withdrawn`;
 readiness ignores it (the replica is withdrawn), and
-`pylon_l2_stargate_member` shows 0 until the series goes with the tunnel.
+`pylon_l2_stargate_member{refusal="pool_withdrawn"}` shows 0 until the series
+goes with the tunnel; `pylon_l2_withdrawn{cause="refused"}` is 1 while the
+withdrawal lasts.
 
 A replica whose `--l2-pool-config` file does not exist at startup starts
-withdrawn: it dials nothing, announces nothing and is unready
-(`pylon_l2_withdrawn_generation` is -1). When a valid declaration appears, it
-joins, with or without a `generation`, and readiness follows the first-join
-rule. A file that exists but is invalid still fails startup. This lets a pod
+withdrawn (pool-link's undeclared relay role): it dials nothing, announces
+nothing and is unready (`pylon_l2_withdrawn{cause="undeclared"}` is 1). When a
+valid declaration appears, it joins, with or without a `generation`, Pylon
+warns about declared models it does not serve, and readiness follows the
+first-join rule. A file that exists but is invalid still fails startup. This lets a pod
 restart while its pool is withdrawn (its declaration removed) without failing.
 
 ## Not Covered Yet

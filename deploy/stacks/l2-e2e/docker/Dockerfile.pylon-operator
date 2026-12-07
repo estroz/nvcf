@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Pylon Operator image for the L2 e2e topology's operator mode (`l2.py up --operators`).
+# Harness-owned fallback for `bazel run //src/compute-plane-services/pylon-operator:image_load`,
+# which does not analyse in this tree (MODULE.bazel does not expose @io_k8s_utils to the main
+# repository, which internal/transport imports). Same shape as the Bazel image: the manager
+# binary at /usr/bin/pylon-operator on the distroless Go base, user 1000 (the chart's
+# runAsUser). Native architecture only.
+#
+# Build context: src/compute-plane-services/pylon-operator (a self-contained Go module).
+#   l2.py images --operators    # does this; do not run docker build by hand
+FROM golang:1.26-bookworm AS builder
+WORKDIR /src
+ENV GOWORK=off CGO_ENABLED=0 GOTOOLCHAIN=auto
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
+COPY api ./api
+COPY cmd ./cmd
+COPY internal ./internal
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -ldflags="-s -w" -o /out/pylon-operator ./cmd/pylon-operator
+
+FROM nvcr.io/nvidia/distroless/go:v4.2.1
+COPY --from=builder /out/pylon-operator /usr/bin/pylon-operator
+USER 1000:1000
+ENTRYPOINT ["/usr/bin/pylon-operator"]

@@ -116,9 +116,9 @@
                 },
                 "terminationGracePeriodSeconds": {
                     "type": "integer",
-                    "description": "terminationGracePeriodSeconds of the transport pods; keep it above Pylon's shutdown (95 s with its defaults)",
+                    "description": "terminationGracePeriodSeconds of the transport pods; keep it above Pylon's shutdown (about 100 s at worst with its defaults)",
                     "minimum": 1,
-                    "default": 100
+                    "default": 110
                 }
             }
         },

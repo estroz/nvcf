@@ -404,15 +404,21 @@ func TestRoutable(t *testing.T) {
 		},
 		{
 			name:   "waiting for the backend",
-			snap:   snapshot(running("a", map[string]bool{})),
+			snap:   snapshot(running("a", map[string]bool{"sg-0": false})),
 			status: metav1.ConditionFalse, reason: pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
 			msg: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
 		},
 		{
-			name:   "nothing reported yet",
+			name:   "nothing reported yet: Unknown, never False",
 			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
-			status: metav1.ConditionFalse, reason: pylonv1alpha1.L2RoutableReasonPending,
+			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
+			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
+		},
+		{
+			name:   "nothing reported yet ranks above waiting for the backend",
+			snap:   snapshot(running("a", map[string]bool{})),
+			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
 			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		},
 		{

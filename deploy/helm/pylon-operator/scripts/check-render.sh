@@ -158,7 +158,7 @@ has_arg "${default_args}" "--cluster-id=${ci_cluster_id}" || fail "missing --clu
 has_arg "${default_args}" "--pylon-image=${ci_pylon_image}" || fail "missing --pylon-image"
 has_arg "${default_args}" "--pylon-image-pull-policy=IfNotPresent" || fail "missing --pylon-image-pull-policy=IfNotPresent"
 has_arg "${default_args}" "--transport-replicas=1" || fail "missing --transport-replicas=1"
-has_arg "${default_args}" "--transport-termination-grace-period-seconds=100" || fail "missing --transport-termination-grace-period-seconds=100"
+has_arg "${default_args}" "--transport-termination-grace-period-seconds=110" || fail "missing --transport-termination-grace-period-seconds=110"
 has_arg "${default_args}" "--l2-discovery-seed=${ci_seed}" || fail "missing --l2-discovery-seed"
 has_arg "${default_args}" "--l2-ca-configmap=${ci_ca}" || fail "missing --l2-ca-configmap"
 has_arg "${default_args}" "--l2-input-tps-capacity=100" || fail "missing --l2-input-tps-capacity=100"

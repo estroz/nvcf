@@ -328,10 +328,10 @@ func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.
 			// Pylon reads. The pool token is the projected volume above.
 			AutomountServiceAccountToken: ptr.To(false),
 			EnableServiceLinks:           ptr.To(false),
-			// D-DEP-09 (SRD MDL-01, PXY-03): longer than Pylon's shutdown
-			// drain, so in-flight requests finish on a rollout or scale-down.
-			// 0 keeps the Kubernetes default.
-			TerminationGracePeriodSeconds: terminationGracePeriod(cfg),
+			// D-DEP-09 (SRD MDL-01, PXY-03): longer than Pylon's shutdown,
+			// so in-flight requests finish on a rollout or scale-down.
+			// config.Validate requires at least 1.
+			TerminationGracePeriodSeconds: ptr.To(cfg.TransportTerminationGracePeriodSeconds),
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot:   ptr.To(true),
 				RunAsUser:      ptr.To(transportUser),
@@ -382,13 +382,4 @@ func specHash(template corev1.PodTemplateSpec) string {
 	// or custom marshalers that return errors for valid values.
 	_ = json.NewEncoder(h).Encode(template)
 	return hex.EncodeToString(h.Sum(nil))[:specHashLength]
-}
-
-// terminationGracePeriod is the transport pods' terminationGracePeriodSeconds,
-// nil for the Kubernetes default when the configuration sets none.
-func terminationGracePeriod(cfg config.Config) *int64 {
-	if cfg.TransportTerminationGracePeriodSeconds <= 0 {
-		return nil
-	}
-	return ptr.To(cfg.TransportTerminationGracePeriodSeconds)
 }

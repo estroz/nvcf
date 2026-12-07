@@ -610,7 +610,7 @@ type Verdict[R ~string] struct {
 	Message string
 }
 
-// NotAppliedGrace is how long after the declaration was written
+// NotAppliedGrace is how long after the current generation was declared
 // (status.l2.declaredAt) a transport pod that has not applied it reads
 // Pending; after it L2Routable is False with reason DeclarationNotApplied.
 const NotAppliedGrace = 3 * time.Minute
@@ -620,13 +620,10 @@ const NotAppliedGrace = 3 * time.Minute
 //
 // Routable applies the reasons of L2Routable in order:
 //   - PoolWithdrawnByStargate when a running pod withdrew because Stargate
-//     refused the declared generation (st.Generation) as withdrawn, while
-//     the pool is declared;
+//     refused the declared generation (st.Generation) as withdrawn;
 //   - Member when any pod is known to be a member of any Stargate replica,
 //     whatever the backend does (Ready False with L2Routable True is the
-//     shape of a backend outage), even while a refused pool is withdrawn in
-//     place;
-//   - NotAccepted otherwise while it is withdrawn;
+//     shape of a backend outage);
 //   - TransportPodsNotRunning when no pod runs;
 //   - Unknown with MetricsUnavailable while a running pod's membership is
 //     unknown, since that pod may be the member;
@@ -634,25 +631,24 @@ const NotAppliedGrace = 3 * time.Minute
 //     (Snapshot.ConfigurationRefused): it ranks above every Pending;
 //   - Unknown with Pending while a pod's withdrawal gauges show it has not
 //     applied the declared generation (Snapshot.NotApplied), until
-//     NotAppliedGrace after the declaration was written (st.DeclaredAt; now
-//     when unknown), then False with DeclarationNotApplied;
+//     NotAppliedGrace after it was declared (st.DeclaredAt; now when
+//     unknown), then False with DeclarationNotApplied;
+//   - Unknown with Pending while no pod reports a Stargate replica yet;
 //   - WaitingForUpstream while Ready is not True, since Pylon waits for the
 //     backend before it joins;
-//   - Pending while no pod reports a Stargate replica;
 //   - NotMember otherwise.
 //
-// The refusal and the withdrawal gauges rank above WaitingForUpstream: they
-// are what the pods report about their own L2 state, while
-// WaitingForUpstream is inferred from Ready. Member and NotMember messages
-// name the refusal codes the pods report. st is the transport step's State,
-// ready is whether Ready is True and now the reconcile's clock.
+// A refused declaration never gets here: L2Routable is NotAccepted, a fast
+// negative of the transport step (transport.State.FastNegative), during its
+// withdrawal and after it. What the pods report about their own L2 state
+// ranks above WaitingForUpstream, which is inferred from Ready; Pending is
+// always Unknown, never False. Member and NotMember messages name the
+// refusal codes the pods report. st is the transport step's State, ready is
+// whether Ready is True and now the reconcile's clock.
 func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
 	members := s.Members()
 	refusals := s.RefusalMessage()
-	var refused []string
-	if !st.Withdrawing {
-		refused = s.RefusedAt(st.Generation)
-	}
+	refused := s.RefusedAt(st.Generation)
 	switch {
 	case len(refused) > 0:
 		// D-DEP-03 (SRD MDL-01): reported, never answered by raising the
@@ -672,20 +668,13 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		if refusals != "" {
 			msg += "; " + refusals
 		}
-		if pods := s.NotApplied(st.Generation); len(pods) > 0 && !st.Withdrawing {
+		if pods := s.NotApplied(st.Generation); len(pods) > 0 {
 			msg += fmt.Sprintf("; transport pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
 		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionTrue,
 			Reason:  pylonv1alpha1.L2RoutableReasonMember,
 			Message: msg,
-		}
-	case st.Withdrawing:
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False and the pool is withdrawn; no transport pod is known to be a member, " +
-				"and the transport is scaled to zero once none may be",
 		}
 	case s.Running() == 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
@@ -723,9 +712,19 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
 			Reason: pylonv1alpha1.L2RoutableReasonDeclarationNotApplied,
-			Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d, written at %s: they are withdrawn at an earlier generation "+
+			Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d, declared at %s: they are withdrawn at an earlier generation "+
 				"or started without a declaration, so the kubelet has not delivered pool.json to them. Check the pods' volumes and events; restarting the pods reads it again",
 				names(pods), st.Generation, written.UTC().Format(time.RFC3339)),
+		}
+	}
+	if len(listed) == 0 {
+		// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never
+		// False, so a pool that is starting emits no Warning.
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionUnknown,
+			Reason: pylonv1alpha1.L2RoutableReasonPending,
+			Message: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. " +
+				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		}
 	}
 	if !ready {
@@ -733,14 +732,6 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 			Status:  metav1.ConditionFalse,
 			Reason:  pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
 			Message: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
-		}
-	}
-	if len(listed) == 0 {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonPending,
-			Message: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. " +
-				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
 		}
 	}
 	if refusals != "" {

@@ -84,7 +84,7 @@ func TestDefaults(t *testing.T) {
 		ProbeInterval:                          10 * time.Second,
 		ScrapeInterval:                         5 * time.Second,
 		MaxConcurrentReconciles:                8,
-		TransportTerminationGracePeriodSeconds: 100,
+		TransportTerminationGracePeriodSeconds: 110,
 		MetricsBindAddress:                     metricsserver.DefaultBindAddress,
 		HealthProbeBindAddress:                 ":8081",
 		L2: L2Config{

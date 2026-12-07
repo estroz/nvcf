@@ -89,8 +89,15 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
 	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
 		"at the latest until 2026-12-04T01:03:00Z: no read of the transport pods' metrics has completed since the withdrawal began")
-	assert.Contains(t, f.events(), `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until every transport pod has left the pool, `+
+	events := f.events()
+	assert.Contains(t, events, `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until every transport pod has left the pool, `+
 		`at the latest until 2026-12-04T01:03:00Z, then scaling the transport to zero`)
+	// D-DEP-12 (SRD MDL-15, OBS-11): NotAccepted from the refusal on,
+	// whatever the pods still report; one Warning each.
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", withdrawingNotAccepted)
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotAccepted")
+	assert.Equal(t, []string{"Warning NotAccepted L2Routable is False: " + withdrawingNotAccepted}, conditionEvents(events, "NotAccepted"))
+	assert.Equal(t, []string{"Warning NotRoutable L2Coverage is False: L2Routable is False with reason NotAccepted"}, conditionEvents(events, "NotRoutable"))
 	assert.Equal(t, 1, m.invalidations, "no reading from before the removal counts")
 
 	f.now = f.now.Add(time.Second)
@@ -106,10 +113,18 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 		`; the pool is withdrawn in place since 2026-12-04T01:01:00Z (pool.json removed from ConfigMap "pylon-llama-l2") and the transport keeps running until every pod has left it, `+
 		`at the latest until 2026-12-04T01:03:00Z: 1 of 1 running transport pods have not left the pool withdrawn at generation 1796346000000 (members of 1 Stargate replicas), `+
 		`and the metrics of 0 running pods could not be read`)
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", withdrawingNotAccepted)
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+	assert.Equal(t, int32(1), st.Stargates, "what the pods withdrawing report")
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-a", MemberOf: 1, Stargates: 1}}, st.Replicas)
 	assert.Empty(t, f.events())
 	return f, withdrawnAt
 }
+
+// withdrawingNotAccepted is the L2Routable message while a refused pool is
+// withdrawn in place.
+const withdrawingNotAccepted = "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
+	"once every pod has left the pool or the removal bound has passed"
 
 // D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-16, PRL-02), D-PRL-02 (SRD PRL-02,
 // DSC-07): removing the routing key label withdraws the pool in place
@@ -199,8 +214,8 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 		assert.Equal(t, reconcile.Result{RequeueAfter: time.Second}, f.mustReconcile())
 		assert.Equal(t, int32(1), f.replicas())
 		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "the metrics of 1 running pods could not be read")
-		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted",
-			"L2Accepted is False and the pool is withdrawn; no transport pod is known to be a member, and the transport is scaled to zero once none may be")
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", withdrawingNotAccepted)
+		assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-a"}}, f.endpoint().Status.L2.Replicas)
 
 		m.set(members(map[string]bool{"sg-0": true}))
 		f.now = withdrawnAt.Add(2 * time.Minute)
@@ -456,6 +471,81 @@ func TestInPlaceWithdrawalErrors(t *testing.T) {
 	assert.NotContains(t, fmt.Sprint(f.events()), "PoolDeclarationNotRemoved", "once")
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the declaration is refused,
+// during its withdrawal and after it, L2Routable is False with NotAccepted
+// and L2Coverage False with NotRoutable, whatever the pods report; the
+// conditions are never removed, so the refusal emits one Warning each, not
+// one each time they would reappear.
+func TestRefusedDeclarationStaysNotAccepted(t *testing.T) {
+	assertNotAccepted := func(t *testing.T, f *fixture, message string) {
+		t.Helper()
+		f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "NoRoutingKey", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", message)
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotAccepted")
+	}
+	const scaledToZero = "L2Accepted is False, so no pool runs and the transport is scaled to zero"
+
+	t.Run("withdrawn in place", func(t *testing.T) {
+		m := &fakeMembership{}
+		f, withdrawnAt := withdrawnInPlace(t, m)
+
+		// Still withdrawing: whatever the pods report, NotAccepted.
+		for _, snap := range []membership.Snapshot{
+			members(map[string]bool{"sg-0": true}),
+			withdrawn("", 0, "sg-0"),
+			{Pods: []membership.Pod{{Name: "pylon-llama-a", Running: true}}},
+			withdrawn("deleted", testGeneration-1),
+			members(map[string]bool{"sg-0": true, "sg-1": false}),
+		} {
+			m.set(snap)
+			f.now = f.now.Add(10 * time.Second)
+			f.mustReconcile()
+			assert.Equal(t, int32(1), f.replicas())
+			assertNotAccepted(t, f, withdrawingNotAccepted)
+		}
+
+		// Settled: scaled to zero, same reasons, no new condition event.
+		m.set(withdrawn("deleted", testGeneration))
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		assert.Equal(t, int32(0), f.replicas())
+		assertNotAccepted(t, f, scaledToZero)
+		assert.Zero(t, f.endpoint().Status.L2.Stargates)
+		assert.Empty(t, f.endpoint().Status.L2.Replicas)
+
+		// After: past the bound, with any reading, they stay.
+		for _, snap := range []membership.Snapshot{members(map[string]bool{"sg-0": true}), {}} {
+			m.set(snap)
+			f.now = withdrawnAt.Add(time.Hour)
+			f.mustReconcile()
+			assertNotAccepted(t, f, scaledToZero)
+		}
+		events := f.events()
+		assert.Contains(t, fmt.Sprint(events), "Normal PoolWithdrawn")
+		assert.Empty(t, conditionEvents(events, "NotAccepted", "NotRoutable", "Member", "Pending", "MetricsUnavailable"),
+			"no condition event after the one when the withdrawal began")
+	})
+
+	t.Run("refused from the start", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		f.setRoutingKey("")
+		m.set(members(map[string]bool{"sg-0": true}))
+		f.mustReconcile()
+		assertNotAccepted(t, f, scaledToZero)
+		events := f.events()
+		assert.Len(t, conditionEvents(events, "NotAccepted"), 1)
+		assert.Len(t, conditionEvents(events, "NotRoutable"), 1)
+		for range 3 {
+			f.now = f.now.Add(time.Minute)
+			f.mustReconcile()
+			assertNotAccepted(t, f, scaledToZero)
+		}
+		assert.Empty(t, conditionEvents(f.events(), "NotAccepted", "NotRoutable"))
+		assert.Zero(t, m.calls, "nothing to read")
+	})
+}
+
 // D-DEP-13 (SRD MDL-16): a withdrawnAt from before declaredAt belongs to an
 // earlier withdrawal whose clearing status write was lost: the bound
 // restarts. The Dynamo operator's declaredAt rule.
@@ -672,10 +762,37 @@ func TestRedeclarationIsPending(t *testing.T) {
 	t.Run("restored before the withdrawal finished", func(t *testing.T) {
 		m := &fakeMembership{}
 		f, _ := withdrawnInPlace(t, m)
-		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
 		f.setRoutingKey(testRoutingKey)
 		f.now = f.now.Add(5 * time.Second)
 		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
+		assert.Empty(t, conditionEvents(f.events(), "Member", "Pending", "NotRoutable"), "no event for Unknown")
+
+		// The pods are still members: True at the first read.
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		assert.Len(t, conditionEvents(f.events(), "Member"), 1)
+	})
+
+	// A pool.json removed by someone else while L2Routable is True: the
+	// re-declaration leaves True as it is until a read.
+	t.Run("declaration lost while a member", func(t *testing.T) {
+		m := &fakeMembership{}
+		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+		m.set(members(map[string]bool{"sg-0": true}))
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+		cm := f.declarationConfigMap()
+		delete(cm.Data, l2.DeclarationKey)
+		require.NoError(t, f.client.Update(context.Background(), cm))
+		f.events()
+
+		f.now = f.now.Add(5 * time.Second)
+		f.mustReconcile()
+		assert.Greater(t, f.declaredGeneration(), testGeneration, "declared again with a raised generation")
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 		assert.Empty(t, conditionEvents(f.events(), "Member", "Pending"), "True is left as it is until a read")
 	})

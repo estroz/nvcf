@@ -707,9 +707,12 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		return gen
 	}
 	setRoutingKey("")
+	// D-DEP-12 (SRD MDL-15, OBS-11): NotAccepted from the refusal on, while
+	// the pod is still a member.
 	waitFor(t, ep, "withdrawn in place while the pod is a member", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonNoRoutingKey))
-		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotAccepted))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, string(pylonv1alpha1.L2CoverageReasonNotRoutable))
 		if assert.NotNil(c, got.Status.L2) {
 			assert.NotNil(c, got.Status.L2.WithdrawnAt)
 			assert.Equal(c, generation, got.Status.L2.Generation, "kept while withdrawn")

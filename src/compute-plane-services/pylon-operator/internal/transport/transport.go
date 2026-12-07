@@ -95,7 +95,7 @@ type State struct {
 	ScaledToZero bool
 	// NotAccepted is true when no declaration was rendered: no pool objects
 	// are written and an existing transport is scaled to zero, unless
-	// Withdrawing.
+	// Withdrawing. L2Routable is then NotAccepted (FastNegative).
 	NotAccepted bool
 	// Withdrawing is true while a pool withdrawn in place keeps its
 	// transport running, so its pods can withdraw before it is scaled to
@@ -126,9 +126,15 @@ type FastNegative struct {
 	Message string
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the declaration is refused,
+// during its withdrawal and after, L2Routable is False with NotAccepted (and
+// L2Coverage False with NotRoutable); the conditions are never removed, so
+// they emit no new Warning while the refusal lasts.
+//
 // FastNegative returns the L2Routable verdict that precedes any scrape:
-// ScaledToZero, then NotAccepted. ok is false otherwise, and the membership
-// observer decides from the pods' metrics.
+// ScaledToZero, then NotAccepted, also while a refused pool is withdrawn in
+// place and its pods may still be members. ok is false otherwise, and the
+// membership observer decides from the pods' metrics.
 func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	switch {
 	case s.ScaledToZero:
@@ -137,7 +143,13 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
 				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
 		}, true
-	case s.NotAccepted && !s.Withdrawing:
+	case s.NotAccepted && s.Withdrawing:
+		return FastNegative{
+			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
+			Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
+				"once every pod has left the pool or the removal bound has passed",
+		}, true
+	case s.NotAccepted:
 		return FastNegative{
 			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
 			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",

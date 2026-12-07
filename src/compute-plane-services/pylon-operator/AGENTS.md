@@ -133,8 +133,9 @@ directives here.
   not given the GPU type, so a GPU type change does not roll the transport.
 - The transport step renders the declaration, sets `L2Accepted`, records
   `ReconcileContext.Transport` and sets the fast negatives of `L2Routable`
-  and `L2Coverage` (`ScaledToZero`, then `NotAccepted`, but not while a pool
-  is withdrawn in place). When `rc.TransportFastNegative()` reports one,
+  and `L2Coverage` (`ScaledToZero`, then `NotAccepted`, also while a refused
+  pool is withdrawn in place: status.l2 then shows what the latest read
+  after the removal found). When `rc.TransportFastNegative()` reports one,
   later steps leave both alone; otherwise the membership step owns them. In
   a namespace being deleted the transport step writes nothing.
 - No reconcile waits on a transport pod's network: membership reads run in
@@ -205,11 +206,13 @@ directives here.
   `DeclarationNotApplied` clock and the stale-`withdrawnAt` rule both read
   it.
 - The transport pods' `terminationGracePeriodSeconds` is
-  `--transport-termination-grace-period-seconds` (default 100), above
-  Pylon's shutdown with its defaults: pylon-lib's
+  `--transport-termination-grace-period-seconds` (default 110, at least 1),
+  above Pylon's shutdown, about 100 s at worst with its defaults: pylon-lib's
   `DEFAULT_SHUTDOWN_DRAIN_TIMEOUT` (90 s, which includes the 2 s draining
-  report) and then up to stargate-runtime's `TASK_SHUTDOWN_TIMEOUT` (5 s).
-  Keep it above them when Pylon changes them.
+  report; in-flight requests end by then), then up to stargate-runtime's
+  `TASK_SHUTDOWN_TIMEOUT` (5 s) for the pool link's tasks, then up to 5 s
+  more for Pylon's other tasks, stopped in parallel. Keep it above them
+  when Pylon changes them.
 - `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
   is not supported while Pylon reaches its engine through a ClusterIP Service
   (SDD Q-10); see `l2.supportedFeatures`.
@@ -291,17 +294,21 @@ the `L2Routable` message.
 
 Reasons, in order:
 
-- `L2Routable`: False `PoolWithdrawnByStargate` when a running pod shows
-  `pylon_l2_withdrawn{cause="refused"}` at the declared generation and the
-  pool is not withdrawing: Stargate holds a withdrawal of that generation.
+- `L2Routable`: False `NotAccepted` while the declaration is refused
+  (`L2Accepted` False), during its in-place withdrawal and after it,
+  whatever the pods still report: a fast negative of the transport step,
+  with `L2Coverage` False `NotRoutable`. Neither condition is ever removed,
+  so a refusal emits one Warning each, not one each time they would
+  reappear. Otherwise, from the pods' metrics: False
+  `PoolWithdrawnByStargate` when a running pod shows
+  `pylon_l2_withdrawn{cause="refused"}` at the declared generation:
+  Stargate holds a withdrawal of that generation.
   The transition emits one Warning event. The operator does not raise the
   generation on its own (SDD D-DEP-12); the platform restores the pool by
   removing and restoring the routing key label once the withdrawal
   finished, or the owner by recreating the endpoint. Else True `Member` when
   any pod is known to be a member of any Stargate replica, also while
-  `Ready` is False and while the pool is withdrawn in place; else
-  `NotAccepted` while it is withdrawn; else `TransportPodsNotRunning` when
-  no pod runs; else Unknown `MetricsUnavailable` while a running pod's
+  `Ready` is False; else `TransportPodsNotRunning` when no pod runs; else Unknown `MetricsUnavailable` while a running pod's
   membership is unknown; else `NotMember` when a pod reports a
   configuration refusal (`not_authorized`, `routing_key_conflict`,
   `invalid_announcement`, `registration_conflict`), which ranks above every
@@ -310,11 +317,12 @@ Reasons, in order:
   undeclared), for `membership.NotAppliedGrace` (3 minutes) after
   `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
   Warning (a pod being deleted is not counted: it has a deletionTimestamp
-  and drains); else `WaitingForUpstream` while `Ready` is not True; else
-  `Pending` while no pod reports a Stargate replica; else `NotMember`. The
-  pods' own L2 state ranks above `WaitingForUpstream`, which is inferred
-  from `Ready`; an older Pylon without the gauges never reads as not
-  applied. `Member` and `NotMember` messages name the refusal codes the pods
+  and drains); else Unknown `Pending` while no pod reports a Stargate
+  replica yet; else `WaitingForUpstream` while `Ready` is not True; else
+  `NotMember`. `Pending` is always Unknown, never False, for both
+  conditions, so a starting pool emits no Warning. The pods' own L2 state
+  ranks above `WaitingForUpstream`, which is inferred from `Ready`; an older
+  Pylon without the gauges never reads as not applied. `Member` and `NotMember` messages name the refusal codes the pods
   report, and so does an accepted `L2Accepted`; from an older Pylon
   `NotMember` points at the pods' logs. The `Member` message also names the
   pods that have not applied the declared generation, while a sibling is a

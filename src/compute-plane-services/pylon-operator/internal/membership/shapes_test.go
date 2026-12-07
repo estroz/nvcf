@@ -218,10 +218,10 @@ func TestRoutableRefusals(t *testing.T) {
 		"the namespace's routing key label is removed and, once the withdrawal finished, restored, or when the InferenceEndpoint is recreated", v.Message)
 	assert.Equal(t, pylonv1alpha1.L2CoverageReasonNotRoutable, Coverage(snapshot(refusedPod, memberPod), v).Reason)
 
-	// Withdrawing, or at another generation: not reported.
-	withdrawing := st
-	withdrawing.Withdrawing = true
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, withdrawing, time.Time{}).Reason)
+	// Without a declared generation, or at another one: not reported.
+	undeclared := st
+	undeclared.Generation = 0
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, undeclared, time.Time{}).Reason)
 	redeclared := st
 	redeclared.Generation = declared + 1
 	v = Routable(snapshot(refusedPod, memberPod), true, redeclared, time.Time{})
@@ -251,7 +251,7 @@ func TestRoutableRefusals(t *testing.T) {
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
 // declared generation reads Pending for NotAppliedGrace after the
-// declaration was written, then DeclarationNotApplied; configuration
+// generation was declared, then DeclarationNotApplied; configuration
 // refusals rank above it; a Pylon without the withdrawal gauges is
 // unaffected.
 func TestRoutableDeclarationNotApplied(t *testing.T) {
@@ -286,7 +286,7 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	v = Routable(snapshot(older, undeclared), true, st, written.Add(NotAppliedGrace))
 	assert.Equal(t, metav1.ConditionFalse, v.Status)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, v.Reason)
-	assert.Contains(t, v.Message, "have not applied the declaration at generation 1796083200000, written at 2026-12-07T12:00:00Z")
+	assert.Contains(t, v.Message, "have not applied the declaration at generation 1796083200000, declared at 2026-12-07T12:00:00Z")
 	assert.Equal(t, pylonv1alpha1.L2CoverageReasonNotRoutable, Coverage(snapshot(older), v).Reason)
 
 	unknownWritten := st
@@ -315,11 +315,12 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(older), false, st, written).Reason)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, Routable(snapshot(oldPylon), false, st, written).Reason)
 
-	// Withdrawing: not a declaration to apply.
-	withdrawing := st
-	withdrawing.Withdrawing = true
-	withdrawing.Generation = 0
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotAccepted, Routable(snapshot(older), true, withdrawing, written.Add(time.Hour)).Reason)
+	// No declared generation: nothing to apply.
+	noGeneration := st
+	noGeneration.Generation = 0
+	v = Routable(snapshot(older), true, noGeneration, written.Add(time.Hour))
+	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	assert.NotContains(t, v.Message, "have not applied")
 
 	// An older Pylon reads as before.
 	v = Routable(snapshot(oldPylon), true, st, written.Add(time.Hour))
@@ -327,8 +328,8 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	assert.Contains(t, v.Message, "Stargate's reason is in the transport pods' logs")
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
 		true, st, written.Add(time.Hour)).Reason)
-	assert.Equal(t, metav1.ConditionFalse, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
-		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: False, as before")
+	assert.Equal(t, metav1.ConditionUnknown, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
+		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: Unknown, never False")
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the replica-list seed's credential
@@ -399,7 +400,7 @@ func TestNotAppliedTerminatingAndNamed(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, v.Reason)
 	assert.Equal(t, `1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); transport pods pylon-llama-a have not applied the declaration at generation 1796083200000`, v.Message)
 	assert.NotContains(t, Routable(snapshot(terminating, member), true, st, written.Add(time.Hour)).Message, "have not applied", "a pod being deleted")
-	withdrawing := st
-	withdrawing.Withdrawing, withdrawing.Generation = true, 0
-	assert.NotContains(t, Routable(snapshot(older, member), true, withdrawing, written).Message, "have not applied")
+	undeclared := st
+	undeclared.Generation = 0
+	assert.NotContains(t, Routable(snapshot(older, member), true, undeclared, written).Message, "have not applied", "no declared generation")
 }

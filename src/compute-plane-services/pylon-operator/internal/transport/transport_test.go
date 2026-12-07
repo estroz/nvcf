@@ -575,8 +575,9 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	assert.True(t, st.NotAccepted)
 	assert.True(t, st.Withdrawing)
 	assert.False(t, st.ScaledDown)
-	_, ok = st.FastNegative()
-	assert.False(t, ok, "membership is the observer's to judge while the pods withdraw")
+	verdict, ok = st.FastNegative()
+	assert.True(t, ok, "NotAccepted while the pods withdraw, whatever they report")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotAccepted, verdict.Reason)
 
 	// Withdrawn: scaled to zero once; the declaration is the caller's.
 	st = f.reconcileWith(ep, nil)
@@ -1323,8 +1324,13 @@ func TestFastNegative(t *testing.T) {
 			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
 		},
 		{
-			name:  "withdrawing is the observer's to judge",
+			name:  "not accepted while withdrawing, whatever the pods report",
 			state: State{DeploymentName: "d", NotAccepted: true, Withdrawing: true, DesiredReplicas: 1},
+			want: &FastNegative{
+				Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
+				Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
+					"once every pod has left the pool or the removal bound has passed",
+			},
 		},
 		{
 			name:  "scaled to zero comes first",

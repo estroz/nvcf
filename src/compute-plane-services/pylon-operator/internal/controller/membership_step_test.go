@@ -260,7 +260,18 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
 	m.set(members(map[string]bool{}))
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "Pending", "")
+	// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, for both
+	// conditions, and emits no event.
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
+	assert.Empty(t, conditionEvents(f.events(), "Pending", "NotRoutable"))
+	// Above WaitingForUpstream, which is inferred from Ready.
+	f.backend.health.Store(503)
+	f.mustReconcile()
+	assert.Equal(t, metav1.ConditionFalse, f.condition(pylonv1alpha1.ConditionReady).Status)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
+	f.backend.health.Store(200)
 
 	m.set(members(map[string]bool{"sg-0": true}))
 	f.mustReconcile()

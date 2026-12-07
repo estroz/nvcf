@@ -5202,17 +5202,24 @@ def scenario_op_no_label(args) -> None:
             print(f"    L2Routable message: {conds.get('L2Routable', ('', '', ''))[2][:300]}")
             if conds.get("L2Routable", (None,))[0] == "True":
                 problems.append(f"{pool.name}: L2Routable is True for a pool Stargate must refuse (namespace not in the registry)")
-            pods = json.loads(kubectl(pool.context, "-n", NOLABEL_NS, "get", "pods", "-o", "json").stdout)["items"]
-            for p in pods[:1]:
-                container = "pylon" if not dynamo else "main"
-                logs = ANSI_RE.sub("", kubectl(pool.context, "-n", NOLABEL_NS, "logs", p["metadata"]["name"], "-c", container,
-                                               "--tail=400", check=False).stdout)
-                lines = [l[:260] for l in logs.splitlines()
-                         if re.search(r"refus|denied|unauthor|not allowed|forbidden|not bound|unknown namespace", l, re.I)
-                         or re.search(r"\b(WARN|ERROR)\b", l)]
-                print(f"    proxy log, refusal and warning lines: {lines[-3:] if lines else 'none'}")
+            # the proxy's log: the transport Pod of the endpoint, or the graph's frontend; Stargate's refusal
+            # shows there (pool-link and Pylon log why a pool token or announcement was refused), if anywhere
+            selector = (f"nvidia.com/dynamo-graph-deployment-name={NOLABEL_NAME},nvidia.com/dynamo-component-type=frontend"
+                        if dynamo else f"app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint={NOLABEL_NAME}")
+            lines, logs = [], ""
+            end = time.monotonic() + 60
+            while time.monotonic() < end and not lines:
+                pods = json.loads(kubectl(pool.context, "-n", NOLABEL_NS, "get", "pods", "-l", selector, "-o", "json").stdout)["items"]
+                for p in pods[:1]:
+                    logs = ANSI_RE.sub("", kubectl(pool.context, "-n", NOLABEL_NS, "logs", p["metadata"]["name"],
+                                                   "--all-containers", "--tail=400", check=False).stdout)
+                    lines = [l[:260] for l in logs.splitlines()
+                             if re.search(r"refus|denied|unauthor|not accepted|not allowed|forbidden|not bound|unknown namespace", l, re.I)]
                 if not lines:
-                    print(f"    proxy log, last lines: {[l[:200] for l in logs.splitlines()[-3:]]}")
+                    time.sleep(5)
+            print(f"    proxy log, refusal lines: {lines[-3:] if lines else 'none'}")
+            if not lines:
+                print(f"    proxy log, last lines: {[l[:200] for l in logs.splitlines()[-3:]]}")
             print("    (known gap: the refusal reason is in the proxy log only; the owner's status says NotMember/Pending)")
         finally:
             with contextlib.suppress(Exception):

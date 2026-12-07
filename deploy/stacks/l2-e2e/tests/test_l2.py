@@ -1645,6 +1645,175 @@ class WatcherTest(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+class OperatorModeTest(unittest.TestCase):
+    """Operator mode (`up --operators`): identities, owner resources, operator values and helpers
+    (D-TST-01, D-DEP-03, D-DEP-08, D-DEP-09)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+        l2.set_auth_mode("projected")
+        l2.set_dyn_pool("dynamo")
+        l2.set_operators_mode(True)
+        self.dyn, self.pylon = l2.BY_NAME["pool-dyn"], l2.BY_NAME["pool-pylon"]
+        self.imgs = {"pylon": "reg:5000/pylon@sha256:" + "a" * 64, "mock-dynamo": "reg:5000/mock-dynamo@sha256:" + "b" * 64,
+                     "dynamo": "reg:5000/dynamo@sha256:" + "c" * 64, "pylon-operator": "reg:5000/pylon-operator:d1",
+                     "dynamo-operator": "reg:5000/dynamo-operator:d2"}
+
+    def test_mode_is_recorded_and_forgotten(self):
+        self.assertTrue(l2.operators_mode())
+        l2.set_operators_mode(False)
+        self.assertFalse(l2.operators_mode())
+
+    def test_identities_are_the_operators_choice(self):
+        # InferenceEndpoint pylon-<name>, DynamoGraphDeployment <name>-l2; the owner is named after the cluster
+        self.assertEqual(l2.operator_service_account(self.pylon), "pylon-pool-pylon")
+        self.assertEqual(l2.operator_service_account(self.dyn), "pool-dyn-l2")
+        self.assertEqual(l2.pool_identity(self.pylon), "pool-pylon/l2-e2e/pylon-pool-pylon")
+        self.assertEqual(l2.pool_identity(self.dyn), "pool-dyn/l2-e2e/pool-dyn-l2")
+        self.assertEqual(l2.owner_kind(self.pylon), "inferenceendpoint")
+        self.assertEqual(l2.owner_kind(self.dyn), "dynamographdeployment")
+        self.assertEqual(l2.declaration_configmap(self.pylon), "pylon-pool-pylon-l2")
+        self.assertEqual(l2.declaration_configmap(self.dyn), "pool-dyn-l2")
+
+    def test_registry_binds_the_operator_identities_and_one_routing_key(self):
+        jwks = {"keys": []}
+        entries = [{"cluster_id": c.name, "region": c.region, "issuer": c.issuer, "jwks": jwks,
+                    "service_account": l2.operator_service_account(c)} for c in l2.POOL_CLUSTERS]
+        doc = l2.build_issuer_registry(entries)
+        by = {c["cluster_id"]: c for c in doc["clusters"]}
+        self.assertEqual(by["pool-pylon"]["namespaces"][0]["identities"][0]["service_account"], "pylon-pool-pylon")
+        self.assertEqual(by["pool-dyn"]["namespaces"][0]["identities"][0]["service_account"], "pool-dyn-l2")
+        for c in by.values():
+            ns = c["namespaces"][0]
+            self.assertEqual((ns["name"], ns["routing_keys"]), ("l2-e2e", ["l2-e2e"]))
+        # without a service account in the entry the chart's identity is kept
+        plain = l2.build_issuer_registry([{"cluster_id": "x", "region": "a", "issuer": "i", "jwks": jwks}])
+        self.assertEqual(plain["clusters"][0]["namespaces"][0]["identities"][0]["service_account"], l2.POOL_SERVICE_ACCOUNT)
+
+    def test_pod_selectors_and_replica_ids(self):
+        self.assertEqual(l2.pool_pod_selector(self.pylon), "app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=pool-pylon")
+        self.assertIn("nvidia.com/dynamo-component-type=frontend", l2.pool_pod_selector(self.dyn))
+        pod = {"metadata": {"name": "pylon-pool-pylon-abc", "uid": "u-1"}}
+        self.assertEqual(l2.server_id(self.pylon, pod), "pylon-pool-pylon-abc")   # Pylon: the pod name
+        self.assertEqual(l2.server_id(self.dyn, pod), "u-1")                       # frontend: the Pod UID
+        l2.set_operators_mode(False)
+        self.assertEqual(l2.pool_pods(self.pylon), ["pool-pylon-0-0", "pool-pylon-1-0"])
+        self.assertEqual(l2.server_id(self.pylon, "pool-pylon-1-0"), "pool-pylon-1")
+
+    def test_inference_endpoint_carries_only_what_the_owner_sets(self):
+        ie = l2.inference_endpoint(self.pylon, {"weight": 50})
+        self.assertEqual((ie["apiVersion"], ie["kind"]), ("pylon.nvidia.com/v1alpha1", "InferenceEndpoint"))
+        self.assertEqual(ie["spec"]["l2"], {"weight": 50})
+        self.assertEqual(ie["spec"]["service"], {"name": l2.BACKEND_NAME, "port": l2.BACKEND_PORT})
+        text = json.dumps(ie)
+        for operator_owned in ("routing", "generation", "token", "seed", "serviceAccount"):
+            self.assertNotIn(operator_owned, text)
+        self.assertNotIn("l2", l2.inference_endpoint(self.pylon)["spec"])
+
+    def test_dynamo_graph_is_a_frontend_and_a_mocker_with_spec_l2(self):
+        dgd = l2.dynamo_graph(self.dyn, self.imgs, l2={})
+        self.assertEqual((dgd["apiVersion"], dgd["kind"]), ("nvidia.com/v1beta1", "DynamoGraphDeployment"))
+        self.assertEqual(dgd["spec"]["l2"], {})
+        comps = {c["name"]: c for c in dgd["spec"]["components"]}
+        self.assertEqual({c["type"] for c in comps.values()}, {"frontend", "decode"})
+        for c in comps.values():
+            self.assertTrue(c["runtimeVersionOverride"])  # the image tag is a digest-derived name, not a version
+            self.assertEqual(c["podTemplate"]["spec"]["containers"][0]["image"], self.imgs["dynamo"])
+        text = json.dumps(comps["Frontend"])
+        # the operator owns the frontend's L2 environment, arguments and service account
+        for owned in ("DYN_L2_", "--l2-", "serviceAccount"):
+            self.assertNotIn(owned, text)
+        self.assertNotIn("l2", l2.dynamo_graph(self.dyn, self.imgs)["spec"])
+
+    def test_pylon_operator_values_use_the_platform_settings(self):
+        with mock.patch.object(l2, "node_ip", lambda c: "172.18.0.7"):
+            v = l2.pylon_operator_values(self.pylon, self.imgs)
+            fixed = l2.pylon_operator_values(self.pylon, self.imgs, seeds=["172.18.0.4:50072=a.router"], replicas=3)
+        self.assertEqual(v["clusterId"], "pool-pylon")
+        self.assertEqual(v["transport"]["replicas"], 2)
+        self.assertEqual(v["watchNamespaces"], ["l2-e2e"])
+        self.assertEqual(v["image"], {"repository": "reg:5000/pylon-operator", "tag": "d1", "pullPolicy": "IfNotPresent"})
+        self.assertEqual(v["pylon"]["image"]["tag"], "sha256:" + "a" * 64)  # a digest tag, as the chart expects
+        self.assertEqual(v["l2"]["discoverySeed"], "http://172.18.0.7:50071")
+        self.assertEqual((v["l2"]["caConfigMap"], v["l2"]["inputTPSCapacity"]), ("l2-ca", 1000))
+        self.assertNotIn("seeds", v["l2"])
+        self.assertEqual(fixed["l2"]["seeds"], ["172.18.0.4:50072=a.router"])
+        self.assertNotIn("discoverySeed", fixed["l2"])
+        self.assertEqual(fixed["transport"]["replicas"], 3)
+
+    def test_dynamo_operator_values(self):
+        with mock.patch.object(l2, "node_ip", lambda c: "172.18.0.4"):
+            v = l2.dynamo_operator_values(self.dyn, self.imgs)
+        self.assertEqual(v["l2"]["clusterID"], "pool-dyn")
+        self.assertEqual(v["l2"]["discoverySeed"], "http://172.18.0.4:50071")
+        self.assertEqual(v["discoveryBackend"], "kubernetes")
+        self.assertEqual(v["controllerManager"]["manager"]["image"]["tag"], "d2")
+
+    def test_split_ref_reads_tags_and_digests(self):
+        self.assertEqual(l2.split_ref("reg:5000/x@sha256:abc"), ("reg:5000/x", "sha256:abc"))
+        self.assertEqual(l2.split_ref("reg:5000/x:d1"), ("reg:5000/x", "d1"))
+
+    def test_pods_unchanged_ignores_terminating_pods_only_for_the_after_side(self):
+        a = {"p1": {"uid": "1", "restarts": 0, "deleting": False}}
+        self.assertTrue(l2.pods_unchanged(a, {"p1": {"uid": "1", "restarts": 0, "deleting": False}}))
+        self.assertFalse(l2.pods_unchanged(a, {"p1": {"uid": "1", "restarts": 1, "deleting": False}}))
+        self.assertFalse(l2.pods_unchanged(a, {"p1": {"uid": "2", "restarts": 0, "deleting": False}}))
+        self.assertFalse(l2.pods_unchanged(a, {"p1": {"uid": "1", "restarts": 0, "deleting": True}}))
+
+    def test_pod_track_finds_the_first_pod_going(self):
+        t = l2.PodTrack(self.pylon)
+        t.samples = [(1.0, {"a": {"deleting": False}, "b": {"deleting": False}}),
+                     (2.0, {"a": {"deleting": False}, "b": {"deleting": False}}),
+                     (3.0, {"a": {"deleting": True}, "b": {"deleting": False}}),
+                     (4.0, {})]
+        self.assertEqual(t.first_pod_going(0.0), 3.0)   # a gets its deletionTimestamp
+        self.assertEqual(t.first_pod_going(3.5), 4.0)   # a and b vanished
+        self.assertEqual(t.first_empty(0.0), 4.0)
+        t.samples = t.samples[:2]
+        self.assertIsNone(t.first_pod_going(0.0))       # nothing was ever going
+
+    def test_owner_events_parse_wall_clock_and_sort(self):
+        out = json.dumps({"items": [
+            {"reason": "PoolWithdrawn", "type": "Normal", "message": "m2", "lastTimestamp": "2026-12-07T19:00:10Z",
+             "metadata": {"creationTimestamp": "2026-12-07T19:00:10Z"}},
+            {"reason": "PoolWithdrawing", "type": "Normal", "message": "m1", "eventTime": "2026-12-07T19:00:01.123456Z",
+             "metadata": {"creationTimestamp": "2026-12-07T19:00:01Z"}}]})
+        with mock.patch.object(l2, "kubectl", lambda *a, **k: mock.Mock(stdout=out, returncode=0)):
+            ev = l2.owner_events(self.pylon)
+        self.assertEqual([e["reason"] for e in ev], ["PoolWithdrawing", "PoolWithdrawn"])
+        self.assertAlmostEqual(ev[1]["time"] - ev[0]["time"], 9.0, delta=0.01)
+
+    def test_up_operators_refuses_the_chart_paths(self):
+        for kw in ({"auth": "legacy"}, {"pool_path": "grpc"}, {"dyn_pool": "pylon"}):
+            args = mock.Mock(auth=None, pool_path=None, dyn_pool=None, skip_images=True, prune_build_cache=False,
+                             no_deploy=True, operators=True)
+            for k, v in kw.items():
+                setattr(args, k, v)
+            with mock.patch.object(l2, "require_tools", lambda *a: None), \
+                    mock.patch.object(l2, "OPENSSL", "/bin/sh"):
+                with self.assertRaises(l2.L2Error) as cm:
+                    l2.cmd_up(args)
+            self.assertIn("--operators", str(cm.exception))
+
+    def test_operator_images_are_required_only_in_operator_mode(self):
+        self.assertTrue(set(l2.OPERATOR_REPOS) <= set(l2.required_images()))
+        l2.set_operators_mode(False)
+        self.assertFalse(set(l2.OPERATOR_REPOS) & set(l2.required_images()))
+
+    def test_backend_service_is_the_endpoints_target(self):
+        items = l2.backend_manifests(self.imgs, "other")
+        self.assertEqual({i["kind"] for i in items}, {"Deployment", "Service"})
+        self.assertEqual({i["metadata"]["namespace"] for i in items}, {"other"})
+        svc = next(i for i in items if i["kind"] == "Service")
+        self.assertEqual(svc["metadata"]["name"], l2.BACKEND_NAME)
+        self.assertEqual(svc["spec"]["ports"][0]["port"], l2.BACKEND_PORT)
+
+
 class PoolChartTest(unittest.TestCase):
     def render(self, count):
         return subprocess.run(

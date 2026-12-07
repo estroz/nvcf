@@ -1764,7 +1764,17 @@ async fn a_stale_sibling_is_refused_as_withdrawn_and_closes_its_tunnels() {
     let a_file = fixture.declaration("a.json", declared_at(FENCED));
     let b_file = fixture.declaration("b.json", declared_at(FENCED));
     let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
-    let b = Replica::start(&fixture, "replica-b", &b_file, ReplicaOptions::default()).await;
+    let b_metrics = PylonMetrics::new().unwrap();
+    let b = Replica::start(
+        &fixture,
+        "replica-b",
+        &b_file,
+        ReplicaOptions {
+            metrics: Some(b_metrics.clone()),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
     fixture
         .wait_offered("both replicas offered", &["replica-a", "replica-b"])
         .await;
@@ -1772,6 +1782,15 @@ async fn a_stale_sibling_is_refused_as_withdrawn_and_closes_its_tunnels() {
     std::fs::remove_file(&a_file).unwrap();
     wait_refused_and_closed(&b, FENCED).await;
     assert!(!b.handle().is_ready());
+    // D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal's cause is Stargate's refusal, at N.
+    let text = b_metrics.gather_text().unwrap();
+    for sample in [
+        "pylon_l2_withdrawn{cause=\"refused\"} 1\n".to_owned(),
+        "pylon_l2_withdrawn{cause=\"deleted\"} 0\n".to_owned(),
+        format!("pylon_l2_withdrawn_generation {FENCED}\n"),
+    ] {
+        assert!(text.contains(&sample), "{sample}: {text}");
+    }
     assert!(matches!(
         a.handle().relay_role().phase(),
         RolePhase::Withdrawn {
@@ -2304,9 +2323,10 @@ async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appe
     fixture.shutdown().await;
 }
 
-// D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-03 (SRD PRL-03), D-SEC-07 (SRD PSA-11): a `poolHello`
-// that Stargate refuses permanently (here a routing key the namespace does not declare) is not
-// retried as a join and leaves the replica not ready; Stargate never offers it.
+// D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-03 (SRD PRL-03), D-SEC-07 (SRD PSA-11):
+// D-DEP-12 (SRD MDL-15, OBS-11): a `poolHello` that Stargate refuses permanently (here a routing
+// key the namespace does not declare) is not retried as a join and leaves the replica not ready;
+// Stargate never offers it, and the refusal shows as `routing_key_conflict`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_permanently_refused_hello_leaves_the_replica_unready() {
     let fixture = Fixture::start("sg-pool-refused", &[""]).await;
@@ -2314,11 +2334,15 @@ async fn a_permanently_refused_hello_leaves_the_replica_unready() {
         "pool.json",
         pool_declaration(json!({"routing_key": "tenant-b"})),
     );
+    let metrics = PylonMetrics::new().unwrap();
     let a = Replica::start(
         &fixture,
         "replica-a",
         &declaration,
-        ReplicaOptions::default(),
+        ReplicaOptions {
+            metrics: Some(metrics.clone()),
+            ..ReplicaOptions::default()
+        },
     )
     .await;
 
@@ -2348,6 +2372,20 @@ async fn a_permanently_refused_hello_leaves_the_replica_unready() {
         ) >= 1.0
     );
     assert_eq!(a.handle().relay_role().stats().hello_retries, 0);
+    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): Stargate's actual refusal, as the bounded code, on
+    // the per-Stargate series and the aggregate.
+    let text = metrics.gather_text().unwrap();
+    for sample in [
+        format!(
+            "pylon_l2_stargate_member{{refusal=\"routing_key_conflict\",stargate=\"{}\"}} 0",
+            fixture.stargate_id
+        ),
+        r#"pylon_l2_stargate_replicas{refusal="routing_key_conflict",state="not_member"} 1"#
+            .to_owned(),
+        r#"pylon_l2_stargate_replicas{refusal="",state="member"} 0"#.to_owned(),
+    ] {
+        assert!(text.contains(&sample), "{sample}: {text}");
+    }
     let result = fixture.chat("refused").await;
     assert_ne!(result.status, 200);
     fixture.shutdown().await;

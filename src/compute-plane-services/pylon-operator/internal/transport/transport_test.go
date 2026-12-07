@@ -267,6 +267,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 	assert.Equal(t, State{
 		DeploymentName:     "pylon-llama",
 		PodLabels:          map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
+		Seed:               "the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed)",
 		DesiredReplicas:    1,
 		Generation:         decl.Declaration.Generation,
 		DeclarationWritten: true,
@@ -1307,6 +1308,15 @@ func TestRemoveDeclaration(t *testing.T) {
 		_, err = f.r.RemoveDeclaration(f.ctx(), ep, nil)
 		assert.ErrorContains(t, err, "apiserver says no", op)
 	}
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): the seed a NotMember message names.
+func TestSeedNamesWhatThePodsDial(t *testing.T) {
+	cfg := testConfig()
+	assert.Equal(t, "the L2 discovery seed "+testSeed+" (--l2-discovery-seed)", seed(cfg))
+	cfg.L2.DiscoverySeed = ""
+	cfg.L2.Seeds = []string{"10.0.0.1:4433", "10.0.0.2:4433=sg-1.l2.example"}
+	assert.Equal(t, "the L2 seeds 10.0.0.1:4433, 10.0.0.2:4433=sg-1.l2.example (--l2-seed)", seed(cfg))
 }
 
 func TestFastNegative(t *testing.T) {

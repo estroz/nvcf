@@ -294,7 +294,7 @@ the `L2Routable` message.
 
 Reasons, in order:
 
-- `L2Routable`: False `NotAccepted` while the declaration is refused
+- `L2Routable`: first, False `NotAccepted` while the declaration is refused
   (`L2Accepted` False), during its in-place withdrawal and after it,
   whatever the pods still report: a fast negative of the transport step,
   with `L2Coverage` False `NotRoutable`. Neither condition is ever removed,
@@ -318,9 +318,13 @@ Reasons, in order:
   `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
   Warning (a pod being deleted is not counted: it has a deletionTimestamp
   and drains); else Unknown `Pending` while no pod reports a Stargate
-  replica yet; else `WaitingForUpstream` while `Ready` is not True; else
-  `NotMember`. `Pending` is always Unknown, never False, for both
-  conditions, so a starting pool emits no Warning. The pods' own L2 state
+  replica yet, for the same 3 minutes after `status.l2.declaredAt`, then
+  False `NotMember` with a Warning, naming the seed the pods dial
+  (`transport.State.Seed`) and Stargate's QUIC ingress to check; else
+  `WaitingForUpstream` while `Ready` is not True; else `NotMember`.
+  `Pending` is always Unknown, never False, for both conditions, so a
+  starting pool emits no Warning, and it is bounded, so a pool that never
+  reaches Stargate is not silent. The pods' own L2 state
   ranks above `WaitingForUpstream`, which is inferred from `Ready`; an older
   Pylon without the gauges never reads as not applied. `Member` and `NotMember` messages name the refusal codes the pods
   report, and so does an accepted `L2Accepted`; from an older Pylon

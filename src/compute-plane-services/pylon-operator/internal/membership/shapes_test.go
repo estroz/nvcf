@@ -318,18 +318,19 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	// No declared generation: nothing to apply.
 	noGeneration := st
 	noGeneration.Generation = 0
-	v = Routable(snapshot(older), true, noGeneration, written.Add(time.Hour))
-	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	v = Routable(snapshot(older), true, noGeneration, written)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
 	assert.NotContains(t, v.Message, "have not applied")
 
 	// An older Pylon reads as before.
 	v = Routable(snapshot(oldPylon), true, st, written.Add(time.Hour))
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
 	assert.Contains(t, v.Message, "Stargate's reason is in the transport pods' logs")
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
-		true, st, written.Add(time.Hour)).Reason)
-	assert.Equal(t, metav1.ConditionUnknown, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
-		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: Unknown, never False")
+	nothing := snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}})
+	v = Routable(nothing, true, st, written.Add(time.Minute))
+	assert.Equal(t, metav1.ConditionUnknown, v.Status, "no Stargate replica yet: Unknown, never False")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(nothing, true, st, written.Add(time.Hour)).Reason, "bounded")
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the replica-list seed's credential

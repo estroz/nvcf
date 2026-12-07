@@ -611,8 +611,10 @@ type Verdict[R ~string] struct {
 }
 
 // NotAppliedGrace is how long after the current generation was declared
-// (status.l2.declaredAt) a transport pod that has not applied it reads
-// Pending; after it L2Routable is False with reason DeclarationNotApplied.
+// (status.l2.declaredAt) L2Routable may read Pending: while a transport pod
+// has not applied the generation, after which it is False with reason
+// DeclarationNotApplied, and while no pod reports a Stargate replica, after
+// which it is False with reason NotMember.
 const NotAppliedGrace = 3 * time.Minute
 
 // D-DEP-12 (SRD MDL-15, MDL-02): routable means at least one replica is a
@@ -633,7 +635,9 @@ const NotAppliedGrace = 3 * time.Minute
 //     applied the declared generation (Snapshot.NotApplied), until
 //     NotAppliedGrace after it was declared (st.DeclaredAt; now when
 //     unknown), then False with DeclarationNotApplied;
-//   - Unknown with Pending while no pod reports a Stargate replica yet;
+//   - Unknown with Pending while no pod reports a Stargate replica yet,
+//     until NotAppliedGrace after the generation was declared, then False
+//     with NotMember, naming the seed and Stargate's ingress to check;
 //   - WaitingForUpstream while Ready is not True, since Pylon waits for the
 //     backend before it joins;
 //   - NotMember otherwise.
@@ -719,12 +723,32 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	}
 	if len(listed) == 0 {
 		// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never
-		// False, so a pool that is starting emits no Warning.
+		// False, so a pool that is starting emits no Warning; bounded, so a
+		// pool that never reaches Stargate is not silent.
+		declared := st.DeclaredAt
+		if declared.IsZero() {
+			declared = now
+		}
+		seed := st.Seed
+		if seed == "" {
+			seed = "the L2 seed"
+		}
+		until := declared.Add(NotAppliedGrace)
+		if now.Before(until) {
+			return Verdict[pylonv1alpha1.L2RoutableReason]{
+				Status: metav1.ConditionUnknown,
+				Reason: pylonv1alpha1.L2RoutableReasonPending,
+				Message: fmt.Sprintf("No transport pod reports a Stargate replica yet; Pylon is starting or dialing. "+
+					"L2Routable is False with reason %s if none does by %s", pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)),
+			}
+		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionUnknown,
-			Reason: pylonv1alpha1.L2RoutableReasonPending,
-			Message: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. " +
-				"If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+			Message: fmt.Sprintf("No transport pod reports a Stargate replica %s after generation %d was declared at %s, so Pylon reaches no Stargate replica. "+
+				"Check %s and that Stargate's QUIC ingress is reachable from the transport pods (for example a NetworkPolicy or firewall); "+
+				"the transport pods' logs show the dial errors",
+				NotAppliedGrace, st.Generation, declared.UTC().Format(time.RFC3339), seed),
 		}
 	}
 	if !ready {

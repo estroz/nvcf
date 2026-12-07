@@ -413,13 +413,13 @@ func TestRoutable(t *testing.T) {
 			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
 		},
 		{
 			name:   "nothing reported yet ranks above waiting for the backend",
 			snap:   snapshot(running("a", map[string]bool{})),
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. If this lasts, check the L2 seed and that Stargate's QUIC ingress is reachable from the transport pods",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
 		},
 		{
 			name:   "listed, member of none",
@@ -432,7 +432,7 @@ func TestRoutable(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			v := Routable(tt.snap, tt.ready, state, time.Time{})
+			v := Routable(tt.snap, tt.ready, state, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
 			assert.Equal(t, Verdict[pylonv1alpha1.L2RoutableReason]{Status: tt.status, Reason: tt.reason, Message: tt.msg}, v)
 		})
 	}

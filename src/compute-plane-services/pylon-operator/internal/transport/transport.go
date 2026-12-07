@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -110,14 +111,25 @@ type State struct {
 	// Generation is the generation of the declaration rendered in this
 	// reconcile; 0 without one.
 	Generation int64
-	// DeclaredAt is when the declaration was last written
+	// DeclaredAt is when the current generation was declared
 	// (status.l2.declaredAt); zero when unknown. The transport step sets it.
 	DeclaredAt time.Time
+	// Seed names the Stargate replicas the transport pods dial, for
+	// condition messages: the discovery seed or the fixed replicas.
+	Seed string
 	// DeclarationWritten is true when this reconcile wrote pool.json: it
 	// created the declaration ConfigMap or changed its content.
 	DeclarationWritten bool
 	// Problem is set when the pool could not be rendered.
 	Problem *Problem
+}
+
+// seed names the Stargate replicas cfg has the transport pods dial.
+func seed(cfg config.Config) string {
+	if cfg.L2.DiscoverySeed != "" {
+		return fmt.Sprintf("the L2 discovery seed %s (--l2-discovery-seed)", cfg.L2.DiscoverySeed)
+	}
+	return fmt.Sprintf("the L2 seeds %s (--l2-seed)", strings.Join(cfg.L2.Seeds, ", "))
 }
 
 // FastNegative is an L2Routable verdict reached without scraping Pylon.
@@ -210,7 +222,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		replicas = 0
 	}
 	desired := Deployment(ep, r.config, replicas)
-	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil}
+	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil, Seed: seed(r.config)}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("deployment", desired.Name))
 
 	existing := &appsv1.Deployment{}

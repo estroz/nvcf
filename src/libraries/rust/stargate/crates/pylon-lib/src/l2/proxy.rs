@@ -1919,6 +1919,60 @@ mod tests {
         watched.finish().await;
     }
 
+    // D-PRL-02 (SRD PRL-02, DSC-07): the refusal wait closes a run only if the role is still
+    // withdrawn, and a declaration reaches a live run only; both under the runs' lock. A Pylon
+    // started without a declaration starts its first run once one is declared.
+    #[test]
+    fn a_run_ends_only_while_withdrawn_and_takes_declarations_only_while_live() {
+        let runs = TunnelRuns::new(true);
+        let RunStart::Started(run) = runs.begin_if(|| true) else {
+            panic!("a run should start");
+        };
+        assert!(!runs.end_current_if(|| false), "rejoined: the run is kept");
+        assert!(!run.is_cancelled());
+        assert_eq!(runs.apply_if_live(|| 7), Some(7));
+        assert!(runs.end_current_if(|| true));
+        assert!(run.is_cancelled());
+        assert_eq!(
+            runs.apply_if_live(|| 7),
+            None,
+            "a draining run takes nothing"
+        );
+        runs.run_stopped();
+        assert_eq!(runs.apply_if_live(|| 7), None);
+
+        let pending = TunnelRuns::new(false);
+        assert!(!pending.is_declared());
+        assert!(matches!(pending.begin_if(|| true), RunStart::NotServing));
+        pending.declare();
+        assert!(matches!(pending.begin_if(|| true), RunStart::Started(_)));
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the value of `pylon_l2_withdrawn_generation`.
+    #[test]
+    fn the_withdrawn_generation_gauge_value() {
+        let withdrawn = |generation| RolePhase::Withdrawn {
+            reason: "test".to_owned(),
+            generation,
+        };
+        assert_eq!(withdrawn_generation_value(&RolePhase::Serving, true), 0);
+        assert_eq!(
+            withdrawn_generation_value(&RolePhase::ReplicaDraining, true),
+            0
+        );
+        assert_eq!(withdrawn_generation_value(&withdrawn(Some(5)), true), 5);
+        assert_eq!(withdrawn_generation_value(&withdrawn(None), true), -1);
+        assert_eq!(
+            withdrawn_generation_value(&withdrawn(Some(u64::MAX)), true),
+            i64::MAX
+        );
+        assert_eq!(
+            withdrawn_generation_value(&RolePhase::Serving, false),
+            -1,
+            "no declaration yet"
+        );
+    }
+
     // D-PRL-02 (SRD PRL-02, DSC-07): a run starts only while the role serves and before
     // shutdown, checked under the runs' lock; a withdraw ends the current run.
     #[test]

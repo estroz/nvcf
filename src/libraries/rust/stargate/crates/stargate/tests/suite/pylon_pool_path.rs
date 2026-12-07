@@ -52,7 +52,8 @@
 //!   sibling is refused with `pool withdrawn`, withdraws locally and closes its tunnels without
 //!   looping, after its `withdraw` reached the Stargate replicas without the tombstone; a
 //!   replica recreated at N + 1 serves while a late sibling is refused; a late withdraw at N
-//!   does not evict a replica already at N + 1.
+//!   does not evict a replica already at N + 1; a recreation during the refusal wait keeps the
+//!   tunnels; a replica started without a declaration file is withdrawn until one appears.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -690,7 +691,10 @@ impl Replica {
             max: Duration::from_millis(500),
             reset_after: Duration::from_secs(60),
         };
-        let declared: PoolDeclaration = load_pool_declaration(declaration, name).unwrap();
+        // A declaration file that does not exist yet starts the replica withdrawn (D-PRL-02).
+        let declared: Option<PoolDeclaration> = declaration
+            .exists()
+            .then(|| load_pool_declaration(declaration, name).unwrap());
         let mut config = PoolProxyConfig::new(
             client,
             engine.url(),
@@ -1919,17 +1923,98 @@ async fn a_late_withdraw_does_not_evict_a_replica_at_the_next_generation() {
     fixture.shutdown().await;
 }
 
+/// A UDP relay between one pool proxy and a Stargate replica's reverse listener that can hold
+/// back Stargate's datagrams: with a delay set, each one from Stargate reaches the proxy that
+/// much later, so Stargate's acks arrive late while the proxy's frames still go through at once.
+struct DelayingRelay {
+    addr: SocketAddr,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    stop: CancellationToken,
+}
+
+impl DelayingRelay {
+    async fn start(upstream: SocketAddr) -> Self {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        back.connect(upstream).await.unwrap();
+        let addr = front.local_addr().unwrap();
+        let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let stop = CancellationToken::new();
+        let client = Arc::new(parking_lot::Mutex::new(None::<SocketAddr>));
+        tokio::spawn({
+            let (front, back, stop, client) =
+                (front.clone(), back.clone(), stop.clone(), client.clone());
+            async move {
+                let mut buffer = vec![0; 65_536];
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        received = front.recv_from(&mut buffer) => {
+                            let Ok((len, from)) = received else { continue };
+                            *client.lock() = Some(from);
+                            let _ = back.send(&buffer[..len]).await;
+                        }
+                    }
+                }
+            }
+        });
+        tokio::spawn({
+            let (delay_ms, stop) = (delay_ms.clone(), stop.clone());
+            async move {
+                let mut buffer = vec![0; 65_536];
+                loop {
+                    tokio::select! {
+                        () = stop.cancelled() => return,
+                        received = back.recv(&mut buffer) => {
+                            let Ok(len) = received else { continue };
+                            let Some(to) = *client.lock() else { continue };
+                            let datagram = buffer[..len].to_vec();
+                            let delay = Duration::from_millis(delay_ms.load(Ordering::SeqCst));
+                            let front = front.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                let _ = front.send_to(&datagram, to).await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            addr,
+            delay_ms,
+            stop,
+        }
+    }
+
+    fn set_delay(&self, delay: Duration) {
+        self.delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+impl Drop for DelayingRelay {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
 // D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07, PRL-02): a refusal-triggered withdraw reaches
 // the Stargate replicas without the tombstone before Pylon closes its tunnels. Replica a dials
-// only Stargate A; replica b dials A and B (a Stargate replica that never saw a's withdraw, as
-// after a restart). a withdraws at N on A. A refuses b's next announcement with `pool withdrawn`;
-// pool-link withdraws b's role and sends `withdraw` on b's stream to B, and Pylon keeps that
-// tunnel up until B took it: B holds the tombstone and no longer offers the pool.
+// only Stargate A; replica b dials A and, through a relay that delays B's datagrams, B (a Stargate
+// replica that never saw a's withdraw, as after a restart). a withdraws at N on A. A refuses b's
+// next announcement with `pool withdrawn`; pool-link withdraws b's role and sends `withdraw` to B,
+// which applies it at once, but its ack reaches b only 2.5 s later: longer than the 1 s close
+// linger, shorter than the 5 s withdraw timeout. Pylon keeps the tunnel to B up until that ack
+// (`RelayRole::await_withdrawn`), so b's relay role takes B's answer (B's status turns
+// `NotMember` "pool withdrawn"), and only then closes it. Without the wait the tunnel closes
+// within the linger, B's answer is never read, and B's status never shows it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
+    const ACK_DELAY: Duration = Duration::from_millis(2500);
     let fixture = Fixture::start("sg-pool-fan-out-a", &[""]).await;
     let stargate_b = build_l2_stargate("sg-pool-fan-out-b", &fixture.issuer, |_| {});
-    let b_reverse = stargate_b.reverse_addr;
+    let relay = DelayingRelay::start(stargate_b.reverse_addr).await;
     let b_stargate = stargate_b
         .runtime
         .start()
@@ -1938,10 +2023,8 @@ async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
     let a_file = fixture.declaration("a.json", declared_at(FENCED));
     let b_file = fixture.declaration("b.json", declared_at(FENCED));
     let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
-    let both = vec![
-        fixture.seed(),
-        ReplicaTarget::from_dial_addr(b_reverse.to_string()),
-    ];
+    let via_relay = ReplicaTarget::new(relay.addr.to_string(), "stargate");
+    let both = vec![fixture.seed(), via_relay.clone()];
     let b = Replica::start(
         &fixture,
         "replica-b",
@@ -1958,17 +2041,62 @@ async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
         .wait_offered("both replicas offered by A", &["replica-a", "replica-b"])
         .await;
     wait_offered_by(&b_stargate, "replica-b", true).await;
+    let tunnel_to_b = || {
+        b.handle()
+            .replica_statuses()
+            .into_iter()
+            .find(|(target, _)| *target == via_relay)
+            .map(|(_, status)| status)
+    };
+    assert!(matches!(tunnel_to_b(), Some(ReplicaStatus::Connected(_))));
 
+    relay.set_delay(ACK_DELAY);
     std::fs::remove_file(&a_file).unwrap();
-    wait_refused_and_closed(&b, FENCED).await;
-    assert!(
+    let withdraws_at_b = || {
         metric_at(
             &b_stargate,
             "pool_control_frames_total",
             &[("frame", "withdraw"), ("result", "applied")],
-        ) >= 1.0,
-        "B took b's withdraw"
+        )
+    };
+    eventually("B applied b's withdraw", || async {
+        if withdraws_at_b() >= 1.0 {
+            Ok(())
+        } else {
+            Err(format!("{:?}", b.handle().relay_role().phase()))
+        }
+    })
+    .await;
+    let applied_at = std::time::Instant::now();
+    assert!(matches!(
+        b.handle().relay_role().phase(),
+        RolePhase::Withdrawn { ref reason, .. } if reason.starts_with("pool withdrawn")
+    ));
+    // B's ack is on its way: b takes it over the tunnel it kept up.
+    eventually("b took B's answer to the withdraw", || async {
+        let answered = matches!(
+            b.handle().relay_role().status().get("sg-pool-fan-out-b"),
+            Some(MemberState::NotMember { reason }) if reason.starts_with("pool withdrawn")
+        );
+        if answered {
+            Ok(())
+        } else {
+            Err(format!(
+                "{:?}, tunnel {:?}",
+                b.handle().relay_role().status(),
+                tunnel_to_b()
+            ))
+        }
+    })
+    .await;
+    assert!(
+        applied_at.elapsed() >= Duration::from_secs(2),
+        "the answer came with the delayed ack: {:?}",
+        applied_at.elapsed()
     );
+
+    // Then the tunnels close.
+    wait_refused_and_closed(&b, FENCED).await;
     assert_eq!(metric_at(&b_stargate, "pool_withdraw_tombstones", &[]), 1.0);
     wait_offered_by(&b_stargate, "replica-b", false).await;
     assert!(matches!(
@@ -1976,8 +2104,172 @@ async fn a_refused_replica_withdraws_from_the_other_stargates_before_closing() {
         RolePhase::Withdrawn { .. }
     ));
 
+    relay.set_delay(Duration::ZERO);
     b_stargate.begin_shutdown();
     assert!(b_stargate.wait_for_shutdown(Duration::from_secs(10)).await);
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08, MDL-02): a refusal-triggered withdraw ends
+// early when the declaration is recreated during the wait. As above, b is refused by A while B's
+// ack to its `withdraw` is held back; during that wait b's declaration comes back at N + 1. Pylon
+// applies it to the live tunnels at once, so the wait ends (`NotWithdrawn`) and the tunnels are
+// kept: nothing closes or redials, and b joins again at N + 1, after a new first join, and serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recreation_during_the_refusal_wait_keeps_the_tunnels() {
+    let fixture = Fixture::start("sg-pool-refusal-rejoin-a", &[""]).await;
+    let stargate_b = build_l2_stargate("sg-pool-refusal-rejoin-b", &fixture.issuer, |_| {});
+    let relay = DelayingRelay::start(stargate_b.reverse_addr).await;
+    let b_stargate = stargate_b
+        .runtime
+        .start()
+        .await
+        .expect("stargate b should start");
+    let a_file = fixture.declaration("a.json", declared_at(FENCED));
+    let b_file = fixture.declaration("b.json", declared_at(FENCED));
+    let a = Replica::start(&fixture, "replica-a", &a_file, ReplicaOptions::default()).await;
+    let via_relay = ReplicaTarget::new(relay.addr.to_string(), "stargate");
+    let both = vec![fixture.seed(), via_relay];
+    let b = Replica::start(
+        &fixture,
+        "replica-b",
+        &b_file,
+        ReplicaOptions {
+            configure: Box::new(move |config| {
+                config.replicas = StargateReplicas::Static(both);
+            }),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    fixture
+        .wait_offered("both replicas offered by A", &["replica-a", "replica-b"])
+        .await;
+    wait_offered_by(&b_stargate, "replica-b", true).await;
+    let sessions = b.handle().relay_role().stats().sessions;
+
+    relay.set_delay(Duration::from_millis(2500));
+    std::fs::remove_file(&a_file).unwrap();
+    eventually("b refused as withdrawn", || async {
+        match b.handle().relay_role().phase() {
+            RolePhase::Withdrawn { reason, .. } if reason.starts_with("pool withdrawn") => Ok(()),
+            phase => Err(format!("{phase:?}")),
+        }
+    })
+    .await;
+    std::fs::write(&b_file, declared_at(FENCED + 1).to_string()).unwrap();
+    eventually("b rejoined during the wait", || async {
+        match b.handle().relay_role().phase() {
+            RolePhase::Serving => Ok(()),
+            phase => Err(format!("{phase:?}")),
+        }
+    })
+    .await;
+    assert_eq!(
+        b.handle().relay_role().declaration().generation,
+        Some(FENCED + 1)
+    );
+    relay.set_delay(Duration::ZERO);
+
+    b.wait_ready().await;
+    fixture
+        .wait_offered("b offered by A at N + 1", &["replica-b"])
+        .await;
+    wait_offered_by(&b_stargate, "replica-b", true).await;
+    let result = fixture.chat("after-the-kept-tunnels").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-b"));
+    assert_eq!(
+        b.handle().relay_role().stats().sessions,
+        sessions,
+        "the tunnels were kept: no new control stream"
+    );
+    assert!(
+        b.handle()
+            .replica_statuses()
+            .iter()
+            .all(|(_, status)| matches!(status, ReplicaStatus::Connected(_))),
+        "{:?}",
+        b.handle().replica_statuses()
+    );
+    assert!(matches!(
+        a.handle().relay_role().phase(),
+        RolePhase::Withdrawn { .. }
+    ));
+
+    b_stargate.begin_shutdown();
+    assert!(b_stargate.wait_for_shutdown(Duration::from_secs(10)).await);
+    fixture.shutdown().await;
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08, MDL-02): a replica whose declaration file
+// does not exist at startup starts withdrawn: it dials and announces nothing, is unready, and
+// `pylon_l2_withdrawn_generation` reads -1. An invalid file keeps it so. When a valid declaration
+// appears it joins and serves (the gauge reads 0); a later deletion withdraws it at the file's
+// generation, which the gauge then shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appears() {
+    let fixture = Fixture::start("sg-pool-late-declaration", &[""]).await;
+    let declaration = fixture.path("pool.json");
+    let metrics = PylonMetrics::new().unwrap();
+    let replica = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            metrics: Some(metrics.clone()),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    let gauge = |value: &str| format!("pylon_l2_withdrawn_generation {value}\n");
+    let has_gauge = |value: &str| metrics.gather_text().unwrap().contains(&gauge(value));
+
+    eventually("the gauge shows the withdrawal", || async {
+        if has_gauge("-1") {
+            Ok(())
+        } else {
+            Err(metrics.gather_text().unwrap())
+        }
+    })
+    .await;
+    for _ in 0..5 {
+        let handle = replica.handle();
+        assert!(handle.awaiting_declaration());
+        assert!(!handle.is_ready());
+        assert_eq!(handle.relay_role().stats().sessions, 0, "nothing dialed");
+        assert!(fixture.offered_ids().await.is_empty());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::write(&declaration, r#"{"models": []}"#).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        replica.handle().awaiting_declaration(),
+        "an invalid file is not joined"
+    );
+    assert_eq!(replica.handle().relay_role().stats().sessions, 0);
+
+    std::fs::write(&declaration, declared_at(FENCED).to_string()).unwrap();
+    replica.wait_ready().await;
+    assert!(!replica.handle().awaiting_declaration());
+    fixture
+        .wait_offered("replica-a offered", &["replica-a"])
+        .await;
+    let result = fixture.chat("after-the-declaration-appeared").await;
+    result.assert_complete();
+    assert_eq!(result.served_by.as_deref(), Some("replica-a"));
+    assert!(has_gauge("0"), "{}", metrics.gather_text().unwrap());
+
+    std::fs::remove_file(&declaration).unwrap();
+    fixture.wait_offered("the pool withdrawn", &[]).await;
+    eventually("the gauge shows the withdrawn generation", || async {
+        if has_gauge(&FENCED.to_string()) {
+            Ok(())
+        } else {
+            Err(metrics.gather_text().unwrap())
+        }
+    })
+    .await;
     fixture.shutdown().await;
 }
 

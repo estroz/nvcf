@@ -63,9 +63,10 @@ const (
 // ServiceAccounts and declaration ConfigMaps, and watches the L2 CA source
 // and copies and the namespaces' routing key label.
 type transportStep struct {
-	reconciler *transport.Reconciler
-	reader     client.Reader
-	membership MembershipReader
+	reconciler     *transport.Reconciler
+	reader         client.Reader
+	membership     MembershipReader
+	redeclarations *redeclarations
 }
 
 func (s *transportStep) Name() string { return StepTransport }
@@ -133,13 +134,24 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	status.PoolID = l2.PoolID(rc.Config.ClusterID, ep.Namespace, transport.ServiceAccountName(ep))
 	switch {
 	case decl == nil:
-		// The generation stays: the next declaration rises above it.
+		// The generation stays: the next declaration rises above it. A
+		// re-declaration window ends: the pool is not declared.
 		status.RoutingKey, status.Features = "", nil
+		if s.redeclarations != nil {
+			s.redeclarations.close(ep.UID)
+		}
 	case st.Problem == nil:
 		if withdrawn {
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolRedeclared,
 				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
 				transport.DeclarationConfigMapName(ep), decl.Declaration.Generation)
+			// D-DEP-12 (SRD MDL-15, OBS-11): readings from before the
+			// re-declaration show the withdrawn pool; status waits for a
+			// newer one (redeclarations).
+			s.membership.Invalidate(endpointKey(ep))
+			if s.redeclarations != nil {
+				s.redeclarations.open(ep.UID, rc.Now(), decl.Declaration.Generation)
+			}
 		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
 		// D-DEP-13 (SRD MDL-16): declaredAt moves with a written declaration,
@@ -253,7 +265,7 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 	w := &inPlaceWithdrawal{start: start, deadline: start.Add(rc.Config.L2.RemovalTimeout)}
 	expired := !now.Before(w.deadline)
 	if current.Declared {
-		prior, err := s.reconciler.RemoveDeclaration(ctx, ep)
+		prior, err := s.reconciler.RemoveDeclaration(ctx, ep, func() { s.membership.Invalidate(endpointKey(ep)) })
 		switch {
 		case err != nil && !expired:
 			return nil, err
@@ -262,7 +274,6 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 			w.notRemoved = err
 		case prior.Declared:
 			w.removed = true
-			s.membership.Invalidate(endpointKey(ep))
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
 				"Removed %s from ConfigMap %q: %s; waiting until every transport pod has left the pool, at the latest until %s, then scaling the transport to zero",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))

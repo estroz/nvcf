@@ -208,9 +208,11 @@ directives here.
   Stargate replica. The generation being withdrawn is the floor of
   `status.l2.generation` and `pool.json`, carried into status before the key
   goes. A withdrawal settles when a read scraped every running pod and found
-  each has left. Removing `pool.json` invalidates the endpoint's membership
-  snapshot (`MembershipReader.Invalidate`), so no read begun before the
-  removal counts; reads also count only from the second after the start
+  each has left. Just before the update that removes `pool.json`, the
+  endpoint's membership snapshot is invalidated (`MembershipReader.Invalidate`,
+  passed to `RemoveDeclaration` as `beforeUpdate`), so no read begun before
+  the removal counts, also when the API server applied the update and the
+  client saw it fail; reads also count only from the second after the start
   (whole seconds, rounded up).
 - Removal: the reconciler adds `l2.nvidia.com/pool` before any pool object
   exists. On deletion it removes `pool.json` from the ConfigMap (and keeps the
@@ -291,6 +293,20 @@ Reasons, in order:
   replica lacks a known member while a pod's membership is unknown, or
   `L2Routable` is Unknown; else `Partial`; `NotRoutable` while `L2Routable`
   is False.
+- Right after a re-declaration (the transport step declared a raised
+  generation after an in-place withdrawal), readings from before are
+  invalidated, and until a read shows a transport pod a member, at most
+  `RedeclarationGrace` (1 minute), both conditions are Unknown with reason
+  `Pending` instead of False, which emits no Warning event; a True
+  `L2Routable` is left as it is until the first read. `Member`, a
+  configuration refusal (`not_authorized`, `routing_key_conflict`,
+  `invalid_announcement` or `registration_conflict`, with its Warning) and
+  `PoolWithdrawnByStargate` are reported at once; the first two end the
+  window. Rendering no declaration (the label removed again) ends it too.
+  The window is in memory (`redeclarations`, shared by the two steps, keyed
+  by the endpoint's UID, so a same-named endpoint recreated within the
+  minute starts without one), and an operator restart inside it reports
+  what the pods show.
 
 `status.l2.stargates` counts the Stargate replicas with a member pod, and
 `status.l2.replicas` lists each pod. `nvcf_pylon_operator_l2_routable{endpoint}`

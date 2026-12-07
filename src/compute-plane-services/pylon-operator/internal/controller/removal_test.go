@@ -317,6 +317,48 @@ func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[1], "Normal PoolWithdrawn"), events[1])
 }
 
+// D-DEP-13 (SRD MDL-16, PRL-02): the snapshot is invalidated before the
+// update that removes pool.json, so a removal the API server applied while
+// the client saw it fail still drops a reading begun before it.
+func TestRemovalInvalidatesBeforeTheUpdate(t *testing.T) {
+	m := &fakeMembership{}
+	var failOnce bool
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m), withInterceptors(interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok && failOnce {
+				failOnce = false
+				if err := c.Update(ctx, obj, opts...); err != nil {
+					return err
+				}
+				return fmt.Errorf("context deadline exceeded")
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	}))
+	f.deleted()
+	deletedAt := f.endpoint().DeletionTimestamp.Time
+
+	// A slow reconcile started a read 1.5 s after the deletion, before the
+	// removal; every pod looked left already (a member of nothing).
+	m.startedAt = deletedAt.Add(1500 * time.Millisecond)
+	f.now = deletedAt.Add(2 * time.Second)
+	failOnce = true
+	_, err := f.reconcile()
+	require.EqualError(t, err, `removing pool.json from ConfigMap "pylon-llama-l2": context deadline exceeded`)
+	assert.NotContains(t, f.declarationConfigMap().Data, l2.DeclarationKey, "applied by the API server")
+	assert.Equal(t, 1, m.invalidations, "invalidated before the update")
+
+	// The next reconcile finds the key gone: the older reading still does
+	// not count.
+	f.now = deletedAt.Add(3 * time.Second)
+	assert.Equal(t, reconcile.Result{RequeueAfter: firstReadRequeue}, f.mustReconcile())
+	assert.False(t, f.gone())
+	m.startedAt = time.Time{}
+	f.now = deletedAt.Add(4 * time.Second)
+	assert.Equal(t, reconcile.Result{}, f.mustReconcile())
+	assert.True(t, f.gone())
+}
+
 // D-DEP-13 (SRD MDL-16, PRL-02): only a read begun after pool.json was
 // removed, and at least a second after the deletionTimestamp (whole
 // seconds, rounded up), counts. None completing by the bound does not hold

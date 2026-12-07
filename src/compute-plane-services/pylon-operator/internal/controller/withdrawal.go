@@ -76,7 +76,8 @@ func freshAfter(t time.Time) time.Time {
 // readWithdrawal takes the latest snapshot of ep's transport pods for the
 // withdrawal of generation, whose reads count from start. It never waits on
 // the network. A read begun before pool.json was removed never reaches it:
-// the removal invalidates the endpoint's snapshot (MembershipReader.Invalidate).
+// the removal invalidates the endpoint's snapshot just before its update
+// (MembershipReader.Invalidate).
 func readWithdrawal(ctx context.Context, reader MembershipReader, ep *pylonv1alpha1.InferenceEndpoint, start time.Time, interval time.Duration, generation int64) withdrawal {
 	snap, at, ok := reader.Latest(ctx, endpointKey(ep), transportTarget(ep, transport.DeploymentName(ep), transport.PodLabels(ep)), interval)
 	w := withdrawal{snap: snap, generation: generation, fresh: ok && !at.Before(start)}

@@ -66,8 +66,10 @@ const (
 //     ConfigMap. Each transport pod sees the file go and sends withdraw with
 //     the declaration's generation; Stargate's tombstone for that generation
 //     keeps a sibling that has not seen the deletion yet from bringing the
-//     pool back (D-PRL-02). The removal invalidates the endpoint's
-//     membership snapshot, so no reading from before it counts.
+//     pool back (D-PRL-02). Just before the update that removes the key the
+//     endpoint's membership snapshot is invalidated, so no reading from
+//     before counts, also when the API server applies the update and the
+//     client sees it fail.
 //  2. Until the bound (--l2-removal-timeout from the deletion) it requeues,
 //     reporting L2Accepted False with reason Withdrawing, until a read that
 //     began after the removal, and at least a second after the
@@ -114,7 +116,10 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 	w := withdrawal{fresh: true}
 	if r.transport != nil && r.membership != nil {
 		original := ep.DeepCopy()
-		prior, err := r.transport.RemoveDeclaration(ctx, ep)
+		// D-DEP-13 (SRD MDL-16, PRL-02): readings from before the removal are
+		// dropped before the update, so an update the API server applied
+		// although the client saw it fail drops them too.
+		prior, err := r.transport.RemoveDeclaration(ctx, ep, func() { r.membership.Invalidate(key) })
 		removed := err == nil && prior.Declared
 		switch {
 		case err != nil && !expired:
@@ -125,7 +130,6 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				"Could not remove %s from ConfigMap %q within %s of the deletion: %v; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), r.config.L2.RemovalTimeout, err, l2.Finalizer)
 		case removed:
-			r.membership.Invalidate(key)
 			r.recorder.Eventf(ep, corev1.EventTypeNormal, EventReasonPoolWithdrawing,
 				"Removed %s from ConfigMap %q; waiting until every transport pod has left the pool, at the latest until %s",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), deadline.UTC().Format(time.RFC3339))

@@ -425,16 +425,17 @@ func newBackend(t *testing.T) *httptest.Server {
 // testConfig is the operator's configuration for a test that watches ns.
 func testConfig(ns, operatorNS string) config.Config {
 	return config.Config{
-		ClusterID:               "spark-berlin",
-		PylonImage:              "nvcr.io/nvidia/pylon:0.16.0",
-		OperatorNamespace:       operatorNS,
-		WatchNamespaces:         []string{ns},
-		TransportReplicas:       1,
-		ProbeInterval:           time.Hour,
-		ScrapeInterval:          time.Second,
-		MaxConcurrentReconciles: config.DefaultMaxConcurrentReconciles,
-		MetricsBindAddress:      "0",
-		HealthProbeBindAddress:  "0",
+		ClusterID:                              "spark-berlin",
+		PylonImage:                             "nvcr.io/nvidia/pylon:0.16.0",
+		OperatorNamespace:                      operatorNS,
+		WatchNamespaces:                        []string{ns},
+		TransportReplicas:                      1,
+		ProbeInterval:                          time.Hour,
+		ScrapeInterval:                         time.Second,
+		MaxConcurrentReconciles:                config.DefaultMaxConcurrentReconciles,
+		TransportTerminationGracePeriodSeconds: config.DefaultTransportTerminationGracePeriodSeconds,
+		MetricsBindAddress:                     "0",
+		HealthProbeBindAddress:                 "0",
 		L2: config.L2Config{
 			DiscoverySeed:    "https://stargate.l2.example:443",
 			CAConfigMap:      "l2-ca",

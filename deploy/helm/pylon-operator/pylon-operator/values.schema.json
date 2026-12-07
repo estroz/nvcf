@@ -113,6 +113,12 @@
                     "description": "Replicas of each transport Deployment, the L2 pool's proxy replicas",
                     "minimum": 1,
                     "default": 1
+                },
+                "terminationGracePeriodSeconds": {
+                    "type": "integer",
+                    "description": "terminationGracePeriodSeconds of the transport pods; keep it above Pylon's shutdown (95 s with its defaults)",
+                    "minimum": 1,
+                    "default": 100
                 }
             }
         },

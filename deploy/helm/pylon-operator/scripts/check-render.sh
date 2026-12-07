@@ -104,6 +104,9 @@ assert_render_fails "'/watchNamespaces/0': 'Team_A' does not match pattern" \
 assert_render_fails "'/transport/replicas': minimum" \
   --values "${ci_values}" \
   --set transport.replicas=0
+assert_render_fails "'/transport/terminationGracePeriodSeconds': minimum" \
+  --values "${ci_values}" \
+  --set transport.terminationGracePeriodSeconds=0
 assert_render_fails "'/maxConcurrentReconciles': minimum" \
   --values "${ci_values}" \
   --set maxConcurrentReconciles=0
@@ -155,6 +158,7 @@ has_arg "${default_args}" "--cluster-id=${ci_cluster_id}" || fail "missing --clu
 has_arg "${default_args}" "--pylon-image=${ci_pylon_image}" || fail "missing --pylon-image"
 has_arg "${default_args}" "--pylon-image-pull-policy=IfNotPresent" || fail "missing --pylon-image-pull-policy=IfNotPresent"
 has_arg "${default_args}" "--transport-replicas=1" || fail "missing --transport-replicas=1"
+has_arg "${default_args}" "--transport-termination-grace-period-seconds=100" || fail "missing --transport-termination-grace-period-seconds=100"
 has_arg "${default_args}" "--l2-discovery-seed=${ci_seed}" || fail "missing --l2-discovery-seed"
 has_arg "${default_args}" "--l2-ca-configmap=${ci_ca}" || fail "missing --l2-ca-configmap"
 has_arg "${default_args}" "--l2-input-tps-capacity=100" || fail "missing --l2-input-tps-capacity=100"
@@ -267,6 +271,7 @@ has_arg "$(args_of "${tps_string_manifest}")" "--l2-input-tps-capacity=12.5" || 
 tuned_manifest="${tmp_dir}/tuned.yaml"
 render "${tuned_manifest}" \
   --set transport.replicas=2 \
+  --set transport.terminationGracePeriodSeconds=120 \
   --set-json l2.inputTPSCapacity=2.5 \
   --set 'l2.allowedFeatures={kv_aware_selection,stateful_responses}' \
   --set l2.removalTimeout=30s \
@@ -281,6 +286,7 @@ render "${tuned_manifest}" \
   --set 'extraArgs={--zap-devel}'
 tuned_args="$(args_of "${tuned_manifest}")"
 has_arg "${tuned_args}" "--transport-replicas=2" || fail "transport.replicas must reach --transport-replicas"
+has_arg "${tuned_args}" "--transport-termination-grace-period-seconds=120" || fail "transport.terminationGracePeriodSeconds must reach --transport-termination-grace-period-seconds"
 has_arg "${tuned_args}" "--l2-input-tps-capacity=2.5" || fail "l2.inputTPSCapacity must reach --l2-input-tps-capacity"
 has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_responses" || fail "l2.allowedFeatures must render a comma list"
 has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"

@@ -30,7 +30,7 @@ use dynamo_pool_link::client::{
 };
 use dynamo_pool_link::control::{
     DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayError, RelayRole,
-    RelayTiming, RolePhase, read_declaration,
+    RelayTiming, RolePhase, WithdrawnWait, read_declaration,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryError, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
@@ -61,10 +61,9 @@ pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
 const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
 /// The `withdraw` reason sent when the declaration file is deleted.
 const WITHDRAW_REASON: &str = "pool declaration deleted";
-/// The reason given to `RelayRole::withdraw` when pool-link withdrew the role on a Stargate
-/// replica's `pool withdrawn` refusal; the call only waits for the `withdraw` pool-link already
-/// sent on the other control streams.
-const REFUSED_WITHDRAW_REASON: &str = "pool withdrawn, refused by a Stargate replica";
+/// The model of the placeholder declaration a Pylon started without a declaration file holds
+/// until a valid one appears. It is never announced: no tunnel is dialed before that.
+const PENDING_DECLARATION_MODEL: &str = "l2-declaration-pending";
 
 /// The backend kind a Pylon pool declares: one OpenAI-compatible HTTP engine. A declaration
 /// file may omit it; any other kind is refused.
@@ -152,8 +151,10 @@ pub struct PoolProxyConfig {
     pub upstream_http_base_url: String,
     /// The declaration file, watched for changes and deletion.
     pub declaration_path: PathBuf,
-    /// The declaration read at startup ([`super::load_pool_declaration`]).
-    pub declaration: PoolDeclaration,
+    /// The declaration read at startup ([`super::load_pool_declaration`]). `None` when the file
+    /// did not exist at startup: Pylon starts withdrawn, announcing nothing and dialing nothing,
+    /// and joins when a valid declaration appears (D-PRL-02).
+    pub declaration: Option<PoolDeclaration>,
     /// The Stargate replicas to dial.
     pub replicas: StargateReplicas,
     /// The relay role's timing (pool-link's defaults: 10 ms coalescing, 1 s heartbeat when the
@@ -179,7 +180,7 @@ impl PoolProxyConfig {
         mut client: TunnelClientConfig,
         upstream_http_base_url: impl Into<String>,
         declaration_path: impl Into<PathBuf>,
-        declaration: PoolDeclaration,
+        declaration: impl Into<Option<PoolDeclaration>>,
         replicas: StargateReplicas,
         shutdown_drain_timeout: Duration,
     ) -> Self {
@@ -188,7 +189,7 @@ impl PoolProxyConfig {
             client,
             upstream_http_base_url: upstream_http_base_url.into(),
             declaration_path: declaration_path.into(),
-            declaration,
+            declaration: declaration.into(),
             replicas,
             relay_timing: RelayTiming::default(),
             declaration_poll_interval: DEFAULT_DECLARATION_POLL_INTERVAL,
@@ -425,6 +426,12 @@ pub fn start_pool_proxy(
         shutdown_drain_timeout,
     ));
 
+    // D-PRL-02 (SRD PRL-02, DSC-07): without a declaration file at startup, Pylon starts
+    // withdrawn: the relay role holds a placeholder that is never announced, because no tunnel
+    // is dialed until a valid declaration replaces it (`watch_declaration`).
+    let declared = declaration.is_some();
+    let declaration = declaration
+        .unwrap_or_else(|| PoolDeclaration::new(PYLON_BACKEND_KIND, [PENDING_DECLARATION_MODEL]));
     // D-PRL-05 (SRD PRL-07, PRL-09): the load is Pylon's own accounting.
     let load = Arc::new(RuntimeLoadSource::new(runtime_state.clone()));
     let connected = dynamo_pool_link::client::ConnectedStargates::new();
@@ -448,7 +455,7 @@ pub fn start_pool_proxy(
         readiness,
     ));
     readiness.refresh();
-    let runs = Arc::new(TunnelRuns::new());
+    let runs = Arc::new(TunnelRuns::new(declared));
     let (owner, tunnel_tasks) = match replicas {
         StargateReplicas::Static(targets) => {
             info!(
@@ -503,6 +510,12 @@ pub fn start_pool_proxy(
                     withdraw_timeout,
                     stop.clone()
                 ),
+                export_withdrawal(
+                    role.clone(),
+                    runs.clone(),
+                    runtime_state.clone(),
+                    stop.clone()
+                ),
                 forward_load_changes(runtime_state, role.clone(), stop.clone()),
                 follow_membership(readiness.clone(), stop.clone()),
                 watch_declaration(
@@ -551,6 +564,12 @@ impl PoolProxyHandle {
     /// readiness follows Pylon's own state (D-PXY-05).
     pub fn has_joined(&self) -> bool {
         self.readiness.joined()
+    }
+
+    /// Whether Pylon started without a declaration file and none has appeared yet: it is
+    /// withdrawn, dialing and announcing nothing (D-PRL-02).
+    pub fn awaiting_declaration(&self) -> bool {
+        !self.runs.is_declared()
     }
 
     /// The status of the tunnel to each Stargate replica being dialed. With discovery, the
@@ -840,6 +859,9 @@ struct TunnelRuns {
     /// True while no run's tunnels are up: before the first run, and once a run's tunnels all
     /// ended.
     stopped: watch::Sender<bool>,
+    /// True once the relay role holds a declaration read from the file: false while a Pylon that
+    /// started without one waits for it.
+    declared: watch::Sender<bool>,
 }
 
 /// What [`TunnelRuns::begin_if`] did.
@@ -849,7 +871,7 @@ enum RunStart {
     Started(CancellationToken),
     /// Shutdown began: no run starts again.
     Ended,
-    /// The relay role is not serving (withdrawn): no run started.
+    /// The relay role is not serving (withdrawn), or holds no declaration yet: no run started.
     NotServing,
 }
 
@@ -865,7 +887,9 @@ struct RunsState {
 }
 
 impl TunnelRuns {
-    fn new() -> Self {
+    /// `declared`: the relay role holds a declaration read from the file; `false` for a Pylon
+    /// that started without one, whose first run waits for [`Self::declare`].
+    fn new(declared: bool) -> Self {
         Self {
             state: Mutex::new(RunsState {
                 current: CancellationToken::new(),
@@ -873,6 +897,7 @@ impl TunnelRuns {
                 withdrawing: false,
             }),
             stopped: watch::Sender::new(true),
+            declared: watch::Sender::new(declared),
         }
     }
 
@@ -885,19 +910,34 @@ impl TunnelRuns {
         }
     }
 
-    /// Starts a run if shutdown has not begun and `serving()`, checked under the lock that a
-    /// withdraw's [`Self::end_current`] takes: a withdraw after the check ends the new run.
+    /// Starts a run if shutdown has not begun, the relay role holds a declaration from the file,
+    /// and `serving()`, checked under the lock that a withdraw's [`Self::end_current`] takes: a
+    /// withdraw after the check ends the new run.
     fn begin_if(&self, serving: impl FnOnce() -> bool) -> RunStart {
         let mut state = self.state.lock();
         if state.ended {
             return RunStart::Ended;
         }
-        if !serving() {
+        if !*self.declared.borrow() || !serving() {
             return RunStart::NotServing;
         }
         state.current = CancellationToken::new();
         self.stopped.send_replace(false);
         RunStart::Started(state.current.clone())
+    }
+
+    /// The first declaration from the file is in the relay role: the first run may start.
+    fn declare(&self) {
+        let _state = self.state.lock();
+        self.declared.send_replace(true);
+    }
+
+    fn is_declared(&self) -> bool {
+        *self.declared.borrow()
+    }
+
+    fn subscribe_declared(&self) -> watch::Receiver<bool> {
+        self.declared.subscribe()
     }
 
     /// Whether no run's tunnels are up.
@@ -912,6 +952,18 @@ impl TunnelRuns {
     /// The current run's tunnels ended.
     fn run_stopped(&self) {
         self.stopped.send_replace(true);
+    }
+
+    /// Runs `apply` if a run is up and not ending (no shutdown, no withdraw of the watcher's,
+    /// not cancelled), under the lock that [`Self::end_current_if`] takes: a declaration applied
+    /// here reaches live tunnels, never draining ones. `None` when no such run is up.
+    fn apply_if_live<R>(&self, apply: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.lock();
+        let live = !state.ended
+            && !state.withdrawing
+            && !state.current.is_cancelled()
+            && !*self.stopped.borrow();
+        live.then(apply)
     }
 
     /// The declaration watcher starts withdrawing the pool: the run must stay up until the
@@ -929,6 +981,17 @@ impl TunnelRuns {
         let mut state = self.state.lock();
         state.withdrawing = false;
         state.current.cancel();
+    }
+
+    /// Ends the current run if `still_withdrawn()`, checked under the lock that
+    /// [`Self::apply_if_live`] takes: a declaration that rejoined the role first keeps the run.
+    fn end_current_if(&self, still_withdrawn: impl FnOnce() -> bool) -> bool {
+        let state = self.state.lock();
+        let end = still_withdrawn();
+        if end {
+            state.current.cancel();
+        }
+        end
     }
 
     /// Shutdown: the current run's tunnels drain and no run starts again.
@@ -963,6 +1026,7 @@ async fn run_tunnels(
     stop: CancellationToken,
 ) {
     let mut phases = role.phase_watch();
+    let mut declared = runs.subscribe_declared();
     let mut first = true;
     loop {
         // The phase is checked under the runs' lock, so a withdraw that lands between the check
@@ -970,11 +1034,13 @@ async fn run_tunnels(
         let run = match runs.begin_if(|| role.phase() == RolePhase::Serving) {
             RunStart::Started(run) => run,
             RunStart::Ended => break,
-            // Withdrawn: wait for a rejoin, unless shutdown began.
+            // Withdrawn, or no declaration yet: wait for a rejoin or the first declaration,
+            // unless shutdown began.
             RunStart::NotServing => {
                 tokio::select! {
                     () = stop.cancelled() => return,
                     _ = phases.changed() => continue,
+                    Ok(()) = declared.changed() => continue,
                 }
             }
         };
@@ -1017,32 +1083,44 @@ async fn run_tunnels(
         // role announces nothing, so its tunnels would only be closed by Stargate and redialed.
         // The declaration watcher's own withdraw ends the run itself, once the `withdraw` went
         // out. A withdraw by pool-link (a Stargate replica refused a hello with `pool
-        // withdrawn`, its tombstone) ends it here, once the `withdraw` pool-link sends on the
+        // withdrawn`, its tombstone) ends it here, once the `withdraw` pool-link sent on the
         // other control streams was answered (or the withdraw timeout passed), so Stargate
-        // replicas without the tombstone get it before the tunnels close.
+        // replicas without the tombstone get it before the tunnels close. `await_withdrawn`
+        // sends nothing itself. If a recreated declaration rejoined the role meanwhile (the
+        // watcher applies it to live tunnels), the run is kept: the tunnels announce it.
         let end_when_withdrawn = async {
             let mut run_phases = role.phase_watch();
             loop {
                 if matches!(role.phase(), RolePhase::Withdrawn { .. }) && !runs.is_withdrawing() {
-                    let generation = role.withdrawn_generation();
                     info!(
-                        ?generation,
-                        "a Stargate replica refused the L2 pool as withdrawn; closing the \
-                         tunnels once the other Stargate replicas took the withdraw"
+                        generation = ?role.withdrawn_generation(),
+                        "a Stargate replica refused the L2 pool as withdrawn; closing the tunnels \
+                         once the other Stargate replicas took the withdraw"
                     );
-                    tokio::select! {
-                        answered = role.withdraw(REFUSED_WITHDRAW_REASON, withdraw_timeout) => {
-                            if !answered {
-                                warn!(
-                                    timeout_ms = withdraw_timeout.as_millis(),
-                                    "not every Stargate replica acknowledged the withdraw"
-                                );
-                            }
-                        }
+                    let waited = tokio::select! {
+                        waited = role.await_withdrawn(withdraw_timeout) => waited,
                         () = run.cancelled() => return,
+                    };
+                    match waited {
+                        WithdrawnWait::NotWithdrawn => {
+                            info!(
+                                "the L2 pool rejoined during the refusal wait; keeping the tunnels"
+                            );
+                            continue;
+                        }
+                        WithdrawnWait::TimedOut => warn!(
+                            timeout_ms = withdraw_timeout.as_millis(),
+                            "not every Stargate replica acknowledged the withdraw"
+                        ),
+                        WithdrawnWait::Answered => {}
                     }
-                    run.cancel();
-                    return;
+                    // The watcher may have rejoined the role since the wait ended: close only a
+                    // role that is still withdrawn, checked under the lock the watcher's
+                    // rejoin takes.
+                    if runs.end_current_if(|| matches!(role.phase(), RolePhase::Withdrawn { .. })) {
+                        return;
+                    }
+                    continue;
                 }
                 tokio::select! {
                     () = run.cancelled() => return,
@@ -1109,6 +1187,53 @@ async fn forward_load_changes(
                 }
                 role.load_changed();
             }
+        }
+    }
+}
+
+// D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal, visible to operators.
+/// The value of `pylon_l2_withdrawn_generation`: 0 while the pool is announced (serving or
+/// draining), the withdrawn declaration's generation while withdrawn, and -1 while withdrawn
+/// without a generation (also while a Pylon started without a declaration file waits for one).
+/// A generation above `i64::MAX` saturates.
+fn withdrawn_generation_value(phase: &RolePhase, declared: bool) -> i64 {
+    if !declared {
+        return -1;
+    }
+    match phase {
+        RolePhase::Withdrawn {
+            generation: Some(generation),
+            ..
+        } => i64::try_from(*generation).unwrap_or(i64::MAX),
+        RolePhase::Withdrawn {
+            generation: None, ..
+        } => -1,
+        RolePhase::Serving | RolePhase::ReplicaDraining => 0,
+    }
+}
+
+/// Keeps `pylon_l2_withdrawn_generation` in step with the relay role's phase.
+async fn export_withdrawal(
+    role: RelayRole,
+    runs: Arc<TunnelRuns>,
+    runtime_state: PylonRuntimeState,
+    stop: CancellationToken,
+) {
+    let Some(metrics) = runtime_state.metrics() else {
+        stop.cancelled().await;
+        return;
+    };
+    let mut phases = role.phase_watch();
+    let mut declared = runs.subscribe_declared();
+    loop {
+        metrics.observe_l2_withdrawn_generation(withdrawn_generation_value(
+            &role.phase(),
+            runs.is_declared(),
+        ));
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = phases.changed() => {}
+            Ok(()) = declared.changed() => {}
         }
     }
 }
@@ -1191,6 +1316,47 @@ async fn watch_declaration(
                 source: std::io::Error::other(error),
             }),
         };
+        // D-PRL-02 (SRD PRL-02, DSC-07): a Pylon started without a declaration file is withdrawn
+        // until a valid one appears; then it joins, whatever its generation.
+        if !runs.is_declared() {
+            let note = match read {
+                Ok(read) => {
+                    if last_text.as_deref() == Some(read.text.as_str()) {
+                        continue;
+                    }
+                    last_text = Some(read.text);
+                    warn_unknown_features(&watch.path, &read.unknown_features);
+                    match role.set_declaration(read.declaration) {
+                        Ok(()) => {
+                            info!(
+                                path = %watch.path.display(),
+                                "L2 pool declaration appeared; joining the pool"
+                            );
+                            runs.declare();
+                            last_error = None;
+                            continue;
+                        }
+                        Err(error) => format!(
+                            "staying withdrawn until a valid L2 pool declaration appears: the \
+                             relay role refused it: {error}"
+                        ),
+                    }
+                }
+                Err(error) if error.is_not_found() => {
+                    last_text = None;
+                    continue;
+                }
+                Err(error) => {
+                    last_text = None;
+                    format!("staying withdrawn until a valid L2 pool declaration appears: {error}")
+                }
+            };
+            if last_error.as_deref() != Some(note.as_str()) {
+                warn!("{note}");
+                last_error = Some(note);
+            }
+            continue;
+        }
         let withdrawn = matches!(role.phase(), RolePhase::Withdrawn { .. });
         let note = match read {
             Ok(read) => {
@@ -1223,6 +1389,11 @@ async fn watch_declaration(
                             waiting_for_drain = false;
                             note
                         }
+                        Rejoin::NotWithdrawn => {
+                            // The role rejoined meanwhile: read the file again as a change.
+                            last_text = None;
+                            continue;
+                        }
                     }
                 } else {
                     last_error = None;
@@ -1230,18 +1401,25 @@ async fn watch_declaration(
                         continue;
                     }
                     warn_unknown_features(&watch.path, &read.unknown_features);
-                    match role.set_declaration(read.declaration) {
-                        Ok(()) => {
+                    // D-PRL-02 (SRD PRL-02, DSC-07): a change reaches live tunnels only. If
+                    // pool-link withdrew the role and the run is ending, the file is read again
+                    // and handled as a recreation once the run stopped.
+                    let declaration = read.declaration;
+                    match runs.apply_if_live(|| role.set_declaration(declaration)) {
+                        Some(Ok(())) => {
                             info!(
                                 path = %watch.path.display(),
                                 "L2 pool declaration changed; announcing it"
                             );
                             continue;
                         }
-                        Err(error) => {
-                            format!(
-                                "keeping the current L2 pool declaration: the relay role refused it: {error}"
-                            )
+                        Some(Err(error)) => format!(
+                            "keeping the current L2 pool declaration: the relay role refused it: \
+                             {error}"
+                        ),
+                        None => {
+                            last_text = None;
+                            continue;
                         }
                     }
                 }
@@ -1307,20 +1485,6 @@ async fn withdraw_pool(
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): the order of declaration generations, as pool-link's relay role
-// and Stargate's fence have it.
-/// Whether a declaration at generation `new` is newer than one at `than`: a higher generation, or
-/// any generation where `than` has none. Mirrors pool-link's rule for
-/// `RelayRole::set_declaration`, so Pylon decides a rejoin, which it defers until the withdrawn
-/// tunnels drained, as the relay role will.
-fn is_higher_generation(new: Option<u64>, than: Option<u64>) -> bool {
-    match (new, than) {
-        (Some(new), Some(than)) => new > than,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
 /// What [`rejoin`] did with a declaration read while withdrawn.
 enum Rejoin {
     /// Its generation is higher: the pool rejoined.
@@ -1330,6 +1494,8 @@ enum Rejoin {
     AfterDrain,
     /// The pool stays withdrawn, for this reason.
     Stays(String),
+    /// The role is not withdrawn (it rejoined meanwhile): handle the file as a change.
+    NotWithdrawn,
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): the withdraw fence on the pool side.
@@ -1346,8 +1512,16 @@ fn rejoin(
     declaration: PoolDeclaration,
 ) -> Rejoin {
     let generation = declaration.generation;
-    let withdrawn = role.withdrawn_generation();
-    if !is_higher_generation(generation, withdrawn) {
+    // The phase first: `would_rejoin` is false both when the role serves and when the
+    // generation is not higher.
+    let RolePhase::Withdrawn {
+        generation: withdrawn,
+        ..
+    } = role.phase()
+    else {
+        return Rejoin::NotWithdrawn;
+    };
+    if !role.would_rejoin(generation) {
         return Rejoin::Stays(match (withdrawn, generation) {
             (None, _) => "staying withdrawn: neither the withdrawn L2 pool declaration nor this \
                           one has a generation, so only a restart announces the pool again"
@@ -1362,23 +1536,35 @@ fn rejoin(
             ),
         });
     }
-    if !runs.is_stopped() {
-        return Rejoin::AfterDrain;
-    }
-    if let Err(error) = role.set_declaration(declaration) {
+    // After the withdrawn run stopped, the rejoin starts a new run. While pool-link's refusal
+    // wait keeps the run up, the rejoin keeps those tunnels: they announce the new
+    // declaration, and the wait ends with `NotWithdrawn`. A run that is already draining is
+    // waited for.
+    let applied = if runs.is_stopped() {
+        role.set_declaration(declaration)
+    } else {
+        match runs.apply_if_live(|| role.set_declaration(declaration)) {
+            Some(applied) => applied,
+            None => return Rejoin::AfterDrain,
+        }
+    };
+    if let Err(error) = applied {
         return Rejoin::Stays(format!(
             "staying withdrawn: the relay role refused the recreated declaration: {error}"
         ));
     }
-    if !matches!(role.phase(), RolePhase::Withdrawn { .. }) {
-        info!(
-            path = %watch.path.display(),
-            generation = generation.unwrap_or_default(),
-            withdrawn_generation = withdrawn.unwrap_or_default(),
-            "L2 pool declaration recreated with a higher generation; rejoining the pool"
+    if matches!(role.phase(), RolePhase::Withdrawn { .. }) {
+        return Rejoin::Stays(
+            "staying withdrawn: the relay role did not take the recreated declaration".to_owned(),
         );
-        readiness.rejoin();
     }
+    info!(
+        path = %watch.path.display(),
+        generation = generation.unwrap_or_default(),
+        withdrawn_generation = withdrawn.unwrap_or_default(),
+        "L2 pool declaration recreated with a higher generation; rejoining the pool"
+    );
+    readiness.rejoin();
     Rejoin::Rejoined
 }
 
@@ -1547,7 +1733,7 @@ mod tests {
                 runtime_state,
                 StartupReadiness::default(),
             ));
-            let runs = Arc::new(TunnelRuns::new());
+            let runs = Arc::new(TunnelRuns::new(true));
             let first_run = runs.begin().unwrap();
             let stop = CancellationToken::new();
             let task = tokio::spawn(watch_declaration(
@@ -1733,22 +1919,65 @@ mod tests {
         watched.finish().await;
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): Pylon's rejoin rule is pool-link's.
+    // D-PRL-02 (SRD PRL-02, DSC-07): the refusal wait closes a run only if the role is still
+    // withdrawn, and a declaration reaches a live run only; both under the runs' lock. A Pylon
+    // started without a declaration starts its first run once one is declared.
     #[test]
-    fn generations_are_ordered_as_the_relay_role_orders_them() {
-        assert!(is_higher_generation(Some(6), Some(5)));
-        assert!(!is_higher_generation(Some(5), Some(5)));
-        assert!(!is_higher_generation(Some(4), Some(5)));
-        assert!(!is_higher_generation(None, Some(5)));
-        assert!(is_higher_generation(Some(1), None));
-        assert!(!is_higher_generation(None, None));
+    fn a_run_ends_only_while_withdrawn_and_takes_declarations_only_while_live() {
+        let runs = TunnelRuns::new(true);
+        let RunStart::Started(run) = runs.begin_if(|| true) else {
+            panic!("a run should start");
+        };
+        assert!(!runs.end_current_if(|| false), "rejoined: the run is kept");
+        assert!(!run.is_cancelled());
+        assert_eq!(runs.apply_if_live(|| 7), Some(7));
+        assert!(runs.end_current_if(|| true));
+        assert!(run.is_cancelled());
+        assert_eq!(
+            runs.apply_if_live(|| 7),
+            None,
+            "a draining run takes nothing"
+        );
+        runs.run_stopped();
+        assert_eq!(runs.apply_if_live(|| 7), None);
+
+        let pending = TunnelRuns::new(false);
+        assert!(!pending.is_declared());
+        assert!(matches!(pending.begin_if(|| true), RunStart::NotServing));
+        pending.declare();
+        assert!(matches!(pending.begin_if(|| true), RunStart::Started(_)));
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the value of `pylon_l2_withdrawn_generation`.
+    #[test]
+    fn the_withdrawn_generation_gauge_value() {
+        let withdrawn = |generation| RolePhase::Withdrawn {
+            reason: "test".to_owned(),
+            generation,
+        };
+        assert_eq!(withdrawn_generation_value(&RolePhase::Serving, true), 0);
+        assert_eq!(
+            withdrawn_generation_value(&RolePhase::ReplicaDraining, true),
+            0
+        );
+        assert_eq!(withdrawn_generation_value(&withdrawn(Some(5)), true), 5);
+        assert_eq!(withdrawn_generation_value(&withdrawn(None), true), -1);
+        assert_eq!(
+            withdrawn_generation_value(&withdrawn(Some(u64::MAX)), true),
+            i64::MAX
+        );
+        assert_eq!(
+            withdrawn_generation_value(&RolePhase::Serving, false),
+            -1,
+            "no declaration yet"
+        );
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): a run starts only while the role serves and before
     // shutdown, checked under the runs' lock; a withdraw ends the current run.
     #[test]
     fn a_run_starts_only_while_serving_and_before_shutdown() {
-        let runs = TunnelRuns::new();
+        let runs = TunnelRuns::new(true);
         assert!(runs.is_stopped());
         assert!(matches!(runs.begin_if(|| false), RunStart::NotServing));
         assert!(runs.is_stopped(), "nothing started");
@@ -1809,7 +2038,7 @@ mod tests {
             targets: vec![ReplicaTarget::new("127.0.0.1:9", "stargate")],
             statuses: ReplicaStatuses::default(),
         };
-        let runs = Arc::new(TunnelRuns::new());
+        let runs = Arc::new(TunnelRuns::new(true));
         let stop = CancellationToken::new();
         let task = tokio::spawn(run_tunnels(
             tasks,

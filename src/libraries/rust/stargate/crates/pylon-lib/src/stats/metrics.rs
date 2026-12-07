@@ -131,6 +131,7 @@ metrics! {
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
         gauge l2_stargate_member("l2_stargate_member", "Binary gauge, L2 pool path: 1 when the Stargate replica counts this pool proxy replica a member", ["stargate"]);
         gauge l2_joined("l2_joined", "Binary gauge, L2 pool path: 1 once this pool proxy replica was a member of a Stargate replica; from then readiness follows Pylon's own state", []);
+        gauge l2_withdrawn_generation("l2_withdrawn_generation", "L2 pool path: 0 while the pool is announced; the withdrawn declaration generation while withdrawn; -1 while withdrawn without a generation (also before a first declaration file appeared)", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -508,6 +509,14 @@ impl PylonMetrics {
     /// Drops the membership series of a Stargate replica the relay role no longer lists.
     pub(crate) fn forget_l2_stargate(&self, stargate: &str) {
         let _ = self.l2_stargate_member.remove_label_values(&[stargate]);
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal, for operators.
+    pub(crate) fn observe_l2_withdrawn_generation(&self, value: i64) {
+        let no_labels: [&str; 0] = [];
+        self.l2_withdrawn_generation
+            .with_label_values(&no_labels)
+            .set(value);
     }
 
     pub(crate) fn observe_l2_joined(&self, joined: bool) {

@@ -5031,6 +5031,96 @@ def pool_withdraw_operator_once(args) -> None:
     log(f"scenario pool-withdraw ({via}, {pool.name}) PASSED")
 
 
+def scenario_op_frontend_start(args) -> None:
+    """Operator observation (known gap, a fix is coming): a Dynamo frontend that starts while its pool.json is
+    absent may crash-loop until the withdrawal finishes. The routing-key label is removed (the operator removes
+    pool.json at once and keeps the frontend's L2 wiring until the pool has left Stargate), the frontend Pod is
+    deleted right away, and the replacement's states and restarts are printed until the withdrawal finished or
+    120 s passed. Then the label returns and the pool must rejoin. The behaviour is recorded, not asserted; only
+    the recovery at the end is."""
+    require_operators("op-frontend-start")
+    pool = BY_NAME["pool-dyn"]
+    pool_id = pool_identity(pool)
+    wait_fleet(TOTAL_BACKENDS, 90)
+    old = list(pool_pods(pool))
+    timeline = []
+    with FleetWatcher(interval=0.2, extract=metric_extractor("pool_members", pool_id)) as watcher:
+        try:
+            t0 = time.monotonic()
+            label_namespace(pool, None)
+            time.sleep(3)
+            kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", *old, "--wait=false")
+            last = None
+            while time.monotonic() < t0 + 120:
+                items = json.loads(kubectl(pool.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(pool),
+                                           "-o", "json").stdout)["items"]
+                view = []
+                for p in items:
+                    if p["metadata"].get("deletionTimestamp"):
+                        continue
+                    cs = (p["status"].get("containerStatuses") or [{}])[0]
+                    waiting = (cs.get("state") or {}).get("waiting", {}).get("reason")
+                    view.append((p["metadata"]["name"][-5:], p["status"].get("phase"), waiting or
+                                 ("running" if (cs.get("state") or {}).get("running") else "other"),
+                                 cs.get("restartCount", 0), bool(cs.get("ready"))))
+                if view != last:
+                    timeline.append((round(time.monotonic() - t0, 1), view))
+                    last = view
+                st = owner_state(pool)
+                withdrawn = watcher.first(watcher.all_equal(-1), t0) is not None
+                if withdrawn and "l2.nvidia.com/pool" not in st.get("finalizers", []) and view and all(v[4] for v in view):
+                    break
+                time.sleep(2)
+            logs = ""
+            for p in pool_pods(pool):
+                logs += ANSI_RE.sub("", kubectl(pool.context, "-n", NAMESPACE, "logs", p, "--all-containers", "--tail=60",
+                                                check=False).stdout)
+                logs += ANSI_RE.sub("", kubectl(pool.context, "-n", NAMESPACE, "logs", p, "--previous", "--tail=30",
+                                                check=False).stdout)
+            err = [l[:220] for l in logs.splitlines() if re.search(r"pool\.json|declaration|No such file|missing|panic|exit", l, re.I)]
+        finally:
+            label_namespace(pool)
+        t1 = time.monotonic()
+        back = None
+        while time.monotonic() < t1 + 150 and back is None:
+            back = watcher.first(watcher.all_equal(pool.backends), t1)
+            time.sleep(2)
+        stuck = None
+        if back is None:
+            # The pool did not come back by itself. Record why, then replace the stuck Pods so the stack is usable.
+            pods = json.loads(kubectl(pool.context, "-n", NAMESPACE, "get", "pods", "-l", pool_pod_selector(pool),
+                                      "-o", "json").stdout)["items"]
+            stuck = []
+            for p in pods:
+                ready = any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))
+                if ready:
+                    continue
+                name = p["metadata"]["name"]
+                tail = ANSI_RE.sub("", kubectl(pool.context, "-n", NAMESPACE, "logs", name, "--tail=3", check=False).stdout)
+                stuck.append((name, p["spec"].get("serviceAccountName"), p["metadata"]["creationTimestamp"],
+                              [l[:200] for l in tail.splitlines()[-1:]]))
+            sa_created = kubectl(pool.context, "-n", NAMESPACE, "get", "serviceaccount", f"{pool.name}-l2", "-o",
+                                 "jsonpath={.metadata.creationTimestamp}", check=False).stdout.strip()
+            stuck.append(("ServiceAccount " + f"{pool.name}-l2 created", sa_created))
+            for entry in stuck[:-1]:
+                kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", entry[0], "--wait=false", check=False)
+            t2 = time.monotonic()
+            while time.monotonic() < t2 + 240 and back is None:
+                back = watcher.first(watcher.all_equal(pool.backends), t2)
+                time.sleep(2)
+    print(f"  deleted {old} 3s after the label was removed; the replacement's states (seconds, [(pod, phase, state, restarts, ready)]):")
+    for rel, view in timeline[:25]:
+        print(f"    {rel:6.1f}s {view}")
+    print(f"  frontend log lines about the declaration: {err[-4:] if err else 'none'}")
+    print(f"  the label returned; the pool rejoined {(back - t1) if back else float('nan'):.1f}s later")
+    if stuck is not None:
+        print(f"  NOT recovered by itself within 150 s of the label returning; stuck Pods and the ServiceAccount: {stuck}")
+        raise L2Error("op-frontend-start: the pool did not rejoin by itself after the label returned (a Pod that started "
+                      "while the pool was withdrawn crash-looped, and the one wired after the re-declaration holds a "
+                      f"token of the old ServiceAccount): {stuck}")
+    log("scenario op-frontend-start observed (not asserted); pool recovered")
+
+
 NOLABEL_NS = "l2-e2e-nolabel"
 NOLABEL_NAME = "nolabel"
 
@@ -5170,6 +5260,7 @@ SCENARIOS = {
     "op-label": (op_withdraw_all("label"), "operator mode: removing and restoring the routing-key label withdraws and re-declares (higher generation, no restart)"),
     "op-label-late": (op_withdraw_all("label-late"), "operator mode: the label returns after the operator scaled the transport to zero"),
     "op-spec": (op_withdraw_all("spec"), "operator mode: removing spec.l2 of the DynamoGraphDeployment withdraws in place"),
+    "op-frontend-start": (scenario_op_frontend_start, "operator mode: a Dynamo frontend started while pool.json is absent (observation of a known gap)"),
     "op-no-label": (scenario_op_no_label, "operator mode: no routing-key label gives L2Accepted=False NoRoutingKey"),
     "stargate-restart": (scenario_stargate_restart, "delete a Stargate Pod; pools redial through the replica list (L2 path)"),
     "conversation": (scenario_conversation, "turns of a conversation land on one pool across replicas and regions (L2 path)"),

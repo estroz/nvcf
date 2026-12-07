@@ -15,7 +15,8 @@ helm template t deploy/stacks/l2-e2e/charts/l2-pool --set clusterId=x --set mode
 ```
 
 The live checks are `python3 deploy/stacks/l2-e2e/scripts/l2.py up` then
-`smoke`. Read [README.md](README.md) first and follow the root local QA
+`smoke`; `up --operators` deploys both pools through the Pylon Operator and the Dynamo operator
+instead of the test chart (README, "Operator mode"). Read [README.md](README.md) first and follow the root local QA
 safety rules before creating clusters.
 
 Use plain ASCII. Keep tokens, keys, and `.state/` out of Git.

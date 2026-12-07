@@ -14,6 +14,12 @@ D-TST-01 (SRD PRC-01): four k3d clusters on one Docker network.
                 cluster id (docs/multi-backend-clusters.md)
 
 Commands: up, images, deploy, issuers, status, smoke, scenario, down.
+
+`up --operators` (operator mode) deploys both pools through the Pylon Operator
+(an InferenceEndpoint over a mock-dynamo Service) and the Dynamo operator (a
+DynamoGraphDeployment with spec.l2) instead of the l2-pool test chart; the
+scenarios then edit the owner resource or the namespace's routing-key label
+instead of pool.json, and `scenario op-*` checks what the operators promise.
 Every command is idempotent. State (kubeconfig, CA, tokens, image digests,
 issuer registry) lives in ../.state, which Git ignores.
 
@@ -3278,7 +3284,14 @@ def scenario_drain(args) -> None:
             if gone_at is None and uid != old_uid:
                 gone_at = time.monotonic()
             if gone_at is not None:
-                recovered = watcher.first(watcher.all_equal(base), gone_at)
+                since = gone_at
+                if operators_mode():
+                    # The Deployment's replacement starts at once under a new name, so the count is back
+                    # long before the old Pod is gone: measure from the dip, not from the Pod's end.
+                    dip_at = watcher.first(lambda snap: len(snap) == TOTAL_STARGATE_REPLICAS and all(
+                        v == base - 1 for v in snap.values() if v is not None), t_del)
+                    since = dip_at if dip_at is not None else gone_at
+                recovered = watcher.first(watcher.all_equal(base), since)
                 if recovered is not None and watcher.every_replica_reached(base - 1, t_del):
                     break
             time.sleep(1)
@@ -3302,7 +3315,8 @@ def scenario_drain(args) -> None:
         print(f"  every replica counted {base - 1} backends at {dip_t - t_del:.1f}s (old registration gone)")
     if recovered:
         print(f"  every replica counted {base} again at {recovered - t_del:.1f}s "
-              f"({recovered - gone_at:.1f}s after the old Pod was gone: replacement registered)")
+              f"({recovered - gone_at:+.1f}s from the old Pod being gone: the replacement registered"
+              + (", it starts at once under a new name" if operators_mode() else "") + ")")
     print(f"  load requests: {total}, failed: {len(failed)}; long streams: {len(long_results)}, "
           f"completed: {len(long_ok)}, on victim: {len(on_victim)} (completed {len(on_victim_ok)})")
     problems = []

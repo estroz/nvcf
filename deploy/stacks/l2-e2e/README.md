@@ -179,6 +179,76 @@ is always legacy. `up --auth legacy` over a projected deployment removes the
 registry volume, mount and env var from the Stargate Deployment and the
 ConfigMap, then converges.
 
+### Operator mode (`up --operators`)
+
+`up --operators` deploys both pools through the new operators instead of the `l2-pool` test chart (it implies
+`--auth projected`, `--pool-path l2` and `--dyn-pool dynamo`; switching a running chart deployment is not supported:
+`down` first). The chart mode keeps working unchanged. Stargate, the routers, the issuer registry and the span
+collector are the same in both modes.
+
+| Pool | Operator | Owner resource | What the harness gives it |
+|---|---|---|---|
+| `pool-pylon` | Pylon Operator (this tree: chart `deploy/helm/pylon-operator`, namespace `pylon-operator`) | `InferenceEndpoint` `pool-pylon` | a `mock-dynamo` Deployment and Service as the backend (the endpoint is a Service, not a sidecar), `transport.replicas: 2`, CA ConfigMap `l2-ca`, `clusterId: pool-pylon`, `l2.discoverySeed` of the pool's regional router, `inputTPSCapacity: 1000`, `watchNamespaces: [l2-e2e]` |
+| `pool-dyn` | Dynamo operator (dynamo checkout: operator subchart `deploy/helm/charts/platform/components/operator`, namespace `dynamo-system`) | `DynamoGraphDeployment` `pool-dyn` (v1beta1) with `spec.l2: {}` | a frontend and a CPU mocker component of the harness's Dynamo image, the tokenizer ConfigMap on both, the OperatorConfiguration `l2` section (`discoverySeed`, `tls.caBundle` from the local CA, `clusterID: pool-dyn`, `defaultInputTPSCapacity: 1000`, `statusInterval: 5s`) |
+
+- The platform labels the pool namespace `l2.nvidia.com/routing-key=l2-e2e` in both pool clusters, and Stargate's
+  issuer registry binds the operator-chosen identities: `pylon-pool-pylon` and `pool-dyn-l2` (`<dgd>-l2`), so the pool
+  IDs are `pool-pylon/l2-e2e/pylon-pool-pylon` and `pool-dyn/l2-e2e/pool-dyn-l2`. Replica IDs (Stargate's
+  `x-inference-server-id`) are the Pylon pod names and, for the frontend, the Pod UIDs; pool Pods are a Deployment's,
+  with generated names.
+- Images (`l2.py images`, also run by `up`): the Pylon Operator is built with `docker/Dockerfile.pylon-operator`,
+  because `bazel run //src/compute-plane-services/pylon-operator:image_load` does not analyse in this tree
+  (`MODULE.bazel` has no `io_k8s_utils` in `use_repo`, which `internal/transport` imports); the Dynamo operator with
+  `docker build --build-context compliance=<dynamo>/container/compliance` in `deploy/operator`, because
+  `make docker-build` passes no such context and stops at `COPY --from=compliance`. Both are pushed under a tag derived
+  from the registry digest (the charts take `repository:tag`).
+- The Dynamo operator is installed from its operator subchart, not the platform chart: the platform chart's
+  dependencies (NATS, etcd, KAI, Grove, snapshot) are fetched from the network and none is needed here. The graph
+  runs on Kubernetes discovery, the TCP request plane and the ZMQ event plane, so there is no etcd or NATS; the
+  webhooks use the operator's built-in certificate controller; the subchart standalone needs
+  `discoveryBackend=kubernetes` (the platform chart supplies it). The graph names `runtimeVersionOverride: 1.8.0`
+  because the image reference is not a version.
+
+How the scenarios differ in operator mode (the others run as in chart mode):
+
+| Scenario | In operator mode |
+|---|---|
+| `pool-join` | the replica count is the Pylon Operator's `transport.replicas`: `helm upgrade` of the operator to 3, then back to 2 |
+| `coverage` | `helm upgrade` of the Pylon Operator with fixed region-a `l2.seeds` instead of `l2.discoverySeed`, then back; the transport Deployment rolls, so the gauge is printed at 10 s but not asserted inside the grace (the pool never left) |
+| `replica-shutdown` | the Deployment's replacement starts at once under a new name and joins every replica within a second or two while the victim drains, so the Stargate replicas count 1, 2 or 3 members meanwhile (they drop a draining victim at different times) and settle at 2; asserted: no request to the victim from 3 s on, the replacement counted by every Stargate replica (Pylon's view), 0 failed, long streams complete |
+| `drain` | dip to 2 at 0.2 s, back to 3 when the replacement joins (1.2 s), the old Pod gone at 13 to 15 s |
+| `pool-withdraw --via delete\|label\|label-late\|spec` | edits the owner or the namespace label instead of `pool.json`; see below |
+
+`scenario pool-withdraw` in operator mode (`--pool pool-dyn|pool-pylon`, `--via`):
+
+- `delete`: `kubectl delete` of the owner. The operator's finalizer `l2.nvidia.com/pool` must hold it, the pool must
+  leave every Stargate replica before the owner and its Pods go, `PoolWithdrawn` must be on the owner (the Pylon
+  Operator also emits `PoolWithdrawing`), the owner is created again and its generation must be strictly above the
+  withdrawn one.
+- `label`: the platform removes the namespace label and puts it back the moment every Stargate replica dropped the pool
+  (before the operator scales the transport down, which it does within seconds); `status.l2.generation` must rise
+  strictly, the Pods must be the same (no restart), the pool rejoins. Losing the race is retried up to three times.
+- `label-late`: the same, but the label returns after the pool was gone for a while; the operator then brings the
+  Pods back by itself (the Pylon Operator scaled the transport to zero first).
+- `spec` (DynamoGraphDeployment only): `spec.l2` is removed and set again.
+- Always: the routing state is sampled every 0.1 s from the drop (never re-admitted, no gap above 0.5 s), Stargate logs no
+  proxy connection of the pool after the drop, 0 failed requests under load, every request after the drop goes to the
+  other pool, the conditions return to True, and Stargate logs every replica's announcement at the new generation.
+  A kubelet needs up to about 90 s to show a Pod a changed ConfigMap, so a run takes one to four minutes.
+
+Operator checks (`scenario op-...`, each on both pools unless `--pools` names one):
+
+- `op-status`: `L2Accepted`, `L2Routable` and `L2Coverage` reach True; `status.l2` and `pool.json` agree on the
+  generation; `Unknown`/`MetricsUnavailable` is waited out, never counted as False.
+- `op-tuning`: `spec.l2.weight` 50 reaches `pool.json` at once and Stargate (`pool announcement applied ... weight=Some(50)`
+  for every proxy replica) within the kubelet sync; Pod UIDs, restart counts and the generation are unchanged, members never dip,
+  `L2Routable` never turns False; the weight is then removed again.
+- `op-delete`, `op-label`, `op-label-late`, `op-spec`: `pool-withdraw` with that `--via` on every pool.
+- `op-no-label`: an owner in a second, unlabelled namespace the operators watch gets `L2Accepted=False` with reason
+  `NoRoutingKey` and no pool in Stargate; the namespace is then labelled with a key the issuer registry does not bind to
+  it, and `L2Routable` must not be True (what the status and the proxy log say about the refusal is printed).
+- `op-frontend-start`: observation of a known gap (below), not an assertion.
+
 ## Prerequisites
 
 - Docker (tested with Colima on macOS arm64, 8 CPUs, 12 GiB), `k3d` 5.x,
@@ -219,6 +289,7 @@ python3 deploy/stacks/l2-e2e/scripts/l2.py status    # clusters, pods, node addr
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario list
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario pool-join
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario drain
+python3 deploy/stacks/l2-e2e/scripts/l2.py up --operators   # both pools through the operators (see "Operator mode")
 python3 deploy/stacks/l2-e2e/scripts/l2.py down      # delete clusters, registry, network (--purge also deletes .state)
 ```
 
@@ -574,6 +645,77 @@ those scenarios take 4.5 to 6 minutes. A Pylon replica that a sibling's withdraw
 did not redial: it stayed ready until its own deletion arrived (its connection was closed by
 Stargate and the pool left the view); the frontend, ready for its direct clients, never turned
 unready.
+
+Stage 5, both pools through the operators (2026-12-07): `up --operators`, Stargate, Pylon and the Pylon Operator
+from this tree (`l2/e2e-6`, from `nvcf` `l2-sdd-poc` `132fc11af`, the same sources as `nvcf-l2`), the Dynamo operator and
+the frontend image from `dynamo-l2` `l2-sdd-poc` `bd9fba459c`. A fresh `down` then `up --operators` took 9 min 5 s (Stargate
+images 51 s from a warm cache, Dynamo image 4 min, both operator images 1 min, clusters 105 s, deploy 83 s, all three Stargate
+replicas counted all three backends 3 s later); with every image cached it took 3 min 21 s (images 9 s, clusters 106 s,
+deploy and convergence 85 s). Operator checks ran on the first stack, the chart-mode scenarios on a second fresh one.
+Both operators reached `L2Accepted`, `L2Routable` and `L2Coverage` True on the first deploy; no harness patch was needed.
+
+| Scenario | Result |
+|---|---|
+| `smoke` | PASSED in 21 s; both pools placed by weight (1000 and 1000, source `max-input-tps`), 3 of 3 hinted requests per replica served by the frontend (replica ID = Pod UID) |
+| `conversation` | PASSED in 35 s; placement 9 on pool-dyn (38%) and 15 on pool-pylon (62%), 6 hinted on pool-dyn, 20 conversations crossed regions, the proxies' own counters (30 and 30) equal Stargate's attribution |
+| `stateful` | PASSED in 9 s |
+| `replica-shutdown` | PASSED in 26 s; 109 requests, 0 failed, victim `/ready` 503 at 0.0 s, no request to the victim from 3 s on (24 to the sibling), the replacement counted by every Stargate replica, members back to 2 everywhere at 12.8 s |
+| `drain` | PASSED in 23 s; 106 requests, 0 failed, long stream on the victim completed, dip at 0.2 s, replacement counted at 1.2 s, old Pod gone at 13.5 s |
+| `pool-join` | PASSED in 38 s; 3rd transport replica Ready and counted by all replicas at 19 s (operator upgrade plus Pod start), baseline restored 15 s after the scale-down |
+| `coverage` | PASSED in 74 s; gauge 1 on both region-a replicas at 39.4 s, `/debug/state` names the region-b replica, cleared 0.4 s after the discovery seed came back |
+| `stargate-restart` | PASSED in 19 s; 77 requests, 0 failed, replacement Ready at 8.1 s and counted by both sides at 3.6 s, survivors never dipped, pool Pods untouched |
+| `op-status` | PASSED: both owners `L2Accepted=True/Accepted`, `L2Routable=True/Member`, `L2Coverage=True` (`AllStargates` for the endpoint, `FullCoverage` for the graph) on the first read; never Unknown |
+| `op-tuning` (both pools) | PASSED in 269 s; weight 50 in `pool.json` after 0.1 s, logged by Stargate for every proxy replica after 57.0 s (pool-dyn) and 48.0 s (pool-pylon), removed again after 66.8 s and 92.0 s; Pod UIDs, restarts and generation unchanged, members never dipped |
+| `pool-withdraw --via delete`, pool-pylon | PASSED; finalizer `l2.nvidia.com/pool` seen 0.04 s after the delete, pool left every Stargate replica at 49.8 s, owner released at 55.8 s, first Pod terminating at 56.0 s, `PoolWithdrawing` then `PoolWithdrawn`; recreated at generation 1796672935431 -> 1796673624936, rejoined 1.4 s later, 522 requests 0 failed, 58 after the drop all on pool-dyn |
+| `pool-withdraw --via delete`, pool-dyn | PASSED; finalizers `nvidia.com/finalizer` and `l2.nvidia.com/pool`, pool left at 68.3 s, owner released at 72.6 s, first Pod terminating at 72.5 s, `PoolWithdrawn` (no `PoolWithdrawing`); generation 1796672916408 -> 1796673537355, rejoined 2.9 s after, the frontend served 13 hinted requests 13 s after (mocker restart); 733 requests 0 failed |
+| `pool-withdraw --via spec`, pool-dyn | PASSED in 54 s; pool left at 5.5 s, wiring removed and the frontend rolled at 17.9 s, `withdrawnSince` set; `spec.l2` set again: generation 1796673537355 -> 1796673671928, rejoined 1.6 s after; 388 requests 0 failed |
+| `pool-withdraw --via label`, pool-pylon | PASSED; label back 0.1 s after the drop (19.9 s), generation 1796673624936 -> 1796673881416, same Pods (no restart), rejoined 7.8 s after; conditions `L2Routable=False/Pending` for a few seconds while the pool already served, True again 4.1 s later; 305 requests 0 failed |
+| `pool-withdraw --via label`, pool-dyn | PASSED; drop at 72.0 s, label back 0.2 s after, generation 1796673671928 -> 1796673768616, same Pod, rejoined 79.9 s after (the frontend reads the declaration after the kubelet shows it); 1210 requests 0 failed |
+| `pool-withdraw --via label-late` | PASSED on both. pool-pylon: dropped at 7.6 s, transport scaled to zero at 11 to 12.6 s, label back at 40.8 s, new Pods rejoined 1.7 s after (generation 1796673881416 -> 1796674142075). pool-dyn: dropped at 8.6 s, the operator replaced the frontend Pod at 24.2 s, label back at 161.2 s, rejoined 1.7 s after (generation 1796673768616 -> 1796674074669); 1264 requests after the drop all on pool-pylon, 0 failed |
+| `op-no-label` (both pools) | PASSED in 110 s and 171 s; unlabelled namespace: `L2Accepted=False/NoRoutingKey` and no pool in Stargate; labelled with a key the registry does not bind: `L2Routable=False` (`NotMember` for the graph, `Pending` for the endpoint), see the known gaps |
+| `op-frontend-start` | observation: first run reproduced the crash-loop and then a stuck pool (finding 3); second run no crash-loop (a race with the operator's `pool.json` removal) |
+| chart mode (`up --auth projected --dyn-pool dynamo`, `up` 3 min 3 s) | PASSED unchanged: `smoke` 20 s, `conversation` 30 s, `stateful` 6 s, `replica-shutdown` 24 s, `drain` 24 s, `pool-join` 10 s, `coverage` 49 s, `stargate-restart` 18 s, `pool-withdraw` (pool-dyn, one frontend replica) 129 s |
+
+Operator findings of stage 5 (the harness does not work around any of them; repro steps for each):
+
+1. Pylon Operator, Bazel image: `bazel run //src/compute-plane-services/pylon-operator:image_load` stops in analysis with
+   `no such package '@@[unknown repo 'io_k8s_utils' requested from @@ ...]//ptr'` from
+   `internal/transport/BUILD.bazel`: `MODULE.bazel`'s `use_repo(go_deps, ...)` lists no `io_k8s_utils`. The harness builds
+   the image from `docker/Dockerfile.pylon-operator` instead.
+2. Dynamo operator, `make docker-build IMG=x:y` in `deploy/operator` fails at `COPY --from=compliance . /opt/compliance`
+   (`pull access denied` for `docker.io/library/compliance`): the Dockerfile needs the named build context
+   `compliance=../../container/compliance`, which the Makefile target does not pass. The harness runs `docker build` with it.
+3. Dynamo operator, a frontend Pod started while a pool is withdrawn: after the routing-key label is removed, the
+   operator removes `pool.json` and keeps the frontend wiring until the pool left L2 (the known gap: a frontend started
+   then exits with `cannot read the L2 pool declaration /etc/dynamo/l2/pool/pool.json: No such file or directory`). What
+   follows is not in the known gaps: the operator releases the finalizer and deletes the ServiceAccount `<dgd>-l2`
+   (`deleteLeftovers`), and when the label returns it creates it again with a new UID; a wired Pod created before that
+   (the crash-looping one) holds a token of the deleted account, so its Kubernetes discovery logs `Unauthorized` on
+   every EndpointSlice and DynamoWorkerMetadata list, its startup probe never passes and the rollout stalls behind the
+   plain Pod. The pool did not rejoin in 150 s and the Pod was still stuck 10 minutes later (restarts 6, back-off
+   up to 5 minutes); deleting the Pod fixed it. Repro: `up --operators`, then `scenario op-frontend-start` (or:
+   `kubectl label ns l2-e2e l2.nvidia.com/routing-key-`, 3 s later delete the frontend Pod, watch it crash-loop,
+   `kubectl label ns l2-e2e l2.nvidia.com/routing-key=l2-e2e`, watch the wired Pod). It is a race: the second run did
+   not crash-loop, because the new Pod started before `pool.json` was removed from its volume.
+4. Status details (minor): a `DynamoGraphDeployment`'s `status.l2` has no pool ID or routing key (the endpoint's has
+   both); the Dynamo operator emits no `PoolWithdrawing` event (the Pylon Operator does) and names the full coverage
+   reason `FullCoverage` where the Pylon Operator says `AllStargates`; after a re-declaration the endpoint passes through
+   `L2Routable=False` (`Pending`, `NotMember` or `TransportPodsNotRunning`, with Warning events and `L2Coverage=False`)
+   for up to 8 s while Stargate already serves the pool, until the next membership read; and a subchart-only install of
+   the Dynamo operator needs `discoveryBackend=kubernetes` that its own `values.yaml` does not default.
+5. Stargate and Pylon, not an operator finding: while a Pylon replica drains, the Stargate replicas disagree about it
+   (`stargate_pool_members` read 2, 1, 1 and then 3, 2, 2 on the three replicas in `replica-shutdown`: some drop the
+   draining victim at SIGTERM, others when its connection closes).
+
+Known gaps, as seen:
+
+- The refusal reason is not in the owner's status. Labelling a namespace that the issuer registry does not bind gives the
+  graph `L2Routable=False/NotMember` ("no frontend replica is a member of a Stargate replica (joining: 0, unresponsive: 0);
+  Stargate's refusal reason is in the frontend log"; the frontend log carried `WatchStargates source is unavailable ... the
+  pool token was not accepted (Unauthenticated: authentication failed)` in the first run and no such line within 60 s in
+  the second) and the endpoint `L2Routable=False/Pending` ("No transport pod reports a Stargate replica yet"), although
+  Pylon's log says `the pool token was not accepted` at once.
+- A frontend that starts while its `pool.json` is absent crash-loops until the withdrawal finishes (finding 3).
 
 Findings of stage 3 (closed by the fence in stage 4; kept for the record):
 

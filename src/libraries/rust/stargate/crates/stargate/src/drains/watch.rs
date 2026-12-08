@@ -26,12 +26,18 @@
 //! - A missing ConfigMap is an empty set.
 //! - The watch asks for bookmarks and lasts at most [`WATCH_TIMEOUT_SECS`]; the apiserver then
 //!   ends it and the loop watches again from the last resource version. A `410 Gone` (the
-//!   version is too old) starts over with a new list.
+//!   version is too old), at the start of a watch or within it, starts over with a new list.
 //! - A watch or list error keeps the last set, is counted, and is retried with an exponential
 //!   backoff (800 ms doubling to 30 s, reset by a success).
-//! - Every successful list, watch event, bookmark and cleanly ended watch call stamps
-//!   `l2_drain_last_sync_timestamp_seconds`, so the gauge backs a staleness alert even while
-//!   the ConfigMap does not change ([`Drains::record_current`]).
+//! - Freshness: every successful list, watch event and bookmark stamps
+//!   `l2_drain_last_sync_timestamp_seconds` ([`Drains::record_current`]). A watch call that ends
+//!   cleanly stamps it too, and is watched again at once, only when it delivered an event or a
+//!   bookmark or ran at least [`WATCH_MIN_HEALTHY_RUN`] (half the watch timeout). A call that
+//!   ends sooner without delivering anything (for example a proxy that closes every watch) is
+//!   counted as an error and retried after the backoff, and does not stamp: the gauge then
+//!   ages, so the staleness alert fires instead of the loop spinning against the apiserver.
+//!   With bookmarks and 290 s calls, a healthy source stamps at least every 290 s, so a
+//!   staleness alert needs a threshold above that (10 minutes is safe).
 //! - The first complete read marks the source synced for readiness.
 //!
 //! Only the ConfigMap's `data` is read; `binaryData` is ignored.
@@ -58,6 +64,10 @@ pub(crate) type ConfigMapRead = Option<BTreeMap<String, String>>;
 
 /// The longest one watch call lasts; the apiserver ends it and the loop watches again.
 pub(crate) const WATCH_TIMEOUT_SECS: u32 = 290;
+/// A watch call that ends cleanly without delivering anything counts as healthy only after this
+/// long (half the watch timeout); sooner, it is an error and backs off.
+pub(crate) const WATCH_MIN_HEALTHY_RUN: Duration =
+    Duration::from_secs(WATCH_TIMEOUT_SECS as u64 / 2);
 const BACKOFF_INITIAL: Duration = Duration::from_millis(800);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -268,12 +278,11 @@ async fn watch_once(
         Ok(stream) => stream,
         Err(error) => {
             drains.record_watch_error(source, &error);
-            return match &error {
-                kube::Error::Api(status) if status.code == 410 => WatchEnd::Relist,
-                _ => WatchEnd::Failed,
-            };
+            return failed_watch(&error);
         }
     };
+    let started_at = tokio::time::Instant::now();
+    let mut delivered = false;
     let mut stream = std::pin::pin!(stream);
     loop {
         let event = tokio::select! {
@@ -281,17 +290,23 @@ async fn watch_once(
             event = stream.next() => event,
         };
         match event {
-            None => {
+            None if delivered || started_at.elapsed() >= WATCH_MIN_HEALTHY_RUN => {
                 // The apiserver ended the call (its timeout): the view was current until now.
                 drains.record_current(source);
                 return WatchEnd::Ended;
             }
+            None => {
+                drains.record_watch_error(source, &"watch ended at once without an event");
+                return WatchEnd::Failed;
+            }
             Some(Ok(event)) => match state.on_event(event) {
                 Step::Read(read) => {
+                    delivered = true;
                     backoff.reset();
                     drains.apply_read(source, read.as_ref());
                 }
                 Step::Current => {
+                    delivered = true;
                     backoff.reset();
                     drains.record_current(source);
                 }
@@ -302,9 +317,18 @@ async fn watch_once(
             },
             Some(Err(error)) => {
                 drains.record_watch_error(source, &error);
-                return WatchEnd::Failed;
+                return failed_watch(&error);
             }
         }
+    }
+}
+
+/// How a watch error ends the call: a `410 Gone` (at the start, or within the stream, where
+/// kube reports an error response) needs a new list; anything else a new watch.
+fn failed_watch(error: &kube::Error) -> WatchEnd {
+    match error {
+        kube::Error::Api(status) if status.code == 410 => WatchEnd::Relist,
+        _ => WatchEnd::Failed,
     }
 }
 
@@ -497,46 +521,29 @@ mod tests {
         );
     }
 
-    // D-SG-23 (SRD RES-12), D-PERF-03 (SRD PER-07): against a fake API server, the loop lists
-    // with a most-recent read by name, watches from the list's version with bookmarks, applies
-    // a change, and stamps the sync time on a bookmark without a change.
-    #[tokio::test]
-    async fn the_loop_lists_watches_and_stamps_bookmarks() {
-        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    /// A fake API server: the n-th request gets `responses[n]` (status and body); later ones
+    /// never answer. Every request URI is recorded.
+    fn fake_api(responses: Vec<(u16, Vec<u8>)>) -> (Client, Requests) {
+        let requests = Requests::default();
+        let responses = Arc::new(responses);
         let service = tower::service_fn({
             let requests = requests.clone();
             move |request: http::Request<kube::client::Body>| {
-                let uri = request.uri().to_string();
-                let calls = {
+                let call = {
                     let mut requests = requests.lock().unwrap();
-                    requests.push(uri.clone());
-                    requests.len()
+                    requests.push(request.uri().to_string());
+                    requests.len() - 1
                 };
+                let response = responses.get(call).cloned();
                 async move {
-                    let body = match calls {
-                        1 => serde_json::to_vec(&list(
-                            "10",
-                            vec![config_map("l2-drains", "9", &[("a.yaml", "x")])],
-                        ))
-                        .unwrap(),
-                        2 => {
-                            let bookmark = serde_json::json!({
-                                "type": "BOOKMARK",
-                                "object": {"kind": "ConfigMap", "apiVersion": "v1",
-                                           "metadata": {"resourceVersion": "11"}}
-                            });
-                            let modified = serde_json::json!({
-                                "type": "MODIFIED",
-                                "object": config_map("l2-drains", "12", &[("b.yaml", "y")]),
-                            });
-                            format!("{bookmark}\n{modified}\n").into_bytes()
-                        }
-                        // Later watches never answer: the test ends first.
-                        _ => std::future::pending::<Vec<u8>>().await,
+                    let Some((status, body)) = response else {
+                        return std::future::pending().await;
                     };
                     Ok::<_, std::io::Error>(
                         http::Response::builder()
-                            .status(200)
+                            .status(status)
                             .header("content-type", "application/json")
                             .body(kube::client::Body::from(body))
                             .unwrap(),
@@ -544,9 +551,11 @@ mod tests {
                 }
             }
         });
-        let client = Client::new(service, "l2");
+        (Client::new(service, "l2"), requests)
+    }
+
+    fn start_watcher(client: Client) -> (Drains, CancellationToken, tokio::task::JoinHandle<()>) {
         let drains = enabled(Duration::from_secs(300), None);
-        let mut changes = drains.subscribe();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(run_configmap_watcher(
             client,
@@ -556,16 +565,46 @@ mod tests {
             drains.clone(),
             shutdown.clone(),
         ));
+        (drains, shutdown, task)
+    }
+
+    async fn wait_requests(requests: &Requests, count: usize) -> Vec<String> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while requests.lock().unwrap().len() < 3 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "{:?}",
-                requests.lock()
-            );
+        loop {
+            let seen = requests.lock().unwrap().clone();
+            if seen.len() >= count {
+                return seen;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{seen:?}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        changes.borrow_and_update();
+    }
+
+    fn listed(version: &str, entries: &[(&str, &str)]) -> (u16, Vec<u8>) {
+        let items = vec![config_map("l2-drains", "9", entries)];
+        (200, serde_json::to_vec(&list(version, items)).unwrap())
+    }
+
+    // D-SG-23 (SRD RES-12), D-PERF-03 (SRD PER-07): against a fake API server, the loop lists
+    // with a most-recent read by name, watches from the list's version with bookmarks, applies
+    // a change, and stamps the sync time on a bookmark without a change.
+    #[tokio::test]
+    async fn the_loop_lists_watches_and_stamps_bookmarks() {
+        let bookmark = serde_json::json!({
+            "type": "BOOKMARK",
+            "object": {"kind": "ConfigMap", "apiVersion": "v1",
+                       "metadata": {"resourceVersion": "11"}}
+        });
+        let modified = serde_json::json!({
+            "type": "MODIFIED",
+            "object": config_map("l2-drains", "12", &[("b.yaml", "y")]),
+        });
+        let (client, requests) = fake_api(vec![
+            listed("10", &[("a.yaml", "x")]),
+            (200, format!("{bookmark}\n{modified}\n").into_bytes()),
+        ]);
+        let (drains, shutdown, task) = start_watcher(client);
+        let requests = wait_requests(&requests, 3).await;
         let names: Vec<String> = drains
             .snapshot()
             .entries
@@ -580,7 +619,6 @@ mod tests {
                 .last_read_unix_ms
                 .is_some()
         );
-        let requests = requests.lock().unwrap().clone();
         assert!(
             requests[0].contains("fieldSelector=metadata.name%3Dl2-drains"),
             "{}",
@@ -600,6 +638,72 @@ mod tests {
         );
         assert!(
             requests[2].contains("resourceVersion=12"),
+            "a call that delivered events is watched again at once: {}",
+            requests[2]
+        );
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    // D-SG-23 (SRD RES-12): a `410 Gone` at the start of a watch (the version is too old) is
+    // counted and starts over with a new (most-recent) list, not another watch.
+    #[tokio::test]
+    async fn a_gone_watch_start_relists() {
+        let gone = serde_json::json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+            "message": "too old resource version: 10 (20)", "reason": "Expired", "code": 410
+        });
+        let (client, requests) = fake_api(vec![
+            listed("10", &[("a.yaml", "x")]),
+            (410, serde_json::to_vec(&gone).unwrap()),
+            listed("21", &[("a.yaml", "x")]),
+        ]);
+        let (drains, shutdown, task) = start_watcher(client);
+        let requests = wait_requests(&requests, 4).await;
+        assert!(requests[1].contains("watch=true"), "{}", requests[1]);
+        assert!(
+            !requests[2].contains("watch=true"),
+            "a list: {}",
+            requests[2]
+        );
+        assert!(!requests[2].contains("resourceVersion"), "{}", requests[2]);
+        assert!(
+            requests[3].contains("resourceVersion=21"),
+            "{}",
+            requests[3]
+        );
+        assert!(drains.source_status(DrainSourceKind::Managed).watch_errors >= 1);
+        shutdown.cancel();
+        task.await.unwrap();
+    }
+
+    // D-SG-23 (SRD RES-12): a watch that ends at once without delivering anything is an error:
+    // it backs off instead of spinning, and does not stamp the sync time.
+    #[tokio::test]
+    async fn an_empty_watch_backs_off_and_does_not_stamp() {
+        let (client, requests) = fake_api(vec![
+            listed("10", &[("a.yaml", "x")]),
+            (200, Vec::new()),
+            (200, Vec::new()),
+        ]);
+        let (drains, shutdown, task) = start_watcher(client);
+        wait_requests(&requests, 2).await;
+        let listed_at = drains
+            .source_status(DrainSourceKind::Managed)
+            .last_read_unix_ms;
+        assert!(listed_at.is_some());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            2,
+            "no immediate re-watch: the backoff (800 ms) runs first"
+        );
+        let status = drains.source_status(DrainSourceKind::Managed);
+        assert_eq!(status.watch_errors, 1);
+        assert_eq!(status.last_read_unix_ms, listed_at, "not stamped");
+        let requests = wait_requests(&requests, 3).await;
+        assert!(
+            requests[2].contains("resourceVersion=10"),
             "{}",
             requests[2]
         );

@@ -361,7 +361,7 @@ constant (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 | `stargate_l2_pools_draining` | Gauge | none | Pools in the view that a drain entry in force selects |
 | `stargate_l2_models_without_capacity` | Gauge | none | Models whose every pool in the view drains |
 | `stargate_l2_drain_watch_errors_total` | Counter | `source` | Watch errors on a drain ConfigMap; the last set stays |
-| `stargate_l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Last successful list, watch event, bookmark or cleanly ended watch call of a drain ConfigMap; moves while the ConfigMap does not change, so it can back a staleness alert |
+| `stargate_l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Last successful list, watch event or bookmark of a drain ConfigMap, or a watch call that ended cleanly after delivering something or running at least 145 s (a call that ends sooner with nothing is an error and backs off); moves while the ConfigMap does not change, so it can back a staleness alert, with a threshold above the 290 s watch call (10 minutes is safe) |
 | `stargate_l2_drain_synced`, `stargate_l2_drain_sync_overdue` | Gauge | none | Both ConfigMaps read (the readiness gate); first read later than `--drain-sync-alert-ms` |
 | `stargate_pool_withdraw_refusals_total` | Counter | `reason` | Announcements and registrations a tombstone refused: `generation` (at or below the withdrawn generation, or without one after a withdrawal with one), `incarnation` (no generation, process started before the withdrawal), `registration_stream` (gRPC registration of a withdrawn pool) |
 

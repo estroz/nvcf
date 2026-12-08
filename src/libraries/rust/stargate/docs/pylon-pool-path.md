@@ -8,7 +8,7 @@ withdraw, and what differs from the legacy path. The Stargate side is in [pool c
 and [pool authentication](pool-authentication.md).
 
 Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
-to D-PRL-06 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
+to D-PRL-05 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
 D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2); D-DEP-01 (SDD 2.1). Requirements: SRD
 PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-07, DSC-09, RES-03, RES-07,
 SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
@@ -129,7 +129,7 @@ open TLS installs aws-lc-rs first (`stargate_tls::install_default_crypto_provide
 
 JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`. Pylon
 reads it with pool-link's shared reader (`control::read_declaration`), the one
-the Dynamo frontend uses, so both pool proxies parse it identically (D-PRL-06,
+the Dynamo frontend uses, so both pool proxies parse it identically (D-PRL-01,
 D-DEP-01):
 
 ```json

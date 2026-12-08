@@ -29,7 +29,7 @@
 //!   sides of the tunnel contract meet for real: handshake and control-stream versions, OpenAI
 //!   streaming with usage, header stripping, readiness, drain, token refresh, withdraw, a
 //!   permanent hello refusal.
-//! - D-PXY-01, D-PXY-02, D-PXY-05, D-PXY-06 (Pylon side) and D-PRL-01 to D-PRL-06, D-SEC-03:
+//! - D-PXY-01, D-PXY-02, D-PXY-05, D-PXY-06 (Pylon side) and D-PRL-01 to D-PRL-05, D-SEC-03:
 //!   join, serve, aggregate, stall and liveness, refresh, replica shutdown, withdraw.
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
@@ -1402,9 +1402,9 @@ async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_th
     }
 }
 
-// D-PRL-06 (SRD DSC-11), D-PRL-02 (SRD PRL-02, DSC-07): every replica reads the same declaration;
-// deleting it withdraws the whole pool at once, and the replicas become unready and close their
-// tunnels.
+// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07): every replica reads the same
+// declaration; deleting it withdraws the whole pool at once, and the replicas become unready and
+// close their tunnels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_declaration_withdraws_the_pool() {
     let fixture = Fixture::start("sg-pool-withdraw", &[""]).await;
@@ -1428,7 +1428,7 @@ async fn deleting_the_declaration_withdraws_the_pool() {
         .await;
     fixture.chat("before-withdraw").await.assert_complete();
 
-    // A changed declaration is announced at once (D-PRL-06): a weight of 40.
+    // A changed declaration is announced at once (D-PRL-01): a weight of 40.
     std::fs::write(
         &declaration,
         pool_declaration(json!({"weight": 40})).to_string(),

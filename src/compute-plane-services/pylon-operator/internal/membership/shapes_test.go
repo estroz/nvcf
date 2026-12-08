@@ -76,7 +76,7 @@ func newShape(member, refusal map[string]string, cause string, generation float6
 	return b.String()
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): both shapes of Pylon's series read
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): both shapes of Pylon's series read
 // alike; the newer one adds refusal codes, the replica states and the
 // withdrawal.
 func TestParseBothShapes(t *testing.T) {
@@ -138,7 +138,7 @@ func TestParseWithdrawalEdges(t *testing.T) {
 	assert.Equal(t, int64(maxCount), s.Unresponsive, "hostile counts are capped")
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a pod has left the pool withdrawn at a
+// D-DEP-13 (SRD MDL-17, PRL-02): a pod has left the pool withdrawn at a
 // generation: from the withdrawal gauges where present, else when it is a
 // member of nothing.
 func TestLeft(t *testing.T) {
@@ -201,7 +201,7 @@ func TestNotLeftRefusedAtAndRefusals(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod
 // withdrawn because Stargate refused the declared generation is reported,
 // before Member; refusal codes are named in the messages.
 func TestRoutableRefusals(t *testing.T) {
@@ -251,7 +251,7 @@ func TestRoutableRefusals(t *testing.T) {
 	assert.Contains(t, Routable(snapshot(pods...), true, st, time.Time{}).Message, "Transport pods pylon-llama-0, pylon-llama-1, pylon-llama-2 and 2 more withdrew")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a pod that has not applied the
 // declared generation reads Pending for NotAppliedGrace after the
 // generation was declared, then DeclarationNotApplied; configuration
 // refusals rank above it; a Pylon without the withdrawal gauges is
@@ -335,7 +335,7 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(nothing, true, st, written.Add(time.Hour)).Reason, "bounded")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the replica-list seed's credential
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the replica-list seed's credential
 // refusal (pool-link's SEED_STATUS_KEY) is not a Stargate replica: it is
 // left out of the listed replicas, coverage and status.l2.replicas, and its
 // not_authorized still surfaces in L2Routable.
@@ -385,7 +385,7 @@ pylon_l2_withdrawn_generation 0
 		"the replica-list seed refused the pool's credential, so no Stargate replica is listed: not_authorized (1)", snapshot(pod).RefusalMessage())
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): pods being deleted are not counted
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): pods being deleted are not counted
 // for DeclarationNotApplied, and a pod that has not applied the declaration
 // is named in the Member message while a sibling is a member.
 func TestNotAppliedTerminatingAndNamed(t *testing.T) {
@@ -408,7 +408,7 @@ func TestNotAppliedTerminatingAndNamed(t *testing.T) {
 	assert.NotContains(t, Routable(snapshot(older, member), true, undeclared, written).Message, "have not applied", "no declared generation")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): while no pod reports a Stargate replica, a
+// D-DEP-12 (SRD MDL-16, OBS-11): while no pod reports a Stargate replica, a
 // pod whose pool proxy has not started (no L2 series: Pylon waits for its
 // backend's health check) is reported from readiness and never bounded;
 // pods whose proxies run are Pending for NotAppliedGrace from the later of
@@ -508,7 +508,7 @@ func TestUnlisted(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(waitingUnknown), true, noDeclaredAt, later).Reason)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): while every Stargate replica the running
+// D-DEP-12 (SRD MDL-16, OBS-11): while every Stargate replica the running
 // proxies track is still joining, the pool is starting: Pending for the
 // grace, then the usual reasons (WaitingForUpstream while Ready is not
 // True, else NotMember). A Pylon without pylon_l2_stargate_replicas never

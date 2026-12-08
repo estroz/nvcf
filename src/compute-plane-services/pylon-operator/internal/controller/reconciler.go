@@ -101,7 +101,7 @@ func NewReconciler(o Options) *Reconciler {
 	}
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-06): least privilege. The rules cover exactly
+// D-DEP-14 (SRD MDL-18, SVC-06): least privilege. The rules cover exactly
 // what the operator reads and renders; it reads no Secret and needs no
 // serviceaccounts/token, since the pool token is a projected volume.
 //
@@ -197,7 +197,7 @@ func (r *Reconciler) forget(key types.NamespacedName) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): the finalizer is on the endpoint before any
+// D-DEP-13 (SRD MDL-17, PRL-02): the finalizer is on the endpoint before any
 // pool object exists, so a deletion always withdraws the pool first.
 //
 // addFinalizer puts l2.nvidia.com/pool on ep. The patch carries the whole

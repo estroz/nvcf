@@ -183,7 +183,7 @@ func TestCRDValidation(t *testing.T) {
 		{name: "relative health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "health" }, field: "spec.health.path"},
 		{name: "empty health path", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.Health.Path = "" }, field: "spec.health.path"},
 		{name: "zero concurrency", mutate: func(e *pylonv1alpha1.InferenceEndpoint) { e.Spec.MaxEngineConcurrency = ptr.To[int32](0) }, field: "spec.maxEngineConcurrency"},
-		// D-DEP-08 (SRD MDL-11): the owner's L2 tuning.
+		// D-DEP-08 (SRD MDL-12): the owner's L2 tuning.
 		{name: "weight above 100", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
 			e.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](101)}
 		}, field: "spec.l2.weight"},
@@ -226,7 +226,7 @@ func TestCRDValidation(t *testing.T) {
 	})
 }
 
-// D-DEP-08 (SRD MDL-12): the owner cannot set an operator-owned field. The
+// D-DEP-08 (SRD MDL-13): the owner cannot set an operator-owned field. The
 // schema has no field for the routing key, generation, desired state,
 // backend kind, identity, token, seed or CA: strict field validation (the
 // kubectl default) refuses them, and a lenient client's are pruned.
@@ -563,7 +563,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	created := ep.CreationTimestamp.UnixMilli()
 	require.Positive(t, created)
 	var generation int64
-	// D-DEP-12 (SRD MDL-15, OBS-11): no transport pod runs yet, but right
+	// D-DEP-12 (SRD MDL-16, OBS-11): no transport pod runs yet, but right
 	// after the first declaration both read Pending, without a Warning.
 	waitFor(t, ep, "accepted, Ready True with the node's GPU, transport pods starting", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionTrue, string(pylonv1alpha1.ReadyReasonHealthProbeSucceeded))
@@ -630,7 +630,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		}
 	})
 
-	// D-DEP-11 (SRD MDL-14): tuning reaches the declaration, not the pod
+	// D-DEP-11 (SRD MDL-15): tuning reaches the declaration, not the pod
 	// template.
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), ep))
 	tune := client.MergeFrom(ep.DeepCopy())
@@ -657,7 +657,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		}
 	}, waitTimeout, pollInterval, "the declaration follows the namespace label")
 
-	// D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-16, PRL-02): without the
+	// D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-17, PRL-02): without the
 	// label the pool is withdrawn in place. pool.json goes and the transport
 	// keeps running while its pod is a member; the label restored before
 	// the withdrawal finishes declares the pool again with a higher
@@ -709,7 +709,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		return gen
 	}
 	setRoutingKey("")
-	// D-DEP-12 (SRD MDL-15, OBS-11): NotAccepted from the refusal on, while
+	// D-DEP-12 (SRD MDL-16, OBS-11): NotAccepted from the refusal on, while
 	// the pod is still a member.
 	waitFor(t, ep, "withdrawn in place while the pod is a member", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonNoRoutingKey))
@@ -743,7 +743,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	waitFor(t, ep, "withdrawn", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotAccepted))
 	})
-	// D-DEP-12 (SRD MDL-15, OBS-11): declared again, the pool is pending,
+	// D-DEP-12 (SRD MDL-16, OBS-11): declared again, the pool is pending,
 	// not unroutable, until a read shows a member: no Warning event.
 	unroutableWarnings := func() int32 {
 		var events corev1.EventList
@@ -848,7 +848,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	err := k8sClient.Get(ctx, client.ObjectKey{Namespace: otherNS, Name: "pylon-llama"}, &appsv1.Deployment{})
 	assert.True(t, apierrors.IsNotFound(err), "no transport outside --watch-namespaces")
 
-	// D-DEP-13 (SRD MDL-16, PRL-02): deletion removes pool.json and waits
+	// D-DEP-13 (SRD MDL-17, PRL-02): deletion removes pool.json and waits
 	// for the pod to leave L2 before the finalizer goes.
 	require.NoError(t, k8sClient.Delete(ctx, ep))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -900,7 +900,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	}, waitTimeout, pollInterval)
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): endpoints of one namespace created together
+// D-DEP-14 (SRD MDL-18, SVC-04): endpoints of one namespace created together
 // reconcile at once and race to create the namespace's L2 CA copy; none of
 // them reports the copy as a conflict, and every one becomes its owner.
 func TestEndpointsCreatedTogether(t *testing.T) {
@@ -964,7 +964,7 @@ func pylonGauges(member bool, refusal, cause string, generation int64) string {
 	return b.String()
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-13 (SRD MDL-16, PRL-02): the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-13 (SRD MDL-17, PRL-02): the
 // operator against a Pylon with the refusal codes and the withdrawal gauges.
 // A pod withdrawn because Stargate refused the declared generation is
 // reported, with one event, and the generation is not raised; on deletion a
@@ -1063,7 +1063,7 @@ func TestWithdrawalGauges(t *testing.T) {
 	}, waitTimeout, pollInterval)
 }
 
-// D-DEP-13 (SRD MDL-16): deleting the namespace never wedges the finalizer.
+// D-DEP-13 (SRD MDL-17): deleting the namespace never wedges the finalizer.
 // The namespace refuses new objects while it terminates, and its controller
 // deletes the endpoint and the declaration ConfigMap in any order; envtest
 // runs no namespace controller, so its part is played here. The removal flow
@@ -1127,7 +1127,7 @@ func TestNamespaceDeletionReleasesTheFinalizer(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "nothing was recreated: %v", err)
 }
 
-// D-DEP-14 (SRD MDL-17): with every namespace watched, the manager's caches
+// D-DEP-14 (SRD MDL-18): with every namespace watched, the manager's caches
 // hold the labelled ConfigMaps of any namespace and every ConfigMap of the
 // operator namespace, and nothing else.
 func TestManagerCachesAllNamespaces(t *testing.T) {

@@ -117,7 +117,7 @@ func DeploymentName(ep *pylonv1alpha1.InferenceEndpoint) string {
 	return bounded(namePrefix+ep.Name, ep.Name, validation.IsDNS1123Label)
 }
 
-// D-DEP-09 (SRD MDL-13, PSA-08), D-SEC-05 (SRD PSA-08, PSA-09): one
+// D-DEP-09 (SRD MDL-14, PSA-08), D-SEC-05 (SRD PSA-08, PSA-09): one
 // identity per pool.
 //
 // ServiceAccountName is the transport pods' ServiceAccount, the same name as
@@ -171,7 +171,7 @@ func UpstreamURL(ep *pylonv1alpha1.InferenceEndpoint) string {
 	return fmt.Sprintf("http://%s.%s.svc.cluster.local:%d", ep.Spec.Service.Name, ep.Namespace, ep.Spec.Service.Port)
 }
 
-// D-DEP-09 (SRD MDL-01, MDL-13, MDL-18, PXY-03): Pylon on the L2 pool path
+// D-DEP-09 (SRD MDL-01, MDL-14, MDL-19, PXY-03): Pylon on the L2 pool path
 // only.
 //
 // Args are Pylon's arguments. Pylon runs the projected-token pool path
@@ -242,7 +242,7 @@ func ServiceAccount(ep *pylonv1alpha1.InferenceEndpoint) *corev1.ServiceAccount 
 	}
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): the declaration lives in its own ConfigMap.
+// D-DEP-11 (SRD MDL-15, BKD-07): the declaration lives in its own ConfigMap.
 //
 // DeclarationConfigMap renders the ConfigMap pylon-<name>-l2 with pool.json
 // as its only key. The pod mounts it by name, so its content is not part of
@@ -272,8 +272,8 @@ func controllerRef(ep *pylonv1alpha1.InferenceEndpoint) *metav1.OwnerReference {
 	return metav1.NewControllerRef(ep, pylonv1alpha1.GroupVersion.WithKind(endpointKind))
 }
 
-// D-DEP-09 (SRD MDL-13, PSA-08): the pool's identity and declaration in the
-// pod; D-DEP-11 (SRD MDL-14, BKD-07): the declaration mounted as a
+// D-DEP-09 (SRD MDL-14, PSA-08): the pool's identity and declaration in the
+// pod; D-DEP-11 (SRD MDL-15, BKD-07): the declaration mounted as a
 // directory.
 func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.PodTemplateSpec {
 	env := []corev1.EnvVar{{

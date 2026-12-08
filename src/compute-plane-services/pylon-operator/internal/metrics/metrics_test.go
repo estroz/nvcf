@@ -97,7 +97,7 @@ const scrapeFailuresHeader = `
 # TYPE nvcf_pylon_operator_scrape_failures_total counter
 `
 
-// D-DEP-12 (SRD MDL-15): the L2Routable condition as a per-endpoint gauge.
+// D-DEP-12 (SRD MDL-16): the L2Routable condition as a per-endpoint gauge.
 func TestL2RoutableGauge(t *testing.T) {
 	m := New()
 	reg := prometheus.NewPedanticRegistry()

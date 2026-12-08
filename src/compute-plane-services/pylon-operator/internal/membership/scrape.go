@@ -187,7 +187,7 @@ func (s Sample) MemberOf() []string {
 	return out
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a pod has applied the withdrawal of a
+// D-DEP-13 (SRD MDL-17, PRL-02): a pod has applied the withdrawal of a
 // generation, read from its withdrawal gauges where it exports them.
 //
 // Left reports whether the pod has left the pool withdrawn at generation. A
@@ -221,7 +221,7 @@ func (s Sample) Left(generation int64) bool {
 	return false
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): membership, refusal codes and the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): membership, refusal codes and the
 // withdrawal, from Pylon's pool-path series in both shapes.
 //
 // Parse reads a Prometheus text exposition and extracts the L2 series.

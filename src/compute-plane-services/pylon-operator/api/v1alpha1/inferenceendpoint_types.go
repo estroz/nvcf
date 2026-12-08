@@ -109,7 +109,7 @@ type InferenceEndpointSpec struct {
 // L2Spec is what a model owner may tune in the endpoint's L2 pool
 // declaration.
 //
-// D-DEP-08 (SRD MDL-11, MDL-12): the owner writes only features and weight.
+// D-DEP-08 (SRD MDL-12, MDL-13): the owner writes only features and weight.
 // The operator supplies everything else in the declaration and the pod: the
 // identity, token, discovery seed, CA, routing key (from the namespace label
 // l2.nvidia.com/routing-key), generation, desired state, supported features

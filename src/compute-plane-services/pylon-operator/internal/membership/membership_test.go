@@ -161,7 +161,7 @@ func newObserver(t *testing.T, p *fakePylons, m *metrics.Metrics, objs ...client
 	return o
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): one scrape per running pod of the
+// D-DEP-12 (SRD MDL-16, OBS-11): one scrape per running pod of the
 // transport.
 func TestRead(t *testing.T) {
 	p := newFakePylons(t)
@@ -215,7 +215,7 @@ func TestRead(t *testing.T) {
 	assert.Equal(t, 1.0, failures)
 }
 
-// D-DEP-14 (SRD MDL-17): a pod counts only when its controller is a
+// D-DEP-14 (SRD MDL-18): a pod counts only when its controller is a
 // ReplicaSet the transport Deployment controls, and the endpoint controls
 // that Deployment. A pod that merely carries the labels, and reports itself
 // a member, is ignored.
@@ -290,7 +290,7 @@ func TestReadReusesTheLastReading(t *testing.T) {
 	assert.Equal(t, Sample{Stargates: map[string]bool{"sg-0": false}, Proxy: true}, read().Sample)
 }
 
-// D-DEP-12 (SRD MDL-15): a single replica whose scrapes fail every other
+// D-DEP-12 (SRD MDL-16): a single replica whose scrapes fail every other
 // time stays routable; no flapping.
 func TestFlappingSingleReplicaStaysRoutable(t *testing.T) {
 	p := newFakePylons(t)
@@ -364,7 +364,7 @@ func running(name string, members map[string]bool) Pod {
 
 var state = transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 2}
 
-// D-DEP-12 (SRD MDL-15, MDL-02): each L2Routable reason, in order.
+// D-DEP-12 (SRD MDL-16, MDL-02): each L2Routable reason, in order.
 func TestRoutable(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -444,7 +444,7 @@ func TestRoutable(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): coverage of every reported Stargate replica
+// D-DEP-12 (SRD MDL-16, OBS-11): coverage of every reported Stargate replica
 // by some transport pod.
 func TestCoverage(t *testing.T) {
 	member := Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionTrue, Reason: pylonv1alpha1.L2RoutableReasonMember}
@@ -654,7 +654,7 @@ func TestDescribeCapsStargateIDs(t *testing.T) {
 	assert.Less(t, len(describe(ids)), 1024)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pod being deleted is read as
+// D-DEP-12 (SRD MDL-16, OBS-11): a pod being deleted is read as
 // Terminating, so DeclarationNotApplied does not count it while it drains.
 func TestReadMarksTerminatingPods(t *testing.T) {
 	p := newFakePylons(t)
@@ -674,7 +674,7 @@ func TestReadMarksTerminatingPods(t *testing.T) {
 	assert.Equal(t, 2, snap.MemberPods())
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pod's start is its Pylon container's
+// D-DEP-12 (SRD MDL-16, OBS-11): a pod's start is its Pylon container's
 // current start, which restarts the no-replica grace.
 func TestReadPylonStart(t *testing.T) {
 	p := newFakePylons(t)
@@ -697,7 +697,7 @@ func TestReadPylonStart(t *testing.T) {
 	assert.True(t, snap.Pods[1].Started.IsZero(), "not running")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pod's pool proxy start is the first
+// D-DEP-12 (SRD MDL-16, OBS-11): a pod's pool proxy start is the first
 // reading that shows it running after one that did not, for the same
 // container; a restarted container, or a first reading that already shows
 // it running, leaves it unknown.

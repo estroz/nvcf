@@ -114,7 +114,7 @@ func TestOperatorNamespaceDefault(t *testing.T) {
 	assert.Equal(t, "explicit", c.OperatorNamespace, "the flag overrides both")
 }
 
-// D-DEP-09 (SRD MDL-13), D-DEP-08 (SRD MDL-12): every platform setting is a flag.
+// D-DEP-09 (SRD MDL-14), D-DEP-08 (SRD MDL-13): every platform setting is a flag.
 func TestParseAllFlags(t *testing.T) {
 	c, err := parse(t,
 		"--cluster-id=spark-berlin",
@@ -350,7 +350,7 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-// D-DEP-14 (SRD MDL-17): the operator caches only the objects it renders and
+// D-DEP-14 (SRD MDL-18): the operator caches only the objects it renders and
 // the L2 CA source, and no Secret.
 func TestManagerOptions(t *testing.T) {
 	scheme := runtime.NewScheme()

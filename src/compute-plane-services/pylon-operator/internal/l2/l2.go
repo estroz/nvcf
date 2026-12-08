@@ -25,7 +25,7 @@ limitations under the License.
 // the operator-owned ConfigMap pylon-<name>-l2 and mounts it.
 //
 // Implements:
-//   - SDD 5, D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4): the owner writes only
+//   - SDD 5, D-DEP-08 (SRD MDL-12, MDL-13, UC-2, UC-4): the owner writes only
 //     spec.l2.features and spec.l2.weight. The routing key comes from the
 //     namespace label l2.nvidia.com/routing-key; without it no pool is
 //     rendered (NoRoutingKey).
@@ -350,7 +350,7 @@ func PoolID(clusterID, namespace, serviceAccount string) string {
 	return clusterID + "/" + namespace + "/" + serviceAccount
 }
 
-// D-DEP-08 (SRD MDL-11, MDL-12, UC-2, UC-4), D-DEP-09 (SRD MDL-01, MDL-13):
+// D-DEP-08 (SRD MDL-12, MDL-13, UC-2, UC-4), D-DEP-09 (SRD MDL-01, MDL-14):
 // the declaration from the owner's resource, the namespace and the platform.
 //
 // Render builds the declaration of ep. namespaceLabels are the labels of

@@ -1166,7 +1166,7 @@ async fn token_refresh_keeps_the_tunnel_past_the_first_token_expiry() {
     fixture.shutdown().await;
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02, DSC-07): a replica's SIGTERM path reports
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02, DSC-07): a replica's SIGTERM path reports
 // its models draining, finishes the requests in flight and closes; new requests go to the pool's
 // other replica, and the pool stays a member through it (no withdraw, no pool drain).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1254,7 +1254,7 @@ async fn replica_shutdown_finishes_in_flight_requests_and_the_sibling_takes_new_
     }
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02):
+// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02):
 // Pylon's own drain window. While its pool drains (desired state, D-SG-23), Stargate keeps offering
 // a replica that reports its own drain, so requests still reach that replica after its tunnels
 // stopped taking new streams: each gets pool-link's `draining` refusal before any response byte,
@@ -1782,7 +1782,7 @@ async fn a_stale_sibling_is_refused_as_withdrawn_and_closes_its_tunnels() {
     std::fs::remove_file(&a_file).unwrap();
     wait_refused_and_closed(&b, FENCED).await;
     assert!(!b.handle().is_ready());
-    // D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal's cause is Stargate's refusal, at N.
+    // D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal's cause is Stargate's refusal, at N.
     let text = b_metrics.gather_text().unwrap();
     for sample in [
         "pylon_l2_withdrawn{cause=\"refused\"} 1\n".to_owned(),
@@ -2324,7 +2324,7 @@ async fn a_replica_without_a_declaration_starts_withdrawn_and_joins_when_it_appe
 }
 
 // D-PXY-05 (SRD PXY-08, MDL-02), D-PRL-03 (SRD PRL-03), D-SEC-07 (SRD PSA-11):
-// D-DEP-12 (SRD MDL-15, OBS-11): a `poolHello` that Stargate refuses permanently (here a routing
+// D-DEP-12 (SRD MDL-16, OBS-11): a `poolHello` that Stargate refuses permanently (here a routing
 // key the namespace does not declare) is not retried as a join and leaves the replica not ready;
 // Stargate never offers it, and the refusal shows as `routing_key_conflict`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2372,7 +2372,7 @@ async fn a_permanently_refused_hello_leaves_the_replica_unready() {
         ) >= 1.0
     );
     assert_eq!(a.handle().relay_role().stats().hello_retries, 0);
-    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): Stargate's actual refusal, as the bounded code, on
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): Stargate's actual refusal, as the bounded code, on
     // the per-Stargate series and the aggregate.
     let text = metrics.gather_text().unwrap();
     for sample in [
@@ -2723,7 +2723,7 @@ async fn a_replica_the_list_drops_is_drained_while_it_runs() {
     regions.shutdown().await;
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05, RES-07):
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02, DSC-07), D-DSC-03 (SRD PRL-05, RES-07):
 // the SIGTERM order on the discovery path. Replica a follows the list (Stargates A and B) next
 // to a sibling, replica b. Replica a's shutdown first reports draining to every Stargate: both
 // stop offering it while each of its two tunnels still carries a stream. Only then is the tunnel

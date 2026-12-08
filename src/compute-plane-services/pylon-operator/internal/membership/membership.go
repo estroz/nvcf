@@ -25,13 +25,13 @@ limitations under the License.
 // pylon_l2_withdrawn_generation. It never contacts Stargate.
 //
 // Implements SDD 5:
-//   - D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): status read from the proxies'
+//   - D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): status read from the proxies'
 //     membership metrics, the way the operator scraped Pylon's registration
 //     metrics before L2. A refused announcement surfaces with Stargate's
 //     refusal code on L2Routable and L2Accepted, and a pod withdrawn
 //     because Stargate refused the declared generation as withdrawn sets
 //     L2Routable False with reason PoolWithdrawnByStargate.
-//   - D-DEP-13 (SRD MDL-16, PRL-02): the removal and the in-place withdrawal
+//   - D-DEP-13 (SRD MDL-17, PRL-02): the removal and the in-place withdrawal
 //     use the same snapshot for positive evidence that every pod has left
 //     (Sample.Left): with the withdrawal gauges, withdrawn at the generation
 //     being withdrawn, or never declared; from an older Pylon, a member of
@@ -234,7 +234,7 @@ func (s Snapshot) NotLeft(generation int64) []string {
 	return out
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): pods that
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): pods that
 // withdrew because Stargate refused the declared generation as withdrawn.
 //
 // RefusedAt returns the running pods, with a known reading, whose replica
@@ -251,7 +251,7 @@ func (s Snapshot) RefusedAt(generation int64) []string {
 	return out
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a pod that has not applied the
 // declaration, from its withdrawal gauges.
 //
 // NotApplied returns the running pods, with a known reading, whose
@@ -299,7 +299,7 @@ func (s Snapshot) ConfigurationRefused() bool {
 	return false
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a refused announcement surfaces
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a refused announcement surfaces
 // with Stargate's refusal code.
 //
 // RefusalMessage counts the not-member answers with a refusal code in every
@@ -512,7 +512,7 @@ func (o *Observer) now() time.Time {
 	return time.Now()
 }
 
-// D-DEP-14 (SRD MDL-17): only the operator's own transport pods count.
+// D-DEP-14 (SRD MDL-18): only the operator's own transport pods count.
 //
 // transportPods lists the pods of t's transport: pods selected by
 // t.PodLabels whose controller is a ReplicaSet controlled by the Deployment
@@ -638,7 +638,7 @@ func (o *Observer) remember(items []corev1.Pod, pods []Pod, fresh []bool) {
 			case prev.sample.Proxy:
 				r.proxySince = prev.proxySince
 			default:
-				// D-DEP-12 (SRD MDL-15, OBS-11): the proxy was seen starting.
+				// D-DEP-12 (SRD MDL-16, OBS-11): the proxy was seen starting.
 				r.proxySince = now
 			}
 			o.last[uid] = r
@@ -684,7 +684,7 @@ func pylonStarted(pod *corev1.Pod) time.Time {
 	return time.Time{}
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02): routable means at least one replica is a
+// D-DEP-12 (SRD MDL-16, MDL-02): routable means at least one replica is a
 // member of at least one Stargate replica.
 //
 // Routable applies the reasons of L2Routable in order:
@@ -832,7 +832,7 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): the grace of a starting pool counts from
+// D-DEP-12 (SRD MDL-16, OBS-11): the grace of a starting pool counts from
 // when it could last have started.
 //
 // graceStart is when the Pending grace for pods began: the latest of the
@@ -874,7 +874,7 @@ func graceStart(pods []Pod, st transport.State) (since time.Time, what string, o
 	return since, what, !since.IsZero()
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never False, so
+// D-DEP-12 (SRD MDL-16, OBS-11): Pending is always Unknown, never False, so
 // a pool that is starting emits no Warning; a pod whose pool proxy has not
 // started is reported from readiness, never as a connectivity failure; and
 // both a proxy that never starts and proxies that reach no Stargate replica
@@ -963,7 +963,7 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pool whose proxies track Stargate
+// D-DEP-12 (SRD MDL-16, OBS-11): a pool whose proxies track Stargate
 // replicas that are all still joining is starting, bounded like one that
 // lists none.
 //
@@ -1025,7 +1025,7 @@ func names(pods []string) string {
 	return strings.Join(pods, ", ")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): coverage means every listed Stargate
+// D-DEP-12 (SRD MDL-16, OBS-11): coverage means every listed Stargate
 // replica has a member.
 //
 // Coverage is True when every Stargate replica a transport pod reports

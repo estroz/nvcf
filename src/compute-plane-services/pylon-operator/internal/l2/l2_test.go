@@ -236,7 +236,7 @@ func TestRenderAt(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2AcceptedReasonNoRoutingKey, refusal.Reason)
 }
 
-// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-16 (SRD BKD-05): the rendered
+// D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-16 (SRD BKD-05): the rendered
 // declaration, byte for byte.
 func TestRenderGolden(t *testing.T) {
 	ep := endpoint()
@@ -279,7 +279,7 @@ func TestDesiredStateIsActive(t *testing.T) {
 	assert.Equal(t, "active", desiredState())
 }
 
-// D-DEP-08 (SRD MDL-12): without the namespace's routing key label no pool is
+// D-DEP-08 (SRD MDL-13): without the namespace's routing key label no pool is
 // rendered.
 func TestRenderRefusesWithoutRoutingKey(t *testing.T) {
 	for name, labels := range map[string]map[string]string{
@@ -297,7 +297,7 @@ func TestRenderRefusesWithoutRoutingKey(t *testing.T) {
 	}
 }
 
-// D-DEP-08 (SRD MDL-12): what pool-link's reader would refuse is refused
+// D-DEP-08 (SRD MDL-13): what pool-link's reader would refuse is refused
 // before it is written.
 func TestRenderRefusesInvalidDeclarations(t *testing.T) {
 	tests := []struct {
@@ -328,7 +328,7 @@ func TestRenderRefusesInvalidDeclarations(t *testing.T) {
 	}
 }
 
-// D-DEP-08 (SRD MDL-12): an owner cannot set an operator-owned field. The
+// D-DEP-08 (SRD MDL-13): an owner cannot set an operator-owned field. The
 // API type has no field for the routing key, generation, desired state,
 // backend kind, identity, token, seed or CA, so a strict decoder (the API
 // server's strict field validation, kubectl's default) refuses them, and a

@@ -44,7 +44,7 @@ const notCreatedSuffix = "; the transport Deployment is not created or updated u
 // after another reconcile updated the shared L2 CA copy at the same time.
 const RetryDelay = time.Second
 
-// D-DEP-09 (SRD MDL-13, PSA-08), D-DEP-08 (SRD MDL-12), D-SEC-02 (SRD SEC-L2-02, PSA-01):
+// D-DEP-09 (SRD MDL-14, PSA-08), D-DEP-08 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02, PSA-01):
 // the L2 CA is platform configuration, copied next to every pool.
 //
 // replicateCA copies the L2 CA ConfigMap from the operator namespace into the
@@ -82,7 +82,7 @@ func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.Inferenc
 	return r.ensureReplica(ctx, ep, replica, src)
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): idempotent writes to a copy shared by the
+// D-DEP-14 (SRD MDL-18, SVC-04): idempotent writes to a copy shared by the
 // endpoints of a namespace, which reconcile concurrently.
 //
 // ensureReplica creates desired, or brings the existing copy up to date with
@@ -140,7 +140,7 @@ func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.Infere
 	return nil, false, nil
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): a create that finds its object already there
+// D-DEP-14 (SRD MDL-18, SVC-04): a create that finds its object already there
 // is told apart from a name taken by someone else.
 //
 // createdMeanwhile handles a create of kind that found key taken although the

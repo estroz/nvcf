@@ -71,8 +71,8 @@ type transportStep struct {
 
 func (s *transportStep) Name() string { return StepTransport }
 
-// D-DEP-08 (SRD MDL-11, MDL-12), D-DEP-09 (SRD MDL-01, MDL-13, MDL-18,
-// PSA-08, PXY-03), D-DEP-12 (SRD MDL-15): render the pool and report
+// D-DEP-08 (SRD MDL-12, MDL-13), D-DEP-09 (SRD MDL-01, MDL-14, MDL-19,
+// PSA-08, PXY-03), D-DEP-12 (SRD MDL-16): render the pool and report
 // L2Accepted.
 //
 // D-DEP-03 (SRD MDL-01), D-PRL-02 (SRD PRL-02, DSC-07): the first
@@ -145,7 +145,7 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolRedeclared,
 				"Declared the pool again in ConfigMap %q with generation %d, raised after the in-place withdrawal so that Stargate admits it at once",
 				transport.DeclarationConfigMapName(ep), decl.Declaration.Generation)
-			// D-DEP-12 (SRD MDL-15, OBS-11): readings from before the
+			// D-DEP-12 (SRD MDL-16, OBS-11): readings from before the
 			// re-declaration show the withdrawn pool; status waits for a
 			// newer one (redeclarations).
 			s.membership.Invalidate(endpointKey(ep))
@@ -154,14 +154,14 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			}
 		}
 		if floor.Generation <= 0 && s.redeclarations != nil {
-			// D-DEP-12 (SRD MDL-15, OBS-11): a first declaration (no
+			// D-DEP-12 (SRD MDL-16, OBS-11): a first declaration (no
 			// generation on record) is a start too: no Warning while the
 			// first pods start, until a member reading or a configuration
 			// refusal, at most RedeclarationGrace.
 			s.redeclarations.openFirst(ep.UID, rc.Now(), decl.Declaration.Generation)
 		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
-		// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15, OBS-11): declaredAt
+		// D-DEP-13 (SRD MDL-17), D-DEP-12 (SRD MDL-16, OBS-11): declaredAt
 		// moves when the declared generation changes (a first declaration
 		// or one after a withdrawal), and with a declaration whose earlier
 		// status write was lost, so a withdrawnAt from before it is known as
@@ -248,7 +248,7 @@ type inPlaceWithdrawal struct {
 	hold bool
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a refused pool is withdrawn like a deleted
+// D-DEP-13 (SRD MDL-17, PRL-02): a refused pool is withdrawn like a deleted
 // one: remove pool.json, wait until every pod has left it or the bound, then
 // scale the transport to zero.
 //
@@ -395,7 +395,7 @@ func (s *transportStep) namespace(ctx context.Context, name string) (*metav1.Par
 	return ns, nil
 }
 
-// D-DEP-14 (SRD MDL-17): continuous reconcile; owned objects are restored
+// D-DEP-14 (SRD MDL-18): continuous reconcile; owned objects are restored
 // when they drift.
 //
 // SetupWithManager owns the transport Deployments, ServiceAccounts and

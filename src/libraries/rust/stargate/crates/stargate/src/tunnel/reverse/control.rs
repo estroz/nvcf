@@ -38,7 +38,7 @@
 //!   revokes the stream's credential; the old rights are never kept. A refresh that does not
 //!   verify leaves the current principal, which is revalidated at once. Token contents are
 //!   never logged.
-//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-09): `poolHello` announces models, backend kind,
+//! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` announces models, backend kind,
 //!   features, routing key, desired state, drain deadline, weight and connected Stargates.
 //! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07) and SDD 3.3, D-SG-08 (SRD DSC-06, DSC-07, PRL-02,
 //!   DSC-14): membership, leases, incarnations and revisions (with the member table in
@@ -689,7 +689,7 @@ impl ControlSession {
         }
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-09), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-07 (SRD
+    // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-07 (SRD
     // PSA-11), D-PRL-07 (SRD DSC-12): validate and apply an announcement.
     async fn on_hello(&mut self, hello: PoolHello, receipt: Receipt) -> FrameOutcome {
         if hello.replica_id != self.replica_id || hello.incarnation != self.incarnation {

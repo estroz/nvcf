@@ -741,7 +741,7 @@ func TestReconcileSkipsDeletingEndpointWithoutPoolFinalizer(t *testing.T) {
 	assert.Equal(t, []string{"example.com/keep"}, got.Finalizers)
 }
 
-// D-DEP-13 (SRD MDL-16): the pool finalizer is on the endpoint before any
+// D-DEP-13 (SRD MDL-17): the pool finalizer is on the endpoint before any
 // pool object exists, next to other controllers' finalizers.
 func TestReconcileAddsThePoolFinalizer(t *testing.T) {
 	ep := inferenceEndpoint(1)

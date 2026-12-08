@@ -55,7 +55,7 @@ const (
 	EventReasonPoolDeclarationNotRemoved = "PoolDeclarationNotRemoved"
 )
 
-// D-DEP-13 (SRD MDL-16, PRL-02): removal by finalizer: remove the
+// D-DEP-13 (SRD MDL-17, PRL-02): removal by finalizer: remove the
 // declaration key, wait for the withdrawal, then let garbage collection
 // remove the transport, ServiceAccount and ConfigMap.
 //
@@ -116,7 +116,7 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 	w := withdrawal{fresh: true}
 	if r.transport != nil && r.membership != nil {
 		original := ep.DeepCopy()
-		// D-DEP-13 (SRD MDL-16, PRL-02): readings from before the removal are
+		// D-DEP-13 (SRD MDL-17, PRL-02): readings from before the removal are
 		// dropped before the update, so an update the API server applied
 		// although the client saw it fail drops them too.
 		prior, err := r.transport.RemoveDeclaration(ctx, ep, func() { r.membership.Invalidate(key) })

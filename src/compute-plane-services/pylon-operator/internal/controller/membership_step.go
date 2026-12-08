@@ -69,7 +69,7 @@ type membershipStep struct {
 
 func (s *membershipStep) Name() string { return StepMembership }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable and L2Coverage from
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable and L2Coverage from
 // pylon_l2_stargate_member and the withdrawal gauges, refreshed every scrape
 // interval.
 //
@@ -125,7 +125,7 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	coverage := membership.Coverage(snap, routable)
 	rc.SetL2Routable(routable.Status, routable.Reason, routable.Message)
 	rc.SetL2Coverage(coverage.Status, coverage.Reason, coverage.Message)
-	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): an accepted declaration whose
+	// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): an accepted declaration whose
 	// announcements Stargate refuses names the refusal codes.
 	if accepted := rc.Condition(pylonv1alpha1.ConditionL2Accepted); accepted != nil && accepted.Status == metav1.ConditionTrue {
 		if refusals := snap.RefusalMessage(); refusals != "" {
@@ -146,7 +146,7 @@ func (s *membershipStep) setCounts(ep *pylonv1alpha1.InferenceEndpoint, snap mem
 	ep.Status.L2.Replicas = snap.Replicas()
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): right after a re-declaration
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): right after a re-declaration
 // L2Routable and L2Coverage are Unknown, not False: no Warning event for a
 // pool Stargate may already serve again.
 //

@@ -47,7 +47,7 @@ type withdrawal struct {
 	unscraped int
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a pool is withdrawn when every running
+// D-DEP-13 (SRD MDL-17, PRL-02): a pool is withdrawn when every running
 // transport pod is known, from a read after the withdrawal began, to have
 // left it: withdrawn at the generation being withdrawn, or never declared,
 // where it exports the withdrawal gauges; a member of no Stargate replica

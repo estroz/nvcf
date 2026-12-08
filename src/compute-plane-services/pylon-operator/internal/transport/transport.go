@@ -24,18 +24,18 @@ limitations under the License.
 // the CA copy, so deleting it garbage-collects them.
 //
 // Implements SDD 5:
-//   - D-DEP-09 (SRD MDL-01, MDL-13, MDL-18, PSA-08, PXY-03): the pool path
+//   - D-DEP-09 (SRD MDL-01, MDL-14, MDL-19, PSA-08, PXY-03): the pool path
 //     only, with one ServiceAccount and a projected token (audience
 //     stargate) per pool, the declaration ConfigMap, the seed and the CA.
 //     The static cluster token and the gRPC registration of the pre-L2
 //     transport are gone.
-//   - D-DEP-11 (SRD MDL-14, BKD-07): the declaration is mounted without
+//   - D-DEP-11 (SRD MDL-15, BKD-07): the declaration is mounted without
 //     subPath and is not part of the pod template, so tuning never rolls
 //     the pods.
-//   - D-DEP-13 (SRD MDL-16, PRL-02): RemoveDeclaration removes pool.json
+//   - D-DEP-13 (SRD MDL-17, PRL-02): RemoveDeclaration removes pool.json
 //     from the ConfigMap and keeps the ConfigMap; a refused pool keeps its
 //     transport running (withdrawing) until the pods have withdrawn.
-//   - D-DEP-14 (SRD MDL-17, SVC-04, SVC-06): idempotent writes, only to
+//   - D-DEP-14 (SRD MDL-18, SVC-04, SVC-06): idempotent writes, only to
 //     objects that carry the managed-by label and the endpoint's owner
 //     reference; a same-named object that does not is reported, never
 //     adopted.
@@ -143,7 +143,7 @@ type FastNegative struct {
 	Message string
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the declaration is refused,
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): while the declaration is refused,
 // during its withdrawal and after, L2Routable is False with NotAccepted (and
 // L2Coverage False with NotRoutable); the conditions are never removed, so
 // they emit no new Warning while the refusal lasts.
@@ -368,7 +368,7 @@ func notControlled(kind string, obj metav1.Object, ep *pylonv1alpha1.InferenceEn
 	return conflict(kind, obj.GetName(), "is not controlled by this InferenceEndpoint")
 }
 
-// D-DEP-09 (SRD PSA-08), D-DEP-14 (SRD MDL-17): the pool's identity, owned by
+// D-DEP-09 (SRD PSA-08), D-DEP-14 (SRD MDL-18): the pool's identity, owned by
 // the endpoint.
 //
 // ensureServiceAccount creates the pool's ServiceAccount, or restores the
@@ -415,7 +415,7 @@ func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1
 	return nil, false, nil
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): tuning rewrites the ConfigMap, never the
+// D-DEP-11 (SRD MDL-15, BKD-07): tuning rewrites the ConfigMap, never the
 // pod template.
 //
 // ensureDeclaration creates the declaration ConfigMap, or makes pool.json its
@@ -527,7 +527,7 @@ func readGeneration(raw json.RawMessage) int64 {
 	return 0
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): withdraw by removing the key, not the
+// D-DEP-13 (SRD MDL-17, PRL-02): withdraw by removing the key, not the
 // ConfigMap.
 //
 // RemoveDeclaration removes pool.json from the declaration ConfigMap of ep

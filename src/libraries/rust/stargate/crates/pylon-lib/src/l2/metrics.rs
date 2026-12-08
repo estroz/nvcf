@@ -22,7 +22,7 @@
 //!
 //! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02): membership per Stargate replica stays visible
 //!   although readiness stops following it after the first join.
-//! - SDD 5, D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): why a Stargate replica does not count this
+//! - SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): why a Stargate replica does not count this
 //!   replica a member, as one of pool-link's bounded refusal codes (`control::REFUSAL_CODES`).
 //! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal and its cause and generation, read
 //!   together from `RelayRole::withdrawal`.
@@ -76,7 +76,7 @@ fn refusal_label(state: &MemberState) -> &'static str {
     state.refusal_code().unwrap_or("")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
 /// Every `(state, refusal)` pair of `pylon_l2_stargate_replicas`: each state but `not_member`
 /// with an empty refusal, and `not_member` with each of pool-link's refusal codes.
 fn replica_series() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -116,7 +116,7 @@ pub(crate) fn init(metrics: &PylonMetrics) {
     metrics.observe_l2_withdrawn_generation(0);
 }
 
-// D-PXY-05 (SRD PXY-08, MDL-02), D-DEP-12 (SRD MDL-15, OBS-11): membership per Stargate replica
+// D-PXY-05 (SRD PXY-08, MDL-02), D-DEP-12 (SRD MDL-16, OBS-11): membership per Stargate replica
 // and in aggregate, with the bounded refusal code.
 /// Sets `pylon_l2_stargate_member` for every Stargate replica in `status`, removing the series
 /// of those no longer in it and of a refusal that changed (`exported` holds the refusal label
@@ -148,7 +148,7 @@ pub(crate) fn export_membership(
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, cause and
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, cause and
 // generation read together.
 /// Sets `pylon_l2_withdrawn` and `pylon_l2_withdrawn_generation` from the relay role's
 /// withdrawal (`RelayRole::withdrawal`; `None` while the pool is announced).
@@ -168,7 +168,7 @@ mod tests {
         metrics.gather_text().unwrap()
     }
 
-    // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): one series per Stargate replica with its refusal
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): one series per Stargate replica with its refusal
     // code; a changed refusal or a forgotten replica leaves no stale series; the aggregate has
     // the frontend's ten series.
     #[test]

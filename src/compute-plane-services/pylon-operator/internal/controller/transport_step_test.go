@@ -118,7 +118,7 @@ func (f *fixture) assertCondition(ct pylonv1alpha1.ConditionType, status metav1.
 	}
 }
 
-// D-DEP-09 (SRD MDL-01, MDL-13), D-DEP-12 (SRD MDL-15): the rendered pool,
+// D-DEP-09 (SRD MDL-01, MDL-14), D-DEP-12 (SRD MDL-16): the rendered pool,
 // L2Accepted and the declaration part of status.l2.
 func TestTransportStepRendersThePool(t *testing.T) {
 	objs := withoutReadyTransport(healthyObjects())
@@ -185,7 +185,7 @@ func TestTransportStepNamesDroppedFeatures(t *testing.T) {
 	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "features none, weight unset (100); requested features not turned on: stateful_responses (not supported by backend kind openai_http), kv_aware_selection (not allowed by the platform)")
 }
 
-// D-DEP-08 (SRD MDL-12): without the namespace's routing key label, no pool
+// D-DEP-08 (SRD MDL-13): without the namespace's routing key label, no pool
 // is rendered; when the platform adds it, the pool is rendered without any
 // change to the endpoint.
 func TestTransportStepRoutingKeyRefusal(t *testing.T) {
@@ -222,7 +222,7 @@ func TestTransportStepRoutingKeyRefusal(t *testing.T) {
 	}
 }
 
-// D-DEP-11 (SRD MDL-14): a tuning change on the endpoint rewrites the
+// D-DEP-11 (SRD MDL-15): a tuning change on the endpoint rewrites the
 // declaration and leaves the pod template hash alone.
 func TestTransportStepTuningKeepsThePods(t *testing.T) {
 	f := newFixture(t, withObjects(withoutReadyTransport(healthyObjects())...))
@@ -262,7 +262,7 @@ func TestTransportStepCAMissing(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
 }
 
-// D-DEP-14 (SRD MDL-17): a same-named object that is not the operator's
+// D-DEP-14 (SRD MDL-18): a same-named object that is not the operator's
 // keeps the pool from rendering and is reported.
 func TestTransportStepConflict(t *testing.T) {
 	foreign := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "pylon-llama", Namespace: testNamespace}}
@@ -273,7 +273,7 @@ func TestTransportStepConflict(t *testing.T) {
 	f.notFound(&appsv1.Deployment{}, "pylon-llama")
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): another endpoint's reconcile created the
+// D-DEP-14 (SRD MDL-18, SVC-04): another endpoint's reconcile created the
 // namespace's L2 CA copy a moment ago. The pool is rendered and accepted,
 // and the endpoint is reconciled again within a second, not reported as a
 // conflict.

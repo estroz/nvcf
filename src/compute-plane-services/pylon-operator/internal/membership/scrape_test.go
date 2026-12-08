@@ -57,7 +57,7 @@ pylon_request_duration_seconds_sum 1.5
 pylon_request_duration_seconds_count 5
 `
 
-// D-DEP-12 (SRD MDL-15, OBS-11): membership per Stargate replica from
+// D-DEP-12 (SRD MDL-16, OBS-11): membership per Stargate replica from
 // pylon_l2_stargate_member.
 func TestParse(t *testing.T) {
 	s, err := Parse(strings.NewReader(pylonText))

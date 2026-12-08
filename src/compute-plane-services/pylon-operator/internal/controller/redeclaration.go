@@ -40,7 +40,7 @@ type redeclared struct {
 	first bool
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): status does not report a pool as
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): status does not report a pool as
 // unroutable from readings taken before, or right after, it was declared
 // again.
 //

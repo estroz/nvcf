@@ -90,7 +90,7 @@ func (f *fixture) declarationConfigMap() *corev1.ConfigMap {
 	return cm
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): remove pool.json, keep the ConfigMap, wait
+// D-DEP-13 (SRD MDL-17, PRL-02): remove pool.json, keep the ConfigMap, wait
 // until every transport pod has left, then release the finalizer. From a
 // Pylon without the withdrawal gauges a pod has left when it is a member of
 // nothing.
@@ -154,7 +154,7 @@ func TestRemovalWaitsForTheWithdrawal(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// D-DEP-13 (SRD MDL-16): the wait is bounded.
+// D-DEP-13 (SRD MDL-17): the wait is bounded.
 func TestRemovalBound(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
@@ -178,7 +178,7 @@ func TestRemovalBound(t *testing.T) {
 		"withdrawn at generation 1796346000000 (members of 1 Stargate replicas)"), events[0])
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): from a Pylon with the withdrawal gauges, a
+// D-DEP-13 (SRD MDL-17, PRL-02): from a Pylon with the withdrawal gauges, a
 // pod has left only when it withdrew the pool at the generation being
 // withdrawn (deleted, or refused by a Stargate replica holding that
 // withdrawal), or never had a declaration. A member of nothing that has not
@@ -224,7 +224,7 @@ func TestRemovalReadsTheWithdrawalGauges(t *testing.T) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a pod whose metrics cannot be read may
+// D-DEP-13 (SRD MDL-17, PRL-02): a pod whose metrics cannot be read may
 // still be a member, so it holds the finalizer until the bound; an earlier
 // reading does not prove it left. A pod that is not running counts as gone.
 func TestRemovalWaitsForUnreadablePods(t *testing.T) {
@@ -286,7 +286,7 @@ func TestRemovalWithUnreachableMetrics(t *testing.T) {
 	assert.True(t, f.gone())
 }
 
-// D-DEP-13 (SRD MDL-16): a pool.json removal that keeps failing does not
+// D-DEP-13 (SRD MDL-17): a pool.json removal that keeps failing does not
 // hold the finalizer past the bound.
 func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
 	var failing bool
@@ -317,7 +317,7 @@ func TestRemovalBoundWhenTheDeclarationCannotBeRemoved(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[1], "Normal PoolWithdrawn"), events[1])
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): the snapshot is invalidated before the
+// D-DEP-13 (SRD MDL-17, PRL-02): the snapshot is invalidated before the
 // update that removes pool.json, so a removal the API server applied while
 // the client saw it fail still drops a reading begun before it.
 func TestRemovalInvalidatesBeforeTheUpdate(t *testing.T) {
@@ -359,7 +359,7 @@ func TestRemovalInvalidatesBeforeTheUpdate(t *testing.T) {
 	assert.True(t, f.gone())
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): only a read begun after pool.json was
+// D-DEP-13 (SRD MDL-17, PRL-02): only a read begun after pool.json was
 // removed, and at least a second after the deletionTimestamp (whole
 // seconds, rounded up), counts. None completing by the bound does not hold
 // the finalizer.

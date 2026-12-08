@@ -181,7 +181,7 @@ func (f *fixture) l2RoutableGauge(endpoint string) (float64, bool) {
 	return 0, false
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): L2Routable, L2Coverage and
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable, L2Coverage and
 // status.l2 from Pylon's pylon_l2_stargate_member, scraped from the
 // transport pod.
 func TestMembershipStepFromPylonMetrics(t *testing.T) {
@@ -224,7 +224,7 @@ func TestMembershipStepFromPylonMetrics(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): pool-link's replica-list seed
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): pool-link's replica-list seed
 // refusal, reported under the relay-status key "replica-list seed", is not a
 // Stargate replica: L2Routable is NotMember with its not_authorized code,
 // and neither coverage nor status.l2 counts it.
@@ -255,7 +255,7 @@ func TestMembershipStepSeedRefusal(t *testing.T) {
 	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12", MemberOf: 1, Stargates: 1}}, got.Replicas)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while no transport pod reports a
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): while no transport pod reports a
 // Stargate replica, both conditions are Unknown with reason Pending for
 // three minutes after the generation was declared, also while Ready is
 // False; then L2Routable is False with reason NotMember, naming the seed
@@ -338,7 +338,7 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a Pylon waiting for its backend's health
+// D-DEP-12 (SRD MDL-16, OBS-11): a Pylon waiting for its backend's health
 // check exports no L2 metrics: its pool proxy has not started. That is
 // reported from readiness, never as a connectivity failure: WaitingForUpstream
 // while Ready is False, however long; with Ready True, Pending for three
@@ -391,7 +391,7 @@ func TestPoolProxyNotStarted(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): the no-replica grace counts from the later
+// D-DEP-12 (SRD MDL-16, OBS-11): the no-replica grace counts from the later
 // of the declaration and the earliest start of a running pod whose proxy
 // runs, so a routine restart long after the declaration is a fresh start,
 // while a set with an old pod listing nothing still fires.
@@ -431,7 +431,7 @@ func TestNoStargateReplicaAfterARestart(t *testing.T) {
 	assert.Empty(t, conditionEvents(f.events(), "NotMember"))
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a pool whose Stargate replicas are all
+// D-DEP-12 (SRD MDL-16, OBS-11): a pool whose Stargate replicas are all
 // still joining is starting: Pending for the grace, without the NotMember
 // Warning it used to raise at every start; then NotMember. Read through the
 // real scrape.
@@ -475,7 +475,7 @@ func TestStartupJoiningIsPending(t *testing.T) {
 	assert.Len(t, conditionEvents(g.events(), "NotMember"), 1)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a new endpoint's first declaration opens
+// D-DEP-12 (SRD MDL-16, OBS-11): a new endpoint's first declaration opens
 // the same window as a re-declaration: no Warning while its first pods
 // start, ended by a member reading or a configuration refusal, at most
 // RedeclarationGrace; a tuning write opens none.
@@ -522,7 +522,7 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	assert.Len(t, conditionEvents(h.events(), "TransportPodsNotRunning"), 1)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): with a Problem (here the L2 CA missing)
+// D-DEP-12 (SRD MDL-16, OBS-11): with a Problem (here the L2 CA missing)
 // on a declared pool, the grace still counts from the generation's
 // declaration on record: the bound is not lost.
 func TestProblemKeepsTheDeclarationTime(t *testing.T) {
@@ -541,7 +541,7 @@ func TestProblemKeepsTheDeclarationTime(t *testing.T) {
 		fmt.Sprintf("3m0s after generation %d was declared (%s)", testGeneration, declaredAt.UTC().Format(time.RFC3339)))
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): a backend that takes an hour to load is a
+// D-DEP-12 (SRD MDL-16, OBS-11): a backend that takes an hour to load is a
 // fresh start once Pylon's proxy is seen starting; once the proxy runs, a
 // flapping backend neither restarts the grace nor repeats the Warning.
 // Read through the real scrape.
@@ -593,7 +593,7 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
 	m.set(members(map[string]bool{}))
 	f.mustReconcile()
-	// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, for both
+	// D-DEP-12 (SRD MDL-16, OBS-11): Pending is always Unknown, for both
 	// conditions, and emits no event.
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
@@ -630,7 +630,7 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02): a failed scrape is not "not a member". A
+// D-DEP-12 (SRD MDL-16, MDL-02): a failed scrape is not "not a member". A
 // single replica whose scrapes fail every other time stays L2Routable with
 // no Event; metrics unreadable for longer than the reuse window make the
 // conditions Unknown, which emits no Warning, and a good scrape restores
@@ -669,7 +669,7 @@ func TestMembershipStepToleratesFailedScrapes(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
-// D-DEP-14 (SRD MDL-17): a pod that only carries the transport's labels does
+// D-DEP-14 (SRD MDL-18): a pod that only carries the transport's labels does
 // not count, however it reports itself.
 func TestMembershipStepIgnoresPodsOutsideTheTransport(t *testing.T) {
 	impostor := transportPod("pylon-llama-impostor")[1].(*corev1.Pod)

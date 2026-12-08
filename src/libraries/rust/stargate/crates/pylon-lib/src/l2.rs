@@ -57,10 +57,10 @@
 //!   unready (D-DSC-04). Membership per Stargate replica is exported as
 //!   `pylon_l2_stargate_member{stargate, refusal}`, and `pylon_l2_joined` shows the first join
 //!   (`metrics.rs` lists every pool path metric).
-//! - SDD 3.5, D-PXY-06 (PXY-09, MDL-08), SDD 3.6, D-PRL-02 (PRL-02, DSC-07): SIGTERM reports
+//! - SDD 3.5, D-PXY-06 (PXY-09, MDL-09), SDD 3.6, D-PRL-02 (PRL-02, DSC-07): SIGTERM reports
 //!   every model `draining`, then drains the tunnels, within Pylon's drain timing; Pylon's
 //!   `DrainCounters` summarize it ([`PoolProxyHandle::shutdown`]).
-//! - SDD 3.6, D-PRL-01 (PRL-01, DSC-04, MDL-09), D-PRL-03 (PRL-03, PRL-06, PRL-10), D-PRL-04
+//! - SDD 3.6, D-PRL-01 (PRL-01, DSC-04, MDL-10), D-PRL-03 (PRL-03, PRL-06, PRL-10), D-PRL-04
 //!   (PRL-04): pool-link's relay role, one per replica, each reporting only its own share;
 //!   changes are published as Pylon's runtime state signals them.
 //! - SDD 3.6, D-PRL-06 (DSC-11), D-DEP-01 (PRC-03): the declaration file is read with

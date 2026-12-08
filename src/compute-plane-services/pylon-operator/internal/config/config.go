@@ -19,7 +19,7 @@ limitations under the License.
 // into controller-runtime manager options.
 //
 // The --l2-* flags are the platform settings of every L2 pool the operator
-// renders (SDD 5, D-DEP-09; SRD MDL-12, DSC-02): the discovery seed, the L2
+// renders (SDD 5, D-DEP-09; SRD MDL-13, DSC-02): the discovery seed, the L2
 // CA, the TLS server name and insecure flag for local clusters, the default
 // input-TPS capacity, the feature allow-list (D-DEP-16) and the removal
 // bound (D-DEP-13). Owners never set them; they are per environment.
@@ -147,7 +147,7 @@ type Config struct {
 }
 
 // L2Config is the platform's L2 configuration, the same for every pool the
-// operator renders. Owners set none of it (SRD MDL-12).
+// operator renders. Owners set none of it (SRD MDL-13).
 type L2Config struct {
 	// DiscoverySeed is the environment's seed, http(s)://HOST[:PORT] of the
 	// regional Stargate gRPC ingress, passed as --l2-discovery-seed. Pylon

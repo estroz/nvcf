@@ -111,7 +111,7 @@ func startPoller(t *testing.T, p *Poller) {
 	}, 5*time.Second, time.Millisecond)
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-14 (SRD MDL-17): a reconcile never
+// D-DEP-12 (SRD MDL-16, OBS-11), D-DEP-14 (SRD MDL-18): a reconcile never
 // waits on a transport pod's network. Latest returns at once, the read runs
 // in the background and its completion is notified.
 func TestPollerReadsInTheBackground(t *testing.T) {
@@ -254,7 +254,7 @@ func TestPollerWithoutStart(t *testing.T) {
 	assert.Equal(t, 1, snap.MemberPods())
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): after Invalidate no reading from before it
+// D-DEP-13 (SRD MDL-17, PRL-02): after Invalidate no reading from before it
 // counts: the snapshot is gone, a read running at the call is discarded, and
 // the next Latest starts a new read at once.
 func TestPollerInvalidate(t *testing.T) {

@@ -516,12 +516,12 @@ impl PylonMetrics {
             .remove_label_values(&[stargate, refusal]);
     }
 
-    // D-DEP-12 (SRD MDL-15, OBS-11): Stargate replicas by state and refusal, without their IDs.
+    // D-DEP-12 (SRD MDL-16, OBS-11): Stargate replicas by state and refusal, without their IDs.
     metric_observer!(count_gauge observe_l2_stargate_replicas(
         state: &str, refusal: &str, count: usize
     ) => l2_stargate_replicas[state, refusal], count);
 
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): why the pool is withdrawn.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): why the pool is withdrawn.
     metric_observer!(bool_gauge observe_l2_withdrawn(
         cause: &str, current: bool
     ) => l2_withdrawn[cause], current);

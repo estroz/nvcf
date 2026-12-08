@@ -25,7 +25,7 @@ const (
 	// health.path on service.port with the expected model.
 	ConditionReady ConditionType = "Ready"
 
-	// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the three L2 conditions on the
+	// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the three L2 conditions on the
 	// owner's resource.
 
 	// ConditionL2Accepted is True when the pool declaration is valid and

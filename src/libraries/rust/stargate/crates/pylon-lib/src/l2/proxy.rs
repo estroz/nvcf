@@ -349,7 +349,7 @@ impl std::fmt::Debug for PoolProxyHandle {
 }
 
 // D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02, PXY-03), D-PRL-01 (SRD PRL-01, DSC-04,
-// MDL-09): pool-link's client and relay role around Pylon's handler.
+// MDL-10): pool-link's client and relay role around Pylon's handler.
 /// Starts the projected-token pool path: dials every Stargate replica in `config.replicas`
 /// over raw QUIC with handshake v2, runs the relay role on each tunnel's control stream, and
 /// serves request streams with Pylon's forwarding (`forwarding`, whose runtime state is also the
@@ -432,7 +432,7 @@ pub fn start_pool_proxy(
         runtime_state.clone(),
         readiness,
     ));
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): every bounded series exists,
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): every bounded series exists,
     // with the withdrawal's current value, before this returns, so no scrape misses them.
     if let Some(metrics) = runtime_state.metrics() {
         super::metrics::init(metrics);
@@ -607,7 +607,7 @@ impl PoolProxyHandle {
         self.root.wait_for_exit().await
     }
 
-    // D-PXY-06 (SRD PXY-09, MDL-08), D-PRL-02 (SRD PRL-02, DSC-07): a replica's own shutdown.
+    // D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02, DSC-07): a replica's own shutdown.
     /// The replica's graceful shutdown (SIGTERM), bounded by the shutdown drain timeout counted
     /// from this call:
     ///
@@ -1150,7 +1150,7 @@ async fn forward_load_changes(
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-15, OBS-11): the withdrawal, visible to
+// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, visible to
 // operators.
 /// Keeps `pylon_l2_withdrawn` and `pylon_l2_withdrawn_generation` in step with the relay role's
 /// withdrawal (`start_pool_proxy` created the series).

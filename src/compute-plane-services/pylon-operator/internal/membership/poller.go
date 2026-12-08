@@ -29,7 +29,7 @@ import (
 // DefaultMaxInFlight bounds the transports a Poller scrapes at once.
 const DefaultMaxInFlight = 16
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-14 (SRD MDL-17): status from the
+// D-DEP-12 (SRD MDL-16, OBS-11), D-DEP-14 (SRD MDL-18): status from the
 // proxies' metrics without blocking reconciles.
 //
 // Poller runs the Observer's reads in the background, so no reconcile ever
@@ -163,7 +163,7 @@ func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started ti
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): a reading taken before pool.json was
+// D-DEP-13 (SRD MDL-17, PRL-02): a reading taken before pool.json was
 // removed never counts for the withdrawal.
 //
 // Invalidate drops key's snapshot and the result of a read of it that is

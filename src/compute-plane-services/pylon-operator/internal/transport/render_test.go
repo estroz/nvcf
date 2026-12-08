@@ -99,7 +99,7 @@ var minimalArgs = []string{
 	"--initial-input-tps=100",
 }
 
-// D-DEP-09 (SRD MDL-01, MDL-13, PXY-03): Pylon on the pool path only, with
+// D-DEP-09 (SRD MDL-01, MDL-14, PXY-03): Pylon on the pool path only, with
 // the platform's settings and the pod name as replica ID.
 func TestArgs(t *testing.T) {
 	tests := []struct {
@@ -166,9 +166,9 @@ func TestArgs(t *testing.T) {
 	}
 }
 
-// TestDeploymentGolden pins the whole rendered object. D-DEP-09 (SRD MDL-13,
+// TestDeploymentGolden pins the whole rendered object. D-DEP-09 (SRD MDL-14,
 // PSA-08): the pool's ServiceAccount and projected token; D-DEP-11 (SRD
-// MDL-14): the declaration ConfigMap mounted as a directory, by name only.
+// MDL-15): the declaration ConfigMap mounted as a directory, by name only.
 func TestDeploymentGolden(t *testing.T) {
 	ep := endpoint()
 	ep.Spec.MaxEngineConcurrency = ptr.To[int32](4)
@@ -279,7 +279,7 @@ func TestDeploymentGolden(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): no mount uses subPath and the declaration
+// D-DEP-11 (SRD MDL-15, BKD-07): no mount uses subPath and the declaration
 // volume projects every key, so removing pool.json removes the file.
 func TestDeclarationMountedWithoutSubPath(t *testing.T) {
 	spec := Deployment(endpoint(), testConfig(), 1).Spec.Template.Spec
@@ -389,7 +389,7 @@ func TestNames(t *testing.T) {
 	assert.NotEqual(t, a, b, "names sharing a long prefix stay distinct")
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): what rolls the transport and what does not.
+// D-DEP-11 (SRD MDL-15, BKD-07): what rolls the transport and what does not.
 // The owner's L2 tuning, the routing key and the generation live in the
 // declaration ConfigMap, outside the pod template hash.
 func TestSpecHash(t *testing.T) {

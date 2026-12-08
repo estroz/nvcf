@@ -256,7 +256,7 @@ func setReady(ep *pylonv1alpha1.InferenceEndpoint, status metav1.ConditionStatus
 	}}
 }
 
-// D-DEP-09 (SRD MDL-01, MDL-13, PSA-08): the pool's objects, in the order a
+// D-DEP-09 (SRD MDL-01, MDL-14, PSA-08): the pool's objects, in the order a
 // new pod needs them.
 func TestReconcileCreatesThePool(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
@@ -310,7 +310,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 	f.assertNoCALogged()
 }
 
-// D-DEP-14 (SRD MDL-17): idempotent; nothing is written while nothing
+// D-DEP-14 (SRD MDL-18): idempotent; nothing is written while nothing
 // changed.
 func TestReconcileWritesOnlyOnChange(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
@@ -340,7 +340,7 @@ func TestReconcileWritesOnlyOnChange(t *testing.T) {
 	assert.Equal(t, corev1.DNSClusterFirst, f.deployment(ep).Spec.Template.Spec.DNSPolicy)
 }
 
-// D-DEP-11 (SRD MDL-14, BKD-07): a tuning change rewrites the declaration
+// D-DEP-11 (SRD MDL-15, BKD-07): a tuning change rewrites the declaration
 // ConfigMap only; the pod template hash stays and the pods are not rolled.
 func TestReconcileTuningRewritesOnlyTheDeclaration(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
@@ -546,7 +546,7 @@ func TestReconcileCreatesScaledToZero(t *testing.T) {
 	assert.True(t, st.ScaledToZero)
 }
 
-// D-DEP-08 (SRD MDL-12): a refused declaration renders no pool; a transport
+// D-DEP-08 (SRD MDL-13): a refused declaration renders no pool; a transport
 // rendered earlier is scaled to zero, and nothing else is written. The
 // caller withdraws the pool first (TestRemoveDeclaration); this reconciler
 // only holds the replicas while it does.
@@ -615,7 +615,7 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	assert.True(t, st.ScaledToZero)
 }
 
-// D-DEP-13 (SRD MDL-16): DeclarationWritten tells a written pool.json, which
+// D-DEP-13 (SRD MDL-17): DeclarationWritten tells a written pool.json, which
 // moves status.l2.declaredAt, from an unchanged one or a label repair.
 func TestDeclarationWritten(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
@@ -699,7 +699,7 @@ func TestDeclaration(t *testing.T) {
 	assert.ErrorContains(t, err, "apiserver says no")
 }
 
-// D-DEP-09 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02): the L2 CA comes from the
+// D-DEP-09 (SRD MDL-14), D-SEC-02 (SRD SEC-L2-02): the L2 CA comes from the
 // platform and is copied next to every pool.
 func TestReconcileCA(t *testing.T) {
 	t.Run("missing", func(t *testing.T) {
@@ -821,7 +821,7 @@ func TestReconcileCA(t *testing.T) {
 	})
 }
 
-// D-DEP-14 (SRD MDL-17): only objects carrying the managed-by label and the
+// D-DEP-14 (SRD MDL-18): only objects carrying the managed-by label and the
 // endpoint's owner reference are written; a same-named object that does not
 // is reported and left alone.
 func TestReconcileConflicts(t *testing.T) {
@@ -890,7 +890,7 @@ func TestReconcileConflicts(t *testing.T) {
 		})
 	}
 
-	// D-DEP-14 (SRD MDL-17, SVC-04): a create that finds the name taken
+	// D-DEP-14 (SRD MDL-18, SVC-04): a create that finds the name taken
 	// although the cache had no such object reads it past the cache. The
 	// endpoint's own object, created by its previous reconcile and not yet in
 	// the cache, is retried, not reported; so is one deleted again since.
@@ -967,7 +967,7 @@ func failingReader(t *testing.T) client.Reader {
 	}).Build()
 }
 
-// D-DEP-14 (SRD MDL-17, SVC-04): endpoints of one namespace reconcile at
+// D-DEP-14 (SRD MDL-18, SVC-04): endpoints of one namespace reconcile at
 // once and share the L2 CA copy. Two created together both find no copy and
 // both create it: the loser renders its transport anyway and retries the
 // copy, which is never reported as a conflict.
@@ -1099,7 +1099,7 @@ func TestReplicaRaces(t *testing.T) {
 	})
 }
 
-// D-DEP-14 (SRD MDL-17): owned objects that drift are restored.
+// D-DEP-14 (SRD MDL-18): owned objects that drift are restored.
 func TestReconcileRestoresDrift(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
 	ep := endpoint()
@@ -1258,7 +1258,7 @@ func TestReconcileErrors(t *testing.T) {
 	}
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): the key goes, the ConfigMap stays.
+// D-DEP-13 (SRD MDL-17, PRL-02): the key goes, the ConfigMap stays.
 func TestRemoveDeclaration(t *testing.T) {
 	f := newFixture(t, testConfig(), caSource())
 	ep := endpoint()
@@ -1310,7 +1310,7 @@ func TestRemoveDeclaration(t *testing.T) {
 	}
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11): the seed a NotMember message names.
+// D-DEP-12 (SRD MDL-16, OBS-11): the seed a NotMember message names.
 func TestSeedNamesWhatThePodsDial(t *testing.T) {
 	cfg := testConfig()
 	assert.Equal(t, "the L2 discovery seed "+testSeed+" (--l2-discovery-seed)", seed(cfg))

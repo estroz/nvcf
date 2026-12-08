@@ -92,7 +92,7 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 	events := f.events()
 	assert.Contains(t, events, `Normal PoolWithdrawing Removed pool.json from ConfigMap "pylon-llama-l2": NoRoutingKey; waiting until every transport pod has left the pool, `+
 		`at the latest until 2026-12-04T01:03:00Z, then scaling the transport to zero`)
-	// D-DEP-12 (SRD MDL-15, OBS-11): NotAccepted from the refusal on,
+	// D-DEP-12 (SRD MDL-16, OBS-11): NotAccepted from the refusal on,
 	// whatever the pods still report; one Warning each.
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", withdrawingNotAccepted)
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotAccepted")
@@ -126,7 +126,7 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 const withdrawingNotAccepted = "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
 	"as L2Accepted describes, then it is scaled to zero"
 
-// D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-16, PRL-02), D-PRL-02 (SRD PRL-02,
+// D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-17, PRL-02), D-PRL-02 (SRD PRL-02,
 // DSC-07): removing the routing key label withdraws the pool in place
 // (pool.json goes, then the transport is scaled to zero once no pod is a
 // member), and restoring it declares the pool again with a strictly higher
@@ -446,7 +446,7 @@ func TestInPlaceWithdrawalErrors(t *testing.T) {
 	assert.Equal(t, int32(1), f.replicas())
 	assert.Nil(t, f.endpoint().Status.L2.WithdrawnAt)
 
-	// D-DEP-13 (SRD MDL-16): a removal that keeps failing starts the bound
+	// D-DEP-13 (SRD MDL-17): a removal that keeps failing starts the bound
 	// at the first attempt and holds the transport only until it passes.
 	failUpdate, failGet = true, false
 	start := f.now
@@ -474,7 +474,7 @@ func TestInPlaceWithdrawalErrors(t *testing.T) {
 	assert.NotContains(t, fmt.Sprint(f.events()), "PoolDeclarationNotRemoved", "once")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the declaration is refused,
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): while the declaration is refused,
 // during its withdrawal and after it, L2Routable is False with NotAccepted
 // and L2Coverage False with NotRoutable, whatever the pods report; the
 // conditions are never removed, so the refusal emits one Warning each, not
@@ -551,7 +551,7 @@ func TestRefusedDeclarationStaysNotAccepted(t *testing.T) {
 	})
 }
 
-// D-DEP-13 (SRD MDL-16): a withdrawnAt from before declaredAt belongs to an
+// D-DEP-13 (SRD MDL-17): a withdrawnAt from before declaredAt belongs to an
 // earlier withdrawal whose clearing status write was lost: the bound
 // restarts. The Dynamo operator's declaredAt rule.
 func TestInPlaceWithdrawalIgnoresAStaleStart(t *testing.T) {
@@ -620,7 +620,7 @@ func TestImplausibleGenerationInTheStatus(t *testing.T) {
 	assert.Contains(t, fmt.Sprint(f.events()), "Warning ImplausibleGeneration Ignored generation 9223372036854775807 in status.l2.generation")
 }
 
-// D-DEP-13 (SRD MDL-16, PRL-02): the in-place withdrawal reads the
+// D-DEP-13 (SRD MDL-17, PRL-02): the in-place withdrawal reads the
 // withdrawal gauges like the removal: a pod withdrawn at another generation
 // holds the transport, one withdrawn at the generation being withdrawn
 // releases it.
@@ -641,7 +641,7 @@ func TestInPlaceWithdrawalReadsTheGauges(t *testing.T) {
 	assert.Contains(t, f.events(), `Normal PoolWithdrawn Every transport pod has left the pool; scaled the transport Deployment "pylon-llama" to zero`)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod that
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): a pod that
 // withdrew because Stargate refused the declared generation as withdrawn is
 // reported as L2Routable False with reason PoolWithdrawnByStargate and one
 // Warning Event, and the generation is not raised.
@@ -678,7 +678,7 @@ func TestPoolWithdrawnByStargate(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): refusal codes are named in
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): refusal codes are named in
 // L2Routable and in an accepted L2Accepted.
 func TestRefusalCodesInStatus(t *testing.T) {
 	m := &fakeMembership{}
@@ -708,7 +708,7 @@ func conditionEvents(events []string, reasons ...string) []string {
 	return out
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): right after a re-declaration the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): right after a re-declaration the
 // readings from before are dropped, and until a read shows a member again
 // L2Routable and L2Coverage are Unknown with reason Pending: no Warning for
 // a pool Stargate may already serve. Member and PoolWithdrawnByStargate are
@@ -969,7 +969,7 @@ func TestRedeclarations(t *testing.T) {
 	assert.False(t, ok)
 }
 
-// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a transport pod whose withdrawal
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a transport pod whose withdrawal
 // gauges show it has not applied the declared generation reads Unknown with
 // reason Pending, without an event, for three minutes after
 // status.l2.declaredAt; then L2Routable is False with reason
@@ -1023,7 +1023,7 @@ func TestDeclarationNotApplied(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 }
 
-// D-DEP-12 (SRD MDL-15, OBS-11), D-DEP-13 (SRD MDL-16): the three minutes
+// D-DEP-12 (SRD MDL-16, OBS-11), D-DEP-13 (SRD MDL-17): the three minutes
 // count from when the current generation was declared (status.l2.declaredAt);
 // a tuning write (features, weight) does not restart them. While a sibling
 // is a member, the pod that has not applied the declaration is named in the

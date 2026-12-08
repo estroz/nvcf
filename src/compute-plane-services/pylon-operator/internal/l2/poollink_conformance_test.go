@@ -297,7 +297,7 @@ func TestPoolLinkCopyRefusesTheFixtures(t *testing.T) {
 	}
 }
 
-// D-DEP-09 (SRD MDL-13), D-PRL-02 (SRD PRL-02): every declaration the
+// D-DEP-09 (SRD MDL-14), D-PRL-02 (SRD PRL-02): every declaration the
 // operator renders parses under pool-link's rules for Pylon's backend kind,
 // with every field as rendered.
 func TestRenderedDeclarationsParseWithPoolLinkRules(t *testing.T) {

@@ -225,6 +225,11 @@ spec:
             {{- if .Values.llmRequestRouter.tls.quicInsecure }}
             - --quic-insecure
             {{- end }}
+            {{- if dig "drains" "enabled" false .Values.llmRequestRouter }}
+            {{- /* SDD D-SG-23: the managed and break-glass drain ConfigMaps, watched in the
+                   pod's namespace (--pod-namespace). */}}
+            - --drain-configmaps={{ include "llm-request-router.drainConfigMaps" . }}
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:

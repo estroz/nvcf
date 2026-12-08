@@ -154,6 +154,7 @@ Important settings to review before deployment:
 - `llmRequestRouter.vault.noVaultAnnotations` to disable Vault Agent injection (useful for local testing without OpenBao)
 - `llmRequestRouter.auth.existingSecret.name` to read the worker-auth service token from a pre-created Secret instead of Vault. The Secret must have a `service-token.json` key holding JSON with an `nvcfApiToken` field; only that key is mounted. Requires `vault.noVaultAnnotations=true`.
 - `llmRequestRouter.auth.workerAuthEndpoint` for the NVCF worker-auth gRPC endpoint that verifies Pylon worker tokens. Stargate refuses every pool connection when no worker-auth endpoint (or issuer registry) is configured.
+- `llmRequestRouter.drains.enabled` (default: `false`) and `llmRequestRouter.drains.configMaps` (default: `[l2-drains, l2-drains-breakglass]`) for top-down pool drains; see [Top-Down Drains](#top-down-drains).
 - `llmRequestRouter.auth.allowUnauthenticatedPools` (default: `false`), development only: accept pool connections without a credential when `workerAuthEndpoint` is empty. Rendered as `STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true`, which older Stargate images ignore. Stargate's `--production-config-check` rejects it.
 
 The default values include development-oriented placeholders. Override them before using the chart in any shared or production environment.
@@ -241,6 +242,41 @@ See the
 for the JSON schema, algorithm behavior, and tuning fields. See
 [LLM Request Router Load Balancing](../../../docs/self-managed/llm-request-router-load-balancing.md)
 for stack ownership, trusted headers, rollout checks, and troubleshooting.
+
+## Top-Down Drains
+
+With `llmRequestRouter.drains.enabled=true`, Stargate drains L2 pools from two
+ConfigMaps in its own namespace (L2 SDD D-SG-23):
+`llmRequestRouter.drains.configMaps` lists the managed set first, then the
+break-glass set. Each data key `<name>.yaml` is one drain entry. Stargate
+watches both through the Kubernetes API and stops sending new conversations to
+the pools an entry selects; continuing turns reach them until the entry's
+deadline.
+
+```yaml
+llmRequestRouter:
+  drains:
+    enabled: true
+    configMaps:
+      - l2-drains
+      - l2-drains-breakglass
+```
+
+When enabled, the chart:
+
+- starts Stargate with `--drain-configmaps=<managed>,<break-glass>`, watched in
+  the Pod's namespace;
+- adds a rule to the router's Role: `get`, `list` and `watch` on
+  `configmaps`, with `resourceNames` set to the two names. Stargate watches
+  each ConfigMap with a `metadata.name` field selector, which this rule
+  allows. When `rbac.create=false` or `serviceAccount.create=false`, grant the
+  same rule to the router's ServiceAccount outside this chart.
+
+The chart does not create the ConfigMaps. A missing ConfigMap is an empty drain
+set. Each router replica reports not ready on `/readyz` until it has read both
+ConfigMaps once, so a restarted replica never routes before it knows the
+drains. Enable this only with a Stargate image that has `--drain-configmaps`;
+older images refuse the unknown flag and do not start.
 
 ## PKI migration client
 

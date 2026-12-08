@@ -13,6 +13,9 @@ Contract files must be readable at every tag; fetch the tags first.
 
 import hashlib
 import json
+import os
+import pathlib
+import re
 import subprocess
 import sys
 
@@ -25,16 +28,26 @@ CONTRACT_PATHS = (
 
 # D-DSC-06, D-TST-02 (SRD SVC-04): since the L2 shim, crates/protocol re-exports the wire code of
 # `dynamo-pool-link`, so the two tunnel paths above are absent and say nothing about the wire.
-# For a tag in that layout the contract is the shim, its released-contract test, and the pinned
-# `dynamo-pool-link` entry of Cargo.lock; a wire change in pool-link must bump its version, which
-# changes the digest. These inputs are added only when the lock has the entry, so tags from before
-# the shim hash exactly as they always did.
+# For a tag in that layout the contract is the shim, its released-contract test, and pool-link's
+# own wire contract, read from the dependency's source: its Cap'n Proto schema, its
+# tunnel_contract.rs and the PROTOCOL_VERSION line of its src/wire.rs. pool-link's crate version
+# does not follow its wire (the wire contract is PROTOCOL_VERSION), so it is not hashed. The
+# source is a path dependency's directory (as the tag's workspace manifest names it, relative to
+# the workspace in this checkout) or a registry source unpacked under CARGO_HOME. When neither
+# applies (a git source), the lock entry, whose source names the commit, stands for it. These
+# inputs are added only when the lock has the entry, so tags from before the shim hash exactly as
+# they always did.
 SHIM_CONTRACT_PATHS = (
     "src/libraries/rust/stargate/crates/protocol/src/lib.rs",
     "src/libraries/rust/stargate/crates/protocol/tests/released_contract_fixtures.rs",
 )
 CARGO_LOCK_PATH = "src/libraries/rust/stargate/Cargo.lock"
+WORKSPACE_DIR = "src/libraries/rust/stargate"
+WORKSPACE_MANIFEST_PATH = f"{WORKSPACE_DIR}/Cargo.toml"
 POOL_LINK_PACKAGE = "dynamo-pool-link"
+POOL_LINK_CONTRACT_FILES = ("schema/pool_link.capnp", "src/wire/tunnel_contract.rs")
+POOL_LINK_VERSION_FILE = "src/wire.rs"
+PROTOCOL_VERSION_LINE = re.compile(r"^pub const PROTOCOL_VERSION: u16 = \d+;$", re.MULTILINE)
 
 
 def select_matrix(supported_tags, contract_digest):
@@ -64,6 +77,60 @@ def pool_link_lock_entry(lock_text):
     return None
 
 
+def pool_link_path(manifest_text):
+    """The `path` of the workspace's `dynamo-pool-link` dependency, or None."""
+    for line in manifest_text.splitlines():
+        entry = re.match(rf"\s*{re.escape(POOL_LINK_PACKAGE)}\s*=\s*{{(.*)}}", line)
+        if entry:
+            path = re.search(r'path\s*=\s*"([^"]+)"', entry.group(1))
+            return path.group(1) if path else None
+    return None
+
+
+def lock_field(lock_entry, field):
+    """The value of `field` in a lock entry from pool_link_lock_entry, or None."""
+    match = re.search(rf'^{field} = "([^"]*)"$', lock_entry, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def pool_link_source_dir(tag, lock_entry):
+    """Where pool-link's source is for `tag`, or None when it cannot be read (a git source)."""
+    manifest = subprocess.run(["git", "show", f"refs/tags/{tag}:{WORKSPACE_MANIFEST_PATH}"],
+                              capture_output=True, text=True, check=False)
+    path = pool_link_path(manifest.stdout) if manifest.returncode == 0 else None
+    if path is not None:
+        root = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+        return (pathlib.Path(root) / WORKSPACE_DIR / path).resolve()
+    source = lock_field(lock_entry, "source") or ""
+    version = lock_field(lock_entry, "version")
+    if source.startswith("registry+") and version:
+        cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home() / ".cargo"))
+        for candidate in sorted((cargo_home / "registry" / "src").glob(
+                f"*/{POOL_LINK_PACKAGE}-{version}")):
+            return candidate
+        raise ValueError(f"{POOL_LINK_PACKAGE} {version} is not unpacked under {cargo_home}; "
+                         "fetch the tag's dependencies first")
+    return None
+
+
+def pool_link_contract(source_dir):
+    """The digest lines of pool-link's wire contract in `source_dir`."""
+    lines = []
+    for relative in POOL_LINK_CONTRACT_FILES:
+        file = source_dir / relative
+        if not file.is_file():
+            raise ValueError(f"{POOL_LINK_PACKAGE} contract file missing: {file}")
+        lines.append(f"{POOL_LINK_PACKAGE}:{relative}="
+                     f"{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
+    wire = source_dir / POOL_LINK_VERSION_FILE
+    version = PROTOCOL_VERSION_LINE.search(wire.read_text()) if wire.is_file() else None
+    if version is None:
+        raise ValueError(f"no PROTOCOL_VERSION line in {wire}")
+    lines.append(f"{POOL_LINK_PACKAGE}:{POOL_LINK_VERSION_FILE}:{version.group(0)}\n")
+    return lines
+
+
 def git_contract_digest(tag):
     digest = hashlib.sha256()
     for path in CONTRACT_PATHS:
@@ -83,7 +150,12 @@ def git_contract_digest(tag):
                 capture_output=True, text=True, check=False,
             )
             digest.update(f"{path}={result.stdout.strip() or 'absent'}\n".encode())
-        digest.update(f"{POOL_LINK_PACKAGE}={pool_link}\n".encode())
+        source_dir = pool_link_source_dir(tag, pool_link)
+        if source_dir is None:
+            digest.update(f"{POOL_LINK_PACKAGE}={pool_link}\n".encode())
+        else:
+            for line in pool_link_contract(source_dir):
+                digest.update(line.encode())
     if not subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
                           capture_output=True, check=False).returncode == 0:
         raise ValueError(f"release tag is not fetched: {tag}")

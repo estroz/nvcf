@@ -56,8 +56,10 @@
 //! duplicate pool-link's on purpose.
 //!
 //! The dependency is pinned by an exact version in the workspace `Cargo.toml` (and so in
-//! `Cargo.lock`). `scripts/select_matrix_releases.py` folds that version into the release-matrix
-//! contract digest, so a wire change in pool-link must come with a version bump.
+//! `Cargo.lock`), but that version does not follow pool-link's wire: the wire contract is its
+//! `PROTOCOL_VERSION`. `scripts/select_matrix_releases.py` hashes pool-link's Cap'n Proto
+//! schema, its `tunnel_contract.rs` and its `PROTOCOL_VERSION` line, read from the dependency's
+//! source, into the release-matrix contract digest.
 //!
 //! # Build systems
 //!

@@ -11,7 +11,7 @@ import unittest
 
 import select_matrix_releases
 from select_matrix_releases import (
-    CARGO_LOCK_PATH, CONTRACT_PATHS, SHIM_CONTRACT_PATHS, select_matrix)
+    CARGO_LOCK_PATH, CONTRACT_PATHS, SHIM_CONTRACT_PATHS, WORKSPACE_MANIFEST_PATH, select_matrix)
 
 
 class SelectMatrixTest(unittest.TestCase):
@@ -43,7 +43,8 @@ class GitDigestTest(unittest.TestCase):
         self.git("init", "-q")
 
     def commit_and_tag(self, tag, contents):
-        for path in (*CONTRACT_PATHS, *SHIM_CONTRACT_PATHS, CARGO_LOCK_PATH):
+        for path in (*CONTRACT_PATHS, *SHIM_CONTRACT_PATHS, CARGO_LOCK_PATH,
+                     WORKSPACE_MANIFEST_PATH):
             file = pathlib.Path(path)
             if path in contents:
                 file.parent.mkdir(parents=True, exist_ok=True)
@@ -102,6 +103,59 @@ class GitDigestTest(unittest.TestCase):
         self.assertNotEqual(digest("v1"), digest("v4"))
         self.assertNotEqual(digest("v1"), digest("v5"))
         self.assertEqual(select_matrix(["v1", "v2", "v3"], digest), ["v1", "v3"])
+
+    def write_pool_link(self, capnp="schema", contract="contract", version=3, other="x"):
+        source = pathlib.Path("pool-link")
+        for relative, text in (
+                ("schema/pool_link.capnp", capnp),
+                ("src/wire/tunnel_contract.rs", contract),
+                ("src/wire.rs", f"// {other}\npub const PROTOCOL_VERSION: u16 = {version};\n")):
+            file = source / relative
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+
+    def test_path_dependency_hashes_pool_link_contract_files(self):
+        # The workspace manifest names pool-link by path (relative to the workspace); its schema,
+        # tunnel_contract.rs and PROTOCOL_VERSION line make the contract, not its crate version.
+        proto, _, _ = CONTRACT_PATHS
+        lib, fixtures = SHIM_CONTRACT_PATHS
+        manifest = ('[workspace.dependencies]\n'
+                    'dynamo-pool-link = { path = "../../../../pool-link", version = "=1.8.0" }\n')
+
+        def lock(version):
+            return f'[[package]]\nname = "dynamo-pool-link"\nversion = "{version}"\n'
+
+        base = {proto: "a", lib: "pub use x;", fixtures: "t", CARGO_LOCK_PATH: lock("1.8.0"),
+                WORKSPACE_MANIFEST_PATH: manifest}
+        self.commit_and_tag("v1", base)
+        self.commit_and_tag("v2", {**base, CARGO_LOCK_PATH: lock("1.9.0")})
+        digest = select_matrix_releases.git_contract_digest
+        self.write_pool_link()
+        first = digest("v1")
+        self.assertEqual(first, digest("v2"), "the crate version is not the contract")
+        self.write_pool_link(other="an unrelated line")
+        self.assertEqual(digest("v1"), first, "only the PROTOCOL_VERSION line of wire.rs counts")
+        for change in ({"version": 4}, {"capnp": "schema2"}, {"contract": "contract2"}):
+            self.write_pool_link(**change)
+            self.assertNotEqual(digest("v1"), first, change)
+        self.write_pool_link()
+        self.assertEqual(digest("v1"), first)
+
+    def test_missing_pool_link_source_fails(self):
+        proto, _, _ = CONTRACT_PATHS
+        manifest = 'dynamo-pool-link = { path = "../../../../absent", version = "=1.8.0" }\n'
+        lock = '[[package]]\nname = "dynamo-pool-link"\nversion = "1.8.0"\n'
+        self.commit_and_tag("v1", {proto: "a", CARGO_LOCK_PATH: lock,
+                                   WORKSPACE_MANIFEST_PATH: manifest})
+        with self.assertRaises(ValueError):
+            select_matrix_releases.git_contract_digest("v1")
+
+    def test_pool_link_path(self):
+        path = select_matrix_releases.pool_link_path
+        self.assertEqual(
+            path('x = 1\ndynamo-pool-link = { path = "../p", version = "=1.8.0" }\n'), "../p")
+        self.assertIsNone(path('dynamo-pool-link = { git = "https://x", rev = "abc" }\n'))
+        self.assertIsNone(path('capnp = "=0.23.2"\n'))
 
     def test_pool_link_lock_entry(self):
         entry = select_matrix_releases.pool_link_lock_entry

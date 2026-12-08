@@ -61,8 +61,10 @@ pub use config::{
     WaitAndWidenAlgorithmConfig,
 };
 pub use factory::create_load_balancer_with_config;
+pub(crate) use first_turn_rendezvous::drain_admits;
 pub(crate) use first_turn_rendezvous::weight_source as first_turn_weight_source;
-pub(crate) use first_turn_rendezvous::{DrainState, drain_admits, pool_drain_state};
+#[cfg(test)]
+pub(crate) use first_turn_rendezvous::{DrainState, pool_drain_state};
 pub use request::{
     LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, PlacementLabel,
 };

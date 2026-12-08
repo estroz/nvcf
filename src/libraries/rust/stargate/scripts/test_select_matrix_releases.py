@@ -105,7 +105,8 @@ class GitDigestTest(unittest.TestCase):
         self.assertEqual(select_matrix(["v1", "v2", "v3"], digest), ["v1", "v3"])
 
     def write_pool_link(self, capnp="schema", contract="contract", version=3, min_version=1,
-                        drain_names=64, other="x"):
+                        drain_names=64, handshake_bytes=65536, nesting=8, stream=None,
+                        other="x"):
         source = pathlib.Path("pool-link")
         wire = (f"// {other}\npub const PROTOCOL_VERSION: u16 = {version};\n"
                 "pub const LEGACY_PROTOCOL_VERSION: u16 = 1;\n"
@@ -114,14 +115,24 @@ class GitDigestTest(unittest.TestCase):
         control = (f"// {other}\npub const MAX_DRAIN_NAMES: usize = {drain_names};\n"
                    "const OPTIONS: Options = Options {\n    limit: Some(8),\n};\n"
                    "const fn stat_bit(field: u32) -> u64 {\n    1 << field\n}\n")
+        protocol = (f"// {other}\npub const MAX_HANDSHAKE_BYTES: usize = {handshake_bytes};\n"
+                    "const HANDSHAKE_READER_OPTIONS: Options = Options {\n"
+                    "    traversal_limit_in_words: Some(MAX_HANDSHAKE_BYTES / 8), // words\n"
+                    f"    nesting_limit: {nesting}," "\n};\n")
         for relative, text in (
                 ("schema/pool_link.capnp", capnp),
                 ("src/wire/tunnel_contract.rs", contract),
                 ("src/wire.rs", wire),
-                ("src/wire/control.rs", control)):
+                ("src/wire/control.rs", control),
+                ("src/wire/protocol.rs", protocol)):
             file = source / relative
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
+        stream_file = source / "src/wire/stream.rs"
+        if stream is None:
+            stream_file.unlink(missing_ok=True)
+        else:
+            stream_file.write_text(stream)
 
     def test_path_dependency_hashes_pool_link_contract_files(self):
         # The workspace manifest names pool-link by path (relative to the workspace); its schema,
@@ -146,6 +157,8 @@ class GitDigestTest(unittest.TestCase):
         self.write_pool_link(other="an unrelated line")
         self.assertEqual(digest("v1"), first, "only constant items of the wire files count")
         for change in ({"version": 4}, {"min_version": 2}, {"drain_names": 32},
+                       {"handshake_bytes": 1024}, {"nesting": 4},
+                       {"stream": "pub const MAX_FRAME: usize = 1;\n"},
                        {"capnp": "schema2"}, {"contract": "contract2"}):
             self.write_pool_link(**change)
             self.assertNotEqual(digest("v1"), first, change)
@@ -153,12 +166,17 @@ class GitDigestTest(unittest.TestCase):
         self.assertEqual(digest("v1"), first)
 
     def test_constant_items_span_lines(self):
-        items = select_matrix_releases.CONSTANT_ITEM.findall(
+        items = select_matrix_releases.constant_items(
             "pub const A: u16 = 1;\nconst OPTIONS: Options = Options {\n    limit: 8,\n};\n"
-            "const fn f() -> u8 {\n    1\n}\npub(crate) const B: u8 = 2;\nlet x = 3;\n")
+            "const fn f() -> u8 {\n    1\n}\npub(crate) const B: u8 = 2;\nlet x = 3;\n"
+            "const BLOCK: u32 = {\n    let x = 1; // inner;\n    x + 1\n};\n"
+            'const S: &str = "a; {b";\n'
+            "    const NESTED: u8 = 3;\n")
         self.assertEqual(items, ["pub const A: u16 = 1;",
                                  "const OPTIONS: Options = Options {\n    limit: 8,\n};",
-                                 "pub(crate) const B: u8 = 2;"])
+                                 "pub(crate) const B: u8 = 2;",
+                                 "const BLOCK: u32 = {\n    let x = 1; // inner;\n    x + 1\n};",
+                                 'const S: &str = "a; {b";'])
 
     def test_missing_pool_link_source_fails(self):
         proto, _, _ = CONTRACT_PATHS

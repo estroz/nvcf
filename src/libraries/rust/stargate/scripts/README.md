@@ -147,8 +147,10 @@ tooling. It:
    repository, so the combination is `stargate.proto`, the `crates/protocol`
    shim and its released-contract test, and pool-link's own wire contract:
    `schema/pool_link.capnp`, `src/wire/tunnel_contract.rs`, and every
-   constant item of `src/wire.rs` and `src/wire/control.rs` (including
-   `PROTOCOL_VERSION`, `MIN_SUPPORTED_PROTOCOL_VERSION` and the frame caps),
+   top-level constant item of `src/wire.rs`, `src/wire/control.rs`,
+   `src/wire/protocol.rs` and, when present, `src/wire/stream.rs`
+   (including `PROTOCOL_VERSION`, `MIN_SUPPORTED_PROTOCOL_VERSION`, the
+   control-frame caps, and the request-path caps and reader options),
    read from the dependency's source (a path dependency's directory, or a
    registry source under `CARGO_HOME`; a git source is identified by the
    commit in its `Cargo.lock` entry). The crate version is not part of it.

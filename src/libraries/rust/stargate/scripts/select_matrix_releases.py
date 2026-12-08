@@ -30,10 +30,12 @@ CONTRACT_PATHS = (
 # `dynamo-pool-link`, so the two tunnel paths above are absent and say nothing about the wire.
 # For a tag in that layout the contract is the shim, its released-contract test, and pool-link's
 # own wire contract, read from the dependency's source: its Cap'n Proto schema, its
-# tunnel_contract.rs, and every constant item of its src/wire.rs and src/wire/control.rs
-# (PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION and the frame caps such as MAX_DRAIN_NAMES and
-# MAX_DRAIN_NAME_BYTES; hashing a constant that is not wire-affecting only over-selects, which is
-# harmless). pool-link's crate version does not follow its wire, so it is not hashed. The source
+# tunnel_contract.rs, and every top-level constant item of its src/wire.rs, src/wire/control.rs,
+# src/wire/protocol.rs and (when present) src/wire/stream.rs: PROTOCOL_VERSION,
+# MIN_SUPPORTED_PROTOCOL_VERSION, the control-frame caps such as MAX_DRAIN_NAMES and
+# MAX_DRAIN_NAME_BYTES, and the request-path caps such as MAX_HANDSHAKE_BYTES,
+# MAX_REQUEST_HEAD_BYTES and the reader options (hashing a constant that is not wire-affecting
+# only over-selects, which is harmless). pool-link's crate version does not follow its wire, so it is not hashed. The source
 # is a path dependency's directory (as the tag's workspace manifest names it, relative to the
 # workspace in this checkout) or a registry source unpacked under CARGO_HOME. When neither
 # applies (a git source), the lock entry, whose source names the commit, stands for it. These
@@ -54,10 +56,49 @@ WORKSPACE_DIR = "src/libraries/rust/stargate"
 WORKSPACE_MANIFEST_PATH = f"{WORKSPACE_DIR}/Cargo.toml"
 POOL_LINK_PACKAGE = "dynamo-pool-link"
 POOL_LINK_CONTRACT_FILES = ("schema/pool_link.capnp", "src/wire/tunnel_contract.rs")
-POOL_LINK_CONSTANT_FILES = ("src/wire.rs", "src/wire/control.rs")
-# A constant item, `pub`, `pub(crate)` or private, up to the `;` that ends its last line.
-CONSTANT_ITEM = re.compile(r"^(?:pub(?:\([^)]*\))? )?const [A-Z][A-Z0-9_]*\b.*?;$",
-                           re.MULTILINE | re.DOTALL)
+POOL_LINK_CONSTANT_FILES = ("src/wire.rs", "src/wire/control.rs", "src/wire/protocol.rs")
+# Hashed when present; marked absent otherwise.
+POOL_LINK_OPTIONAL_CONSTANT_FILES = ("src/wire/stream.rs",)
+# The start of a top-level constant item: `const`, `pub const` or `pub(...) const`, at column 0,
+# with an upper-case name (so `const fn` is not one).
+CONSTANT_START = re.compile(r"^(?:pub(?:\([^)]*\))? )?const [A-Z][A-Z0-9_]*\b", re.MULTILINE)
+
+
+def constant_items(text):
+    """Every top-level constant item of Rust source `text`, from its `const` to the `;` that ends
+    it outside brackets, string literals and line comments, so a block-valued item is whole."""
+    items = []
+    position = 0
+    for start in CONSTANT_START.finditer(text):
+        if start.start() < position:
+            continue
+        end = constant_item_end(text, start.end())
+        items.append(text[start.start():end + 1])
+        position = end + 1
+    return items
+
+
+def constant_item_end(text, index):
+    """The index of the `;` that ends the constant item whose body starts at `index`."""
+    depth = 0
+    while index < len(text):
+        char = text[index]
+        if char == '"':
+            index += 1
+            while index < len(text) and text[index] != '"':
+                index += 2 if text[index] == "\\" else 1
+        elif text.startswith("//", index):
+            newline = text.find("\n", index)
+            index = len(text) if newline < 0 else newline
+            continue
+        elif char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == ";" and depth == 0:
+            return index
+        index += 1
+    raise ValueError("unterminated constant item")
 
 
 def select_matrix(supported_tags, contract_digest):
@@ -133,11 +174,14 @@ def pool_link_contract(source_dir):
             raise ValueError(f"{POOL_LINK_PACKAGE} contract file missing: {file}")
         lines.append(f"{POOL_LINK_PACKAGE}:{relative}="
                      f"{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
-    for relative in POOL_LINK_CONSTANT_FILES:
+    for relative in (*POOL_LINK_CONSTANT_FILES, *POOL_LINK_OPTIONAL_CONSTANT_FILES):
         file = source_dir / relative
         if not file.is_file():
+            if relative in POOL_LINK_OPTIONAL_CONSTANT_FILES:
+                lines.append(f"{POOL_LINK_PACKAGE}:{relative}=absent\n")
+                continue
             raise ValueError(f"{POOL_LINK_PACKAGE} contract file missing: {file}")
-        constants = CONSTANT_ITEM.findall(file.read_text())
+        constants = constant_items(file.read_text())
         if relative == "src/wire.rs" and not any(
                 item.startswith("pub const PROTOCOL_VERSION:") for item in constants):
             raise ValueError(f"no PROTOCOL_VERSION constant in {file}")

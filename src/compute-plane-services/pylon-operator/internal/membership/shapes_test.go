@@ -218,10 +218,10 @@ func TestRoutableRefusals(t *testing.T) {
 		"the namespace's routing key label is removed and, once the withdrawal finished, restored, or when the InferenceEndpoint is recreated", v.Message)
 	assert.Equal(t, pylonv1alpha1.L2CoverageReasonNotRoutable, Coverage(snapshot(refusedPod, memberPod), v).Reason)
 
-	// Withdrawing, or at another generation: not reported.
-	withdrawing := st
-	withdrawing.Withdrawing = true
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, withdrawing, time.Time{}).Reason)
+	// Without a declared generation, or at another one: not reported.
+	undeclared := st
+	undeclared.Generation = 0
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, Routable(snapshot(refusedPod, memberPod), true, undeclared, time.Time{}).Reason)
 	redeclared := st
 	redeclared.Generation = declared + 1
 	v = Routable(snapshot(refusedPod, memberPod), true, redeclared, time.Time{})
@@ -251,7 +251,7 @@ func TestRoutableRefusals(t *testing.T) {
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): a pod that has not applied the
 // declared generation reads Pending for NotAppliedGrace after the
-// declaration was written, then DeclarationNotApplied; configuration
+// generation was declared, then DeclarationNotApplied; configuration
 // refusals rank above it; a Pylon without the withdrawal gauges is
 // unaffected.
 func TestRoutableDeclarationNotApplied(t *testing.T) {
@@ -286,7 +286,7 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	v = Routable(snapshot(older, undeclared), true, st, written.Add(NotAppliedGrace))
 	assert.Equal(t, metav1.ConditionFalse, v.Status)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, v.Reason)
-	assert.Contains(t, v.Message, "have not applied the declaration at generation 1796083200000, written at 2026-12-07T12:00:00Z")
+	assert.Contains(t, v.Message, "have not applied the declaration at generation 1796083200000, declared at 2026-12-07T12:00:00Z")
 	assert.Equal(t, pylonv1alpha1.L2CoverageReasonNotRoutable, Coverage(snapshot(older), v).Reason)
 
 	unknownWritten := st
@@ -315,20 +315,22 @@ func TestRoutableDeclarationNotApplied(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(older), false, st, written).Reason)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, Routable(snapshot(oldPylon), false, st, written).Reason)
 
-	// Withdrawing: not a declaration to apply.
-	withdrawing := st
-	withdrawing.Withdrawing = true
-	withdrawing.Generation = 0
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotAccepted, Routable(snapshot(older), true, withdrawing, written.Add(time.Hour)).Reason)
+	// No declared generation: nothing to apply.
+	noGeneration := st
+	noGeneration.Generation = 0
+	v = Routable(snapshot(older), true, noGeneration, written)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.NotContains(t, v.Message, "have not applied")
 
 	// An older Pylon reads as before.
 	v = Routable(snapshot(oldPylon), true, st, written.Add(time.Hour))
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
 	assert.Contains(t, v.Message, "Stargate's reason is in the transport pods' logs")
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
-		true, st, written.Add(time.Hour)).Reason)
-	assert.Equal(t, metav1.ConditionFalse, Routable(snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
-		true, st, written.Add(time.Hour)).Status, "no Stargate replica yet: False, as before")
+	nothing := snapshot(Pod{Name: "x", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}})
+	v = Routable(nothing, true, st, written.Add(time.Minute))
+	assert.Equal(t, metav1.ConditionUnknown, v.Status, "no Stargate replica yet: Unknown, never False")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(nothing, true, st, written.Add(time.Hour)).Reason, "bounded")
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): the replica-list seed's credential
@@ -399,7 +401,67 @@ func TestNotAppliedTerminatingAndNamed(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonMember, v.Reason)
 	assert.Equal(t, `1 of 2 transport pods are members of 1 Stargate replica ("sg-0"); transport pods pylon-llama-a have not applied the declaration at generation 1796083200000`, v.Message)
 	assert.NotContains(t, Routable(snapshot(terminating, member), true, st, written.Add(time.Hour)).Message, "have not applied", "a pod being deleted")
-	withdrawing := st
-	withdrawing.Withdrawing, withdrawing.Generation = true, 0
-	assert.NotContains(t, Routable(snapshot(older, member), true, withdrawing, written).Message, "have not applied")
+	undeclared := st
+	undeclared.Generation = 0
+	assert.NotContains(t, Routable(snapshot(older, member), true, undeclared, written).Message, "have not applied", "no declared generation")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): while no pod reports a Stargate replica, a
+// pod whose pool proxy has not started (no L2 series: Pylon waits for its
+// backend's health check) is reported from readiness and never bounded;
+// pods whose proxies run are Pending for NotAppliedGrace from the later of
+// the declaration and the earliest start of a running proxy pod, then
+// NotMember.
+func TestUnlisted(t *testing.T) {
+	declaredAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 2, Generation: declared, DeclaredAt: declaredAt,
+		Seed: "the L2 discovery seed https://seed.example (--l2-discovery-seed)"}
+	later := declaredAt.Add(24 * time.Hour)
+	noProxy := Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Started: declaredAt, Sample: Sample{Stargates: map[string]bool{}}}
+	dialing := func(name string, started time.Time) Pod {
+		return Pod{Name: name, Running: true, Scraped: true, Started: started, Sample: Sample{Proxy: true, Stargates: map[string]bool{}, Withdrawal: &Withdrawal{}}}
+	}
+
+	// The pool proxy has not started: never NotMember, never bounded.
+	v := Routable(snapshot(noProxy), false, st, later)
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, v.Reason)
+	v = Routable(snapshot(noProxy), true, st, later)
+	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Contains(t, v.Message, "No transport pod has started its pool proxy yet")
+
+	// Dialing from the declaration on: Pending for the grace, then NotMember.
+	pod := dialing("pylon-llama-a", declaredAt.Add(-time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod), false, st, declaredAt.Add(NotAppliedGrace-time.Second)).Reason)
+	v = Routable(snapshot(pod), false, st, declaredAt.Add(NotAppliedGrace))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Equal(t, "No transport pod reports a Stargate replica 3m0s after generation 1796083200000 was declared (2026-12-07T12:00:00Z), "+
+		"so Pylon reaches no Stargate replica. Check the L2 discovery seed https://seed.example (--l2-discovery-seed) and that Stargate's QUIC ingress "+
+		"is reachable from the transport pods (for example a NetworkPolicy or firewall); the transport pods' logs show the dial errors", v.Message)
+
+	// A routine restart long after the declaration is a fresh start.
+	restarted := later.Add(-time.Minute)
+	pod = dialing("pylon-llama-a", restarted)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod), true, st, later).Reason)
+	v = Routable(snapshot(pod), true, st, restarted.Add(NotAppliedGrace))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "3m0s after the earliest running transport pod started (2026-12-08T11:59:00Z)")
+
+	// A set that includes an old pod listing nothing is not starting.
+	old := dialing("pylon-llama-b", declaredAt.Add(time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(pod, old), true, st, later).Reason)
+	// A pod whose proxy has not started does not anchor the clock, however
+	// long it has run.
+	waiting := noProxy
+	waiting.Name = "pylon-llama-c"
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod, waiting), true, st, later).Reason)
+	// An unknown start leaves the declaration.
+	unknown := dialing("pylon-llama-a", time.Time{})
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(unknown), true, st, later).Reason)
+	// An unknown declaration counts from now: never early.
+	noDeclaredAt := st
+	noDeclaredAt.DeclaredAt = time.Time{}
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(unknown), true, noDeclaredAt, later).Reason)
 }

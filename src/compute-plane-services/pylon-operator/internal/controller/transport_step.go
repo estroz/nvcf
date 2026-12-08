@@ -188,7 +188,14 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		rc.SetL2Routable(metav1.ConditionFalse, verdict.Reason, verdict.Message)
 		rc.SetL2Coverage(metav1.ConditionFalse, pylonv1alpha1.L2CoverageReasonNotRoutable,
 			fmt.Sprintf("L2Routable is False with reason %s", verdict.Reason))
-		status.Stargates, status.Replicas = 0, nil
+		switch {
+		case !st.Withdrawing:
+			status.Stargates, status.Replicas = 0, nil
+		case w.fresh:
+			// The pods withdrawing: what the latest read after the removal
+			// shows, as on deletion.
+			status.Stargates, status.Replicas = int32(len(w.members)), w.snap.Replicas()
+		}
 	}
 	return nil
 }

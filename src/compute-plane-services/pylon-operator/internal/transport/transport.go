@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -95,7 +96,7 @@ type State struct {
 	ScaledToZero bool
 	// NotAccepted is true when no declaration was rendered: no pool objects
 	// are written and an existing transport is scaled to zero, unless
-	// Withdrawing.
+	// Withdrawing. L2Routable is then NotAccepted (FastNegative).
 	NotAccepted bool
 	// Withdrawing is true while a pool withdrawn in place keeps its
 	// transport running, so its pods can withdraw before it is scaled to
@@ -110,14 +111,25 @@ type State struct {
 	// Generation is the generation of the declaration rendered in this
 	// reconcile; 0 without one.
 	Generation int64
-	// DeclaredAt is when the declaration was last written
+	// DeclaredAt is when the current generation was declared
 	// (status.l2.declaredAt); zero when unknown. The transport step sets it.
 	DeclaredAt time.Time
+	// Seed names the Stargate replicas the transport pods dial, for
+	// condition messages: the discovery seed or the fixed replicas.
+	Seed string
 	// DeclarationWritten is true when this reconcile wrote pool.json: it
 	// created the declaration ConfigMap or changed its content.
 	DeclarationWritten bool
 	// Problem is set when the pool could not be rendered.
 	Problem *Problem
+}
+
+// seed names the Stargate replicas cfg has the transport pods dial.
+func seed(cfg config.Config) string {
+	if cfg.L2.DiscoverySeed != "" {
+		return fmt.Sprintf("the L2 discovery seed %s (--l2-discovery-seed)", cfg.L2.DiscoverySeed)
+	}
+	return fmt.Sprintf("the L2 seeds %s (--l2-seed)", strings.Join(cfg.L2.Seeds, ", "))
 }
 
 // FastNegative is an L2Routable verdict reached without scraping Pylon.
@@ -126,21 +138,33 @@ type FastNegative struct {
 	Message string
 }
 
+// D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): while the declaration is refused,
+// during its withdrawal and after, L2Routable is False with NotAccepted (and
+// L2Coverage False with NotRoutable); the conditions are never removed, so
+// they emit no new Warning while the refusal lasts.
+//
 // FastNegative returns the L2Routable verdict that precedes any scrape:
-// ScaledToZero, then NotAccepted. ok is false otherwise, and the membership
-// observer decides from the pods' metrics.
+// NotAccepted, also while a refused pool is withdrawn in place and its pods
+// may still be members, then ScaledToZero. ok is false otherwise, and the
+// membership observer decides from the pods' metrics.
 func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	switch {
+	case s.NotAccepted && s.Withdrawing:
+		return FastNegative{
+			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
+			Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
+				"once every pod has left the pool or the removal bound has passed",
+		}, true
+	case s.NotAccepted:
+		return FastNegative{
+			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
+			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
+		}, true
 	case s.ScaledToZero:
 		return FastNegative{
 			Reason: pylonv1alpha1.L2RoutableReasonScaledToZero,
 			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
 				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
-		}, true
-	case s.NotAccepted && !s.Withdrawing:
-		return FastNegative{
-			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
 		}, true
 	}
 	return FastNegative{}, false
@@ -198,7 +222,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		replicas = 0
 	}
 	desired := Deployment(ep, r.config, replicas)
-	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil}
+	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil, Seed: seed(r.config)}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("deployment", desired.Name))
 
 	existing := &appsv1.Deployment{}

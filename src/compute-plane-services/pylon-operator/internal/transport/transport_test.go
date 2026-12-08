@@ -267,6 +267,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 	assert.Equal(t, State{
 		DeploymentName:     "pylon-llama",
 		PodLabels:          map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
+		Seed:               "the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed)",
 		DesiredReplicas:    1,
 		Generation:         decl.Declaration.Generation,
 		DeclarationWritten: true,
@@ -575,8 +576,9 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	assert.True(t, st.NotAccepted)
 	assert.True(t, st.Withdrawing)
 	assert.False(t, st.ScaledDown)
-	_, ok = st.FastNegative()
-	assert.False(t, ok, "membership is the observer's to judge while the pods withdraw")
+	verdict, ok = st.FastNegative()
+	assert.True(t, ok, "NotAccepted while the pods withdraw, whatever they report")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotAccepted, verdict.Reason)
 
 	// Withdrawn: scaled to zero once; the declaration is the caller's.
 	st = f.reconcileWith(ep, nil)
@@ -1308,6 +1310,15 @@ func TestRemoveDeclaration(t *testing.T) {
 	}
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11): the seed a NotMember message names.
+func TestSeedNamesWhatThePodsDial(t *testing.T) {
+	cfg := testConfig()
+	assert.Equal(t, "the L2 discovery seed "+testSeed+" (--l2-discovery-seed)", seed(cfg))
+	cfg.L2.DiscoverySeed = ""
+	cfg.L2.Seeds = []string{"10.0.0.1:4433", "10.0.0.2:4433=sg-1.l2.example"}
+	assert.Equal(t, "the L2 seeds 10.0.0.1:4433, 10.0.0.2:4433=sg-1.l2.example (--l2-seed)", seed(cfg))
+}
+
 func TestFastNegative(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1323,16 +1334,26 @@ func TestFastNegative(t *testing.T) {
 			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
 		},
 		{
-			name:  "withdrawing is the observer's to judge",
+			name:  "not accepted while withdrawing, whatever the pods report",
 			state: State{DeploymentName: "d", NotAccepted: true, Withdrawing: true, DesiredReplicas: 1},
+			want: &FastNegative{
+				Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
+				Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
+					"once every pod has left the pool or the removal bound has passed",
+			},
 		},
 		{
-			name:  "scaled to zero comes first",
-			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
+			name:  "scaled to zero",
+			state: State{DeploymentName: "d", ScaledToZero: true},
 			want: &FastNegative{
 				Reason:  pylonv1alpha1.L2RoutableReasonScaledToZero,
 				Message: `Transport Deployment "d" is scaled to zero while Ready is False with reason ModelNameMismatch`,
 			},
+		},
+		{
+			name:  "not accepted comes first",
+			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
 		},
 	}
 	for _, tt := range tests {

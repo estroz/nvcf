@@ -120,28 +120,38 @@ const (
 	// until a higher generation is declared; the operator reports it and
 	// does not raise the generation on its own.
 	L2RoutableReasonPoolWithdrawnByStargate L2RoutableReason = "PoolWithdrawnByStargate"
-	// L2RoutableReasonNotAccepted: L2Accepted is False, so no pool runs.
+	// L2RoutableReasonNotAccepted: L2Accepted is False: the declaration is
+	// refused, so no pool runs. It stays while the pool is withdrawn in place
+	// and after, whatever the pods still report, and the condition is never
+	// removed.
 	L2RoutableReasonNotAccepted L2RoutableReason = "NotAccepted"
 	// L2RoutableReasonScaledToZero: the transport is scaled to zero because
-	// of a model name mismatch.
+	// of a model name mismatch. NotAccepted ranks above it.
 	L2RoutableReasonScaledToZero L2RoutableReason = "ScaledToZero"
 	// L2RoutableReasonTransportPodsNotRunning: no transport pod runs.
 	L2RoutableReasonTransportPodsNotRunning L2RoutableReason = "TransportPodsNotRunning"
 	// L2RoutableReasonWaitingForUpstream: Ready is False and no pod is a
-	// member: Pylon waits for the backend before it joins L2.
+	// member: Pylon waits for the backend before it joins L2. It starts its
+	// pool proxy only once the backend answers its health check, so its pods
+	// may export no L2 metrics yet.
 	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
-	// L2RoutableReasonPending: status False, the transport pods report no
-	// Stargate replica yet; or status Unknown, the pool was declared again a
-	// moment ago and no read shows a transport pod a member yet, or a pod has
-	// not applied the declared generation yet.
+	// L2RoutableReasonPending: always status Unknown, never False: Ready is
+	// True but Pylon has not started its pool proxy yet; the pods' proxies
+	// report no Stargate replica yet, for at most three minutes from the
+	// later of the generation's declaration and the earliest start of a
+	// running transport pod; the pool was declared
+	// again a moment ago and no read shows a transport pod a member yet; or a
+	// pod has not applied the declared generation yet.
 	L2RoutableReasonPending L2RoutableReason = "Pending"
 	// L2RoutableReasonDeclarationNotApplied: a transport pod has not applied
 	// the declared generation (withdrawn at an earlier one, or started
-	// without a declaration) three minutes after the declaration was written.
+	// without a declaration) three minutes after it was declared.
 	L2RoutableReasonDeclarationNotApplied L2RoutableReason = "DeclarationNotApplied"
 	// L2RoutableReasonNotMember: the transport pods report Stargate replicas,
 	// but none counts a pod a member, for example because Stargate refused
-	// the announcement.
+	// the announcement; or Stargate refused the pool for a configuration
+	// reason; or the pods' proxies have reported no Stargate replica for
+	// three minutes (see Pending).
 	L2RoutableReasonNotMember L2RoutableReason = "NotMember"
 	// L2RoutableReasonMetricsUnavailable: status Unknown. No pod is known to
 	// be a member, and the metrics of a running transport pod could not be
@@ -160,7 +170,8 @@ const (
 	// L2CoverageReasonPartial: some reported Stargate replica counts no
 	// transport pod a member.
 	L2CoverageReasonPartial L2CoverageReason = "Partial"
-	// L2CoverageReasonNotRoutable: L2Routable is False.
+	// L2CoverageReasonNotRoutable: L2Routable is False. With NotAccepted it
+	// stays while the pool is withdrawn in place and after.
 	L2CoverageReasonNotRoutable L2CoverageReason = "NotRoutable"
 	// L2CoverageReasonPending: status Unknown, L2Routable is Unknown with
 	// reason Pending.

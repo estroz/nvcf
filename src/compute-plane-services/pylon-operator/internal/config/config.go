@@ -66,13 +66,15 @@ const (
 	// unreachable backend must not hold every worker.
 	DefaultMaxConcurrentReconciles = 8
 	// DefaultTransportTerminationGracePeriodSeconds is the transport pods'
-	// terminationGracePeriodSeconds. It must exceed Pylon's shutdown: the
-	// drain budget (pylon-lib DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, 90 s, which
-	// includes the 2 s draining report) and then up to 5 s to stop its tasks
-	// (stargate-runtime TASK_SHUTDOWN_TIMEOUT), 95 s in all. With the
-	// Kubernetes default of 30 s, requests longer than 30 s were cut off on
-	// every rollout and scale-down.
-	DefaultTransportTerminationGracePeriodSeconds = 100
+	// terminationGracePeriodSeconds. It must exceed Pylon's shutdown, about
+	// 100 s at worst with Pylon's defaults: the request drain (pylon-lib
+	// DEFAULT_SHUTDOWN_DRAIN_TIMEOUT, 90 s, which includes the 2 s draining
+	// report; in-flight requests end by then), up to 5 s to stop the pool
+	// link's tasks, then up to 5 s to stop its other tasks in parallel (each
+	// stargate-runtime TASK_SHUTDOWN_TIMEOUT). 110 s leaves a margin. With
+	// the Kubernetes default of 30 s, requests longer than 30 s were cut off
+	// on every rollout and scale-down.
+	DefaultTransportTerminationGracePeriodSeconds = 110
 	// DefaultInputTPSCapacity is the default --l2-input-tps-capacity: the
 	// input tokens per second Pylon assumes for a model until it has measured
 	// the backend, passed as --initial-input-tps. 100 is the value NVCF
@@ -120,7 +122,8 @@ type Config struct {
 	// TransportReplicas is the replica count of each transport Deployment.
 	TransportReplicas int32
 	// TransportTerminationGracePeriodSeconds is the transport pods'
-	// terminationGracePeriodSeconds; above Pylon's shutdown (95 s).
+	// terminationGracePeriodSeconds, at least 1; above Pylon's shutdown
+	// (about 100 s at worst).
 	TransportTerminationGracePeriodSeconds int64
 	// ProbeInterval is the period of the backend health probe.
 	ProbeInterval time.Duration
@@ -188,7 +191,7 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.ScrapeInterval, "scrape-interval", DefaultScrapeInterval, "Period of the transport pod metrics scrape, which refreshes L2Routable and L2Coverage.")
 	fs.IntVar(&c.MaxConcurrentReconciles, "max-concurrent-reconciles", DefaultMaxConcurrentReconciles, "InferenceEndpoints reconciled at once.")
 	fs.Int64Var(&c.TransportTerminationGracePeriodSeconds, "transport-termination-grace-period-seconds", DefaultTransportTerminationGracePeriodSeconds,
-		"terminationGracePeriodSeconds of the transport pods; keep it above Pylon's shutdown (90 s drain plus 5 s), so in-flight requests finish on a rollout or scale-down.")
+		"terminationGracePeriodSeconds of the transport pods, at least 1; keep it above Pylon's shutdown (about 100 s at worst: a 90 s request drain, then up to 10 s of teardown), so in-flight requests finish on a rollout or scale-down.")
 	fs.StringVar(&c.MetricsBindAddress, "metrics-bind-address", metricsserver.DefaultBindAddress, "Address the metrics endpoint binds to. Use 0 to disable it.")
 	fs.StringVar(&c.HealthProbeBindAddress, "health-probe-bind-address", DefaultHealthProbeBindAddress, "Address the health probe endpoint binds to.")
 	fs.BoolVar(&c.LeaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")

@@ -77,12 +77,13 @@ const testGeneration = int64(1796346000000)
 
 func testConfig() config.Config {
 	return config.Config{
-		ClusterID:         "spark-berlin",
-		PylonImage:        "nvcr.io/nvidia/pylon:0.15.2",
-		TransportReplicas: 1,
-		ProbeInterval:     probeInterval,
-		ScrapeInterval:    scrapeInterval,
-		OperatorNamespace: operatorNamespace,
+		ClusterID:                              "spark-berlin",
+		PylonImage:                             "nvcr.io/nvidia/pylon:0.15.2",
+		TransportReplicas:                      1,
+		TransportTerminationGracePeriodSeconds: config.DefaultTransportTerminationGracePeriodSeconds,
+		ProbeInterval:                          probeInterval,
+		ScrapeInterval:                         scrapeInterval,
+		OperatorNamespace:                      operatorNamespace,
 		L2: config.L2Config{
 			DiscoverySeed:    "https://stargate.l2.example:443",
 			CAConfigMap:      testCAConfigMap,

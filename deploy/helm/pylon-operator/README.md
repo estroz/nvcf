@@ -110,7 +110,7 @@ checks types, names, the seed formats and the durations.
 | `pylon.image.pullPolicy` | `IfNotPresent` | Transport container pull policy. `--pylon-image-pull-policy`. |
 | `watchNamespaces` | `[]` | Namespaces to watch. Empty watches all. `--watch-namespaces`, comma-separated. |
 | `transport.replicas` | `1` | Replicas of each transport Deployment, the pool's proxy replicas. `--transport-replicas`. |
-| `transport.terminationGracePeriodSeconds` | `100` | `terminationGracePeriodSeconds` of the transport pods. Keep it above Pylon's shutdown, 95 s with Pylon's defaults (a 90 s drain, then up to 5 s to stop its tasks), so in-flight requests finish on a rollout or scale-down. `--transport-termination-grace-period-seconds`. |
+| `transport.terminationGracePeriodSeconds` | `110` | `terminationGracePeriodSeconds` of the transport pods, at least 1. Keep it above Pylon's shutdown, about 100 s at worst with Pylon's defaults (requests end within its 90 s drain, then up to 10 s to stop its tasks), so in-flight requests finish on a rollout or scale-down. `--transport-termination-grace-period-seconds`. |
 | `l2.discoverySeed` | `""` | The environment's seed, `http(s)://HOST[:PORT]` of the regional Stargate gRPC ingress. Pylon follows the replica list from it. `--l2-discovery-seed`. |
 | `l2.seeds` | `[]` | Instead of `l2.discoverySeed`, fixed Stargate replicas, `HOST:PORT` or `HOST:PORT=SERVER_NAME`. Local clusters and tests. `--l2-seeds`, comma-separated. |
 | `l2.tlsServerName` | `""` | TLS server name of every `l2.seeds` entry that names none. `--l2-tls-server-name`. |
@@ -246,6 +246,20 @@ member, `L2Routable` stays True and its message names the pods that have
 not applied the declaration. When the discovery seed refuses the pool's
 credential, no Stargate replica is listed and `L2Routable` is `NotMember`
 with `not_authorized`; the seed is not counted as a Stargate replica.
+`Pending` is always `Unknown`, never `False`. Pylon starts its pool proxy, and
+exports its L2 metrics, only once the backend answers its health check; until
+then `L2Routable` is `WaitingForUpstream` while `Ready` is `False`, else
+`Pending`, however long the backend takes to start. While the pods' proxies
+run but report no Stargate replica, both `L2Routable` and `L2Coverage` read
+`Unknown` with reason `Pending`, without a Warning, for three minutes from the
+later of the generation's declaration and the earliest start of a running
+transport pod. After that `L2Routable` is `False` with reason `NotMember` and
+a Warning; the message names the seed the pods dial (`l2.discoverySeed` or
+`l2.seeds`) and Stargate's QUIC ingress to check. While the declaration is
+refused (`L2Accepted` `False`, for example without the routing key label),
+during the withdrawal and after it, `L2Routable` reads `False`
+(`NotAccepted`) and `L2Coverage` `False` (`NotRoutable`), whatever the pods
+still report; the conditions are never removed.
 
 A deletion or an in-place withdrawal waits until every transport pod has
 left the pool: withdrawn at the generation being withdrawn, or never
@@ -316,7 +330,7 @@ CRD.
 
 ### Transport grace period
 
-An operator that sets `transport.terminationGracePeriodSeconds` (default 100)
+An operator that sets `transport.terminationGracePeriodSeconds` (default 110)
 for the first time, or with a new value, changes every transport pod
 template, so each transport Deployment rolls once. The old pods still stop
 with the 30 s Kubernetes default during that rollout.

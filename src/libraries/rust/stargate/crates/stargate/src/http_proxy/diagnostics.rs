@@ -47,6 +47,8 @@ pub(super) struct DebugStateResponse {
     /// D-DSC-01, D-DSC-05: the WatchStargates list and each member pool's coverage.
     #[serde(skip_serializing_if = "Option::is_none")]
     replica_discovery: Option<crate::control_plane::DiscoveryDebug>,
+    /// D-SG-23, D-API-06: the drain set and each pool's drain and completion.
+    drains: crate::drains::debug::DrainsDebug,
 }
 
 pub(super) async fn http_list_models(
@@ -70,6 +72,8 @@ pub(super) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugS
         // D-DSC-05 (SRD OBS-11): coverage gaps are an operator signal. `/debug/state` is
         // behind `--require-upstream-auth` when it is set (D-SEC-09).
         replica_discovery: app.discovery_debug.as_ref().map(|source| source.snapshot()),
+        // D-API-06 (SRD OBS-05), D-SG-23 (SRD SLO-07): drains and their completion.
+        drains: crate::drains::debug::drains_debug(app.state.as_ref()),
     })
 }
 

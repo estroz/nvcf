@@ -604,6 +604,41 @@ struct Args {
         value_name = "N"
     )]
     readiness_stabilization_window: u32,
+    /// Top-down drains (SDD D-SG-23): the drain ConfigMaps, comma-separated: the managed set,
+    /// then the break-glass set (usually `l2-drains,l2-drains-breakglass`), watched in
+    /// `--drains-namespace`. Unset: drains are off (no Kubernetes client, readiness unchanged).
+    /// Set: `/readyz` is 503 until both were read once. A pool's own announced desired state is
+    /// ignored either way.
+    #[arg(
+        long,
+        env = "STARGATE_DRAIN_CONFIGMAPS",
+        value_delimiter = ',',
+        value_name = "MANAGED,BREAKGLASS"
+    )]
+    drain_configmaps: Vec<String>,
+    /// Namespace of the drain ConfigMaps; defaults to `--pod-namespace`.
+    #[arg(long, env = "STARGATE_DRAINS_NAMESPACE", value_name = "NAMESPACE")]
+    drains_namespace: Option<String>,
+    /// Longest a break-glass drain entry may last: its `endsAt` must be at most this long after
+    /// this replica first saw the entry, or the entry is invalid.
+    #[arg(
+        long,
+        default_value_t = stargate::drains::DEFAULT_BREAKGLASS_MAX.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_DRAIN_BREAKGLASS_MAX_MS",
+        value_name = "MS"
+    )]
+    drain_breakglass_max_ms: u64,
+    /// When both drain ConfigMaps have not been read this long after startup, log at error and
+    /// set `l2_drain_sync_overdue`. The replica stays not ready until they are read.
+    #[arg(
+        long,
+        default_value_t = stargate::drains::DEFAULT_SYNC_ALERT.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_DRAIN_SYNC_ALERT_MS",
+        value_name = "MS"
+    )]
+    drain_sync_alert_ms: u64,
 }
 
 #[tokio::main]
@@ -756,11 +791,70 @@ mod tests {
 
     use super::startup::{
         DiscoveryAndForwarding, WorkerAuthStartup, bind_reverse_tunnel_from_args,
-        make_discovery_with_resolver_and_addresses, make_resolver, pool_control_config_from_args,
-        proxy_retry_config_from_args, proxy_transport_config_from_args, runtime_config_from_args,
+        drain_config_from_args, make_discovery_with_resolver_and_addresses, make_resolver,
+        pool_control_config_from_args, proxy_retry_config_from_args,
+        proxy_transport_config_from_args, runtime_config_from_args,
         watch_stargates_config_from_args, worker_auth_startup_from_args,
     };
     use super::*;
+
+    // D-SG-23 (SRD MDL-07, RES-12): drains are off without `--drain-configmaps`; with it, both
+    // names and a namespace are required; the break-glass maximum and sync alert default to
+    // 4 h and 60 s.
+    #[test]
+    fn drain_flags_build_the_drain_config() {
+        use stargate::drains::DrainSourceConfig;
+
+        let config = drain_config_from_args(&parse_args("")).expect("off by default");
+        assert!(config.source.is_none());
+        assert_eq!(config.breakglass_max, Duration::from_secs(4 * 60 * 60));
+        assert_eq!(config.sync_alert, Duration::from_secs(60));
+
+        let config = drain_config_from_args(&parse_args(
+            "--drain-configmaps l2-drains,l2-drains-breakglass --pod-namespace l2 \
+             --drain-breakglass-max-ms 3600000 --drain-sync-alert-ms 5000",
+        ))
+        .expect("watching two ConfigMaps");
+        match config.source {
+            Some(DrainSourceConfig::ConfigMaps {
+                namespace,
+                managed,
+                breakglass,
+            }) => {
+                assert_eq!(namespace, "l2", "the pod namespace by default");
+                assert_eq!(managed, "l2-drains");
+                assert_eq!(breakglass, "l2-drains-breakglass");
+            }
+            other => panic!("unexpected source {other:?}"),
+        }
+        assert_eq!(config.breakglass_max, Duration::from_secs(3600));
+        assert_eq!(config.sync_alert, Duration::from_secs(5));
+        let config = drain_config_from_args(&parse_args(
+            "--drain-configmaps a,b --pod-namespace l2 --drains-namespace drains",
+        ))
+        .unwrap();
+        assert!(matches!(
+            config.source,
+            Some(DrainSourceConfig::ConfigMaps { namespace, .. }) if namespace == "drains"
+        ));
+
+        for (args, expected) in [
+            (
+                "--drain-configmaps l2-drains --pod-namespace l2",
+                "two names",
+            ),
+            ("--drain-configmaps a,b,c --pod-namespace l2", "two names"),
+            ("--drain-configmaps a,a --pod-namespace l2", "must differ"),
+            (
+                "--drain-configmaps a,b",
+                "--drains-namespace or --pod-namespace",
+            ),
+        ] {
+            let error = drain_config_from_args(&parse_args(args)).expect_err(args);
+            assert_error_contains(&error, expected);
+        }
+        assert_parse_error("--drain-sync-alert-ms 0", "--drain-sync-alert-ms");
+    }
 
     // D-SG-08 (SRD DSC-06, DSC-07), D-SG-07 (SRD SEL-04), D-PRL-03 (SRD PRL-03), D-SG-21 (SRD
     // RES-08): the pool control flags default to the SDD values, the goAway drain follows the

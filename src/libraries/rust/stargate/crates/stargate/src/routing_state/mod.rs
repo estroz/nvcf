@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use tonic::Status;
 use tracing::warn;
 
+use crate::drains::Drains;
 use crate::metrics::StargateMetrics;
 use stargate_proto::pb::{InferenceServerRegistration, InferenceServerStatus, ModelStats};
 
@@ -38,8 +39,8 @@ pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_view::{
-    AdmitRefusal, AdmittedMember, AnnouncedDrain, CoverageReportInput, LeaseTicket,
-    MemberAdmission, MemberEnd, MemberSlot, PoolMember, PoolView, RegistrationBlock,
+    AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
+    MemberAnnouncement, MemberEnd, MemberSlot, PoolDrain, PoolMember, PoolView, RegistrationBlock,
     TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
@@ -58,6 +59,8 @@ pub struct StargateState {
     routing: clusters::RoutingLifecycle,
     /// Pools that are members through control streams (D-SG-08).
     pools: PoolView,
+    /// The replica's drain set (D-SG-23); disabled unless the runtime configures a source.
+    drains: Drains,
 }
 
 impl StargateState {
@@ -79,7 +82,20 @@ impl StargateState {
             registrations: registration::RegistrationRegistry::default(),
             routing: clusters::RoutingLifecycle::new(Some(metrics.clone())),
             pools: PoolView::new(Some(metrics)),
+            drains: Drains::disabled(),
         }
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11): every control session reads its member's drain from here.
+    /// Uses `drains` as the replica's drain set.
+    pub(crate) fn with_drains(mut self, drains: Drains) -> Self {
+        self.drains = drains;
+        self
+    }
+
+    /// The replica's drain set (D-SG-23).
+    pub(crate) fn drains(&self) -> &Drains {
+        &self.drains
     }
 
     /// How long a model stays known (`503`, not `404`) after its last backend leaves; zero disables.

@@ -39,7 +39,8 @@
 //!   verify leaves the current principal, which is revalidated at once. Token contents are
 //!   never logged.
 //! - SDD 3.6, D-PRL-01 (SRD PRL-01, DSC-04, MDL-10): `poolHello` announces models, backend kind,
-//!   features, routing key, desired state, drain deadline, weight and connected Stargates.
+//!   features, routing key, weight and connected Stargates. Its `desiredState` and
+//!   `drainDeadlineUnixMs` are ignored: drains come from the L2 control plane (D-SG-23).
 //! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07) and SDD 3.3, D-SG-08 (SRD DSC-06, DSC-07, PRL-02,
 //!   DSC-14): membership, leases, incarnations and revisions (with the member table in
 //!   `routing_state::pool_view`).
@@ -50,7 +51,14 @@
 //!   shutdown, then no new requests, in-flight requests finish, and the tunnel closes with
 //!   `StreamStopCode::GoAway` at the latest at the deadline. The goAway drain has its own
 //!   budget, shorter than the process shutdown budget.
-//! - SDD 3.4, D-SG-23 (SRD MDL-07, UC-3): the pool's drain from its desired state and deadline.
+//! - SDD 3.4, D-SG-23 (SRD MDL-07, DSC-11, UC-3): drains managed top-down. The member's drain
+//!   is computed from the replica's effective drain set (`crate::drains`), with the principal's
+//!   pool ID, cluster ID, region and routing key and the member's declared models, whatever
+//!   the pool reports; it is re-evaluated whenever the drain set changes (an entry added,
+//!   changed or removed, or an `endsAt` passing), with no frame from the proxy. The pool view
+//!   combines the members' drains into the pool's, which placement reads (`PoolDrainDeadline`).
+//!   The `drain` control frame to the proxy is a later slice; it is sent only to a peer that
+//!   negotiated protocol version 3 ([`ControlHandshake::protocol_version`]).
 //! - SDD 3.7, D-DSC-05 (SRD DSC-05, OBS-11): the Stargate replicas each member reports reaching.
 //!
 //! # Frame rules
@@ -112,16 +120,17 @@ use tracing::{debug, info, warn};
 
 use dynamo_pool_link::names::{BackendKind, parse_declared_features};
 use stargate_protocol::control::{
-    Ack, ControlFrame, DesiredState, GoAway, PoolHello, StateUpdate, TokenRefresh, Withdraw,
-    read_control_frame, write_control_frame,
+    Ack, ControlFrame, GoAway, PoolHello, StateUpdate, TokenRefresh, Withdraw, read_control_frame,
+    write_control_frame,
 };
 use stargate_protocol::{ProtocolError, StreamStopCode};
 
 use crate::auth::projected::WarnedClaims;
 use crate::auth::{AuthPurpose, AuthRefusal, AuthRefusalReason, PoolPrincipal, PoolRight};
+use crate::drains::{DrainSnapshot, MemberDrain, PoolAttributes, unix_now_ms};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
-    AnnouncedDrain, LeaseTicket, MemberAdmission, MemberEnd, MemberSlot, PoolMember,
+    LeaseTicket, MemberAdmission, MemberAnnouncement, MemberEnd, MemberSlot, PoolDrain, PoolMember,
     RegistrationIdentity, StargateState, TombstoneTicket, WithdrawFence,
 };
 
@@ -152,7 +161,8 @@ pub struct PoolControlConfig {
     pub freshness: Duration,
     /// The `stateUpdate` heartbeat interval announced to pool proxies (D-PRL-03).
     pub heartbeat: Duration,
-    /// Drain deadline applied when a pool announces `draining` without one (D-SG-23).
+    /// Deadline of a drain entry without one, counted from when this replica first saw the
+    /// entry (D-SG-23).
     pub default_drain_deadline: Duration,
     /// Drain period announced in `goAway` on graceful shutdown, and the longest time a tunnel
     /// keeps its in-flight requests after it (D-SG-21). Must be shorter than the process
@@ -171,7 +181,7 @@ impl PoolControlConfig {
     pub const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
     /// SDD D-PRL-03 and D-SG-08: state heartbeat (1 s).
     pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(1);
-    /// SDD D-SG-23: default drain deadline (Proposed 5 min).
+    /// SDD D-SG-23: default drain deadline, after first sight of the entry (Proposed 5 min).
     pub const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(5 * 60);
     /// SDD D-PRL-02: how long a withdrawal tombstone is held (Proposed 10 min).
     pub const DEFAULT_WITHDRAW_TOMBSTONE: Duration = Duration::from_secs(10 * 60);
@@ -286,6 +296,9 @@ pub(super) struct ControlHandshake {
     pub(super) principal: Arc<PoolPrincipal>,
     pub(super) replica_id: String,
     pub(super) incarnation: u64,
+    /// The protocol version negotiated in the handshake (D-API-04). The `drain` frame (D-SG-23,
+    /// D-API-05) goes only to a peer at version 3 or later.
+    pub(super) protocol_version: u16,
 }
 
 /// Why a session stopped.
@@ -330,16 +343,14 @@ struct AcceptedHello {
     announced: Vec<String>,
     /// Announced models the namespace declares: the models this replica registers.
     models: BTreeSet<String>,
-    /// This replica's announced desired state.
-    drain: AnnouncedDrain,
     /// Generation of the announced declaration (D-PRL-02); `None` when it has none.
     generation: Option<u64>,
 }
 
 struct Membership {
     member: Arc<PoolMember>,
-    /// The pool's drain deadline from the member table.
-    drain: watch::Receiver<Option<Instant>>,
+    /// The pool's drain from the member table (D-SG-23).
+    drain: watch::Receiver<Option<PoolDrain>>,
     drain_open: bool,
 }
 
@@ -352,9 +363,14 @@ struct ControlSession {
     principal: Arc<PoolPrincipal>,
     replica_id: String,
     incarnation: u64,
+    /// See [`ControlHandshake::protocol_version`].
+    protocol_version: u16,
     url: String,
     send: SendStream,
     membership: Option<Membership>,
+    /// The replica's effective drain set (D-SG-23); a change re-evaluates the member's drain.
+    drain_set: watch::Receiver<Arc<DrainSnapshot>>,
+    drain_set_open: bool,
     hello: Option<AcceptedHello>,
     shares: ReplicaShares,
     /// Highest revision applied on this stream.
@@ -382,6 +398,7 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
         principal,
         replica_id,
         incarnation,
+        protocol_version,
     } = handshake;
     let tunnel = TunnelConnection::RawQuic(RawQuicConnectionHandle::new(connection.clone()));
     let accept = tokio::select! {
@@ -404,6 +421,7 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
     let url = format!("l2-pool://{}/{}", principal.pool_id, replica_id);
     let freshness = runtime.proxy.pool_control.freshness;
     let hello_deadline = Some(Instant::now() + runtime.proxy.config.connect_timeout);
+    let drain_set = runtime.state.drains().subscribe();
     let session = ControlSession {
         runtime,
         connection,
@@ -411,9 +429,12 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
         principal,
         replica_id,
         incarnation,
+        protocol_version,
         url,
         send,
         membership: None,
+        drain_set,
+        drain_set_open: true,
         hello: None,
         shares: ReplicaShares::new(freshness),
         revision: 0,
@@ -478,6 +499,16 @@ async fn drain_changed_or_pending(membership: Option<&mut Membership>) -> bool {
     }
 }
 
+/// Waits for a change of the drain set while `drain_set` is `Some`; `false` once it closed.
+async fn drain_set_changed_or_pending(
+    drain_set: Option<&mut watch::Receiver<Arc<DrainSnapshot>>>,
+) -> bool {
+    match drain_set {
+        Some(drain_set) => drain_set.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
 impl ControlSession {
     fn pool_id(&self) -> &str {
         &self.principal.pool_id
@@ -509,6 +540,7 @@ impl ControlSession {
                 .membership
                 .as_ref()
                 .map(|membership| membership.member.ended().clone());
+            let watch_drain_set = self.drain_set_open && self.membership.is_some();
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break Exit::Shutdown,
@@ -523,6 +555,17 @@ impl ControlSession {
                         membership.drain_open = false;
                     }
                     self.reapply().await;
+                }
+                // D-SG-23 (SRD MDL-07, DSC-11), D-PERF-03 (SRD PER-07): a drain-set change
+                // reaches the member at once, with no frame from the proxy.
+                changed = drain_set_changed_or_pending(
+                    watch_drain_set.then_some(&mut self.drain_set),
+                ) => {
+                    if changed {
+                        self.refresh_drain();
+                    } else {
+                        self.drain_set_open = false;
+                    }
                 }
                 _ = sleep_until_or_pending(wake) => self.reapply().await,
                 _ = sleep_until_or_pending(self.hello_deadline) => break Exit::NoHello,
@@ -563,8 +606,12 @@ impl ControlSession {
     /// that moment); the timer then fires at once.
     fn next_wake(&self) -> Option<Instant> {
         let membership = self.membership.as_ref()?;
-        let drain = *membership.drain.borrow();
-        self.shares.next_change(self.evaluated_at, drain)
+        let deadline = membership
+            .drain
+            .borrow()
+            .as_ref()
+            .map(|drain| drain.deadline);
+        self.shares.next_change(self.evaluated_at, deadline)
     }
 
     fn on_member_ended(&mut self) -> Option<Exit> {
@@ -609,7 +656,7 @@ impl ControlSession {
     async fn on_frame(&mut self, frame: ControlFrame) -> Option<Exit> {
         let receipt = Receipt::now();
         let (label, outcome) = match frame {
-            ControlFrame::PoolHello(hello) => ("pool_hello", self.on_hello(hello, receipt).await),
+            ControlFrame::PoolHello(hello) => ("pool_hello", self.on_hello(hello).await),
             ControlFrame::StateUpdate(update) => {
                 ("state_update", self.on_state_update(update, receipt).await)
             }
@@ -669,29 +716,56 @@ impl ControlSession {
         models
     }
 
-    // D-SG-23 (SRD MDL-07, UC-3): the pool's desired state as this replica announces it.
-    /// This replica's announced desired state: `draining` with its deadline (or none, and the
-    /// pool view applies its default from the pool's first drain announcement), `active`, or,
-    /// for an unknown desired state, the last announced value.
-    fn member_drain(&self, hello: &PoolHello, receipt: Receipt) -> AnnouncedDrain {
-        match hello.desired_state {
-            // Unknown: keep the last announced value (pool-link `PoolHello::desired_state`).
-            None => self
-                .hello
-                .as_ref()
-                .map_or(AnnouncedDrain::Active, |hello| hello.drain),
-            Some(DesiredState::Active) => AnnouncedDrain::Active,
-            Some(DesiredState::Draining) => AnnouncedDrain::Draining(
-                hello
-                    .drain_deadline_unix_ms
-                    .map(|deadline| receipt.instant_of(deadline)),
-            ),
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3): the member's drain comes from the effective drain
+    // set and the stream's authenticated attributes, never from the pool's announcement
+    // (`poolHello.desiredState` and `drainDeadlineUnixMs` are ignored).
+    /// This member's drain now: the entries in force whose selectors match the principal's pool
+    /// ID, cluster ID, region and routing key and the member's `models`. Marks the current drain
+    /// set seen.
+    fn member_drain(&mut self, models: &BTreeSet<String>) -> Option<MemberDrain> {
+        let snapshot = self.drain_set.borrow_and_update().clone();
+        snapshot.drain_for(
+            &PoolAttributes {
+                pool_id: &self.principal.pool_id,
+                cluster_id: &self.principal.identity.cluster_id,
+                region: &self.principal.region,
+                routing_key: self.principal.routing_key.as_deref(),
+                models,
+            },
+            unix_now_ms(),
+        )
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11, UC-3): re-evaluate the member's drain without a frame; the
+    // pool view republishes the pool's drain when it changed.
+    /// Recomputes the member's drain and records it with the member's models.
+    fn refresh_drain(&mut self) {
+        let Some(models) = self.hello.as_ref().map(|hello| hello.models.clone()) else {
+            return;
+        };
+        let drain = self.member_drain(&models);
+        let Some(membership) = &self.membership else {
+            return;
+        };
+        if self
+            .runtime
+            .state
+            .pools()
+            .set_member_drain(&membership.member, drain.clone(), &models)
+        {
+            debug!(
+                pool_id = %self.pool_id(),
+                replica_id = %self.replica_id,
+                draining = drain.is_some(),
+                drains = ?drain.as_ref().map(|drain| &drain.names),
+                "member drain re-evaluated"
+            );
         }
     }
 
     // D-PRL-01 (SRD PRL-01, DSC-04, MDL-10), D-SEC-05 (SRD PSA-09, PSA-10), D-SEC-07 (SRD
     // PSA-11), D-PRL-07 (SRD DSC-12): validate and apply an announcement.
-    async fn on_hello(&mut self, hello: PoolHello, receipt: Receipt) -> FrameOutcome {
+    async fn on_hello(&mut self, hello: PoolHello) -> FrameOutcome {
         if hello.replica_id != self.replica_id || hello.incarnation != self.incarnation {
             return FrameOutcome::Rejected(
                 "poolHello replica_id and incarnation must match the handshake".to_string(),
@@ -740,7 +814,7 @@ impl ControlSession {
             .map(|model| model.name.clone())
             .collect();
         let models = self.declared_models(&announced);
-        let drain = self.member_drain(&hello, receipt);
+        let drain = self.member_drain(&models);
         if self.membership.is_none()
             && let Err(reason) = self.join(hello.declaration_generation).await
         {
@@ -750,20 +824,23 @@ impl ControlSession {
         self.shares.retain(&models);
         self.hello = Some(AcceptedHello {
             announced,
-            models,
-            drain,
+            models: models.clone(),
             generation: hello.declaration_generation,
         });
         let connected: BTreeSet<String> = hello.connected_stargates.iter().cloned().collect();
+        let draining = drain.as_ref().map(|drain| drain.names.clone());
         if let Some(membership) = &self.membership {
             // D-PRL-02 (SRD PRL-02, DSC-07): the member's announced generation, recorded on
-            // every hello, decides whether a later withdrawal ends it.
+            // every hello, decides whether a later withdrawal ends it. D-SG-23 (SRD MDL-07):
+            // a pool that joins while an entry selects it drains from its first hello.
             self.runtime.state.pools().announce(
                 &membership.member,
-                drain,
-                self.runtime.proxy.pool_control.default_drain_deadline,
-                connected,
-                hello.declaration_generation,
+                MemberAnnouncement {
+                    drain,
+                    models,
+                    connected_stargates: connected,
+                    declaration_generation: hello.declaration_generation,
+                },
             );
         }
         info!(
@@ -774,8 +851,9 @@ impl ControlSession {
             backend_kind = %backend_kind,
             features = ?features.known,
             models = ?self.hello.as_ref().map(|hello| &hello.models),
-            draining = matches!(drain, AnnouncedDrain::Draining(_)),
+            drains = ?draining,
             weight = ?hello.weight,
+            protocol_version = self.protocol_version,
             connected_stargates = hello.connected_stargates.len(),
             declaration_generation = ?hello.declaration_generation,
             "pool announcement applied"
@@ -835,7 +913,8 @@ impl ControlSession {
             }
         };
         let generation = running.generation();
-        generation.set_pool_drain_deadline(*admitted.drain.borrow());
+        generation
+            .set_pool_drain_deadline(admitted.drain.borrow().as_ref().map(|drain| drain.deadline));
         let installed = generation
             .begin_reverse_connection_install()
             .is_some_and(|install| install.finish(self.tunnel.clone()));
@@ -1153,6 +1232,9 @@ impl ControlSession {
             self.shares.retain(&hello.models);
             self.reapply().await;
         }
+        // D-SG-23 (SRD MDL-07): narrowed models, or a changed region in the registry, change
+        // what the drain set selects.
+        self.refresh_drain();
     }
 
     // D-SG-07 (SRD SEL-04, PRL-04), D-PRL-08 (SRD PRL-03): publish this replica's share into its
@@ -1162,9 +1244,17 @@ impl ControlSession {
         else {
             return;
         };
-        let drain = *membership.drain.borrow_and_update();
+        let drain = membership
+            .drain
+            .borrow_and_update()
+            .as_ref()
+            .map(|drain| drain.deadline);
         let now = Instant::now();
         self.evaluated_at = now;
+        // D-SG-23 (SRD SLO-07): the replica's in-flight count, for drain completion.
+        membership
+            .member
+            .set_in_flight(self.shares.in_flight(&hello.models, now));
         let update = self.shares.registration_update(
             &ReplicaIdentity {
                 pool_id: &self.principal.pool_id,

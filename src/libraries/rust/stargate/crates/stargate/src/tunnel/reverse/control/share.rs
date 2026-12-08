@@ -79,17 +79,6 @@ impl Receipt {
             unix_ms: unix_ms(SystemTime::now()),
         }
     }
-
-    /// The monotonic instant of a wall-clock time `unix_ms`, relative to this receipt.
-    pub(crate) fn instant_of(&self, unix_ms: u64) -> Instant {
-        if unix_ms >= self.unix_ms {
-            self.at + Duration::from_millis(unix_ms - self.unix_ms)
-        } else {
-            self.at
-                .checked_sub(Duration::from_millis(self.unix_ms - unix_ms))
-                .unwrap_or(self.at)
-        }
-    }
 }
 
 pub(crate) fn unix_ms(time: SystemTime) -> u64 {
@@ -223,6 +212,22 @@ impl ReplicaShares {
             return None;
         }
         Some(legacy_model_stats(&state.share))
+    }
+
+    // D-SG-23 (SRD SLO-07): drain completion counts the replica's running requests.
+    /// The replica's running requests at `now`: `num_running_queries` summed over `announced`,
+    /// or `None` when some announced model has no current count.
+    pub(crate) fn in_flight(&self, announced: &BTreeSet<String>, now: Instant) -> Option<u64> {
+        announced
+            .iter()
+            .map(|model| {
+                let state = self.models.get(model)?;
+                if now >= state.stats_fresh_until {
+                    return None;
+                }
+                state.share.stats.num_running_queries
+            })
+            .sum()
     }
 
     /// The registration update for this replica at `now`: every announced model, active with

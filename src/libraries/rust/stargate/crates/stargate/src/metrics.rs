@@ -140,6 +140,8 @@ define_stargate_metrics! {
         // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): WatchStargates admission, bounded labels.
         watch_stargates_streams_total("watch_stargates_streams_total", "WatchStargates streams accepted, by list view and how the caller authenticated", ["view", "auth"]);
         watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
+        // D-SG-23 (SRD RES-12): watch errors on the drain ConfigMaps; the last set stays.
+        l2_drain_watch_errors_total("l2_drain_watch_errors_total", "Watch errors on a drain ConfigMap, by source (managed, breakglass); the last drain set stays in force", ["source"]);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
@@ -165,6 +167,13 @@ define_stargate_metrics! {
         watch_stargates_stale_remote_sources("watch_stargates_stale_remote_sources", "Remote region WatchStargates sources that cannot be read; their replicas stay listed as last returned", []);
         // D-DSC-01 (SRD DSC-01): replica IDs must be unique across the environment.
         watch_stargates_duplicate_replica_ids("watch_stargates_duplicate_replica_ids", "Stargate replica IDs listed for more than one region in the environment list", []);
+        // D-SG-23 (SRD MDL-07, MDL-20, RES-12, SLO-07): top-down drains.
+        l2_drain_entries("l2_drain_entries", "Drain entries by source (managed, breakglass) and state (in_force, expired, invalid)", ["source", "state"]);
+        l2_pools_draining("l2_pools_draining", "Pools in this replica's view that a drain entry in force selects", []);
+        l2_drain_last_sync_timestamp_seconds("l2_drain_last_sync_timestamp_seconds", "Unix time of the last complete read of a drain ConfigMap, by source", ["source"]);
+        l2_drain_synced("l2_drain_synced", "1 once both drain ConfigMaps were read; until then the replica is not ready", []);
+        l2_drain_sync_overdue("l2_drain_sync_overdue", "1 while the first read of the drain ConfigMaps is later than --drain-sync-alert-ms", []);
+        l2_models_without_capacity("l2_models_without_capacity", "Models whose every pool in this replica's view drains (no capacity for new conversations)", []);
     }
 }
 
@@ -233,6 +242,10 @@ impl StargateMetrics {
         }
         metrics.set_watch_stargates_stale_remote_sources(0);
         metrics.set_watch_stargates_duplicate_replica_ids(0);
+        // D-SG-23 (SRD MDL-20, SLO-07): the pool view's drain gauges exist with or without a
+        // drain source; the drain set's own series start when it is enabled.
+        metrics.set_l2_pools_draining(0);
+        metrics.set_l2_models_without_capacity(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
                 metrics
@@ -300,6 +313,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, stateful_requests_total(routing_key: Option<&str>, model: &str, member: &str, action: &str) => [routing_key.unwrap_or(""), model, member, action];
         GenericCounter<AtomicU64>, watch_stargates_streams_total(view: &str, auth: &str) => [view, auth];
         GenericCounter<AtomicU64>, watch_stargates_refusals_total(reason: &str) => [reason];
+        GenericCounter<AtomicU64>, l2_drain_watch_errors_total(source: &str) => [source];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];
@@ -380,6 +394,48 @@ impl StargateMetrics {
         self.watch_stargates_stale_remote_sources
             .with_label_values::<&str>(&[])
             .set(stale.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-SG-23 (SRD MDL-07, RES-12): drain entries per source and state.
+    pub(crate) fn set_l2_drain_entries(&self, source: &str, state: &str, entries: usize) {
+        self.l2_drain_entries
+            .with_label_values(&[source, state])
+            .set(entries.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-SG-23 (SRD SLO-07): draining pools in the view.
+    pub(crate) fn set_l2_pools_draining(&self, pools: usize) {
+        self.l2_pools_draining
+            .with_label_values::<&str>(&[])
+            .set(pools.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-SG-23 (SRD MDL-20): the alert input for a drain that leaves a model without capacity.
+    pub(crate) fn set_l2_models_without_capacity(&self, models: usize) {
+        self.l2_models_without_capacity
+            .with_label_values::<&str>(&[])
+            .set(models.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-SG-23 (SRD RES-12): when each drain ConfigMap was last read.
+    pub(crate) fn set_l2_drain_last_sync_timestamp_seconds(&self, source: &str, unix_seconds: u64) {
+        self.l2_drain_last_sync_timestamp_seconds
+            .with_label_values(&[source])
+            .set(unix_seconds.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-SG-23 (SRD RES-12): the readiness gate's state.
+    pub(crate) fn set_l2_drain_synced(&self, synced: bool) {
+        self.l2_drain_synced
+            .with_label_values::<&str>(&[])
+            .set(i64::from(synced));
+    }
+
+    // D-SG-23 (SRD RES-12): the startup-bound alert.
+    pub(crate) fn set_l2_drain_sync_overdue(&self, overdue: bool) {
+        self.l2_drain_sync_overdue
+            .with_label_values::<&str>(&[])
+            .set(i64::from(overdue));
     }
 
     #[inline]

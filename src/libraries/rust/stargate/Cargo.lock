@@ -3366,6 +3366,8 @@ dependencies = [
  "http",
  "hyper-util",
  "jsonwebtoken",
+ "k8s-openapi",
+ "kube",
  "moka",
  "opentelemetry",
  "opentelemetry_sdk",

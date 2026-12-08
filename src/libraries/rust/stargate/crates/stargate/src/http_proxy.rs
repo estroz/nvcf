@@ -161,10 +161,14 @@ pub struct ProxyTrafficState {
     pub shutdown: CancellationToken,
 }
 
-/// Startup readiness signal; cancelled once the warmup condition is satisfied.
+/// Startup readiness signals: the warmup token, cancelled once the warmup condition is
+/// satisfied, and the drain-set token, cancelled once both drain ConfigMaps were read.
 #[derive(Clone)]
 pub struct ReadinessState {
     pub ready: CancellationToken,
+    /// D-SG-23 (SRD RES-12): not ready before the first read of the drain set, so a restart
+    /// never undrains a pool. Cancelled from the start when drains are off.
+    pub drains_synced: CancellationToken,
 }
 
 impl ReadinessState {
@@ -172,16 +176,30 @@ impl ReadinessState {
     pub fn already_ready() -> Self {
         let token = CancellationToken::new();
         token.cancel();
-        Self { ready: token }
+        Self {
+            ready: token.clone(),
+            drains_synced: token,
+        }
     }
 
     /// Returns a `ReadinessState` where the replica is not yet ready.
     pub fn warming_up(ready: CancellationToken) -> Self {
-        Self { ready }
+        Self {
+            ready,
+            ..Self::already_ready()
+        }
+    }
+
+    /// Also waits for `drains_synced` (D-SG-23).
+    pub fn with_drains_synced(self, drains_synced: CancellationToken) -> Self {
+        Self {
+            drains_synced,
+            ..self
+        }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.ready.is_cancelled()
+        self.ready.is_cancelled() && self.drains_synced.is_cancelled()
     }
 }
 
@@ -649,6 +667,33 @@ mod test_support {
 
         ready_token.cancel();
 
+        assert_eq!(readyz(State(app)).await, StatusCode::OK);
+    }
+
+    // D-SG-23 (SRD RES-12): `/readyz` is 503 until the drain set was read, warmup or not.
+    #[tokio::test]
+    async fn readyz_returns_503_until_the_drain_set_is_synced() {
+        let mut app = test_proxy_app_state();
+        let drains_synced = CancellationToken::new();
+        app.readiness = ReadinessState::already_ready().with_drains_synced(drains_synced.clone());
+        assert_eq!(
+            readyz(State(app.clone())).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drains_synced.cancel();
+        assert_eq!(readyz(State(app.clone())).await, StatusCode::OK);
+
+        let warmup = CancellationToken::new();
+        let drains_synced = CancellationToken::new();
+        app.readiness =
+            ReadinessState::warming_up(warmup.clone()).with_drains_synced(drains_synced.clone());
+        drains_synced.cancel();
+        assert_eq!(
+            readyz(State(app.clone())).await,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the warmup gate still holds"
+        );
+        warmup.cancel();
         assert_eq!(readyz(State(app)).await, StatusCode::OK);
     }
 

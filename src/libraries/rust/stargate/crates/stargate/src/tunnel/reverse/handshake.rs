@@ -306,6 +306,8 @@ async fn accept_v2_handshake(
                 principal: pool,
                 replica_id,
                 incarnation: handshake.incarnation,
+                // D-API-05 (SRD DSC-11): frames newer than the peer's version are never sent.
+                protocol_version,
             },
         ))
         .await;

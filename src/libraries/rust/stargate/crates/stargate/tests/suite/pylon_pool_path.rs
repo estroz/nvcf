@@ -33,6 +33,8 @@
 //!   join, serve, aggregate, stall and liveness, refresh, replica shutdown, withdraw.
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
+//! - D-SG-23 (MDL-07, UC-3): a pool drain comes from Stargate's drain set (here an in-process
+//!   feed standing for the drain ConfigMaps), not from the pool declaration.
 //! - D-DSC-02, D-DSC-03, D-DSC-04 (DSC-02, PRL-05, RES-07, DSC-09, RES-03): with one
 //!   environment seed, Pylon follows real Stargate's WatchStargates v2 list (with its pool
 //!   token) and pool-link's tunnel set dials a replica the list adds, drains one that turns
@@ -96,6 +98,7 @@ use stargate::auth::issuer_registry::IssuerRegistry;
 use stargate::auth::jwks::{HttpJwksFetcher, JwksCache, system_clock};
 use stargate::auth::refusal::AuthRefusalMetrics;
 use stargate::auth::{ProjectedTokenAuthenticator, TokenVerifier};
+use stargate::drains::{DrainConfig, DrainFeed, DrainSourceConfig, DrainSourceKind};
 use stargate::proxy::{PoolControlConfig, ReverseTunnelLiveness};
 use stargate::routing::{RoutedInferenceServerSnapshot, RoutingTargetKey};
 use stargate::runtime::StargateHandle;
@@ -1254,23 +1257,44 @@ async fn replica_shutdown_finishes_in_flight_requests_and_the_sibling_takes_new_
     }
 }
 
-// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02):
-// Pylon's own drain window. While its pool drains (desired state, D-SG-23), Stargate keeps offering
+// D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02),
+// D-SG-23 (SRD MDL-07, UC-3): Pylon's own drain window. While its pool drains (a drain entry
+// from Stargate's drain set; the declaration says nothing about drains), Stargate keeps offering
 // a replica that reports its own drain, so requests still reach that replica after its tunnels
 // stopped taking new streams: each gets pool-link's `draining` refusal before any response byte,
 // and Stargate retries it on the sibling replica of the same pool. The request already running
 // on the draining replica finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_them() {
-    let fixture = Arc::new(Fixture::start("sg-pool-drain-window", &[""]).await);
-    let deadline_unix_ms = (unix_secs(SystemTime::now()) + 600) * 1000;
-    let declaration = fixture.declaration(
-        "pool.json",
-        pool_declaration(json!({
-            "desired_state": "draining",
-            "drain_deadline_unix_ms": deadline_unix_ms,
-        })),
+    let drains = DrainFeed::new();
+    let fixture = Arc::new(
+        Fixture::start_with("sg-pool-drain-window", &[""], |config| {
+            config.drains = DrainConfig {
+                source: Some(DrainSourceConfig::Feed(drains.clone())),
+                ..DrainConfig::default()
+            };
+        })
+        .await,
     );
+    let deadline_unix_ms = (unix_secs(SystemTime::now()) + 600) * 1000;
+    let deadline = k8s_openapi::jiff::Timestamp::from_millisecond(deadline_unix_ms as i64)
+        .unwrap()
+        .to_string();
+    drains.publish(
+        DrainSourceKind::Managed,
+        Some(
+            [(
+                "pool-a.yaml".to_owned(),
+                format!(
+                    "reason: \"drain window test\"\nselect: {{pools: [\"{POOL_A}\"]}}\n\
+                     deadline: \"{deadline}\"\n"
+                ),
+            )]
+            .into(),
+        ),
+    );
+    drains.publish(DrainSourceKind::BreakGlass, None);
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
     // replica-a streams slowly (4 tokens of 800 ms), so one request holds its drain open.
     let mut a = Replica::start(
         &fixture,

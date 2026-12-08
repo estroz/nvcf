@@ -16,6 +16,7 @@
 pub mod auth;
 pub(crate) mod control_plane;
 pub mod discovery;
+pub mod drains;
 pub(crate) mod http_proxy;
 pub mod load_balancer;
 pub mod metrics;

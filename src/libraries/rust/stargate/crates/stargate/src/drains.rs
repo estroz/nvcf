@@ -1,0 +1,903 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Top-down drains: the drain set Stargate reads from the L2 control plane and enforces.
+//!
+//! Implements SDD 3.4, D-SG-23 (SRD MDL-07, MDL-20, DSC-11, RES-12, SLO-07, UC-3): drains are
+//! managed top-down. Each replica watches two ConfigMaps in its own namespace, the managed set
+//! (`l2-drains`, synced from git by Argo CD, SDD 5 D-DEP-17, not built in the POC) and the
+//! break-glass set (`l2-drains-breakglass`, written with `kubectl` in one region). Each data
+//! key `<name>.yaml` is one drain entry ([`entry`]). The effective set ([`set`]) is the union
+//! of every entry in force; a pool drains while any entry selects it, with the earliest
+//! deadline, whatever the pool reports. Every control session computes its member's drain from
+//! it (`tunnel::reverse::control`), and the pool view feeds the existing per-pool drain path, so
+//! placement (`first_turn_rendezvous`) takes no new conversations to a draining pool and keeps
+//! continuing turns until the deadline.
+//!
+//! - Source ([`watch`]): one `kube` watcher per ConfigMap name; a missing ConfigMap is an
+//!   empty set; a watch error keeps the last set (RES-12). SDD 4.3, D-PERF-03 (SRD PER-07): a
+//!   drain stops new conversations as soon as the replica's watch sees the change.
+//! - Readiness (RES-12): a replica with the feature on is not ready until it has read both
+//!   ConfigMaps once ([`Drains::synced`]); after `--drain-sync-alert-ms` it logs at error and
+//!   sets `l2_drain_sync_overdue`, and stays not ready, so a restart never undrains a pool.
+//! - A timer ([`run_expiry_timer`]) re-evaluates the set at the next `endsAt`.
+//! - Observability (SLO-07, MDL-20; SDD 3.8 D-API-06, SRD OBS-05): `/debug/state` `drains`
+//!   ([`debug`]) and the `l2_drain_*`, `l2_pools_draining` and `l2_models_without_capacity`
+//!   metrics. Each entry is logged when it applies, changes and ends, with its name and
+//!   reason (the SDD's audit line).
+//!
+//! With `--drain-configmaps` unset the feature is off: no Kubernetes client starts, readiness
+//! is unchanged and no pool drains ([`Drains::disabled`]). In both cases the pool's own
+//! `poolHello.desiredState` and `drainDeadlineUnixMs` are ignored.
+//!
+//! Deviation (D-SG-23): the `drain` control message to proxies is not sent yet; it needs
+//! pool-link's protocol version 3 (a later slice). Completion is reported in `/debug/state`
+//! only (per pool), not as a metric.
+
+pub(crate) mod debug;
+mod entry;
+mod set;
+mod watch;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
+use parking_lot::Mutex;
+use stargate_runtime::CriticalTaskGroup;
+use tokio::sync::watch as channel;
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+use crate::metrics::StargateMetrics;
+
+pub(crate) use entry::PoolAttributes;
+pub(crate) use set::{DrainSnapshot, EntryState, MemberDrain};
+pub use watch::DrainFeed;
+
+use entry::rfc3339;
+use set::{AppliedEntry, DrainTable};
+
+/// Default `--drain-breakglass-max-ms`: a break-glass entry ends at most 4 h after this replica
+/// first sees it (SDD D-SG-23).
+pub const DEFAULT_BREAKGLASS_MAX: Duration = Duration::from_secs(4 * 60 * 60);
+/// Default `--drain-sync-alert-ms`.
+pub const DEFAULT_SYNC_ALERT: Duration = Duration::from_secs(60);
+
+/// Which drain ConfigMap an entry comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DrainSourceKind {
+    /// The managed set (`l2-drains`), synced from git.
+    Managed,
+    /// The break-glass set (`l2-drains-breakglass`); every entry needs a bounded `endsAt`.
+    BreakGlass,
+}
+
+impl DrainSourceKind {
+    /// Both sources, managed first.
+    pub const ALL: [Self; 2] = [Self::Managed, Self::BreakGlass];
+
+    /// The `source` label in metrics and `/debug/state`: `managed` or `breakglass`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Managed => "managed",
+            Self::BreakGlass => "breakglass",
+        }
+    }
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::Managed => 0,
+            Self::BreakGlass => 1,
+        }
+    }
+}
+
+/// Where drain entries come from.
+#[derive(Clone, Debug)]
+pub enum DrainSourceConfig {
+    /// Watch these two ConfigMaps in `namespace` through the Kubernetes API (in-cluster or
+    /// kubeconfig credentials, `kube::Client::try_default`).
+    ConfigMaps {
+        namespace: String,
+        /// The managed set, usually `l2-drains`.
+        managed: String,
+        /// The break-glass set, usually `l2-drains-breakglass`.
+        breakglass: String,
+    },
+    /// Reads supplied in-process (tests, embedding); see [`DrainFeed`].
+    Feed(DrainFeed),
+}
+
+/// Top-down drain settings (SDD 3.4, D-SG-23).
+#[derive(Clone, Debug)]
+pub struct DrainConfig {
+    /// Where entries come from; `None` turns the feature off (`--drain-configmaps` unset).
+    pub source: Option<DrainSourceConfig>,
+    /// Longest a break-glass entry may last after this replica first sees it
+    /// (`--drain-breakglass-max-ms`).
+    pub breakglass_max: Duration,
+    /// When the first read of both ConfigMaps has not completed by then, log at error and set
+    /// `l2_drain_sync_overdue` (`--drain-sync-alert-ms`). The replica stays not ready either
+    /// way.
+    pub sync_alert: Duration,
+}
+
+impl Default for DrainConfig {
+    fn default() -> Self {
+        Self {
+            source: None,
+            breakglass_max: DEFAULT_BREAKGLASS_MAX,
+            sync_alert: DEFAULT_SYNC_ALERT,
+        }
+    }
+}
+
+impl DrainConfig {
+    /// Checks the durations: both non-zero.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.breakglass_max.is_zero() {
+            return Err("the break-glass maximum must be greater than zero".to_string());
+        }
+        if self.sync_alert.is_zero() {
+            return Err("the drain sync alert must be greater than zero".to_string());
+        }
+        Ok(())
+    }
+}
+
+/// What a [`Drains`] needs besides its source.
+#[derive(Clone, Debug)]
+pub(crate) struct DrainSettings {
+    /// Deadline of an entry without one, after this replica first saw it
+    /// (`PoolControlConfig::default_drain_deadline`).
+    pub(crate) default_deadline: Duration,
+    pub(crate) breakglass_max: Duration,
+    /// ConfigMap names per source, for `/debug/state`; empty for a feed.
+    pub(crate) configmaps: [String; 2],
+}
+
+#[derive(Default)]
+struct SourceStatus {
+    synced: AtomicBool,
+    /// Unix milliseconds of the last complete read; 0 before the first.
+    last_read_unix_ms: AtomicU64,
+    watch_errors: AtomicU64,
+}
+
+/// A source's read status, for `/debug/state`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SourceStatusView {
+    pub(crate) configmap: String,
+    pub(crate) synced: bool,
+    pub(crate) last_read_unix_ms: Option<u64>,
+    pub(crate) watch_errors: u64,
+}
+
+/// Per entry, the value that was in force when last logged (`None`: none was).
+type LoggedEntries = BTreeMap<(DrainSourceKind, String), Option<AppliedEntry>>;
+
+struct Inner {
+    enabled: bool,
+    configmaps: [String; 2],
+    table: Mutex<DrainTable>,
+    published: channel::Sender<Arc<DrainSnapshot>>,
+    /// Cancelled once both sources were read (at once when the feature is off).
+    synced: CancellationToken,
+    sources: [SourceStatus; 2],
+    metrics: Option<Arc<StargateMetrics>>,
+    /// Each entry's value in force as last logged, for the apply, change and end log lines.
+    logged: Mutex<LoggedEntries>,
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3): the replica's drain set, held whatever the pools
+// report and kept through watch errors.
+/// The replica's drain set: the table of both ConfigMaps, the published effective set, and the
+/// sync state. Cheap to clone; every clone shares the same set.
+#[derive(Clone)]
+pub(crate) struct Drains {
+    inner: Arc<Inner>,
+}
+
+impl Default for Drains {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl fmt::Debug for Drains {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Drains")
+            .field("enabled", &self.inner.enabled)
+            .field("synced", &self.is_synced())
+            .field("entries", &self.snapshot().entries.len())
+            .finish()
+    }
+}
+
+impl Drains {
+    /// The feature off: an empty set that never changes, synced from the start.
+    pub(crate) fn disabled() -> Self {
+        let drains = Self::build(
+            false,
+            DrainSettings {
+                default_deadline: Duration::ZERO,
+                breakglass_max: Duration::ZERO,
+                configmaps: Default::default(),
+            },
+            None,
+        );
+        drains.inner.synced.cancel();
+        drains
+    }
+
+    /// An enabled, empty set, not yet synced. Its sources feed it with [`Self::apply_read`].
+    pub(crate) fn new(settings: DrainSettings, metrics: Option<Arc<StargateMetrics>>) -> Self {
+        let drains = Self::build(true, settings, metrics);
+        if let Some(metrics) = &drains.inner.metrics {
+            metrics.set_l2_drain_synced(false);
+            metrics.set_l2_drain_sync_overdue(false);
+            for source in DrainSourceKind::ALL {
+                metrics
+                    .l2_drain_watch_errors_total(source.label())
+                    .inc_by(0);
+            }
+        }
+        drains.publish_entry_metrics(unix_now_ms());
+        drains
+    }
+
+    fn build(
+        enabled: bool,
+        settings: DrainSettings,
+        metrics: Option<Arc<StargateMetrics>>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                enabled,
+                configmaps: settings.configmaps,
+                table: Mutex::new(DrainTable::new(
+                    settings.default_deadline,
+                    settings.breakglass_max,
+                )),
+                published: channel::Sender::new(Arc::new(DrainSnapshot::default())),
+                synced: CancellationToken::new(),
+                sources: Default::default(),
+                metrics,
+                logged: Mutex::new(BTreeMap::new()),
+            }),
+        }
+    }
+
+    /// Whether drains come from a source (`--drain-configmaps` set).
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.inner.enabled
+    }
+
+    /// Whether both sources were read at least once (always, when the feature is off).
+    pub(crate) fn is_synced(&self) -> bool {
+        self.inner.synced.is_cancelled()
+    }
+
+    /// Cancelled once both sources were read at least once; the readiness gate.
+    pub(crate) fn synced(&self) -> CancellationToken {
+        self.inner.synced.clone()
+    }
+
+    /// A receiver of the effective set. It is notified when the set changes and when an
+    /// `endsAt` passes, so a holder re-evaluates its pool without a frame.
+    pub(crate) fn subscribe(&self) -> channel::Receiver<Arc<DrainSnapshot>> {
+        self.inner.published.subscribe()
+    }
+
+    /// The effective set now.
+    pub(crate) fn snapshot(&self) -> Arc<DrainSnapshot> {
+        self.inner.published.borrow().clone()
+    }
+
+    /// A source's read status.
+    pub(crate) fn source_status(&self, source: DrainSourceKind) -> SourceStatusView {
+        let status = &self.inner.sources[source.index()];
+        let last = status.last_read_unix_ms.load(Ordering::Acquire);
+        SourceStatusView {
+            configmap: self.inner.configmaps[source.index()].clone(),
+            synced: status.synced.load(Ordering::Acquire),
+            last_read_unix_ms: (last != 0).then_some(last),
+            watch_errors: status.watch_errors.load(Ordering::Relaxed),
+        }
+    }
+
+    // D-SG-23 (SRD MDL-07, DSC-11, RES-12): a complete read replaces the source's entries,
+    // invalid entries are logged and counted, and the first read marks the source synced.
+    /// Applies a complete read of `source`'s ConfigMap (`None`: it does not exist), publishes
+    /// the effective set when it changed, and marks the source synced.
+    pub(crate) fn apply_read(
+        &self,
+        source: DrainSourceKind,
+        read: Option<&BTreeMap<String, String>>,
+    ) {
+        if !self.inner.enabled {
+            return;
+        }
+        let now = unix_now_ms();
+        let outcome = {
+            let mut table = self.inner.table.lock();
+            let outcome = table.read(source, read, now);
+            if outcome.changed {
+                self.inner
+                    .published
+                    .send_replace(Arc::new(table.snapshot()));
+            }
+            outcome
+        };
+        for (name, error) in &outcome.invalid {
+            warn!(
+                source = source.label(),
+                drain = %name,
+                error = %error,
+                "drain entry is invalid; ignoring it (its last valid value, if any, stays in force)"
+            );
+        }
+        for name in &outcome.removed {
+            info!(source = source.label(), drain = %name, "drain entry removed");
+        }
+        if outcome.changed {
+            self.log_transitions(now);
+            self.publish_entry_metrics(now);
+        }
+        let status = &self.inner.sources[source.index()];
+        status.last_read_unix_ms.store(now, Ordering::Release);
+        if let Some(metrics) = &self.inner.metrics {
+            metrics.set_l2_drain_last_sync_timestamp_seconds(source.label(), now / 1000);
+        }
+        if !status.synced.swap(true, Ordering::AcqRel) {
+            info!(
+                source = source.label(),
+                configmap = %self.inner.configmaps[source.index()],
+                exists = read.is_some(),
+                entries = read.map_or(0, BTreeMap::len),
+                "drain ConfigMap read for the first time"
+            );
+        }
+        if DrainSourceKind::ALL.iter().all(|source| {
+            self.inner.sources[source.index()]
+                .synced
+                .load(Ordering::Acquire)
+        }) && !self.inner.synced.is_cancelled()
+        {
+            self.inner.synced.cancel();
+            if let Some(metrics) = &self.inner.metrics {
+                metrics.set_l2_drain_synced(true);
+            }
+            info!("drain set synced: both drain ConfigMaps read");
+        }
+    }
+
+    // D-SG-23 (SRD RES-12): without the control plane, the last set stays.
+    /// Counts a watch error of `source`; the last set stays in force.
+    pub(crate) fn record_watch_error(&self, source: DrainSourceKind, error: &dyn fmt::Display) {
+        self.inner.sources[source.index()]
+            .watch_errors
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(metrics) = &self.inner.metrics {
+            metrics.l2_drain_watch_errors_total(source.label()).inc();
+        }
+        warn!(
+            source = source.label(),
+            configmap = %self.inner.configmaps[source.index()],
+            error = %error,
+            "drain ConfigMap watch error; keeping the last drain set"
+        );
+    }
+
+    /// Re-evaluates the set at the current time: notifies every subscriber (an `endsAt`
+    /// passed), and refreshes the logs and metrics.
+    pub(crate) fn reevaluate(&self) {
+        self.inner.published.send_modify(|_| {});
+        let now = unix_now_ms();
+        self.log_transitions(now);
+        self.publish_entry_metrics(now);
+    }
+
+    fn publish_entry_metrics(&self, now_unix_ms: u64) {
+        let Some(metrics) = &self.inner.metrics else {
+            return;
+        };
+        let counts = self.snapshot().counts(now_unix_ms);
+        for source in DrainSourceKind::ALL {
+            for (column, state) in EntryState::ALL.iter().enumerate() {
+                metrics.set_l2_drain_entries(
+                    source.label(),
+                    state.label(),
+                    counts[source.index()][column],
+                );
+            }
+        }
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): the audit line for each entry applying, changing and ending,
+    // with its name and reason (the ticket).
+    fn log_transitions(&self, now_unix_ms: u64) {
+        let snapshot = self.snapshot();
+        let mut logged = self.inner.logged.lock();
+        let mut current = BTreeMap::new();
+        for entry in &snapshot.entries {
+            let key = (entry.source, entry.name.clone());
+            let applies = entry
+                .applied
+                .as_ref()
+                .filter(|applied| applied.in_force(now_unix_ms));
+            let previously_applied = logged.get(&key).and_then(Option::as_ref);
+            match (previously_applied, applies) {
+                (None, Some(applied)) => info!(
+                    source = entry.source.label(),
+                    drain = %entry.name,
+                    reason = %applied.entry.reason,
+                    deadline = %rfc3339(applied.deadline_unix_ms),
+                    ends_at = applied.entry.ends_at_unix_ms.map(rfc3339),
+                    "drain entry in force"
+                ),
+                (Some(before), Some(applied)) if before != applied => info!(
+                    source = entry.source.label(),
+                    drain = %entry.name,
+                    reason = %applied.entry.reason,
+                    deadline = %rfc3339(applied.deadline_unix_ms),
+                    ends_at = applied.entry.ends_at_unix_ms.map(rfc3339),
+                    "drain entry changed"
+                ),
+                (Some(before), None) if entry.applied.is_some() => info!(
+                    source = entry.source.label(),
+                    drain = %entry.name,
+                    reason = %before.entry.reason,
+                    "drain entry ended at its endsAt"
+                ),
+                _ => {}
+            }
+            current.insert(key, applies.cloned());
+        }
+        *logged = current;
+    }
+}
+
+/// Wall-clock now, Unix milliseconds.
+pub(crate) fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// The monotonic instant of the wall-clock time `unix_ms`, relative to now. Placement and
+/// timers use monotonic time; drain entries state wall-clock times.
+pub(crate) fn instant_at_unix_ms(unix_ms: u64) -> Instant {
+    let now = Instant::now();
+    let now_unix_ms = unix_now_ms();
+    if unix_ms >= now_unix_ms {
+        now + Duration::from_millis(unix_ms - now_unix_ms)
+    } else {
+        now.checked_sub(Duration::from_millis(now_unix_ms - unix_ms))
+            .unwrap_or(now)
+    }
+}
+
+// D-SG-23 (SRD MDL-07, UC-3): an entry stops applying at its endsAt without any read.
+/// Re-evaluates `drains` at every `endsAt` as it passes, until `shutdown`.
+pub(crate) async fn run_expiry_timer(drains: Drains, shutdown: CancellationToken) {
+    let mut snapshots = drains.subscribe();
+    loop {
+        let now = unix_now_ms();
+        let next = snapshots.borrow_and_update().next_end_after(now);
+        let wait = next.map(|at| Duration::from_millis(at - now));
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            changed = snapshots.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = sleep_or_pending(wait) => {
+                if next.is_some_and(|at| unix_now_ms() >= at) {
+                    drains.reevaluate();
+                }
+            }
+        }
+    }
+}
+
+async fn sleep_or_pending(wait: Option<Duration>) {
+    match wait {
+        Some(wait) => tokio::time::sleep(wait).await,
+        None => std::future::pending().await,
+    }
+}
+
+// D-SG-23 (SRD RES-12): past the startup bound the replica stays not ready and alerts.
+/// Logs at error and sets `l2_drain_sync_overdue` when `drains` is not synced `after` its
+/// start; clears the gauge once it syncs.
+pub(crate) async fn run_sync_alert(
+    drains: Drains,
+    after: Duration,
+    metrics: Option<Arc<StargateMetrics>>,
+    shutdown: CancellationToken,
+) {
+    let synced = drains.synced();
+    tokio::select! {
+        _ = shutdown.cancelled() => return,
+        _ = synced.cancelled() => return,
+        _ = tokio::time::sleep(after) => {}
+    }
+    let unsynced: Vec<&str> = DrainSourceKind::ALL
+        .iter()
+        .filter(|source| !drains.source_status(**source).synced)
+        .map(|source| source.label())
+        .collect();
+    error!(
+        unsynced = ?unsynced,
+        after_ms = after.as_millis() as u64,
+        "drain ConfigMaps not read in time; this replica stays not ready until they are"
+    );
+    if let Some(metrics) = &metrics {
+        metrics.set_l2_drain_sync_overdue(true);
+    }
+    tokio::select! {
+        _ = shutdown.cancelled() => {}
+        _ = synced.cancelled() => {
+            if let Some(metrics) = &metrics {
+                metrics.set_l2_drain_sync_overdue(false);
+            }
+            info!("drain set synced after the sync alert");
+        }
+    }
+}
+
+// D-SG-23 (SRD MDL-07, RES-12), D-PERF-03 (SRD PER-07): start the source, the endsAt timer and
+// the sync alert; no Kubernetes client when the feature is off.
+/// Builds the replica's drain set for `config` and starts its tasks on `tasks`. With no
+/// source, returns [`Drains::disabled`] and starts nothing. Fails when the Kubernetes client
+/// cannot be built: a replica with the feature on and no client could never become ready.
+pub(crate) async fn start(
+    config: &DrainConfig,
+    default_deadline: Duration,
+    metrics: &Arc<StargateMetrics>,
+    tasks: &CriticalTaskGroup,
+) -> anyhow::Result<Drains> {
+    let Some(source) = &config.source else {
+        return Ok(Drains::disabled());
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    let configmaps = match source {
+        DrainSourceConfig::ConfigMaps {
+            managed,
+            breakglass,
+            ..
+        } => [managed.clone(), breakglass.clone()],
+        DrainSourceConfig::Feed(_) => Default::default(),
+    };
+    let drains = Drains::new(
+        DrainSettings {
+            default_deadline,
+            breakglass_max: config.breakglass_max,
+            configmaps,
+        },
+        Some(metrics.clone()),
+    );
+    let tracker = tasks.task_tracker();
+    let shutdown = tasks.shutdown_signal();
+    match source {
+        DrainSourceConfig::ConfigMaps {
+            namespace,
+            managed,
+            breakglass,
+        } => {
+            let client = kube::Client::try_default()
+                .await
+                .context("--drain-configmaps needs a Kubernetes client")?;
+            for (source, name) in [
+                (DrainSourceKind::Managed, managed),
+                (DrainSourceKind::BreakGlass, breakglass),
+            ] {
+                tracker.spawn(watch::run_configmap_watcher(
+                    client.clone(),
+                    namespace.clone(),
+                    name.clone(),
+                    source,
+                    drains.clone(),
+                    shutdown.clone(),
+                ));
+            }
+            info!(
+                namespace = %namespace,
+                managed = %managed,
+                breakglass = %breakglass,
+                "watching the drain ConfigMaps; not ready until both are read"
+            );
+        }
+        DrainSourceConfig::Feed(feed) => {
+            for source in DrainSourceKind::ALL {
+                tracker.spawn(watch::run_feed(
+                    feed.clone(),
+                    source,
+                    drains.clone(),
+                    shutdown.clone(),
+                ));
+            }
+        }
+    }
+    tracker.spawn(run_expiry_timer(drains.clone(), shutdown.clone()));
+    tracker.spawn(run_sync_alert(
+        drains.clone(),
+        config.sync_alert,
+        Some(metrics.clone()),
+        shutdown,
+    ));
+    Ok(drains)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One managed-or-break-glass entry's YAML for tests: `select` is a YAML flow mapping;
+    /// times are Unix milliseconds.
+    pub(crate) fn entry_yaml(select: &str, deadline: Option<u64>, ends_at: Option<u64>) -> String {
+        let mut value = format!("reason: \"test drain\"\nselect: {select}\n");
+        if let Some(deadline) = deadline {
+            value.push_str(&format!("deadline: \"{}\"\n", rfc3339(deadline)));
+        }
+        if let Some(ends_at) = ends_at {
+            value.push_str(&format!("endsAt: \"{}\"\n", rfc3339(ends_at)));
+        }
+        value
+    }
+
+    /// A ConfigMap's data from `(name, value)` pairs; each name gets its `.yaml` suffix.
+    pub(crate) fn configmap(entries: &[(&str, String)]) -> BTreeMap<String, String> {
+        entries
+            .iter()
+            .map(|(name, value)| (format!("{name}.yaml"), value.clone()))
+            .collect()
+    }
+
+    /// An enabled set with `default_deadline`, recording to `metrics`.
+    pub(crate) fn enabled(
+        default_deadline: Duration,
+        metrics: Option<Arc<StargateMetrics>>,
+    ) -> Drains {
+        Drains::new(
+            DrainSettings {
+                default_deadline,
+                breakglass_max: DEFAULT_BREAKGLASS_MAX,
+                configmaps: ["l2-drains".to_owned(), "l2-drains-breakglass".to_owned()],
+            },
+            metrics,
+        )
+    }
+
+    fn gauge(metrics: &StargateMetrics, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+        metrics
+            .registry()
+            .gather()
+            .iter()
+            .filter(|family| family.name() == format!("stargate_{name}"))
+            .flat_map(|family| family.get_metric().to_vec())
+            .find(|metric| {
+                labels.iter().all(|(name, value)| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == *name && label.value() == *value)
+                })
+            })
+            .map(|metric| {
+                if metric.get_counter().value() != 0.0 {
+                    metric.get_counter().value()
+                } else {
+                    metric.get_gauge().value()
+                }
+            })
+    }
+
+    // D-SG-23 (SRD RES-12): the readiness gate opens only once both ConfigMaps were read; a
+    // missing ConfigMap counts as read (an empty set). Off, the set is synced from the start.
+    #[test]
+    fn synced_only_after_both_sources_were_read() {
+        assert!(Drains::disabled().is_synced());
+        assert!(!Drains::disabled().is_enabled());
+
+        let metrics = StargateMetrics::new().unwrap();
+        let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
+        let synced = drains.synced();
+        assert!(!synced.is_cancelled());
+        assert_eq!(gauge(&metrics, "l2_drain_synced", &[]), Some(0.0));
+        drains.apply_read(DrainSourceKind::Managed, Some(&BTreeMap::new()));
+        assert!(!synced.is_cancelled(), "one source read");
+        drains.apply_read(DrainSourceKind::BreakGlass, None);
+        assert!(synced.is_cancelled(), "both read; the missing one is empty");
+        assert_eq!(gauge(&metrics, "l2_drain_synced", &[]), Some(1.0));
+        assert!(
+            gauge(
+                &metrics,
+                "l2_drain_last_sync_timestamp_seconds",
+                &[("source", "breakglass")]
+            )
+            .is_some_and(|seconds| seconds > 1.7e9)
+        );
+    }
+
+    // D-SG-23 (SRD RES-12): a watch error keeps the last set and is counted; invalid entries are
+    // counted by state.
+    #[test]
+    fn a_watch_error_keeps_the_last_set() {
+        let metrics = StargateMetrics::new().unwrap();
+        let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
+        let mut changes = drains.subscribe();
+        drains.apply_read(
+            DrainSourceKind::Managed,
+            Some(&configmap(&[
+                ("good", entry_yaml("{clusters: [c1]}", None, None)),
+                ("bad", "reason: r".to_owned()),
+            ])),
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        drains.record_watch_error(DrainSourceKind::Managed, &"connection refused");
+        assert!(
+            !changes.has_changed().unwrap(),
+            "an error publishes nothing"
+        );
+        assert_eq!(drains.snapshot().entries.len(), 2);
+        assert_eq!(
+            drains.source_status(DrainSourceKind::Managed).watch_errors,
+            1
+        );
+        assert_eq!(
+            gauge(
+                &metrics,
+                "l2_drain_watch_errors_total",
+                &[("source", "managed")]
+            ),
+            Some(1.0)
+        );
+        for (state, count) in [("in_force", 1.0), ("invalid", 1.0), ("expired", 0.0)] {
+            assert_eq!(
+                gauge(
+                    &metrics,
+                    "l2_drain_entries",
+                    &[("source", "managed"), ("state", state)]
+                ),
+                Some(count),
+                "{state}"
+            );
+        }
+
+        drains.apply_read(
+            DrainSourceKind::Managed,
+            Some(&configmap(&[
+                ("good", entry_yaml("{clusters: [c1]}", None, None)),
+                ("bad", "reason: r".to_owned()),
+            ])),
+        );
+        assert!(
+            !changes.has_changed().unwrap(),
+            "an identical read publishes nothing"
+        );
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): the timer re-evaluates at the next endsAt: subscribers are
+    // notified and the entry no longer applies.
+    #[tokio::test]
+    async fn the_timer_reevaluates_at_the_next_ends_at() {
+        let metrics = StargateMetrics::new().unwrap();
+        let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
+        let ends_at = unix_now_ms() + 300;
+        drains.apply_read(
+            DrainSourceKind::BreakGlass,
+            Some(&configmap(&[(
+                "short",
+                entry_yaml("{clusters: [c1]}", None, Some(ends_at)),
+            )])),
+        );
+        let shutdown = CancellationToken::new();
+        let timer = tokio::spawn(run_expiry_timer(drains.clone(), shutdown.clone()));
+        let mut changes = drains.subscribe();
+        changes.borrow_and_update();
+        let models = std::collections::BTreeSet::new();
+        let pool = PoolAttributes {
+            pool_id: "c1/ns/sa",
+            cluster_id: "c1",
+            region: "r",
+            routing_key: None,
+            models: &models,
+        };
+        assert!(drains.snapshot().drain_for(&pool, unix_now_ms()).is_some());
+        tokio::time::timeout(Duration::from_secs(3), changes.changed())
+            .await
+            .expect("re-evaluated at endsAt")
+            .unwrap();
+        assert!(unix_now_ms() >= ends_at);
+        assert_eq!(drains.snapshot().drain_for(&pool, unix_now_ms()), None);
+        assert_eq!(
+            gauge(
+                &metrics,
+                "l2_drain_entries",
+                &[("source", "breakglass"), ("state", "expired")]
+            ),
+            Some(1.0)
+        );
+        shutdown.cancel();
+        timer.await.unwrap();
+    }
+
+    // D-SG-23 (SRD RES-12): past the startup bound, the alert gauge is set; it clears on sync.
+    #[tokio::test(start_paused = true)]
+    async fn the_sync_alert_fires_after_its_bound_and_clears_on_sync() {
+        let metrics = StargateMetrics::new().unwrap();
+        let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
+        let shutdown = CancellationToken::new();
+        let alert = tokio::spawn(run_sync_alert(
+            drains.clone(),
+            Duration::from_secs(60),
+            Some(metrics.clone()),
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        assert_eq!(gauge(&metrics, "l2_drain_sync_overdue", &[]), Some(0.0));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(gauge(&metrics, "l2_drain_sync_overdue", &[]), Some(1.0));
+        drains.apply_read(DrainSourceKind::Managed, None);
+        drains.apply_read(DrainSourceKind::BreakGlass, None);
+        alert.await.unwrap();
+        assert_eq!(gauge(&metrics, "l2_drain_sync_overdue", &[]), Some(0.0));
+    }
+
+    // D-SG-23 (SRD RES-12): a feed read stands for a complete ConfigMap read.
+    #[tokio::test]
+    async fn a_feed_applies_reads_and_syncs() {
+        let drains = enabled(Duration::from_secs(300), None);
+        let feed = DrainFeed::new();
+        let shutdown = CancellationToken::new();
+        let tasks: Vec<_> = DrainSourceKind::ALL
+            .into_iter()
+            .map(|source| {
+                tokio::spawn(watch::run_feed(
+                    feed.clone(),
+                    source,
+                    drains.clone(),
+                    shutdown.clone(),
+                ))
+            })
+            .collect();
+        feed.publish(
+            DrainSourceKind::Managed,
+            Some(configmap(&[(
+                "a",
+                entry_yaml("{regions: [r]}", None, None),
+            )])),
+        );
+        feed.publish(DrainSourceKind::BreakGlass, None);
+        tokio::time::timeout(Duration::from_secs(3), drains.synced().cancelled())
+            .await
+            .expect("synced");
+        assert_eq!(drains.snapshot().entries.len(), 1);
+        shutdown.cancel();
+        for task in tasks {
+            task.await.unwrap();
+        }
+    }
+}

@@ -247,11 +247,17 @@ for stack ownership, trusted headers, rollout checks, and troubleshooting.
 
 With `llmRequestRouter.drains.enabled=true`, Stargate drains L2 pools from two
 ConfigMaps in its own namespace (L2 SDD D-SG-23):
-`llmRequestRouter.drains.configMaps` lists the managed set first, then the
-break-glass set. Each data key `<name>.yaml` is one drain entry. Stargate
-watches both through the Kubernetes API and stops sending new conversations to
-the pools an entry selects; continuing turns reach them until the entry's
-deadline.
+`llmRequestRouter.drains.configMaps` lists the managed set first (usually
+`l2-drains`, filled from git), then the break-glass set (usually
+`l2-drains-breakglass`, written by hand with `kubectl` in one cluster). Each data
+key `<name>.yaml` is one drain entry: a reason, a selector (pool IDs, clusters,
+regions, models, routing keys), an optional `deadline` and an optional `endsAt`
+(required in the break-glass set, at most 4 hours after Stargate first sees it).
+Stargate watches both through the Kubernetes API and stops sending new
+conversations to the pools an entry selects; continuing turns reach them until
+the entry's deadline (when it has none, each pool gets 5 minutes from when
+Stargate first sees the entry select it). A pool's own announced desired state
+no longer drains it, with or without this value.
 
 ```yaml
 llmRequestRouter:
@@ -262,21 +268,42 @@ llmRequestRouter:
       - l2-drains-breakglass
 ```
 
+```yaml
+# data key 2026-12-09-cluster-a-driver-upgrade.yaml in ConfigMap l2-drains
+reason: "driver upgrade on cluster-a, INC-1234"
+select:
+  clusters: ["cluster-a"]
+deadline: "2026-12-09T10:00:00Z"
+```
+
 When enabled, the chart:
 
 - starts Stargate with `--drain-configmaps=<managed>,<break-glass>`, watched in
-  the Pod's namespace;
+  the Pod's namespace (`--pod-namespace`; Stargate's `--drains-namespace`
+  overrides it, and the chart does not set it). The chart fails to render unless
+  `configMaps` has exactly two distinct names;
 - adds a rule to the router's Role: `get`, `list` and `watch` on
   `configmaps`, with `resourceNames` set to the two names. Stargate watches
   each ConfigMap with a `metadata.name` field selector, which this rule
-  allows. When `rbac.create=false` or `serviceAccount.create=false`, grant the
-  same rule to the router's ServiceAccount outside this chart.
+  allows, and never writes them. When `rbac.create=false` or
+  `serviceAccount.create=false`, grant the same rule to the router's
+  ServiceAccount outside this chart.
 
 The chart does not create the ConfigMaps. A missing ConfigMap is an empty drain
-set. Each router replica reports not ready on `/readyz` until it has read both
+set. An invalid entry is ignored and counted
+(`stargate_l2_drain_entries{state="invalid"}`); the others still apply. Each
+router replica reports not ready on `/readyz` until it has read both
 ConfigMaps once, so a restarted replica never routes before it knows the
-drains. Enable this only with a Stargate image that has `--drain-configmaps`;
-older images refuse the unknown flag and do not start.
+drains; afterwards it keeps its last drain set through watch errors. Enable this
+only with a Stargate image that has `--drain-configmaps`; older images refuse
+the unknown flag and do not start, so roll the image out first.
+
+The entry format, selector and deadline rules, flags, metrics and
+`/debug/state` are in
+[L2 top-down drains](../../../src/libraries/rust/stargate/docs/l2-drains.md). The
+internal setup for filling `l2-drains` from GitLab with Argo CD in every L2
+cluster, and the break-glass runbook, is in
+[L2 drains with GitLab and Argo CD](../../../src/libraries/rust/stargate/docs/l2-drains-gitops.md).
 
 ## PKI migration client
 

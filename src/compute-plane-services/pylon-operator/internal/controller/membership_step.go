@@ -101,13 +101,18 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		rc.RequeueAfter(firstReadRequeue)
 		return nil
 	}
-	ready := meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
+	readyCondition := meta.FindStatusCondition(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
+	ready := readyCondition != nil && readyCondition.Status == metav1.ConditionTrue
+	if ready {
+		st.ReadySince = readyCondition.LastTransitionTime.Time
+	}
 	routable := membership.Routable(snap, ready, st, rc.Now())
 	if inWindow {
 		switch {
 		case routable.Status == metav1.ConditionTrue, snap.ConfigurationRefused():
 			// A member, or Stargate saying no for a configuration reason:
-			// conclusive, reported at once.
+			// conclusive, reported at once. The same holds after a first
+			// declaration.
 			s.redeclarations.close(ep.UID)
 		case routable.Status == metav1.ConditionUnknown, routable.Reason == pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate:
 		default:
@@ -146,11 +151,15 @@ func (s *membershipStep) setCounts(ep *pylonv1alpha1.InferenceEndpoint, snap mem
 // pool Stargate may already serve again.
 //
 // pending reports L2Routable and L2Coverage as Unknown with reason Pending
-// for the re-declaration window w; why says what the latest read shows.
+// for the declaration window w; why says what the latest read shows.
 func pending(rc *ReconcileContext, w redeclared, why string) {
+	declared := "declared again"
+	if w.first {
+		declared = "declared"
+	}
 	rc.SetL2Routable(metav1.ConditionUnknown, pylonv1alpha1.L2RoutableReasonPending,
-		fmt.Sprintf("The pool was declared again at generation %d at %s; %s. L2Routable reports what the pods show once a read shows a member, at the latest at %s",
-			w.generation, w.at.UTC().Format(time.RFC3339), why, w.at.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
+		fmt.Sprintf("The pool was %s at generation %d at %s; %s. L2Routable reports what the pods show once a read shows a member, at the latest at %s",
+			declared, w.generation, w.at.UTC().Format(time.RFC3339), why, w.at.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
 	rc.SetL2Coverage(metav1.ConditionUnknown, pylonv1alpha1.L2CoverageReasonPending,
 		fmt.Sprintf("L2Routable is Unknown with reason %s", pylonv1alpha1.L2RoutableReasonPending))
 }

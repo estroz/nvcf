@@ -563,11 +563,13 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	created := ep.CreationTimestamp.UnixMilli()
 	require.Positive(t, created)
 	var generation int64
-	waitFor(t, ep, "accepted, Ready True with the node's GPU, transport pods not running", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+	// D-DEP-12 (SRD MDL-15, OBS-11): no transport pod runs yet, but right
+	// after the first declaration both read Pending, without a Warning.
+	waitFor(t, ep, "accepted, Ready True with the node's GPU, transport pods starting", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionReady, metav1.ConditionTrue, string(pylonv1alpha1.ReadyReasonHealthProbeSucceeded))
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonFeaturesDropped))
-		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonTransportPodsNotRunning))
-		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, string(pylonv1alpha1.L2CoverageReasonNotRoutable))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, string(pylonv1alpha1.L2RoutableReasonPending))
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
 		assert.Equal(c, got.Generation, got.Status.ObservedGeneration)
 		assert.Contains(c, got.Finalizers, l2.Finalizer)
 		if assert.NotNil(c, got.Status.GPU) {
@@ -830,7 +832,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assert.Equal(c, corev1.EventTypeNormal, reasons["HealthProbeSucceeded"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonGPUProductChanged])
 		assert.Equal(c, corev1.EventTypeNormal, reasons["FeaturesDropped"])
-		assert.Equal(c, corev1.EventTypeWarning, reasons["TransportPodsNotRunning"])
+		assert.NotContains(c, reasons, "TransportPodsNotRunning", "no Warning while the first pods start")
 		assert.Equal(c, corev1.EventTypeNormal, reasons["Member"])
 		assert.Equal(c, corev1.EventTypeWarning, reasons["NoReadyEndpoints"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonPoolWithdrawing])

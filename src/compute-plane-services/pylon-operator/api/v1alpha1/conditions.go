@@ -135,13 +135,20 @@ const (
 	// pool proxy only once the backend answers its health check, so its pods
 	// may export no L2 metrics yet.
 	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
+	// L2RoutableReasonProxyNotStarted: Ready is True, but no transport pod
+	// has started its pool proxy (they export no L2 metrics) three minutes
+	// after the pool could start: Pylon does not reach the backend from the
+	// transport pods although the operator does.
+	L2RoutableReasonProxyNotStarted L2RoutableReason = "ProxyNotStarted"
 	// L2RoutableReasonPending: always status Unknown, never False: Ready is
 	// True but Pylon has not started its pool proxy yet; the pods' proxies
-	// report no Stargate replica yet, for at most three minutes from the
-	// later of the generation's declaration and the earliest start of a
-	// running transport pod; the pool was declared
-	// again a moment ago and no read shows a transport pod a member yet; or a
-	// pod has not applied the declared generation yet.
+	// report no Stargate replica yet, or every one they track is still
+	// joining; each for at most three minutes from the latest of the
+	// generation's declaration and the earliest start of a running transport
+	// pod (of its pool proxy, once seen starting) and, before any proxy runs,
+	// Ready becoming True; the pool was declared for the first time,
+	// or again, a moment ago and no read shows a transport pod a member yet;
+	// or a pod has not applied the declared generation yet.
 	L2RoutableReasonPending L2RoutableReason = "Pending"
 	// L2RoutableReasonDeclarationNotApplied: a transport pod has not applied
 	// the declared generation (withdrawn at an earlier one, or started

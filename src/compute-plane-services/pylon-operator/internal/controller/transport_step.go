@@ -153,6 +153,13 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 				s.redeclarations.open(ep.UID, rc.Now(), decl.Declaration.Generation)
 			}
 		}
+		if floor.Generation <= 0 && s.redeclarations != nil {
+			// D-DEP-12 (SRD MDL-15, OBS-11): a first declaration (no
+			// generation on record) is a start too: no Warning while the
+			// first pods start, until a member reading or a configuration
+			// refusal, at most RedeclarationGrace.
+			s.redeclarations.openFirst(ep.UID, rc.Now(), decl.Declaration.Generation)
+		}
 		reportImplausible(rc, floor, status.Generation, st.DeclarationWritten, decl.Declaration.Generation)
 		// D-DEP-13 (SRD MDL-16), D-DEP-12 (SRD MDL-15, OBS-11): declaredAt
 		// moves when the declared generation changes (a first declaration
@@ -168,6 +175,10 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		status.Generation = decl.Declaration.Generation
 		status.Features = append([]string(nil), decl.Declaration.Features...)
 		status.WithdrawnAt = nil
+	}
+	if status.DeclaredAt != nil && decl != nil && status.Generation == decl.Declaration.Generation {
+		// Also with a Problem, while the generation on record is the one
+		// rendered: when it was declared.
 		st.DeclaredAt = status.DeclaredAt.Time
 	}
 

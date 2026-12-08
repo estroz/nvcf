@@ -419,14 +419,13 @@ func TestRoutable(t *testing.T) {
 			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check. " +
-				"If this lasts while Ready is True, check the transport pods' logs",
+			msg: "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check",
 		},
 		{
 			name:   "nothing reported yet: Unknown, above waiting for the backend",
 			snap:   snapshot(Pod{Name: "a", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is dialing",
 		},
 		{
 			name:   "listed, member of none",
@@ -696,4 +695,74 @@ func TestReadPylonStart(t *testing.T) {
 	require.Len(t, snap.Pods, 2)
 	assert.True(t, snap.Pods[0].Started.Equal(started), "the Pylon container, not the sidecar")
 	assert.True(t, snap.Pods[1].Started.IsZero(), "not running")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a pod's pool proxy start is the first
+// reading that shows it running after one that did not, for the same
+// container; a restarted container, or a first reading that already shows
+// it running, leaves it unknown.
+func TestReadProxySince(t *testing.T) {
+	p := newFakePylons(t)
+	c := newClock()
+	started := c.now.Add(-time.Hour)
+	running := func(at time.Time) []corev1.ContainerStatus {
+		return []corev1.ContainerStatus{{Name: transport.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
+	}
+	a := pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1")
+	a.Status.ContainerStatuses = running(started)
+	b := pod("pylon-llama-b", corev1.PodRunning, "10.0.0.2")
+	b.Status.ContainerStatuses = running(started)
+	o := newObserver(t, p, nil, transportObjects(a, b)...)
+	c.observe(o)
+	waiting := func(name string) {
+		p.mu.Lock()
+		p.texts[name] = "# TYPE pylon_http_requests_total counter\npylon_http_requests_total 0\n"
+		p.mu.Unlock()
+	}
+	waiting("pylon-llama-a")
+	p.expose("pylon-llama-b", map[string]bool{"sg-0": false})
+	read := func() Snapshot {
+		t.Helper()
+		snap, err := o.Read(context.Background(), target)
+		require.NoError(t, err)
+		require.Len(t, snap.Pods, 2)
+		return snap
+	}
+	snap := read()
+	assert.False(t, snap.Pods[0].Sample.Proxy)
+	assert.True(t, snap.Pods[0].ProxySince.IsZero())
+	assert.True(t, snap.Pods[1].ProxySince.IsZero(), "running at the first reading: unknown")
+
+	c.advance(time.Minute)
+	seen := c.now
+	p.expose("pylon-llama-a", map[string]bool{"sg-0": false})
+	snap = read()
+	assert.True(t, snap.Pods[0].Sample.Proxy)
+	assert.True(t, snap.Pods[0].ProxySince.Equal(seen), "seen starting")
+	assert.True(t, snap.Pods[1].ProxySince.IsZero())
+
+	c.advance(time.Minute)
+	snap = read()
+	assert.True(t, snap.Pods[0].ProxySince.Equal(seen), "kept while it runs")
+
+	// A failed scrape reuses the reading, start included.
+	p.fail("pylon-llama-a")
+	c.advance(time.Second)
+	snap = read()
+	assert.True(t, snap.Pods[0].Reused)
+	assert.True(t, snap.Pods[0].ProxySince.Equal(seen))
+
+	// The container restarts and its first reading shows the proxy running:
+	// unknown, so the container's own start counts.
+	p.expose("pylon-llama-a", map[string]bool{"sg-0": false})
+	cl, ok := o.Reader.(client.Client)
+	require.True(t, ok)
+	live := &corev1.Pod{}
+	require.NoError(t, cl.Get(context.Background(), client.ObjectKeyFromObject(a), live))
+	live.Status.ContainerStatuses = running(c.now)
+	require.NoError(t, cl.Status().Update(context.Background(), live))
+	c.advance(time.Second)
+	snap = read()
+	assert.True(t, snap.Pods[0].Started.Equal(c.now.Add(-time.Second)))
+	assert.True(t, snap.Pods[0].ProxySince.IsZero(), "a new container")
 }

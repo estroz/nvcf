@@ -164,5 +164,9 @@ func (rc *ReconcileContext) setCondition(t pylonv1alpha1.ConditionType, status m
 		Reason:             reason,
 		Message:            message,
 		ObservedGeneration: rc.Endpoint.Generation,
+		// Kept when the status does not change. From the reconcile's clock,
+		// in whole seconds as stored, so a transition reads the same before
+		// and after the status patch (membership graceStart uses Ready's).
+		LastTransitionTime: metav1.NewTime(rc.Now().Truncate(time.Second)),
 	})
 }

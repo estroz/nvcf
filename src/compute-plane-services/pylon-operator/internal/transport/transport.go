@@ -114,6 +114,11 @@ type State struct {
 	// DeclaredAt is when the current generation was declared
 	// (status.l2.declaredAt); zero when unknown. The transport step sets it.
 	DeclaredAt time.Time
+	// ReadySince is when Ready last became True; zero while it is not True
+	// or unknown. The membership step sets it: Pylon starts its pool proxy
+	// only once the backend answers, so it bounds ProxyNotStarted; once a
+	// proxy runs, the proxy's own start counts instead.
+	ReadySince time.Time
 	// Seed names the Stargate replicas the transport pods dial, for
 	// condition messages: the discovery seed or the fixed replicas.
 	Seed string
@@ -152,13 +157,13 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	case s.NotAccepted && s.Withdrawing:
 		return FastNegative{
 			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
-				"once every pod has left the pool or the removal bound has passed",
+			Message: "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
+				"as L2Accepted describes, then it is scaled to zero",
 		}, true
 	case s.NotAccepted:
 		return FastNegative{
 			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
+			Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero",
 		}, true
 	case s.ScaledToZero:
 		return FastNegative{

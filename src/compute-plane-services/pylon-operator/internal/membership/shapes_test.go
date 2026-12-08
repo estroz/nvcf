@@ -96,8 +96,10 @@ func TestParseBothShapes(t *testing.T) {
 		Joined:     true,
 		Proxy:      true,
 		Joining:    1,
+		Aggregate:  true,
 		Withdrawal: &Withdrawal{},
 	}, s)
+	assert.False(t, old.Aggregate)
 	assert.Equal(t, []string{"region-a/stargate-0", "region-b/stargate-0"}, old.MemberOf())
 	assert.Equal(t, []string{"region-a/sg-0"}, s.MemberOf(), "a query by stargate is unchanged")
 
@@ -422,14 +424,33 @@ func TestUnlisted(t *testing.T) {
 		return Pod{Name: name, Running: true, Scraped: true, Started: started, Sample: Sample{Proxy: true, Stargates: map[string]bool{}, Withdrawal: &Withdrawal{}}}
 	}
 
-	// The pool proxy has not started: never NotMember, never bounded.
+	// The pool proxy has not started: never NotMember. While Ready is not
+	// True, WaitingForUpstream without a bound.
 	v := Routable(snapshot(noProxy), false, st, later)
 	assert.Equal(t, metav1.ConditionFalse, v.Status)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, v.Reason)
-	v = Routable(snapshot(noProxy), true, st, later)
+	// Ready: Pending for the grace from the latest of the declaration, the
+	// earliest pod start and Ready becoming True, then ProxyNotStarted.
+	readySince := st
+	readySince.ReadySince = later.Add(-time.Minute)
+	v = Routable(snapshot(noProxy), true, readySince, later)
 	assert.Equal(t, metav1.ConditionUnknown, v.Status)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
-	assert.Contains(t, v.Message, "No transport pod has started its pool proxy yet")
+	assert.Equal(t, "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check. "+
+		"L2Routable is False with reason ProxyNotStarted if none has by 2026-12-08T12:02:00Z", v.Message)
+	v = Routable(snapshot(noProxy), true, readySince, later.Add(2*time.Minute))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonProxyNotStarted, v.Reason)
+	assert.Equal(t, "Ready is True, but no transport pod has started its pool proxy (they export no L2 metrics) 3m0s after Ready became True (2026-12-08T11:59:00Z). "+
+		"Pylon starts it once the backend answers Pylon's own health check from the transport pod, so Pylon does not reach the backend although the operator does: "+
+		"check the transport pods' logs, and that a NetworkPolicy lets the transport pods reach the backend", v.Message)
+	assert.NotContains(t, v.Message, "Stargate", "not a connectivity failure toward Stargate")
+	v = Routable(snapshot(noProxy), true, st, declaredAt.Add(NotAppliedGrace))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonProxyNotStarted, v.Reason)
+	assert.Contains(t, v.Message, "3m0s after generation 1796083200000 was declared (2026-12-07T12:00:00Z)")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(noProxy), true, st, declaredAt.Add(NotAppliedGrace-time.Second)).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, Routable(snapshot(noProxy), false, readySince, later.Add(time.Hour)).Reason,
+		"Ready not True: its last transition does not count")
 
 	// Dialing from the declaration on: Pending for the grace, then NotMember.
 	pod := dialing("pylon-llama-a", declaredAt.Add(-time.Hour))
@@ -457,11 +478,94 @@ func TestUnlisted(t *testing.T) {
 	waiting := noProxy
 	waiting.Name = "pylon-llama-c"
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod, waiting), true, st, later).Reason)
-	// An unknown start leaves the declaration.
+	// A proxy seen starting long after its container (a slow backend) is a
+	// fresh start; Ready's time is not counted once a proxy runs, so a
+	// flapping backend does not restart the grace.
+	slow := dialing("pylon-llama-a", declaredAt)
+	slow.ProxySince = later.Add(-time.Minute)
+	v = Routable(snapshot(slow), true, st, later)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Contains(t, v.Message, "by 2026-12-08T12:02:00Z")
+	v = Routable(snapshot(slow), true, st, later.Add(2*time.Minute))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "3m0s after the earliest pool proxy was seen running (2026-12-08T11:59:00Z)")
+	flapped := st
+	flapped.ReadySince = later.Add(time.Minute)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(dialing("pylon-llama-a", declaredAt)), true, flapped, later.Add(2*time.Minute)).Reason,
+		"Ready's time does not count once a proxy runs")
+	// Unknown values are left out: an unknown start leaves the declaration;
+	// an unknown declaration leaves the start; with neither, no bound.
 	unknown := dialing("pylon-llama-a", time.Time{})
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(unknown), true, st, later).Reason)
-	// An unknown declaration counts from now: never early.
 	noDeclaredAt := st
 	noDeclaredAt.DeclaredAt = time.Time{}
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(unknown), true, noDeclaredAt, later).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(dialing("pylon-llama-a", declaredAt)), true, noDeclaredAt, later).Reason)
+	v = Routable(snapshot(unknown), true, noDeclaredAt, later)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Equal(t, "No transport pod reports a Stargate replica yet; Pylon is dialing", v.Message, "no deadline to name")
+	waitingUnknown := noProxy
+	waitingUnknown.Started = time.Time{}
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(waitingUnknown), true, noDeclaredAt, later).Reason)
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): while every Stargate replica the running
+// proxies track is still joining, the pool is starting: Pending for the
+// grace, then the usual reasons (WaitingForUpstream while Ready is not
+// True, else NotMember). A Pylon without pylon_l2_stargate_replicas never
+// reads as joining.
+func TestAllJoining(t *testing.T) {
+	declaredAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 1, Generation: declared, DeclaredAt: declaredAt}
+	joiningPod := func(name string, joining int64, stargates map[string]bool) Pod {
+		return Pod{Name: name, Running: true, Scraped: true, Started: declaredAt,
+			Sample: Sample{Proxy: true, Stargates: stargates, Joining: joining, Aggregate: true, Withdrawal: &Withdrawal{}}}
+	}
+	both := map[string]bool{"region-a/sg-0": false, "region-a/sg-1": false}
+	a := joiningPod("pylon-llama-a", 2, both)
+	assert.True(t, snapshot(a).AllJoining())
+	v := Routable(snapshot(a), true, st, declaredAt.Add(time.Minute))
+	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Equal(t, `Every Stargate replica the transport pods report (2 Stargate replicas ("region-a/sg-0", "region-a/sg-1")) is still joining: `+
+		"Stargate has not answered the announcement yet. L2Routable is False if it has not by 2026-12-07T12:03:00Z", v.Message)
+	assert.Equal(t, pylonv1alpha1.L2CoverageReasonPending, Coverage(snapshot(a), v).Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(a), false, st, declaredAt.Add(time.Minute)).Reason, "above WaitingForUpstream")
+
+	// After the grace: the usual reasons.
+	v = Routable(snapshot(a), true, st, declaredAt.Add(NotAppliedGrace))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "is still joining 3m0s after the pool could start: Stargate has not answered the announcement")
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, Routable(snapshot(a), false, st, declaredAt.Add(NotAppliedGrace)).Reason)
+
+	// Not all joining: one refuses, one is unresponsive, a pod is a member,
+	// or a Pylon without the aggregate series.
+	refused := joiningPod("pylon-llama-a", 1, both)
+	refused.Sample.Refusals = map[string]string{"region-a/sg-1": RefusalOther}
+	unresponsive := joiningPod("pylon-llama-a", 1, both)
+	unresponsive.Sample.Unresponsive = 1
+	old := joiningPod("pylon-llama-a", 0, both)
+	old.Sample.Aggregate = false
+	oldSibling := joiningPod("pylon-llama-b", 0, map[string]bool{"region-a/sg-0": false})
+	oldSibling.Sample.Aggregate = false
+	for name, pods := range map[string][]Pod{
+		"refused":       {refused},
+		"unresponsive":  {unresponsive},
+		"old Pylon":     {old},
+		"another lists": {a, oldSibling},
+	} {
+		assert.False(t, snapshot(pods...).AllJoining(), name)
+		assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(pods...), true, st, declaredAt.Add(time.Minute)).Reason, name)
+	}
+	// A pod that lists nothing beside joining ones does not change it.
+	assert.True(t, snapshot(a, joiningPod("pylon-llama-b", 0, map[string]bool{})).AllJoining())
+	// The aggregate caught between Pylon's updates (one joining counted, two
+	// listed): still joining, not NotMember for a read.
+	between := joiningPod("pylon-llama-a", 1, both)
+	assert.True(t, snapshot(between).AllJoining())
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(between), true, st, declaredAt.Add(time.Minute)).Reason)
+	// A restart is a fresh start here too.
+	restarted := a
+	restarted.Started = declaredAt.Add(time.Hour)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(restarted), true, st, declaredAt.Add(time.Hour+time.Minute)).Reason)
 }

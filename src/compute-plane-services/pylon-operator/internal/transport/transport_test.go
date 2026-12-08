@@ -561,7 +561,7 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, FastNegative{
 		Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
-		Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
+		Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero",
 	}, verdict)
 
 	// Rendered, then refused (the routing key label was removed). While the
@@ -1331,15 +1331,15 @@ func TestFastNegative(t *testing.T) {
 		{
 			name:  "not accepted",
 			state: State{DeploymentName: "d", NotAccepted: true},
-			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero"},
 		},
 		{
 			name:  "not accepted while withdrawing, whatever the pods report",
 			state: State{DeploymentName: "d", NotAccepted: true, Withdrawing: true, DesiredReplicas: 1},
 			want: &FastNegative{
 				Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
-				Message: "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
-					"once every pod has left the pool or the removal bound has passed",
+				Message: "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
+					"as L2Accepted describes, then it is scaled to zero",
 			},
 		},
 		{
@@ -1353,7 +1353,7 @@ func TestFastNegative(t *testing.T) {
 		{
 			name:  "not accepted comes first",
 			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
-			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero"},
 		},
 	}
 	for _, tt := range tests {

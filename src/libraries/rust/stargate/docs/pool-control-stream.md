@@ -7,7 +7,7 @@ frontend, through pool-link's tunnel client and relay role) is listed under
 [What a pool proxy must send](#what-a-pool-proxy-must-send).
 
 Design items (L2 SDD): D-API-04 and D-API-05 (SDD 3.8); D-SG-07, D-SG-08,
-D-SG-19, D-SG-21 (SDD 3.3); D-SG-23, D-SG-30 (SDD 3.4); D-PRL-01, D-PRL-02,
+D-SG-19, D-SG-21 (SDD 3.3); D-SG-23, D-SG-30 (SDD 3.4); D-PXY-06 (SDD 3.5), D-DEP-17 (SDD 5); D-PRL-01, D-PRL-02,
 D-PRL-03, D-PRL-04, D-PRL-08 (SDD 3.6); D-DSC-05 (SDD 3.7); D-SEC-03 (server
 side), D-SEC-05, D-SEC-07 (SDD 4.7). Requirements: SRD PXY-01, SVC-04, PRL-01,
 PRL-02, PRL-03, PRL-04, PRL-06, DSC-04, DSC-05, DSC-06, DSC-07, DSC-11,
@@ -23,7 +23,8 @@ PSA-02, PSA-06, PSA-08 to PSA-11, OBS-11.
 - `crates/stargate/src/tunnel/reverse/control/share.rs`: `ReplicaShares`
   (replace-per-model state, freshness, mapping to `ModelStats`)
 - `crates/stargate/src/drains.rs` and `drains/`: the drain set (entries,
-  watchers, effective set, `/debug/state` `drains`)
+  watchers, effective set, `/debug/state` `drains`); the contract is
+  [L2 top-down drains](l2-drains.md)
 - `crates/stargate/src/routing_state/pool_view.rs`: `PoolView` (members,
   incarnations, leases, withdraw and its tombstones, drains, coverage)
 - `crates/stargate/src/routing_state/registration.rs`: `RegistrationSource`
@@ -52,7 +53,7 @@ v2 path:
    incarnation for this replica ID of this pool (D-SG-08).
 3. Refuse `pool registers over the registration stream` when the pool has live
    gRPC registrations (D-SG-30).
-4. Ack with `accepted`, `protocolVersion` (the lower of the offer and 2),
+4. Ack with `accepted`, `protocolVersion` (the lower of the offer and 2; 3 once pool-link protocol 3, which adds the `drain` frame, is pinned),
    `stargateId` (`--stargate-id`), `leaseMs` (`--pool-lease-ms`) and
    `heartbeatMs` (`--pool-heartbeat-ms`).
 5. Wait up to `--quic-connect-timeout-ms` for the control stream (the next
@@ -79,7 +80,7 @@ cap, per-list limits, unknown union member) ends the stream.
 | `stateUpdate` | refused (`not a member: send poolHello first`) | needs the `publish` right; newer revision, or the same revision with no entries (a heartbeat): applied; otherwise acked without being applied |
 | `withdraw` | needs the `publish` right; applied as for a member: records the tombstone, ends the members it covers, and removes a leased pool | needs the `publish` right; every member announcing the withdrawn generation or lower, or none, leaves at once (this one included); members announcing a higher generation stay; the pool leaves the view when none remain; a tombstone fences the withdrawn declaration |
 | `tokenRefresh` | verified | verified |
-| `ack`, `goAway` | refused | refused |
+| `ack`, `goAway` (and `drain`, with protocol 3) | refused | refused |
 
 `poolHello` validation (D-PRL-01, D-SEC-05, D-SEC-07, D-PRL-07):
 
@@ -166,7 +167,20 @@ account>` (D-SEC-05); it never comes from a frame.
   `draining` is offered only while its pool drains; on its own (for example on
   SIGTERM) it leaves the work to the pool's other replicas. With drains on,
   `/readyz` is `503` until both ConfigMaps were read once; `/debug/state`
-  shows the entries and each pool's drain under `drains`.
+  shows the entries and each pool's drain under `drains`. The entry schema,
+  selector and deadline rules, flags, metrics and upgrade notes are in
+  [L2 top-down drains](l2-drains.md); how the ConfigMaps are filled from git is
+  in [L2 drains with GitLab and Argo CD](l2-drains-gitops.md).
+
+  The `drain` control frame (protocol 3, pool-link `drain @6`) tells a proxy
+  its pool drains: Stargate sends it to a proxy whose negotiated protocol
+  version is at least 3, when the member joins and when its effective drain
+  changes (state or deadline); a v2 proxy never gets it, and a `drain` frame
+  from a proxy is a protocol violation like `ack` and `goAway`. It is not sent
+  yet: the pool-link change that adds it has not merged, and until Stargate
+  pins it the handshake ack negotiates at most version 2. Enforcement does not
+  depend on it: Stargate enforces in placement whatever any proxy reports or
+  receives.
 - **One path per pool (D-SG-30).** A pool with live gRPC registrations cannot
   join through the control stream, and a pool in the view (members or lease)
   cannot register over gRPC. A v1 handshake never attaches a tunnel to a
@@ -333,7 +347,7 @@ constant (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `stargate_pool_control_frames_total` | Counter | `frame`, `result` | Proxy frames by type (`pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`) and result (`applied`, `stale`, `rejected`, `error`); also `frame="go_away"` with `sent` or `error` |
+| `stargate_pool_control_frames_total` | Counter | `frame`, `result` | Proxy frames by type (`pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`) and result (`applied`, `stale`, `rejected`, `error`); also `frame="go_away"` with `sent` or `error`, and `frame="drain"` with `sent` or `error` once the `drain` frame is sent |
 | `stargate_pool_control_ignored_models_total` | Counter | `pool_id`, `reason` | `undeclared`: announced models outside the namespace's declaration; `unannounced`: state entries for models the replica did not announce |
 | `stargate_pool_members` | Gauge | `pool_id` | Replicas holding an accepted control stream; `0` during the lease; removed when the pool leaves the view |
 | `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
@@ -372,8 +386,10 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    `routingKey` (none for unscoped), `models`, optional `weight`,
    `connectedStargates`, and `declarationGeneration`, the generation stamped on
    the pool declaration (D-PRL-02; leave it unset only when the declaration has
-   none). Stargate ignores `desiredState` and `drainDeadlineUnixMs`: pool
-   drains come from its drain set (D-SG-23).
+   none). `desiredState` and `drainDeadlineUnixMs` are deprecated: send
+   `unknown` and 0 (protocol 3 proxies do). Stargate ignores them whatever they
+   hold; pool drains come from its drain set (D-SG-23,
+   [L2 top-down drains](l2-drains.md)).
 4. Send `stateUpdate` with every announced model's status, admission and stats
    right after `poolHello` (Stargate keeps no state across streams), then on
    change and at least every `heartbeatMs`. Fill `queue_size`,
@@ -409,6 +425,13 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    only a restarted process is admitted while the tombstone is held).
 10. On `goAway`, keep serving in-flight request streams until the deadline,
     open no new work on that tunnel, and dial the other discovered replicas.
+    On `drain` (protocol 3, when the ack's `protocolVersion` is 3 or higher),
+    store the latest one for this Stargate's stream and, while it says
+    `draining`, report every `Active` model `draining` on that stream only,
+    never on a stream to a Stargate that did not say so (a break-glass drain is
+    per region). Admission is unchanged: there is no proxy-side refusal,
+    because a proxy cannot tell a new conversation from a continuing turn;
+    Stargate enforces. Drop the stored drain when the stream ends.
 11. After a restart, use the new incarnation; a lower one is refused.
 
 ## Design Notes and Deviations
@@ -457,8 +480,10 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
 
 ## Not Covered Yet
 
-- D-SG-23: the `drain` control message to pool proxies (it needs protocol
-  version 3). Drain completion (zero in-flight requests on every member, or the
+- D-SG-23: sending the `drain` control message to pool proxies (it needs
+  pool-link protocol version 3 to merge and Stargate's pin to move to it; see
+  [L2 top-down drains](l2-drains.md#implementation-status)), and counting it as
+  `pool_control_frames_total{frame="drain"}`. Drain completion (zero in-flight requests on every member, or the
   deadline) is reported per pool in `/debug/state` only, not as a metric. A
   pool past its deadline stays draining, with no routes, until its entry is
   removed or ends.

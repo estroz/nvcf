@@ -118,7 +118,9 @@ may retry according to its normal policy.
 `GET /debug/state` on the `stargate-proxy` HTTP listener returns a JSON
 snapshot for live diagnosis. It includes safe static configuration (identity,
 listener addresses, tunnel selection, and reverse-tunnel enablement) plus the
-serving Stargate's current active model IDs. The state is local and
+serving Stargate's current active model IDs, and, when drains are on, the
+`drains` section (entries, each pool's drain and completion; see
+[L2 top-down drains](l2-drains.md#debugstate)). The state is local and
 best-effort: routing can change while the response is being assembled.
 
 This endpoint intentionally exposes only explicit non-secret fields; it does

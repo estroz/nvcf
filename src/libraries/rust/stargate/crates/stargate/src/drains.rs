@@ -202,6 +202,8 @@ struct Inner {
     configmaps: [String; 2],
     table: Mutex<DrainTable>,
     published: channel::Sender<Arc<DrainSnapshot>>,
+    /// The version of the last published set.
+    versions: AtomicU64,
     /// Cancelled once both sources were read (at once when the feature is off).
     synced: CancellationToken,
     sources: [SourceStatus; 2],
@@ -285,7 +287,9 @@ impl Drains {
                     entries: Vec::new(),
                     default_deadline_ms: u64::try_from(settings.default_deadline.as_millis())
                         .unwrap_or(u64::MAX),
+                    version: 0,
                 })),
+                versions: AtomicU64::new(0),
                 synced: CancellationToken::new(),
                 sources: Default::default(),
                 metrics,
@@ -361,7 +365,10 @@ impl Drains {
                 info!(source = source.label(), drain = %name, "drain entry removed");
             }
             if outcome.changed {
-                let snapshot = Arc::new(table.snapshot());
+                let mut snapshot = table.snapshot();
+                // Under the table lock: versions rise in publish order.
+                snapshot.version = self.inner.versions.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = Arc::new(snapshot);
                 self.inner.published.send_replace(snapshot.clone());
                 // Under the table lock, so two sources' reads never leave older counts behind.
                 self.log_transitions(&snapshot, now);

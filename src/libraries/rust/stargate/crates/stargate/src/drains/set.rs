@@ -133,6 +133,9 @@ pub(crate) struct DrainSnapshot {
     pub(crate) entries: Vec<EntryView>,
     /// The grace of an entry without a deadline, milliseconds, from its first match of a pool.
     pub(crate) default_deadline_ms: u64,
+    /// Rises with every published change of the set; the pool view never applies a set older
+    /// than one it applied.
+    pub(crate) version: u64,
 }
 
 impl DrainSnapshot {
@@ -330,6 +333,7 @@ impl DrainTable {
             entries,
             default_deadline_ms: u64::try_from(self.default_deadline.as_millis())
                 .unwrap_or(u64::MAX),
+            version: 0,
         }
     }
 }

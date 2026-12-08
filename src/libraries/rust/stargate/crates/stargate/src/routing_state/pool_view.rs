@@ -436,6 +436,10 @@ struct MemberRecord {
     /// The member's announced and declared models. A member that supersedes another of the same
     /// replica starts with that member's models, so a reconnect does not change the pool's.
     models: BTreeSet<String>,
+    /// Whether `models` comes from a hello (this member's, or the replica's previous member's).
+    /// A member admitted before its first hello has none, and does not count for the pool's
+    /// known models (D-SG-23).
+    announced: bool,
     /// Stargate replica IDs this member reported (D-DSC-05).
     connected_stargates: BTreeSet<String>,
     /// Generation of the declaration this member announces, from its latest `poolHello`
@@ -481,10 +485,21 @@ impl PoolEntry {
             .collect()
     }
 
-    /// Refreshes the known models from the members; kept as they were while there is none.
+    // D-SG-23 (SRD MDL-07): a reconnect (a member with no hello yet, or none at all) never
+    // drops the pool's models, so a `models` selector keeps matching and the drain, with its
+    // first-match times, holds.
+    /// Refreshes the known models from the members that announced; kept as they were while no
+    /// member has announced (no member, or only members admitted before their hello).
     fn learn_models(&mut self) {
-        if !self.members.is_empty() {
-            self.known.models = self.member_models();
+        let mut announced = self
+            .members
+            .values()
+            .filter(|record| record.announced)
+            .peekable();
+        if announced.peek().is_some() {
+            self.known.models = announced
+                .flat_map(|record| record.models.iter().cloned())
+                .collect();
         }
     }
 
@@ -570,6 +585,8 @@ struct PoolTable {
     remembered: HashMap<String, (KnownPool, Instant)>,
     /// The drain gauges' counts (D-SG-23).
     counts: DrainCounts,
+    /// The version of the newest drain set applied (D-SG-23); an older one is never applied.
+    drain_set_version: u64,
 }
 
 impl PoolTable {
@@ -660,6 +677,12 @@ impl PoolTable {
     /// Re-evaluates the drain of `pool_id` under `snapshot` at `now_unix_ms`, publishes it, and
     /// updates the counts with the pool's new contribution.
     fn refresh_drain(&mut self, pool_id: &str, snapshot: &DrainSnapshot, now_unix_ms: u64) {
+        // D-SG-23 (SRD MDL-07): applications are ordered; a set older than one already applied
+        // would roll a pool's drain back.
+        if snapshot.version < self.drain_set_version {
+            return;
+        }
+        self.drain_set_version = snapshot.version;
         let Some(pool) = self.pools.get_mut(pool_id) else {
             return;
         };
@@ -785,14 +808,28 @@ impl PoolView {
         if !self.drains.is_enabled() {
             return;
         }
-        let snapshot = self.drains.snapshot();
-        let now = unix_now_ms();
         let mut table = self.table.lock();
+        // Read under the table lock, as every per-pool evaluation does, so the sets applied only
+        // move forward in lock order.
+        let snapshot = self.drains.snapshot();
+        self.apply_drain_set(&mut table, &snapshot);
+    }
+
+    /// Evaluates every pool under `snapshot`, unless a newer set was already applied.
+    fn apply_drain_set(&self, table: &mut PoolTable, snapshot: &DrainSnapshot) {
+        let now = unix_now_ms();
         let pool_ids: Vec<String> = table.pools.keys().cloned().collect();
         for pool_id in &pool_ids {
-            table.refresh_drain(pool_id, &snapshot, now);
+            table.refresh_drain(pool_id, snapshot, now);
         }
-        self.publish_drain_gauges(&table);
+        self.publish_drain_gauges(table);
+    }
+
+    /// [`Self::reevaluate_drains`] with a given, possibly stale, set.
+    #[cfg(test)]
+    fn reevaluate_drains_with(&self, snapshot: &DrainSnapshot) {
+        let mut table = self.table.lock();
+        self.apply_drain_set(&mut table, snapshot);
     }
 
     // D-SG-08 (SRD DSC-07): the newest hello of a replica wins, in arrival order.
@@ -913,15 +950,22 @@ impl PoolView {
         // D-SG-23 (SRD MDL-07): the replica's last models carry over to the member that
         // replaces it, so a reconnect does not change the pool's models before its hello.
         let previous = pool.members.remove(admission.replica_id);
-        let (models, connected_stargates) = previous
+        let (models, announced, connected_stargates) = previous
             .as_ref()
-            .map(|record| (record.models.clone(), record.connected_stargates.clone()))
+            .map(|record| {
+                (
+                    record.models.clone(),
+                    record.announced,
+                    record.connected_stargates.clone(),
+                )
+            })
             .unwrap_or_default();
         pool.members.insert(
             admission.replica_id.to_owned(),
             MemberRecord {
                 member: member.clone(),
                 models,
+                announced,
                 connected_stargates,
                 generation: admission.declaration_generation,
             },
@@ -964,6 +1008,7 @@ impl PoolView {
             .get_mut(&member.replica_id)
             .filter(|record| record.member.session == member.session)?;
         record.models = announcement.models;
+        record.announced = true;
         record.connected_stargates = announcement.connected_stargates;
         record.generation = announcement.declaration_generation;
         pool.known.cluster_id = announcement.cluster_id;
@@ -1001,6 +1046,7 @@ impl PoolView {
             return false;
         }
         record.models.clone_from(models);
+        record.announced = true;
         pool.known.region = region.to_owned();
         pool.learn_models();
         self.refresh_drain(&mut table, &member.pool_id);
@@ -1897,6 +1943,68 @@ mod tests {
             view.pool_reports().is_empty(),
             "a withdrawn pool is forgotten"
         );
+    }
+
+    // D-SG-23 (SRD MDL-07): drain-set applications are ordered. A set older than one already
+    // applied (an evaluator that read it before a hello applied a newer one) is not applied, so
+    // a pool's drain never rolls back.
+    #[test]
+    fn an_older_drain_set_never_rolls_a_pool_back() {
+        let now = crate::drains::unix_now_ms();
+        let (view, drains) = view_with_drains(None, &[]);
+        let a = view.admit(admission("p", "a", 1), |_| false).unwrap();
+        announce_models(&view, &a.member, "c1", &["m"]);
+        let older = drains.snapshot();
+        drains.apply_read(
+            crate::drains::DrainSourceKind::Managed,
+            Some(&crate::drains::tests::configmap(&[(
+                "c1",
+                entry("{clusters: [c1]}", Some(now + 60_000)),
+            )])),
+        );
+        assert!(drains.snapshot().version > older.version);
+        // A hello applies the newer set first.
+        announce_models(&view, &a.member, "c1", &["m"]);
+        let drained = a.drain.borrow().clone();
+        assert!(drained.is_some());
+        view.reevaluate_drains_with(&older);
+        assert_eq!(*a.drain.borrow(), drained, "the older set is not applied");
+        view.reevaluate_drains();
+        assert_eq!(*a.drain.borrow(), drained);
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): reconnecting every member keeps a `models` drain and its
+    // default deadline: no member, a member before its hello, and a pool that left the view and
+    // came back all keep the pool's last known models and first-match times.
+    #[test]
+    fn reconnecting_every_member_keeps_the_drain_and_its_deadline() {
+        let (view, _drains) = view_with_drains(None, &[("m1", entry("{models: [m1]}", None))]);
+        let deadline = |admitted: &AdmittedMember| {
+            admitted
+                .drain
+                .borrow()
+                .as_ref()
+                .map(|drain| drain.deadline_unix_ms)
+        };
+        let a = view.admit(admission("p", "a", 1), |_| false).unwrap();
+        announce_models(&view, &a.member, "c1", &["m1", "m2"]);
+        let first = deadline(&a).expect("the models entry selects the pool");
+        std::thread::sleep(Duration::from_millis(5));
+
+        assert!(view.release(&a.member, LEASE).lease.is_some());
+        assert_eq!(deadline(&a), Some(first), "no member: the drain holds");
+        let b = view.admit(admission("p", "b", 1), |_| false).unwrap();
+        assert_eq!(deadline(&b), Some(first), "a member before its hello");
+        announce_models(&view, &b.member, "c1", &["m1"]);
+        assert_eq!(deadline(&b), Some(first), "its hello keeps the first match");
+
+        let ticket = view.release(&b.member, LEASE).lease.unwrap();
+        assert!(view.expire_lease("p", ticket, Duration::ZERO));
+        std::thread::sleep(Duration::from_millis(5));
+        let c = view.admit(admission("p", "c", 1), |_| false).unwrap();
+        assert_eq!(deadline(&c), Some(first), "a pool that comes back");
+        announce_models(&view, &c.member, "c1", &["m1"]);
+        assert_eq!(deadline(&c), Some(first));
     }
 
     // D-SG-23 (SRD MDL-07): a reconnect of a member keeps the pool's drain, deadline instant

@@ -66,7 +66,8 @@ const WITHDRAW_REASON: &str = "pool declaration deleted";
 /// file may omit it; any other kind is refused.
 pub const PYLON_BACKEND_KIND: BackendKind = BackendKind::OpenAiHttp;
 
-// D-PRL-06 (SRD DSC-11), D-DEP-01 (SRD PRC-03): one reader for both pool proxies, pool-link's.
+// D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): one reader for both pool proxies,
+// pool-link's.
 /// Reads the pool declaration file at `path` for this replica with pool-link's shared reader
 /// (`control::read_declaration`, also the Dynamo frontend's): at most the control-frame cap
 /// (256 KiB), strictly UTF-8, parsed for [`PYLON_BACKEND_KIND`] (unknown fields refused,
@@ -135,8 +136,8 @@ pub enum PoolProxyError {
     Discovery(#[from] DiscoveryError),
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-06 (SRD DSC-11): everything the projected-token path
-// needs: the client, the declaration and its file, the replicas to dial, the timings.
+// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-01 (SRD PRL-01, DSC-04): everything the projected-token
+// path needs: the client, the declaration and its file, the replicas to dial, the timings.
 /// Configuration of the projected-token pool path.
 #[derive(Debug, Clone)]
 pub struct PoolProxyConfig {
@@ -614,8 +615,8 @@ impl PoolProxyHandle {
     /// 1. readiness turns false and the drain summary starts (Pylon's `DrainCounters`);
     /// 2. every control stream reports every model `draining`; this waits up to the drain
     ///    report timeout (Pylon's 2 s accept window) for Stargate's acks, while the tunnels still
-    ///    serve what Stargate sent before it saw the report. Never `withdraw`, never a draining
-    ///    desired state: the pool's other replicas keep serving;
+    ///    serve what Stargate sent before it saw the report. Never `withdraw`: the pool's other
+    ///    replicas keep serving;
     /// 3. the tunnels drain: new streams get pool-link's retryable `draining` refusal (Stargate
     ///    retries them on a sibling replica, D-SG-04), in-flight requests finish, the control
     ///    streams finish, the connections close after the close linger (1 s);
@@ -1197,7 +1198,7 @@ struct DeclarationWatch {
     withdraw_timeout: Duration,
 }
 
-// D-PRL-06 (SRD DSC-11): the desired state, and every announced field, follow the mounted file.
+// D-PRL-01 (SRD PRL-01, DSC-04): every announced field follows the mounted file.
 // D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration withdraws the pool; one recreated with a
 // higher generation rejoins it.
 /// Reads the declaration file every poll interval, starting at once, with the same bounded,
@@ -1698,8 +1699,8 @@ mod tests {
         }
     }
 
-    // D-PRL-06 (SRD DSC-11): a change made while Pylon starts, after its startup read, is not
-    // taken for the baseline: the first poll announces it.
+    // D-PRL-01 (SRD PRL-01, DSC-04): a change made while Pylon starts, after its startup read, is
+    // not taken for the baseline: the first poll announces it.
     #[tokio::test]
     async fn a_change_made_during_startup_is_announced() {
         let watched = Watched::start(POOL_A, POOL_B);
@@ -1710,9 +1711,9 @@ mod tests {
         watched.finish().await;
     }
 
-    // D-PRL-06 (SRD DSC-11): the watcher reads with startup's bounded, strict reader: a change to
-    // a non-UTF-8, oversize or unannounceable file keeps the current declaration; a valid change
-    // after them is announced.
+    // D-PRL-01 (SRD PRL-01, DSC-04): the watcher reads with startup's bounded, strict reader: a
+    // change to a non-UTF-8, oversize or unannounceable file keeps the current declaration; a
+    // valid change after them is announced.
     #[tokio::test]
     async fn the_watcher_refuses_what_startup_would_refuse() {
         let watched = Watched::start(POOL_A, POOL_A);
@@ -1978,12 +1979,12 @@ mod tests {
         PoolDeclaration::parse(json, PYLON_BACKEND_KIND)
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-06 (SRD DSC-11): every field of the shared format,
-    // and `openai_http` as the default kind.
+    // D-PRL-01 (SRD PRL-01, DSC-04): every field of the shared format, and `openai_http` as the
+    // default kind. D-SG-23 (SRD DSC-11): the deprecated drain keys of older files are accepted
+    // and ignored (drains come from Stargate).
     #[test]
     fn pylon_reads_every_field_of_the_shared_format() {
         use dynamo_pool_link::names::Feature;
-        use dynamo_pool_link::wire::control::DesiredState;
 
         let parsed = parse(
             r#"{
@@ -2016,19 +2017,15 @@ mod tests {
                 ("z".to_owned(), "1".to_owned())
             ]
         );
-        assert_eq!(declaration.desired_state, DesiredState::Draining);
-        assert_eq!(declaration.drain_deadline_unix_ms, Some(1000 + 300_000));
         assert_eq!(declaration.weight, Some(40));
 
         let minimal = parse(POOL_A).unwrap().declaration;
         assert_eq!(minimal.backend_kind, BackendKind::OpenAiHttp);
-        assert_eq!(minimal.desired_state, DesiredState::Active);
-        assert_eq!(minimal.drain_deadline_unix_ms, None);
         assert!(minimal.features.is_empty());
         assert_eq!(minimal.routing_key, None);
     }
 
-    // D-PRL-06 (SRD DSC-11): each broken rule is refused, a Dynamo declaration included.
+    // D-PRL-01 (SRD PRL-01, DSC-04): each broken rule is refused, a Dynamo declaration included.
     #[test]
     fn pylon_refuses_each_broken_rule() {
         for (json, expected) in [
@@ -2049,14 +2046,6 @@ mod tests {
             (
                 r#"{"routing_key": "", "models": [{"name": "a"}]}"#,
                 "routing_key",
-            ),
-            (
-                r#"{"desired_state": "draining", "models": [{"name": "a"}]}"#,
-                "draining pool needs",
-            ),
-            (
-                r#"{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}"#,
-                "need desired_state draining",
             ),
             (r#"{"weight": 101, "models": [{"name": "a"}]}"#, "weight"),
             (
@@ -2092,8 +2081,8 @@ mod tests {
         );
     }
 
-    // D-PRL-06 (SRD DSC-11): the reader is bounded and strict, so the watcher can never announce
-    // what startup would refuse.
+    // D-PRL-01 (SRD PRL-01, DSC-04): the reader is bounded and strict, so the watcher can never
+    // announce what startup would refuse.
     #[test]
     fn the_reader_refuses_oversize_and_non_utf8_files() {
         let dir = tempfile::tempdir().unwrap();

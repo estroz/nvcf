@@ -222,6 +222,11 @@ impl StargateMetrics {
                 .pool_control_frames_total("go_away", result)
                 .inc_by(0);
         }
+        // D-SG-23 (SRD MDL-07, DSC-11), D-API-05 (SRD DSC-11): drain frames sent or not
+        // written, and drain frames a proxy wrongly sent.
+        for result in ["sent", "error", "rejected"] {
+            metrics.pool_control_frames_total("drain", result).inc_by(0);
+        }
         // D-PRL-02 (SRD PRL-02, DSC-07): every fence refusal reason starts at zero.
         for reason in POOL_WITHDRAW_REFUSAL_REASONS {
             metrics.pool_withdraw_refusals_total(reason).inc_by(0);

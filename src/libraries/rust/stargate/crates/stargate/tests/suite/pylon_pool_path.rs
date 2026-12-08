@@ -806,8 +806,12 @@ async fn pylon_joins_over_handshake_v2_and_serves_streams() {
     let ReplicaStatus::Connected(session) = &statuses[0].1 else {
         panic!("tunnel not connected: {statuses:?}");
     };
-    // D-DSC-06 (SRD DSC-13, SVC-04): both sides speak protocol 2; the ack names the replica.
-    assert_eq!(session.protocol_version, 2);
+    // D-DSC-06 (SRD DSC-13, SVC-04): both sides speak the current protocol (3, with the drain
+    // frame); the ack names the replica.
+    assert_eq!(
+        session.protocol_version,
+        dynamo_pool_link::wire::PROTOCOL_VERSION
+    );
     assert_eq!(
         session.stargate_id.as_deref(),
         Some(fixture.stargate_id.as_str())

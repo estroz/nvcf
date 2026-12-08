@@ -28,6 +28,7 @@ use stargate_proto::pb::{InferenceServerRegistration, InferenceServerStatus, Mod
 mod cluster_snapshots;
 mod clusters;
 mod keys;
+mod pool_drains;
 mod pool_view;
 mod registration;
 mod reservations;
@@ -38,9 +39,10 @@ pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
+pub(crate) use pool_drains::PoolDrain;
 pub(crate) use pool_view::{
     AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
-    MemberAnnouncement, MemberEnd, MemberSlot, PoolDrain, PoolMember, PoolView, RegistrationBlock,
+    MemberAnnouncement, MemberEnd, MemberSlot, PoolMember, PoolView, RegistrationBlock,
     TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
@@ -89,6 +91,7 @@ impl StargateState {
     // D-SG-23 (SRD MDL-07, DSC-11): every control session reads its member's drain from here.
     /// Uses `drains` as the replica's drain set.
     pub(crate) fn with_drains(mut self, drains: Drains) -> Self {
+        self.pools.set_drains(drains.clone());
         self.drains = drains;
         self
     }

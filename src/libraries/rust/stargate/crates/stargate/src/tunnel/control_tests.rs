@@ -39,7 +39,7 @@ use stargate_proto::pb::{
 use tokio_util::sync::CancellationToken;
 
 use stargate_protocol::control::{
-    Ack, ControlFrame, DesiredState, ModelAnnouncement, ModelState, ModelStats, ModelStatus,
+    Ack, ControlFrame, DesiredState, Drain, ModelAnnouncement, ModelState, ModelStats, ModelStatus,
     PoolHello, StateUpdate, TokenRefresh, Withdraw, read_control_frame, write_control_frame,
 };
 use stargate_protocol::{
@@ -331,6 +331,12 @@ impl Server {
             )
             .await
             .expect("reverse listener should start");
+        tasks
+            .task_tracker()
+            .spawn(crate::drains::run_drain_evaluator(
+                state.clone(),
+                tasks.shutdown_signal(),
+            ));
         tasks.task_tracker().spawn(crate::drains::run_expiry_timer(
             drains.clone(),
             tasks.shutdown_signal(),
@@ -457,6 +463,9 @@ struct Replica {
     revision: u64,
     /// Declaration generation sent in `poolHello` (D-PRL-02); `None` by default.
     generation: Option<u64>,
+    /// `drain` frames Stargate sent, not yet taken by [`Self::next_drain`] (D-SG-23); they are
+    /// not acked, so they can arrive between any two frames.
+    drains: std::collections::VecDeque<Drain>,
 }
 
 async fn handshake(
@@ -531,8 +540,22 @@ impl Replica {
         replica_id: &str,
         incarnation: u64,
     ) -> Result<Self, String> {
-        let (endpoint, connection, ack) =
-            handshake(addr, &v2_request(token, replica_id, incarnation)).await;
+        Self::connect_at(addr, token, replica_id, incarnation, PROTOCOL_VERSION).await
+    }
+
+    /// [`Self::connect`], offering `protocol_version`.
+    async fn connect_at(
+        addr: SocketAddr,
+        token: &str,
+        replica_id: &str,
+        incarnation: u64,
+        protocol_version: u16,
+    ) -> Result<Self, String> {
+        let request = HandshakeRequest {
+            protocol_version,
+            ..v2_request(token, replica_id, incarnation)
+        };
+        let (endpoint, connection, ack) = handshake(addr, &request).await;
         if !ack.accepted {
             return Err(ack.reason);
         }
@@ -547,6 +570,7 @@ impl Replica {
             incarnation,
             revision: 0,
             generation: None,
+            drains: std::collections::VecDeque::new(),
         })
     }
 
@@ -575,7 +599,8 @@ impl Replica {
                     metadata: Vec::new(),
                 })
                 .collect(),
-            desired_state: Some(DesiredState::Active),
+            // Deprecated since protocol 3: writers leave it unset (D-SG-23).
+            desired_state: None,
             drain_deadline_unix_ms: None,
             weight: None,
             connected_stargates: vec![STARGATE_ID.to_string()],
@@ -609,13 +634,46 @@ impl Replica {
         }
     }
 
+    /// The next frame other than `drain` (those are queued for [`Self::next_drain`]).
     async fn recv(&mut self) -> ControlFrame {
+        loop {
+            match self.read_frame().await {
+                ControlFrame::Drain(drain) => self.drains.push_back(drain),
+                frame => return frame,
+            }
+        }
+    }
+
+    async fn read_frame(&mut self) -> ControlFrame {
         let (_, recv) = self.control.as_mut().expect("control stream open");
         tokio::time::timeout(WAIT, read_control_frame(recv))
             .await
             .expect("control frame in time")
             .expect("control frame decodes")
             .expect("control stream open")
+    }
+
+    /// The next `drain` frame Stargate sent: a queued one, else the next one read.
+    async fn next_drain(&mut self) -> Drain {
+        if let Some(drain) = self.drains.pop_front() {
+            return drain;
+        }
+        match self.read_frame().await {
+            ControlFrame::Drain(drain) => drain,
+            other => panic!("expected a drain frame, got {other}"),
+        }
+    }
+
+    /// Whether no `drain` frame arrives within `wait` (none queued either).
+    async fn no_drain_within(&mut self, wait: Duration) -> bool {
+        if !self.drains.is_empty() {
+            return false;
+        }
+        let (_, recv) = self.control.as_mut().expect("control stream open");
+        match tokio::time::timeout(wait, read_control_frame(recv)).await {
+            Err(_) => true,
+            Ok(frame) => panic!("expected no frame, got {frame:?}"),
+        }
     }
 
     fn close(&self) {
@@ -668,7 +726,7 @@ async fn v2_handshake_gets_v2_ack_and_v1_ack_is_unchanged() {
         HandshakeAck {
             accepted: true,
             reason: String::new(),
-            protocol_version: 2,
+            protocol_version: PROTOCOL_VERSION,
             stargate_id: Some(STARGATE_ID.to_string()),
             lease_ms: 400,
             heartbeat_ms: 100,
@@ -1690,6 +1748,203 @@ async fn a_drain_ends_at_its_ends_at() {
             cluster.is_some_and(|cluster| pool_drain_state(cluster) == DrainState::Serving)
         })
         .await;
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-API-05 (SRD DSC-11): the proxy learns its pool's drain:
+// a `drain` frame right after the ack of the hello that makes it a member (not draining here),
+// then one on every change of state, deadline or names, and a not-draining frame (never with a
+// deadline) when the drain ends. A member joining a draining pool gets the drain at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_frames_follow_the_pool_drain() {
+    let server = Server::start().await;
+    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    assert_eq!(r1.next_drain().await, Drain::default(), "sent on joining");
+
+    let deadline = now_unix_ms() + 600_000;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "upgrade",
+            entry_yaml(&format!("{{pools: [{POOL_A}]}}"), Some(deadline), None),
+        )],
+    );
+    assert_eq!(
+        r1.next_drain().await,
+        Drain::in_force(deadline, ["upgrade"])
+    );
+
+    let later = deadline + 60_000;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "upgrade",
+            entry_yaml(&format!("{{pools: [{POOL_A}]}}"), Some(later), None),
+        )],
+    );
+    assert_eq!(r1.next_drain().await, Drain::in_force(later, ["upgrade"]));
+    server.publish_drains(
+        DrainSourceKind::BreakGlass,
+        &[(
+            "region",
+            entry_yaml(
+                "{regions: [test]}",
+                Some(later),
+                Some(now_unix_ms() + 3_600_000),
+            ),
+        )],
+    );
+    assert_eq!(
+        r1.next_drain().await,
+        Drain::in_force(later, ["region", "upgrade"]),
+        "the names changed"
+    );
+
+    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
+    assert_eq!(
+        r2.next_drain().await,
+        Drain::in_force(later, ["region", "upgrade"]),
+        "a member joining a draining pool"
+    );
+
+    server.publish_drains(DrainSourceKind::Managed, &[]);
+    server.publish_drains(DrainSourceKind::BreakGlass, &[]);
+    let mut ended = r1.next_drain().await;
+    if ended.draining {
+        // The two reads may reach the pool view as two changes.
+        ended = r1.next_drain().await;
+    }
+    assert_eq!(ended, Drain::default(), "ended: not draining, no deadline");
+    assert_eq!(ended.deadline_unix_ms, None);
+    assert!(
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "drain"), ("result", "sent")]
+        ) >= 6.0
+    );
+    // Acks still flow: drain frames are not acked.
+    assert_eq!(
+        r1.update(vec![share(MODEL, 1, 1, 100.0)])
+            .await
+            .rejected_reason,
+        None
+    );
+    server.shutdown();
+}
+
+// D-SG-23 (SRD DSC-11), D-API-05 (SRD DSC-11): a proxy that negotiated version 2 cannot read the
+// frame and never gets one; its pool still drains in placement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_2_peer_gets_no_drain_frame() {
+    let server = Server::start().await;
+    let mut replica = Replica::connect_at(server.addr, &format!("pool:{POOL_A}"), "r1", 100, 2)
+        .await
+        .expect("v2 handshake accepted");
+    assert_eq!(replica.ack.protocol_version, 2);
+    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "c1",
+            entry_yaml("{clusters: [c1]}", Some(now_unix_ms() + 600_000), None),
+        )],
+    );
+    server
+        .wait_for(MODEL, "draining", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        })
+        .await;
+    assert!(replica.no_drain_within(Duration::from_millis(300)).await);
+    assert_eq!(
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "drain"), ("result", "sent")]
+        ),
+        0.0
+    );
+    server.shutdown();
+}
+
+// D-API-05 (SRD DSC-11), D-SG-23 (SRD DSC-11): a `drain` frame from a proxy is a protocol
+// violation, refused and counted under its own label; the stream goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inbound_drain_frame_is_refused() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let ack = replica
+        .send(ControlFrame::Drain(Drain::in_force(now_unix_ms(), ["x"])))
+        .await;
+    assert_eq!(
+        ack.rejected_reason.as_deref(),
+        Some("drain is sent by Stargate only")
+    );
+    assert_eq!(
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "drain"), ("result", "rejected")]
+        ),
+        1.0
+    );
+    assert_eq!(
+        replica
+            .update(vec![share(MODEL, 1, 1, 100.0)])
+            .await
+            .rejected_reason,
+        None
+    );
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, UC-3): a deadline at or before now ejects the pool at once: it loses its
+// routes (continuing turns move to the next pool and pay one cache miss), while the other pool
+// keeps serving; the proxy is told with the past deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_past_deadline_ejects_the_pool_at_once() {
+    let server = Server::start().await;
+    let mut a = Replica::join(server.addr, POOL_A, "a1", 100).await;
+    let mut b = Replica::join(server.addr, POOL_B, "b1", 100).await;
+    a.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for_pool(MODEL, POOL_A, "pool A routable", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    server
+        .wait_for_pool(MODEL, POOL_B, "pool B routable", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    assert_eq!(a.next_drain().await, Drain::default());
+
+    let past = now_unix_ms() - 60_000;
+    let published = Instant::now();
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "eject",
+            entry_yaml(&format!("{{pools: [{POOL_A}]}}"), Some(past), None),
+        )],
+    );
+    server
+        .wait_for_pool(MODEL, POOL_A, "pool A ejected", |cluster| cluster.is_none())
+        .await;
+    assert!(
+        published.elapsed() < Duration::from_secs(1),
+        "at once: {:?}",
+        published.elapsed()
+    );
+    assert!(
+        server.pool_cluster(MODEL, POOL_B).await.is_some(),
+        "pool B keeps serving"
+    );
+    let drain = a.next_drain().await;
+    assert!(drain.draining);
+    assert_eq!(drain.deadline_unix_ms, Some(past));
     server.shutdown();
 }
 

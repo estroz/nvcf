@@ -168,3 +168,73 @@ async fn readyz_promotes_to_ready_after_warmup_window_elapses() {
     handle.begin_shutdown();
     handle.wait_for_shutdown(Duration::from_secs(5)).await;
 }
+
+// D-SG-23 (SRD RES-12): with drains on, the runtime's `/readyz` stays 503 until both drain
+// ConfigMaps were read once, whatever the warmup; `/debug/state` shows the drain set.
+#[tokio::test]
+async fn readyz_waits_for_both_drain_configmaps() {
+    use stargate::drains::{DrainConfig, DrainFeed, DrainSourceConfig, DrainSourceKind};
+
+    init_crypto();
+    let warmup = WarmupConfig {
+        warmup_duration: Duration::ZERO,
+        sample_interval: Duration::from_millis(50),
+        stabilization_window: 5,
+    };
+    let feed = DrainFeed::new();
+    let ephemeral: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut config: StargateRuntimeConfig =
+        base_config("test-sg-readyz-drains", ephemeral, ephemeral);
+    config.warmup = warmup;
+    config.drains = DrainConfig {
+        source: Some(DrainSourceConfig::Feed(feed.clone())),
+        ..DrainConfig::default()
+    };
+    let listeners = BoundStargateListeners::bind(&mut config).expect("test listeners should bind");
+    let http_addr = config.http_listen_addr;
+    let discovery = Box::new(SelfDiscovery::new(
+        "test-sg-readyz-drains",
+        config.grpc_listen_addr,
+        http_addr,
+    ));
+    let handle = StargateRuntime::new(config, discovery, listeners, None)
+        .start()
+        .await
+        .expect("stargate failed to start");
+    let client = reqwest::Client::new();
+    let readyz = || async {
+        client
+            .get(format!("http://{http_addr}/readyz"))
+            .send()
+            .await
+            .expect("readyz request failed")
+            .status()
+    };
+
+    assert_eq!(readyz().await, 503, "no drain ConfigMap read yet");
+    feed.publish(DrainSourceKind::Managed, Some(Default::default()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(readyz().await, 503, "only the managed set read");
+    feed.publish(DrainSourceKind::BreakGlass, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while readyz().await != 200 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ready once both were read"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state: serde_json::Value = client
+        .get(format!("http://{http_addr}/debug/state"))
+        .send()
+        .await
+        .expect("debug state request failed")
+        .json()
+        .await
+        .expect("debug state is JSON");
+    assert_eq!(state["drains"]["enabled"], true);
+    assert_eq!(state["drains"]["synced"], true);
+
+    handle.begin_shutdown();
+    handle.wait_for_shutdown(Duration::from_secs(5)).await;
+}

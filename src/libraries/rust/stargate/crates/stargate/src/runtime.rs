@@ -400,6 +400,14 @@ impl StargateRuntime {
                 .with_deregistered_model_grace(self.config.deregistered_model_grace)
                 .with_drains(drains.clone()),
         );
+        // D-SG-23 (SRD MDL-07, DSC-11), D-PERF-03 (SRD PER-07): every drain-set change reaches
+        // every pool in one pass.
+        tasks
+            .task_tracker()
+            .spawn(crate::drains::run_drain_evaluator(
+                shared_state.clone(),
+                tasks.shutdown_signal(),
+            ));
 
         // D-DSC-01 (SRD DSC-03): the reverse tunnel's SNI host and dial address are this
         // replica's default v2 fields.

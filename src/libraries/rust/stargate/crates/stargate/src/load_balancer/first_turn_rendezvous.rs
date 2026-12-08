@@ -120,11 +120,19 @@
 //! pool also loses its routes in the routing state, so every algorithm stops
 //! using it.
 //!
-//! Design note: before its deadline a draining pool is still a candidate for
-//! keyless requests and for requests that step 2 hands to the fallback: the
-//! fallback algorithms know nothing about drains, so draining pools must also
-//! leave the D-SG-09 eligibility filter for new sessions before candidates
-//! reach any load balancer. That filter is not built yet.
+//! Every placement path applies the drain rule before any load balancer runs
+//! (`drain_admits`, applied by `http_proxy::run` as cluster exclusions): a
+//! draining pool takes no new conversation from the hint, the keyed step, the
+//! fallback, keyless requests or another algorithm; only a continuing turn may
+//! reach it, until its deadline. The checks in this module stay for the
+//! continuing-turn and hint rules.
+//!
+//! Design note: only this algorithm reads the turn (`continuing_turn` comes from
+//! the `ck1` scan, which runs for `first-turn-rendezvous` only). With another
+//! algorithm, and for requests whose turn is unknown (no key, or a session key
+//! only), a request counts as a new conversation, so a draining pool gets none
+//! of them, continuing turns included: they move to another pool at once and
+//! pay one cache miss, instead of staying until the deadline.
 //!
 //! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07) is
 //! not in the snapshots yet. `pool_in_local_region` treats every pool as
@@ -273,6 +281,19 @@ pub(crate) fn pool_drain_state(candidate: &RoutedClusterSnapshot) -> DrainState 
         None => DrainState::Serving,
         Some(deadline) if std::time::Instant::now() >= deadline => DrainState::PastDeadline,
         Some(_) => DrainState::Draining,
+    }
+}
+
+// D-SG-09 (SRD SEL-01), D-SG-23 (SRD MDL-07, UC-3): the drain rule every placement path
+// applies before any load balancer sees the candidates (`http_proxy::run`).
+/// Whether a draining `candidate` may take a request: a pool not draining takes any; a draining
+/// pool only a continuing turn (`continuing_turn`), until its deadline; a pool past its deadline
+/// nothing.
+pub(crate) fn drain_admits(candidate: &RoutedClusterSnapshot, continuing_turn: bool) -> bool {
+    match pool_drain_state(candidate) {
+        DrainState::Serving => true,
+        DrainState::Draining => continuing_turn,
+        DrainState::PastDeadline => false,
     }
 }
 

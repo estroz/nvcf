@@ -9,7 +9,7 @@ What exists and what does not:
 
 | Part | Status |
 | --- | --- |
-| Stargate watching the two ConfigMaps, enforcing them, readiness, metrics, `/debug/state` | Built and tested ([L2 top-down drains](l2-drains.md)) |
+| Stargate watching the two ConfigMaps, enforcing them (placement and the `drain` frame), readiness, metrics, `/debug/state` with pool attributes and capacity | Built and tested ([L2 top-down drains](l2-drains.md)) |
 | Helm chart values and RBAC for Stargate | Built (`llmRequestRouter.drains`) |
 | Everything on this page: the repository, Argo CD objects, webhook, GitLab settings, CI scripts, runbook, RBAC for people and Argo, alerts | A recommendation. Nothing here is shipped or tested as product code; the scripts were exercised only against sample data. Adapt names, hosts and policies, and review the GitLab and Argo CD options against your versions before relying on them. |
 
@@ -23,7 +23,8 @@ SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3.
 
 - [L2 top-down drains](l2-drains.md) and the code it cites:
   `crates/stargate/src/drains.rs` and `drains/{entry,set,watch,debug}.rs`
-  (entry rules, keep-last-valid, first-seen times, readiness, `/debug/state`),
+  (entry rules, keep-last-valid, first-seen and first-match times, the list-watch
+  loop and its freshness stamp, readiness, `/debug/state`),
   `metrics.rs` (the `l2_drain_*` series), `http_proxy/diagnostics.rs`
 - `crates/stargate/src/auth/upstream.rs`: `/debug/state` needs a Bearer token
   of an `ingress_callers` identity under `--require-upstream-auth`
@@ -67,7 +68,6 @@ Argo CD application never sees it:
 l2-drains/
   .gitlab-ci.yml
   CODEOWNERS
-  inventory/pools.json            pool attributes for the impact job (optional, see below)
   scripts/validate_drains.py
   scripts/impact.py
   scripts/expired_drains.py
@@ -406,7 +406,6 @@ stringData:
 /.gitlab-ci.yml @nvcf/l2-platform
 /scripts/ @nvcf/l2-platform
 /argocd/ @nvcf/l2-platform
-/inventory/ @nvcf/l2-platform
 /CODEOWNERS @nvcf/l2-platform
 ```
 
@@ -421,8 +420,7 @@ stringData:
 - Labels: create the project label `drain-force` (description: "Override the
   impact check; on-call only"). The impact job reads it
   ([The impact job](#the-impact-job)). Only people who may merge matter: the
-  label overrides a CI check, and merging is limited to the SRE group. The SDD
-  calls this the `force` label (MDL-20).
+  label overrides a CI check, and merging is limited to the SRE group. (MDL-20)
 - CI/CD variables (Settings, CI/CD, Variables), listed under
   [CI](#ci-gitlab-ciyml).
 
@@ -508,7 +506,7 @@ and the schedule, which runs on `main`).
 
 | Variable | Masked | Protected | Meaning |
 | --- | --- | --- | --- |
-| `L2_DEBUG_ENDPOINTS` | no | yes | One `region=https://host` per line: each region's read-only path to Stargate's `GET /debug/state` |
+| `L2_DEBUG_ENDPOINTS` | no | yes | One `region=https://host` per line, one line per Stargate replica (each shows its own view): the read-only path to that replica's `GET /debug/state` |
 | `L2_DEBUG_TOKEN` | yes | yes | Bearer token sent to those endpoints: a service-account token whose `<namespace>/<service account>` is in the cluster's `ingress_callers` when Stargate runs with `--require-upstream-auth` |
 | `GITLAB_READ_TOKEN` | yes | yes | Project access token, role Reporter, scope `read_api`: the impact job reads the merge request's current labels |
 | `GITLAB_API_TOKEN` | yes | yes | Project access token, scope `api`, for the schedule: it opens an issue. Used only by the scheduled job. |
@@ -771,57 +769,47 @@ runs on merge requests that change `drains/`:
 
 1. Finds the entries the merge request adds, changes or removes
    (`git diff origin/<target>...HEAD -- drains/`).
-2. For each region in `L2_DEBUG_ENDPOINTS`, reads `GET /debug/state` through the
-   read-only path and takes `drains.pools`: pool ID, whether it is draining and
-   by which entries, members.
+2. Reads `GET /debug/state` through the read-only path from every Stargate
+   replica in `L2_DEBUG_ENDPOINTS`, one line per replica. Each replica shows its
+   own view: the pools connected to it, with their attributes (`cluster`,
+   `region`, `routing_key`, `models`), `members`, `draining` and the entry
+   `names`, and `capacity_input_tps` per model
+   ([contract](l2-drains.md#debugstate)). The job merges the replicas of a
+   region by pool ID: the most any replica reports for members and capacity, and
+   draining if any replica says so. Only pools with a connected member count.
 3. Selects the pools the changed entries drain, with Stargate's selector rules
    (values ORed within a field, fields ANDed, any listed model, `""` for
    unscoped). It adds the pools that are already draining for other entries
    (the live state, minus the entries this merge request changes or removes).
-4. Per model, computes the share of capacity left draining and fails when it is
+4. Per model, computes the share that would drain, by input-token capacity
+   (by pool count when a serving pool reports no capacity), and fails when it is
    100 percent (no capacity: the `l2_models_without_capacity` condition) or above
-   `DRAIN_MAX_SHARE`. It also fails when every pool in a region's view would drain,
-   when a region cannot be read (fail closed), and when a changed file is invalid.
-5. With the `drain-force` label on the merge request (read live from the API, so
+   `DRAIN_MAX_SHARE`. It also fails when every pool in a region's view would drain.
+5. Fails closed: a replica that cannot be read, or that has drains off or not
+   synced, is a problem; so is a changed file that is invalid and an empty
+   endpoint list.
+6. With the `drain-force` label on the merge request (read live from the API, so
    adding the label and re-running only this job is enough), it prints the problems
    and passes.
 
-What `/debug/state` gives the job today and what it does not: it lists each
-pool's ID (the first part is the cluster ID), whether it drains, its member
-count and in-flight total, and `models_without_capacity`. It does not list a
-pool's region, routing key, models or capacity
-([contract](l2-drains.md#debugstate)). The job therefore reads those from an
-inventory file, `inventory/pools.json`:
-
-```json
-{"pools": {"cluster-a/team-a/pool": {"region": "us-west-2", "routingKey": "",
-                                     "models": ["meta/llama-3.1-8b-instruct"], "capacity": 8}}}
-```
-
-`capacity` is any consistent unit (replicas, GPUs); the default is the pool's
-member count from `/debug/state`. A selector field the inventory cannot answer
-(a pool missing from it, or a missing attribute) counts as selecting the pool,
-and the job says so. Keep the inventory fresh with a job that renders it from
-the pool declarations and the issuer registry; that job does not exist yet, and
-a stale inventory weakens the check. Until Stargate's read API (D-API-06)
-exposes the attributes, the inventory is a gap, listed under
-[Not Covered Yet](#not-covered-yet).
+Evaluation is per Stargate region, because each Stargate enforces drains on its
+own view; a pool can appear in several regions' views. Listing every replica
+matters: a replica that is missing from the list is a view the check never saw.
+Produce the list from the replica inventory (for example the Pods of each
+region's Stargate, each behind the read-only route) rather than by hand. The
+list is configuration of the CI project and nothing generates it today.
 
 ```python
 #!/usr/bin/env python3
 """Impact of the drain files an MR adds, changes or removes, per Stargate region.
 
-For each region in L2_DEBUG_ENDPOINTS ("region=https://host" per line) it reads the
-read-only GET /debug/state, selects the pools the changed entries drain (Stargate's
-selector rules), adds the pools already draining for other entries, and fails when a model
-would be left with no capacity, or more than DRAIN_MAX_SHARE of its capacity would drain,
-unless the MR has the `drain-force` label.
-
-/debug/state has no per-pool region, routing key, models or capacity. They come from the
-inventory file (POOL_INVENTORY, default inventory/pools.json):
-  {"pools": {"<cluster>/<ns>/<sa>": {"region": "us-west-2", "routingKey": "",
-                                     "models": ["m"], "capacity": 8}}}
-A selector field that needs an attribute the inventory lacks counts as selecting the pool.
+L2_DEBUG_ENDPOINTS lists every Stargate replica, one "region=https://host" per line. Each
+replica shows its own view in GET /debug/state, so the script reads them all and merges the
+replicas of a region by pool_id. It then selects the pools the changed entries drain
+(Stargate's selector rules), adds the pools already draining for other entries, and fails
+when a model would be left with no capacity, or more than DRAIN_MAX_SHARE of its capacity
+would drain, unless the MR has the `drain-force` label. It also fails when a replica cannot
+be read or does not have drains synced (fail closed).
 """
 import json
 import os
@@ -833,7 +821,6 @@ import urllib.request
 from validate_drains import parse_entry
 
 MAX_SHARE = float(os.environ.get("DRAIN_MAX_SHARE", "0.5"))
-INVENTORY = os.environ.get("POOL_INVENTORY", "inventory/pools.json")
 FORCE_LABEL = "drain-force"
 
 
@@ -865,40 +852,46 @@ def changed_entries():
     changed, removed = {}, set()
     for line in diff.splitlines():
         status, *paths = line.split("\t")
-        path = paths[-1]
-        name = os.path.basename(path)
+        name = os.path.basename(paths[-1])
         if not name.endswith(".yaml") or name == "kustomization.yaml":
             continue
-        if status.startswith("D") or status.startswith("R"):
+        if status.startswith(("D", "R")):
             removed.add(os.path.basename(paths[0])[:-5])
         if not status.startswith("D"):
-            changed[name[:-5]] = open(path).read()
+            changed[name[:-5]] = open(paths[-1]).read()
     return changed, removed
 
 
-def selects(select, pool_id, attrs):
-    """Stargate's DrainSelector::matches. Returns (matches, unknown_fields)."""
-    unknown = []
-    cluster = pool_id.split("/")[0]
+def selects(select, pool):
+    """Stargate's DrainSelector::matches on a /debug/state pool."""
+    def field(values, value):
+        return not values or value in values
 
-    def field(values, value, name):
-        if not values:
-            return True
-        if value is None:
-            unknown.append(name)
-            return True
-        return value in values
+    return (field(select["pools"], pool["pool_id"])
+            and field(select["clusters"], pool["cluster"])
+            and field(select["regions"], pool["region"])
+            and field(select["routingKeys"], pool.get("routing_key") or "")
+            and (not select["models"] or bool(select["models"] & set(pool["models"]))))
 
-    ok = (field(select["pools"], pool_id, "pools")
-          and field(select["clusters"], cluster, "clusters")
-          and field(select["regions"], attrs.get("region"), "regions")
-          and field(select["routingKeys"], attrs.get("routingKey"), "routingKeys"))
-    if select["models"]:
-        if "models" not in attrs:
-            unknown.append("models")
-        elif not set(attrs["models"]) & select["models"]:
-            ok = False
-    return ok, unknown
+
+def merge(states):
+    """Merge the replicas' views of one region by pool_id. A replica sees only the pools
+    connected to it, so take the most any replica reports (members, capacity) and treat a
+    pool as draining when any replica says so."""
+    pools = {}
+    for state in states:
+        for pool in state["pools"]:
+            merged = pools.setdefault(pool["pool_id"], {
+                **pool, "models": set(), "names": set(), "members": 0,
+                "draining": False, "capacity_input_tps": {}})
+            merged["models"] |= set(pool["models"])
+            merged["names"] |= set(pool["names"])
+            merged["members"] = max(merged["members"], pool["members"])
+            merged["draining"] = merged["draining"] or pool["draining"]
+            for model, tps in pool["capacity_input_tps"].items():
+                merged["capacity_input_tps"][model] = max(
+                    merged["capacity_input_tps"].get(model, 0.0), tps)
+    return {pid: pool for pid, pool in pools.items() if pool["members"] > 0}
 
 
 def main():
@@ -918,44 +911,46 @@ def main():
             print(f"{name}: endsAt is in the past, no impact")
             continue
         entries[name] = entry
-    inventory = {}
-    if os.path.exists(INVENTORY):
-        inventory = json.load(open(INVENTORY)).get("pools", {})
     touched = set(changed) | removed
     token = os.environ.get("L2_DEBUG_TOKEN")
+    regions = {}
     for line in os.environ.get("L2_DEBUG_ENDPOINTS", "").split():
         region, _, base = line.partition("=")
         try:
             state = get_json(base.rstrip("/") + "/debug/state", token)["drains"]
-        except Exception as error:  # fail closed: an unreadable region is unchecked
-            problems.append(f"{region}: cannot read /debug/state: {error}")
+            if not state["enabled"] or not state["synced"]:
+                raise RuntimeError("drains are not enabled or not synced on this replica")
+        except Exception as error:  # fail closed: an unreadable replica is unchecked
+            problems.append(f"{region}: cannot use {base}: {error}")
             continue
-        pools = {p["pool_id"]: p for p in state["pools"] if p["members"] > 0}
-        capacity = {pid: float(inventory.get(pid, {}).get("capacity") or p["members"])
-                    for pid, p in pools.items()}
-        drained = {pid for pid, p in pools.items()
-                   if p["draining"] and not set(p["names"]) <= touched}
+        regions.setdefault(region, []).append(state)
+    if not regions:
+        problems.append("no Stargate replica could be read")
+    for region, states in sorted(regions.items()):
+        pools = merge(states)
+        print(f"{region}: {len(states)} replica(s), {len(pools)} pool(s) with members")
+        baseline = {pid for pid, p in pools.items()
+                    if p["draining"] and not p["names"] <= touched}
         new = {}
         for name, entry in entries.items():
-            for pid in pools:
-                ok, unknown = selects(entry["select"], pid, inventory.get(pid, {}))
-                if ok:
+            for pid, pool in pools.items():
+                if selects(entry["select"], pool):
                     new.setdefault(pid, []).append(name)
-                    if unknown:
-                        problems.append(f"{region}: {name}: {pid} selected without "
-                                        f"{sorted(set(unknown))} (not in the inventory)")
         for pid, names in sorted(new.items()):
             print(f"{region}: {pid} <- {', '.join(sorted(names))}")
-        after = drained | set(new)
+        after = baseline | set(new)
         if pools and len(after) == len(pools):
             problems.append(f"{region}: every pool in the view would drain")
-        models = {m for pid in new for m in inventory.get(pid, {}).get("models", [])}
-        for model in sorted(models):
-            serving = [pid for pid in pools if model in inventory.get(pid, {}).get("models", [])]
-            total = sum(capacity[pid] for pid in serving)
-            gone = sum(capacity[pid] for pid in serving if pid in after)
-            share = gone / total if total else 1.0
-            print(f"{region}: {model}: {share:.0%} of capacity drained ({gone:g}/{total:g})")
+        for model in sorted({m for pid in new for m in pools[pid]["models"]}):
+            serving = [p for p in pools.values() if model in p["models"]]
+            caps = [p["capacity_input_tps"].get(model, 0.0) for p in serving]
+            by_capacity = all(c > 0 for c in caps)
+            weight = (lambda p: p["capacity_input_tps"][model]) if by_capacity else (lambda p: 1)
+            total = sum(weight(p) for p in serving)
+            gone = sum(weight(p) for p in serving if p["pool_id"] in after)
+            share = gone / total
+            basis = "capacity" if by_capacity else "pool count (a pool reports no capacity)"
+            print(f"{region}: {model}: {share:.0%} drained by {basis}")
             if gone >= total:
                 problems.append(f"{region}: {model} would have no capacity")
             elif share > MAX_SHARE:
@@ -1088,7 +1083,7 @@ data:
     reason: "INC-1234: cluster-a GPU faults, break-glass, <your name>"
     select:
       clusters: ["cluster-a"]
-    deadline: "2026-12-09T10:00:00Z"   # optional: omit for 5 minutes after first sight; past means eject
+    deadline: "2026-12-09T10:00:00Z"   # optional: omit for 5 minutes from the first match of each pool; past means eject
     endsAt: "2026-12-09T13:00:00Z"     # required: at most 4 h after it is applied, 3 h is better
 ```
 
@@ -1226,7 +1221,7 @@ kubectl --context <region> -n <ns> get cm l2-drains-breakglass -o yaml
 # What Stargate made of it (any replica; HTTP port 8000 in the chart)
 kubectl --context <region> -n <ns> port-forward svc/llm-request-router 8000:8000 &
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8000/debug/state \
-  | jq '.drains | {synced, sources, entries, pools: [.pools[] | select(.draining)], models_without_capacity}'
+  | jq '.drains | {synced, sources, entries, pools: [.pools[] | select(.draining)], models, models_without_capacity}'
 ```
 
 In `entries`, each drain file should be `in_force` with the expected
@@ -1250,6 +1245,10 @@ groups:
         expr: stargate_l2_drain_sync_overdue == 1
         annotations:
           summary: "First read of the drain ConfigMaps later than --drain-sync-alert-ms"
+      - alert: L2DrainSetStale
+        expr: time() - stargate_l2_drain_last_sync_timestamp_seconds > 600
+        annotations:
+          summary: "A replica has not heard from a drain ConfigMap for over 10 minutes; it keeps its last set (RES-12)"
       - alert: L2DrainWatchErrors
         expr: increase(stargate_l2_drain_watch_errors_total[10m]) > 0
         annotations:
@@ -1278,9 +1277,11 @@ groups:
           summary: "A drain application is out of sync; Argo CD metrics, not Stargate's"
 ```
 
-`l2_drain_last_sync_timestamp_seconds` moves on every complete read (a change or
-a watch restart), so it is not a freshness signal for a quiet ConfigMap; use the
-watch-error and application-sync alerts for that.
+`l2_drain_last_sync_timestamp_seconds` is stamped by every successful list,
+watch event and bookmark, and by a watch call that ended cleanly, so it is a
+freshness signal even while the ConfigMaps do not change. A healthy source stamps
+at least every 290 s (the watch call length), so the staleness threshold must be
+above that; 10 minutes is the suggested value.
 
 ## Failure Modes
 
@@ -1302,9 +1303,10 @@ watch-error and application-sync alerts for that.
 - Any of this as shipped code: the repository, the Argo CD objects, the CI
   scripts and the alerts are a recommended setup, not tested here beyond the
   scripts' sample runs.
-- The pool inventory for the impact job: nothing generates `inventory/pools.json`,
-  and Stargate's `/debug/state` lacks per-pool region, routing key, models and
-  capacity. The read API (D-API-06) should replace it.
+- The list of Stargate replicas for the impact job: it is configuration in the CI
+  project, and nothing generates it. `/debug/state` shows one replica's view, so
+  an operator read API (D-API-06) that aggregates a region would remove the need
+  to query every replica.
 - A merge request variant of the expired-drain check, and automatic removal.
 - Progressive or region-by-region rollout of managed drains: they apply
   everywhere at once.

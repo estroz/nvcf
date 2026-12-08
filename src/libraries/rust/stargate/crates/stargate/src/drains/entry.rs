@@ -144,11 +144,19 @@ pub(crate) struct DrainEntry {
     /// Why, usually with a ticket; logged when the entry applies and ends.
     pub(crate) reason: String,
     pub(crate) selector: DrainSelector,
-    /// Explicit deadline, Unix milliseconds; `None`: the default deadline after this replica
-    /// first saw the entry applies.
+    /// Explicit deadline, Unix milliseconds; `None`: each pool the entry selects gets the default
+    /// grace from the entry's first match of it on this replica.
     pub(crate) deadline_unix_ms: Option<u64>,
     /// When the entry stops applying, Unix milliseconds; `None`: until it is removed.
     pub(crate) ends_at_unix_ms: Option<u64>,
+}
+
+impl DrainEntry {
+    /// Whether the entry applies at `now_unix_ms`: no `endsAt`, or `endsAt` still ahead.
+    pub(crate) fn in_force(&self, now_unix_ms: u64) -> bool {
+        self.ends_at_unix_ms
+            .is_none_or(|ends_at| now_unix_ms < ends_at)
+    }
 }
 
 /// The entry name of a ConfigMap data key: the key without `.yaml`.

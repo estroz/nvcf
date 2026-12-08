@@ -147,16 +147,10 @@ D-DEP-01):
 - `routing_key` must be the namespace's single declared routing key in
   Stargate's issuer registry; omit it for an unscoped namespace (`""`).
 - `desired_state`, `drain_started_unix_ms` and `drain_deadline_unix_ms` are
-  deprecated. Stargate ignores what a pool announces (`desiredState`,
-  `drainDeadlineUnixMs`), so they drain nothing; a pool drains because
-  Stargate's drain set says so (D-SG-23, [L2 top-down drains](l2-drains.md),
-  [Pool control stream](pool-control-stream.md)). With the pool-link version
-  Pylon pins today, the reader still parses them (`desired_state: draining`
-  needs `drain_deadline_unix_ms`, or `drain_started_unix_ms`, deadline = start
-  plus 5 minutes). In pool-link protocol 3 (not merged yet) the declaration no
-  longer carries them: the reader accepts the three keys as ignored input, so
-  files rendered by an older operator (`"desired_state":"active"`) stay valid,
-  and the operators no longer write them.
+  deprecated: accepted, so files rendered by older operators still read, and
+  ignored. Pool drains come from Stargate's drain set, which tells the pool in a
+  `drain` control frame (D-SG-23, [L2 top-down drains](l2-drains.md),
+  [Pool control stream](pool-control-stream.md)).
 - `weight` is 0 to 100.
 - `generation`: optional, at least 1, set by the automation that renders the
   file (the owning resource's creation time in Unix milliseconds), never by
@@ -258,19 +252,19 @@ withdrawn Dynamo frontend ready only because it still serves direct clients.
 ## Pool Drain
 
 A pool drain is decided by Stargate, from its drain ConfigMaps
-([L2 top-down drains](l2-drains.md)); Pylon neither starts nor refuses one. On
-protocol 3 (pool-link's `drain` control frame, not merged when this page was
-written, so not in Pylon yet), each control stream stores the latest `drain`
-frame of its Stargate. While that frame says `draining`, Pylon reports every
-announced model's status `draining` on that stream, only for models that are
-`active`, and only on the stream to that Stargate: a break-glass drain written
-in one region does not take the pool out of rotation in the others. Pylon's
-admission does not change: it still serves the conversations Stargate sends,
-and refuses nothing for the pool drain, because it cannot tell a new
-conversation from a continuing turn. Stargate keeps new conversations away
-until the deadline and moves continuing turns after it. The stored drain goes
-with its stream. A Pylon on protocol 2 gets no `drain` frame; the pool drains
-in Stargate all the same.
+([L2 top-down drains](l2-drains.md)); Pylon neither starts nor refuses one.
+Stargate tells the pool in a `drain` control frame (protocol 3, sent to a proxy
+that negotiated version 3). Each control stream keeps the latest `drain` frame
+of its Stargate replica. While that frame says `draining`, Pylon reports every
+announced model that is `active` as `draining` on that stream, and only on that
+stream: a break-glass drain written in one region does not take the pool out of
+rotation in the others, and a Stargate that sent no `drain` sees no change.
+Pylon's admission does not change: it still serves whatever Stargate sends and
+refuses nothing for the pool drain, because it cannot tell a new conversation
+from a continuing turn; Stargate keeps new conversations away until the
+deadline and moves continuing turns after it. The stored drain goes with its
+stream. A Pylon on protocol 2 gets no `drain` frame; the pool drains in
+Stargate all the same.
 
 ## Shutdown
 

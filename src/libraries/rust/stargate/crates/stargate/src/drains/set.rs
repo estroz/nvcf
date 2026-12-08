@@ -19,26 +19,34 @@
 //! Implements SDD 3.4, D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3): the effective set is the
 //! union of every entry in force; a pool drains while any in-force entry selects it, with the
 //! earliest deadline among them. An entry is in force while its `endsAt` is absent or in the
-//! future. A deadline that is absent is the default ([`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`]
-//! unless configured) after this replica first saw the entry.
+//! future.
+//!
+//! Default deadline: an entry without `deadline` gives each pool it selects the default grace
+//! ([`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`] unless configured) from the moment this
+//! replica first saw that entry select that pool ([`DrainSnapshot::evaluate`], per entry and
+//! pool). A pool that an entry starts to select later (a selector edit, a model the pool adds,
+//! or a pool that joins) gets its own full grace; a pool the entry stops selecting loses its
+//! time, and gets a new grace if it is selected again.
+//!
+//! Break-glass max-age stays per entry: a break-glass entry's `endsAt` must be at most
+//! `--drain-breakglass-max-ms` after this replica first saw a valid value of the entry's key
+//! (kept across edits, so an edit cannot extend it).
 //!
 //! Keep last valid per entry (in the style of `auth::issuer_registry`, per key instead of per
 //! file): when a key's new value is invalid, the key's last valid value stays in force and the
 //! entry reports `invalid` with the error. A key that never had a valid value applies nothing.
 //! Removing a key ends its drain.
 //!
-//! Design note: the first-seen time belongs to the key. It is recorded when the key first has a
-//! valid value and kept while the key stays in the ConfigMap, so editing an entry restarts
-//! neither its default deadline nor its break-glass window; deleting the key and adding it again
-//! does. A replica restart restarts both (the time is per replica, as D-SG-23 states). To give
-//! newly selected pools a fresh default deadline, add a new entry or set `deadline`.
+//! Design note: both times are per replica (D-SG-23 counts them from "this replica"). A replica
+//! that starts later counts its grace and its break-glass window from its own first sight, so
+//! for a while replicas can disagree. Entries that need one moment everywhere set `deadline`.
 //!
 //! Design note: keys over the per-ConfigMap entry cap are invalid and do not keep a last valid
 //! value, so the cap bounds the entries in force.
 //!
 //! [`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`]: crate::tunnel::PoolControlConfig::DEFAULT_DRAIN_DEADLINE
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,15 +56,21 @@ use super::entry::{
     DrainEntry, MAX_ENTRIES_PER_CONFIGMAP, PoolAttributes, entry_name, parse_entry,
 };
 
-/// One member's drain from the effective set (D-SG-23).
+/// One pool's drain from the effective set (D-SG-23).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MemberDrain {
+pub(crate) struct EffectiveDrain {
     /// Earliest deadline among the matching entries, Unix milliseconds. At or before now:
     /// continuing turns move on at once (the eject case).
     pub(crate) deadline_unix_ms: u64,
     /// Names of the matching entries, sorted and without duplicates.
     pub(crate) names: Vec<String>,
 }
+
+/// Identifies an entry: its source and name.
+pub(crate) type EntryKey = (DrainSourceKind, String);
+
+/// When each entry first selected one pool on this replica, Unix milliseconds.
+pub(crate) type FirstMatched = HashMap<EntryKey, u64>;
 
 /// An entry's state at a given time, as `/debug/state` and `l2_drain_entries` report it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,23 +93,6 @@ impl EntryState {
     }
 }
 
-/// A valid entry value with its resolved deadline.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AppliedEntry {
-    pub(crate) entry: Arc<DrainEntry>,
-    /// The deadline in force: the entry's own, or the default after first sight.
-    pub(crate) deadline_unix_ms: u64,
-}
-
-impl AppliedEntry {
-    /// Whether the entry applies at `now_unix_ms`: no `endsAt`, or `endsAt` still ahead.
-    pub(crate) fn in_force(&self, now_unix_ms: u64) -> bool {
-        self.entry
-            .ends_at_unix_ms
-            .is_none_or(|ends_at| now_unix_ms < ends_at)
-    }
-}
-
 /// One key of one drain ConfigMap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EntryView {
@@ -107,7 +104,7 @@ pub(crate) struct EntryView {
     /// Why the latest value is invalid; `None` when it is valid.
     pub(crate) error: Option<String>,
     /// The value in force: the latest valid one (kept while a later value is invalid).
-    pub(crate) applied: Option<AppliedEntry>,
+    pub(crate) applied: Option<Arc<DrainEntry>>,
 }
 
 impl EntryView {
@@ -120,39 +117,62 @@ impl EntryView {
             (None, Some(_)) => EntryState::Expired,
         }
     }
+
+    /// Whether a value of this entry applies at `now_unix_ms`.
+    pub(crate) fn applies(&self, now_unix_ms: u64) -> bool {
+        self.applied
+            .as_ref()
+            .is_some_and(|applied| applied.in_force(now_unix_ms))
+    }
 }
 
-/// The effective drain set, as published to every control session (D-SG-23).
+/// The effective drain set, as published to the pool view (D-SG-23).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DrainSnapshot {
     /// Every key of both ConfigMaps, managed first, each in key order.
     pub(crate) entries: Vec<EntryView>,
+    /// The grace of an entry without a deadline, milliseconds, from its first match of a pool.
+    pub(crate) default_deadline_ms: u64,
+    /// Rises with every published change of the set; the pool view never applies a set older
+    /// than one it applied.
+    pub(crate) version: u64,
 }
 
 impl DrainSnapshot {
     // D-SG-23 (SRD MDL-07, DSC-11, UC-3): a pool drains while any in-force entry selects it,
-    // with the earliest deadline; the pool's own report never enters.
+    // with the earliest deadline; the pool's own report never enters. An entry without a
+    // deadline gives each pool its own grace from the entry's first match of it.
     /// The drain of a pool with `pool`'s attributes at `now_unix_ms`, or `None` when no entry in
-    /// force selects it.
-    pub(crate) fn drain_for(
+    /// force selects it. `first_matched` is the pool's record of when each entry first selected
+    /// it: entries that select it now are added at `now_unix_ms` if new, and entries that no
+    /// longer do are dropped, so a later match starts a new grace.
+    pub(crate) fn evaluate(
         &self,
         pool: &PoolAttributes<'_>,
+        first_matched: &mut FirstMatched,
         now_unix_ms: u64,
-    ) -> Option<MemberDrain> {
+    ) -> Option<EffectiveDrain> {
         let mut deadline: Option<u64> = None;
         let mut names = BTreeSet::new();
+        let mut matched: Vec<EntryKey> = Vec::new();
         for entry in &self.entries {
             let Some(applied) = &entry.applied else {
                 continue;
             };
-            if applied.in_force(now_unix_ms) && applied.entry.selector.matches(pool) {
-                deadline = Some(deadline.map_or(applied.deadline_unix_ms, |current| {
-                    current.min(applied.deadline_unix_ms)
-                }));
-                names.insert(entry.name.as_str());
+            if !applied.in_force(now_unix_ms) || !applied.selector.matches(pool) {
+                continue;
             }
+            let key = (entry.source, entry.name.clone());
+            let first = *first_matched.entry(key.clone()).or_insert(now_unix_ms);
+            matched.push(key);
+            let entry_deadline = applied
+                .deadline_unix_ms
+                .unwrap_or_else(|| first.saturating_add(self.default_deadline_ms));
+            deadline = Some(deadline.map_or(entry_deadline, |current| current.min(entry_deadline)));
+            names.insert(entry.name.as_str());
         }
-        deadline.map(|deadline_unix_ms| MemberDrain {
+        first_matched.retain(|key, _| matched.contains(key));
+        deadline.map(|deadline_unix_ms| EffectiveDrain {
             deadline_unix_ms,
             names: names.into_iter().map(str::to_owned).collect(),
         })
@@ -162,7 +182,7 @@ impl DrainSnapshot {
     pub(crate) fn next_end_after(&self, now_unix_ms: u64) -> Option<u64> {
         self.entries
             .iter()
-            .filter_map(|entry| entry.applied.as_ref()?.entry.ends_at_unix_ms)
+            .filter_map(|entry| entry.applied.as_ref()?.ends_at_unix_ms)
             .filter(|ends_at| *ends_at > now_unix_ms)
             .min()
     }
@@ -210,8 +230,9 @@ pub(crate) struct DrainTable {
 }
 
 impl DrainTable {
-    /// An empty table. `default_deadline` is the deadline of entries without one, after first
-    /// sight; `breakglass_max` the longest a break-glass entry may last after first sight.
+    /// An empty table. `default_deadline` is the grace of entries without a deadline, from their
+    /// first match of a pool; `breakglass_max` the longest a break-glass entry may last after
+    /// first sight.
     pub(crate) fn new(default_deadline: Duration, breakglass_max: Duration) -> Self {
         Self {
             default_deadline,
@@ -294,7 +315,6 @@ impl DrainTable {
 
     /// The effective set as last read.
     pub(crate) fn snapshot(&self) -> DrainSnapshot {
-        let default_ms = u64::try_from(self.default_deadline.as_millis()).unwrap_or(u64::MAX);
         let entries = DrainSourceKind::ALL
             .iter()
             .flat_map(|source| {
@@ -305,19 +325,16 @@ impl DrainTable {
                         name: display_name(key).to_owned(),
                         first_seen_unix_ms: record.first_seen_unix_ms,
                         error: record.error.clone(),
-                        applied: record.applied.as_ref().map(|entry| AppliedEntry {
-                            deadline_unix_ms: entry.deadline_unix_ms.unwrap_or_else(|| {
-                                record
-                                    .first_seen_unix_ms
-                                    .unwrap_or_default()
-                                    .saturating_add(default_ms)
-                            }),
-                            entry: entry.clone(),
-                        }),
+                        applied: record.applied.clone(),
                     })
             })
             .collect();
-        DrainSnapshot { entries }
+        DrainSnapshot {
+            entries,
+            default_deadline_ms: u64::try_from(self.default_deadline.as_millis())
+                .unwrap_or(u64::MAX),
+            version: 0,
+        }
     }
 }
 
@@ -381,6 +398,15 @@ mod tests {
         }
     }
 
+    /// `snapshot.evaluate` with a fresh first-match record.
+    fn drain_at(
+        snapshot: &DrainSnapshot,
+        pool: &PoolAttributes<'_>,
+        now: u64,
+    ) -> Option<EffectiveDrain> {
+        snapshot.evaluate(pool, &mut FirstMatched::new(), now)
+    }
+
     // D-SG-23 (SRD MDL-07, UC-3): the effective set is the union of both ConfigMaps; the
     // earliest deadline among the matching entries wins; names are listed once, sorted.
     #[test]
@@ -411,22 +437,22 @@ mod tests {
         let snapshot = table.snapshot();
         let served = models(&["m"]);
         assert_eq!(
-            snapshot.drain_for(&pool("c1/ns/sa", &served), T0),
-            Some(MemberDrain {
+            drain_at(&snapshot, &pool("c1/ns/sa", &served), T0),
+            Some(EffectiveDrain {
                 deadline_unix_ms: T0 + HOUR_MS,
                 names: vec!["b-late".to_owned(), "c-early".to_owned()],
             })
         );
         let other = models(&["n"]);
         assert_eq!(
-            snapshot.drain_for(&pool("c1/ns/sa", &other), T0),
-            Some(MemberDrain {
+            drain_at(&snapshot, &pool("c1/ns/sa", &other), T0),
+            Some(EffectiveDrain {
                 deadline_unix_ms: T0 + 2 * HOUR_MS,
                 names: vec!["b-late".to_owned()],
             }),
             "the model entry selects only pools serving the model"
         );
-        assert_eq!(snapshot.drain_for(&pool("c3/ns/sa", &other), T0), None);
+        assert_eq!(drain_at(&snapshot, &pool("c3/ns/sa", &other), T0), None);
     }
 
     // D-SG-23 (SRD MDL-07, UC-3): an entry applies until its endsAt, then no longer; the next
@@ -451,8 +477,8 @@ mod tests {
         let snapshot = table.snapshot();
         let none = models(&[]);
         let c1 = pool("c1/ns/sa", &none);
-        assert!(snapshot.drain_for(&c1, T0 + HOUR_MS - 1).is_some());
-        assert_eq!(snapshot.drain_for(&c1, T0 + HOUR_MS), None, "ended");
+        assert!(drain_at(&snapshot, &c1, T0 + HOUR_MS - 1).is_some());
+        assert_eq!(drain_at(&snapshot, &c1, T0 + HOUR_MS), None, "ended");
         assert_eq!(snapshot.next_end_after(T0), Some(T0 + HOUR_MS));
         assert_eq!(
             snapshot.next_end_after(T0 + HOUR_MS),
@@ -476,51 +502,66 @@ mod tests {
         assert_eq!(snapshot.counts(T0 + HOUR_MS)[BREAKGLASS.index()], [1, 1, 0]);
     }
 
-    // D-SG-23 (SRD MDL-07, RES-12): without a deadline the default counts from this replica's
-    // first sight of the key; editing the entry keeps it; removing the key forgets it.
+    // D-SG-23 (SRD MDL-07, UC-3): without a deadline, each pool gets the default grace from the
+    // entry's first match of it. A pool selected later (a model it adds, a selector edit) gets
+    // its own grace; one the entry stopped selecting gets a new grace when selected again.
     #[test]
-    fn the_default_deadline_counts_from_first_sight_of_the_key() {
+    fn the_default_deadline_counts_from_the_first_match_of_each_pool() {
         let mut table = table();
-        let none = models(&[]);
-        let c1 = pool("c1/ns/sa", &none);
         table.read(
             MANAGED,
-            Some(&data(&[("d.yaml", entry("{clusters: [c1]}", None, None))])),
+            Some(&data(&[("d.yaml", entry("{models: [m1]}", None, None))])),
             T0,
         );
-        let deadline = |table: &DrainTable| {
-            table
-                .snapshot()
-                .drain_for(&c1, T0)
-                .map(|drain| drain.deadline_unix_ms)
-        };
-        assert_eq!(deadline(&table), Some(T0 + 5 * MINUTE_MS));
+        let snapshot = table.snapshot();
+        let with_m1 = models(&["m1", "m2"]);
+        let without_m1 = models(&["m2"]);
+        let mut p = FirstMatched::new();
+        let mut q = FirstMatched::new();
+        let deadline = |drain: Option<EffectiveDrain>| drain.map(|drain| drain.deadline_unix_ms);
 
+        let p_attrs = pool("c1/ns/p", &with_m1);
+        assert_eq!(
+            deadline(snapshot.evaluate(&p_attrs, &mut p, T0)),
+            Some(T0 + 5 * MINUTE_MS)
+        );
+        assert_eq!(
+            deadline(snapshot.evaluate(&p_attrs, &mut p, T0 + 10 * MINUTE_MS)),
+            Some(T0 + 5 * MINUTE_MS),
+            "the first match stays"
+        );
+
+        let q_before = pool("c1/ns/q", &without_m1);
+        assert_eq!(snapshot.evaluate(&q_before, &mut q, T0), None);
+        let q_after = pool("c1/ns/q", &with_m1);
+        assert_eq!(
+            deadline(snapshot.evaluate(&q_after, &mut q, T0 + HOUR_MS)),
+            Some(T0 + HOUR_MS + 5 * MINUTE_MS),
+            "a pool that adds the model an hour later gets its own grace"
+        );
+
+        let p_without = pool("c1/ns/p", &without_m1);
+        assert_eq!(snapshot.evaluate(&p_without, &mut p, T0 + HOUR_MS), None);
+        assert!(p.is_empty(), "no longer selected: its time is dropped");
+        assert_eq!(
+            deadline(snapshot.evaluate(&p_attrs, &mut p, T0 + 2 * HOUR_MS)),
+            Some(T0 + 2 * HOUR_MS + 5 * MINUTE_MS),
+            "selected again: a new grace"
+        );
+
+        // An explicit deadline is the same for every pool, whenever it is selected.
         table.read(
             MANAGED,
             Some(&data(&[(
                 "d.yaml",
-                entry("{clusters: [c1, c2]}", None, None),
+                entry("{models: [m1]}", Some(T0), None),
             )])),
-            T0 + 10 * MINUTE_MS,
+            T0 + 3 * HOUR_MS,
         );
+        let snapshot = table.snapshot();
         assert_eq!(
-            deadline(&table),
-            Some(T0 + 5 * MINUTE_MS),
-            "an edit keeps the first sight"
-        );
-
-        table.read(MANAGED, Some(&BTreeMap::new()), T0 + 11 * MINUTE_MS);
-        assert_eq!(deadline(&table), None);
-        table.read(
-            MANAGED,
-            Some(&data(&[("d.yaml", entry("{clusters: [c1]}", None, None))])),
-            T0 + 12 * MINUTE_MS,
-        );
-        assert_eq!(
-            deadline(&table),
-            Some(T0 + 17 * MINUTE_MS),
-            "a key added again is seen again"
+            deadline(snapshot.evaluate(&q_after, &mut FirstMatched::new(), T0 + 3 * HOUR_MS)),
+            Some(T0)
         );
     }
 
@@ -551,7 +592,7 @@ mod tests {
         assert_eq!(invalid, ["bad", "no-suffix"]);
         let snapshot = table.snapshot();
         assert_eq!(
-            snapshot.drain_for(&c1, T0).map(|drain| drain.names),
+            drain_at(&snapshot, &c1, T0).map(|drain| drain.names),
             Some(vec!["good".to_owned()])
         );
         assert_eq!(snapshot.counts(T0)[MANAGED.index()], [1, 0, 2]);
@@ -566,11 +607,10 @@ mod tests {
         let snapshot = table.snapshot();
         let good = &snapshot.entries[0];
         assert_eq!(good.state(T0), EntryState::Invalid);
+        assert!(good.applies(T0), "its last valid value still applies");
         assert!(good.error.as_deref().unwrap().contains("not a drain entry"));
         assert_eq!(
-            snapshot
-                .drain_for(&c1, T0)
-                .map(|drain| drain.deadline_unix_ms),
+            drain_at(&snapshot, &c1, T0).map(|drain| drain.deadline_unix_ms),
             Some(T0 + HOUR_MS),
             "the last valid value still applies"
         );
@@ -583,8 +623,8 @@ mod tests {
         assert_eq!(outcome, ReadOutcome::default(), "an unchanged read");
     }
 
-    // D-SG-23 (SRD MDL-07): break-glass entries end within the maximum after first sight; an
-    // edit cannot push endsAt past it.
+    // D-SG-23 (SRD MDL-07): break-glass entries end within the maximum after first sight of the
+    // entry; an edit cannot push endsAt past it.
     #[test]
     fn break_glass_cannot_be_extended_past_the_maximum() {
         let mut table = table();
@@ -608,9 +648,9 @@ mod tests {
         );
         assert_eq!(outcome.invalid.len(), 1, "{outcome:?}");
         let snapshot = table.snapshot();
-        assert!(snapshot.drain_for(&c1, T0 + 3 * HOUR_MS - 1).is_some());
+        assert!(drain_at(&snapshot, &c1, T0 + 3 * HOUR_MS - 1).is_some());
         assert_eq!(
-            snapshot.drain_for(&c1, T0 + 3 * HOUR_MS),
+            drain_at(&snapshot, &c1, T0 + 3 * HOUR_MS),
             None,
             "the kept value ends at its own endsAt"
         );

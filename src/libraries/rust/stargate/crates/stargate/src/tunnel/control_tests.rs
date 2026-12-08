@@ -1832,6 +1832,43 @@ async fn drain_frames_follow_the_pool_drain() {
     server.shutdown();
 }
 
+// D-SG-23 (SRD MDL-07, DSC-11), D-API-05 (SRD DSC-11): a session that leaves its pool and joins
+// again (a withdraw, then a hello for the recreated declaration) gets the pool's drain again after
+// the new join, although the drain did not change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejoining_session_gets_the_drain_frame_again() {
+    let server = Server::start().await;
+    let deadline = now_unix_ms() + 600_000;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[("c1", entry_yaml("{clusters: [c1]}", Some(deadline), None))],
+    );
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .unwrap();
+    replica.generation = Some(1);
+    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    let expected = Drain::in_force(deadline, ["c1"]);
+    assert_eq!(replica.next_drain().await, expected, "on joining");
+
+    assert_eq!(
+        withdraw_at(&mut replica, Some(1)).await.rejected_reason,
+        None
+    );
+    assert!(
+        replica.no_drain_within(Duration::from_millis(100)).await,
+        "not a member: no frame"
+    );
+    replica.generation = Some(2);
+    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    assert_eq!(
+        replica.next_drain().await,
+        expected,
+        "sent again after the new join"
+    );
+    server.shutdown();
+}
+
 // D-SG-23 (SRD DSC-11), D-API-05 (SRD DSC-11): a proxy that negotiated version 2 cannot read the
 // frame and never gets one; its pool still drains in placement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

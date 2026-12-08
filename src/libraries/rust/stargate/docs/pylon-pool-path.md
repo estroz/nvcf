@@ -138,7 +138,6 @@ D-DEP-01):
   "features": [],
   "routing_key": "team-a",
   "models": [{"name": "meta/llama-3.1-8b-instruct", "metadata": {"tier": "standard"}}],
-  "desired_state": "active",
   "weight": 100
 }
 ```
@@ -147,10 +146,10 @@ D-DEP-01):
 - `models` lists at least one model; names are unique.
 - `routing_key` must be the namespace's single declared routing key in
   Stargate's issuer registry; omit it for an unscoped namespace (`""`).
-- `desired_state: draining` needs `drain_deadline_unix_ms`, or
-  `drain_started_unix_ms` (deadline = start plus 5 minutes). Stargate ignores
-  the announced desired state and drain deadline: pool drains come from its
-  drain set (D-SG-23, [Pool control stream](pool-control-stream.md)).
+- `desired_state`, `drain_started_unix_ms` and `drain_deadline_unix_ms` are
+  deprecated: accepted, so files rendered by older operators still read, and
+  ignored. Pool drains come from Stargate's drain set, which tells the pool in a
+  `drain` control frame (D-SG-23, [Pool control stream](pool-control-stream.md)).
 - `weight` is 0 to 100.
 - `generation`: optional, at least 1, set by the automation that renders the
   file (the owning resource's creation time in Unix milliseconds), never by

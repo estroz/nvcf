@@ -52,7 +52,7 @@ v2 path:
    incarnation for this replica ID of this pool (D-SG-08).
 3. Refuse `pool registers over the registration stream` when the pool has live
    gRPC registrations (D-SG-30).
-4. Ack with `accepted`, `protocolVersion` (the lower of the offer and 2),
+4. Ack with `accepted`, `protocolVersion` (the lower of the offer and 3),
    `stargateId` (`--stargate-id`), `leaseMs` (`--pool-lease-ms`) and
    `heartbeatMs` (`--pool-heartbeat-ms`).
 5. Wait up to `--quic-connect-timeout-ms` for the control stream (the next
@@ -79,7 +79,14 @@ cap, per-list limits, unknown union member) ends the stream.
 | `stateUpdate` | refused (`not a member: send poolHello first`) | needs the `publish` right; newer revision, or the same revision with no entries (a heartbeat): applied; otherwise acked without being applied |
 | `withdraw` | needs the `publish` right; applied as for a member: records the tombstone, ends the members it covers, and removes a leased pool | needs the `publish` right; every member announcing the withdrawn generation or lower, or none, leaves at once (this one included); members announcing a higher generation stay; the pool leaves the view when none remain; a tombstone fences the withdrawn declaration |
 | `tokenRefresh` | verified | verified |
-| `ack`, `goAway` | refused | refused |
+| `ack`, `goAway`, `drain` | refused (Stargate sends them; counted as `frame="unexpected"`, or `frame="drain"` for `drain`) | refused |
+
+Stargate sends three frames of its own: the `ack` of each proxy frame, `goAway`
+on shutdown, and `drain` (protocol version 3 and later only, not acked): the
+pool's drain right after the ack of the hello that makes the session a member,
+then on every change of its state, deadline or entry names (see Drains below).
+A peer that negotiated version 2 gets no `drain` frame; its pool still drains in
+placement.
 
 `poolHello` validation (D-PRL-01, D-SEC-05, D-SEC-07, D-PRL-07):
 
@@ -148,25 +155,35 @@ account>` (D-SEC-05); it never comes from a frame.
   member remains, the pool leaves the view. Replicas that are still connected
   rejoin only with a new `poolHello` the tombstone admits.
 - **Drains (D-SG-23).** Drains are managed top-down: with
-  `--drain-configmaps` set, Stargate watches two ConfigMaps in its namespace
-  (the managed set, then the break-glass set), where each data key
-  `<name>.yaml` is one drain entry with a selector (pool IDs, clusters,
-  regions, models, routing keys), an optional deadline and an optional end
-  time. A pool drains while any entry in force selects it, with the earliest
-  deadline; an entry without a deadline gets 5 minutes from when this replica
-  first saw it. Each control session computes its member's drain from the set
-  (the principal's pool ID, cluster, region and routing key, and the member's
-  models) and re-evaluates it whenever the set changes or an end time passes.
-  `poolHello`'s `desiredState` and `drainDeadlineUnixMs` are ignored. The pool
-  view combines the members' drains and publishes the deadline to the pool's
-  routing snapshots as `RoutedClusterSnapshot::drain_deadline`, which
-  `first-turn-rendezvous` reads (new conversations skip the pool, continuing
-  turns keep it until the deadline). At the deadline every member stops being
-  offered, so no algorithm uses the pool. A replica that reports model status
+  `--drain-configmaps` set, Stargate list-watches two ConfigMaps in its
+  namespace (the managed set, then the break-glass set; the list is a quorum
+  read, the watch asks for bookmarks), where each data key `<name>.yaml` is one
+  drain entry with a selector (pool IDs, clusters, regions, models, routing
+  keys), an optional deadline and an optional end time. A pool drains while any
+  entry in force selects it, with the earliest deadline. An entry without a
+  deadline gives each pool 5 minutes from when this replica first saw the entry
+  select that pool, so a pool selected later (a selector edit, a model it adds)
+  gets its own grace. `poolHello`'s `desiredState` and `drainDeadlineUnixMs`
+  are ignored. The pool view evaluates each pool's drain from its last known
+  attributes (the principal's cluster and region, the routing key, the union of
+  the members' models): for one pool when its members announce, join or leave,
+  and for every pool in one pass when the drain set changes or an end time
+  passes (O(pools x entries) per change). A pool keeps its attributes and drain
+  while it has no member, and they are remembered after it leaves the view, so
+  a pool that comes back is drained before its first route. The drain is
+  published to the pool's routing snapshots as
+  `RoutedClusterSnapshot::drain_deadline`. Every placement path applies it: a
+  draining pool takes no new conversation, from any algorithm or the fallback,
+  and only a continuing turn (known to `first-turn-rendezvous` only; with another
+  algorithm every request counts as new) reaches it until the deadline. At the
+  deadline every member stops being offered. A replica that reports model status
   `draining` is offered only while its pool drains; on its own (for example on
-  SIGTERM) it leaves the work to the pool's other replicas. With drains on,
-  `/readyz` is `503` until both ConfigMaps were read once; `/debug/state`
-  shows the entries and each pool's drain under `drains`.
+  SIGTERM) it leaves the work to the pool's other replicas. Each control session
+  sends the pool's drain to its proxy in a `drain` frame. With drains on,
+  `/readyz` is `503` until both ConfigMaps were read once; `/debug/state` lists
+  the entries, every known pool with its attributes, drain, completion and
+  capacity, and per model the share drained, under `drains`. With drains off,
+  the pool view does no drain work.
 - **One path per pool (D-SG-30).** A pool with live gRPC registrations cannot
   join through the control stream, and a pool in the view (members or lease)
   cannot register over gRPC. A v1 handshake never attaches a tunnel to a
@@ -333,7 +350,7 @@ constant (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `stargate_pool_control_frames_total` | Counter | `frame`, `result` | Proxy frames by type (`pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`) and result (`applied`, `stale`, `rejected`, `error`); also `frame="go_away"` with `sent` or `error` |
+| `stargate_pool_control_frames_total` | Counter | `frame`, `result` | Proxy frames by type (`pool_hello`, `state_update`, `withdraw`, `token_refresh`, `unexpected`, `undecodable`) and result (`applied`, `stale`, `rejected`, `error`); also `frame="go_away"` with `sent` or `error`, and `frame="drain"` with `sent`, `error`, or `rejected` (a proxy sent one) |
 | `stargate_pool_control_ignored_models_total` | Counter | `pool_id`, `reason` | `undeclared`: announced models outside the namespace's declaration; `unannounced`: state entries for models the replica did not announce |
 | `stargate_pool_members` | Gauge | `pool_id` | Replicas holding an accepted control stream; `0` during the lease; removed when the pool leaves the view |
 | `stargate_pool_lease_expiries_total` | Counter | `pool_id` | Pools removed because their lease expired |
@@ -344,7 +361,7 @@ constant (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 | `stargate_l2_pools_draining` | Gauge | none | Pools in the view that a drain entry in force selects |
 | `stargate_l2_models_without_capacity` | Gauge | none | Models whose every pool in the view drains |
 | `stargate_l2_drain_watch_errors_total` | Counter | `source` | Watch errors on a drain ConfigMap; the last set stays |
-| `stargate_l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Last complete read of a drain ConfigMap |
+| `stargate_l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Last successful list, watch event, bookmark or cleanly ended watch call of a drain ConfigMap; moves while the ConfigMap does not change, so it can back a staleness alert |
 | `stargate_l2_drain_synced`, `stargate_l2_drain_sync_overdue` | Gauge | none | Both ConfigMaps read (the readiness gate); first read later than `--drain-sync-alert-ms` |
 | `stargate_pool_withdraw_refusals_total` | Counter | `reason` | Announcements and registrations a tombstone refused: `generation` (at or below the withdrawn generation, or without one after a withdrawal with one), `incarnation` (no generation, process started before the withdrawal), `registration_stream` (gRPC registration of a withdrawn pool) |
 
@@ -361,7 +378,8 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
 1. Dial the reverse listener over raw QUIC (no ALPN), with a projected
    service-account token whose identity holds `serve` and `publish` and whose
    namespace declares exactly one routing key and the models it serves.
-2. Send the handshake with `protocolVersion` 2, `authToken`, `replicaId` (pod
+2. Send the handshake with `protocolVersion` 3 (2 still works, without `drain`
+   frames), `authToken`, `replicaId` (pod
    UID; also in `inferenceServerId`) and `incarnation` from
    `new_incarnation_for_process_start` (never 0). Treat an ack whose
    `protocolVersion` is below 2 as v1 (no control stream; use the gRPC
@@ -409,6 +427,9 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
    only a restarted process is admitted while the tombstone is held).
 10. On `goAway`, keep serving in-flight request streams until the deadline,
     open no new work on that tunnel, and dial the other discovered replicas.
+    On `drain` (not acked; never send one), report every model `draining` while
+    any Stargate says the pool drains (the earliest deadline wins), and keep
+    admitting: Stargate decides which requests reach a draining pool.
 11. After a restart, use the new incarnation; a lower one is refused.
 
 ## Design Notes and Deviations
@@ -448,23 +469,24 @@ implementation: [Pylon pool path](pylon-pool-path.md)):
 - Freshness compares the proxy's observation times with Stargate's wall clock;
   clock skew counts against freshness, and future times count as the receipt
   time.
-- A drain entry's default deadline is counted from when each Stargate replica
-  first saw the entry; a Stargate restart restarts it. Entries that need one
-  deadline on every replica set `deadline`.
+- A drain entry's default deadline is counted per pool from when each Stargate
+  replica first saw the entry select it, and a break-glass entry's maximum age
+  from when the replica first saw the entry; a Stargate restart restarts both,
+  so replicas can disagree for a while. Entries that need one deadline on every
+  replica set `deadline`.
 - A pool's incarnation memory outlives the pool by one lease, so a zombie
   process of a restarted pod cannot rejoin right after a withdraw or a lease
   expiry.
 
 ## Not Covered Yet
 
-- D-SG-23: the `drain` control message to pool proxies (it needs protocol
-  version 3). Drain completion (zero in-flight requests on every member, or the
+- D-SG-23: drain completion (zero in-flight requests on every member, or the
   deadline) is reported per pool in `/debug/state` only, not as a metric. A
   pool past its deadline stays draining, with no routes, until its entry is
-  removed or ends.
+  removed or ends. `/debug/state` knows only the pools connected to this
+  replica (or remembered after they left it).
 - Admission state and ramp weight in placement (the snapshot carries only the
   drain; `provisional_admission` and `pool_ramp_weight` are unchanged).
-- Feature gating per model (D-SG-24) and the D-SG-09 eligibility filter for
-  draining pools before the fallback algorithms.
+- Feature gating per model (D-SG-24) in the D-SG-09 eligibility filter.
 - Region and scope attributes on snapshots.
 - WebTransport and HTTP/3 tunnels with a control stream.

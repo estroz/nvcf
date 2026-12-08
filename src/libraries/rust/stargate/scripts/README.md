@@ -146,11 +146,17 @@ tooling. It:
    `dynamo-pool-link` re-export layout (L2 POC), the wire code is not in this
    repository, so the combination is `stargate.proto`, the `crates/protocol`
    shim and its released-contract test, and pool-link's own wire contract:
-   `schema/pool_link.capnp`, `src/wire/tunnel_contract.rs` and the
-   `PROTOCOL_VERSION` line of `src/wire.rs`, read from the dependency's source
-   (a path dependency's directory, or a registry source under `CARGO_HOME`; a
-   git source is identified by the commit in its `Cargo.lock` entry). The
-   crate version is not part of it. Older tags hash exactly as before.
+   `schema/pool_link.capnp`, `src/wire/tunnel_contract.rs`, and every
+   constant item of `src/wire.rs` and `src/wire/control.rs` (including
+   `PROTOCOL_VERSION`, `MIN_SUPPORTED_PROTOCOL_VERSION` and the frame caps),
+   read from the dependency's source (a path dependency's directory, or a
+   registry source under `CARGO_HOME`; a git source is identified by the
+   commit in its `Cargo.lock` entry). The crate version is not part of it.
+   Older tags hash exactly as before. Limitation: a path dependency is not
+   pinned by the tag, so its files are read from the current sibling
+   checkout, and every tag with that layout gets the current pool-link's
+   digest. No released tag uses it; it ends when pool-link becomes a git or
+   registry dependency.
 3. Builds each selected release from its own tag with
    `scripts/build_release_binaries.sh`, cached by release commit, and runs
    `scripts/release_matrix_e2e.sh` against candidate binaries.

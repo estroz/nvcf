@@ -30,13 +30,21 @@ CONTRACT_PATHS = (
 # `dynamo-pool-link`, so the two tunnel paths above are absent and say nothing about the wire.
 # For a tag in that layout the contract is the shim, its released-contract test, and pool-link's
 # own wire contract, read from the dependency's source: its Cap'n Proto schema, its
-# tunnel_contract.rs and the PROTOCOL_VERSION line of its src/wire.rs. pool-link's crate version
-# does not follow its wire (the wire contract is PROTOCOL_VERSION), so it is not hashed. The
-# source is a path dependency's directory (as the tag's workspace manifest names it, relative to
-# the workspace in this checkout) or a registry source unpacked under CARGO_HOME. When neither
+# tunnel_contract.rs, and every constant item of its src/wire.rs and src/wire/control.rs
+# (PROTOCOL_VERSION, MIN_SUPPORTED_PROTOCOL_VERSION and the frame caps such as MAX_DRAIN_NAMES and
+# MAX_DRAIN_NAME_BYTES; hashing a constant that is not wire-affecting only over-selects, which is
+# harmless). pool-link's crate version does not follow its wire, so it is not hashed. The source
+# is a path dependency's directory (as the tag's workspace manifest names it, relative to the
+# workspace in this checkout) or a registry source unpacked under CARGO_HOME. When neither
 # applies (a git source), the lock entry, whose source names the commit, stands for it. These
 # inputs are added only when the lock has the entry, so tags from before the shim hash exactly as
 # they always did.
+#
+# Limitation: a path dependency is not pinned by the tag. Its files are read from whatever the
+# sibling checkout holds now, so every tag with the path layout gets the digest of the current
+# pool-link, and two such tags built against different pool-link wires look like one contract.
+# This is inherent to the POC's path dependency (no released tag uses it); it ends when pool-link
+# becomes a git or registry dependency, which the workspace Cargo.toml requires before merging.
 SHIM_CONTRACT_PATHS = (
     "src/libraries/rust/stargate/crates/protocol/src/lib.rs",
     "src/libraries/rust/stargate/crates/protocol/tests/released_contract_fixtures.rs",
@@ -46,8 +54,10 @@ WORKSPACE_DIR = "src/libraries/rust/stargate"
 WORKSPACE_MANIFEST_PATH = f"{WORKSPACE_DIR}/Cargo.toml"
 POOL_LINK_PACKAGE = "dynamo-pool-link"
 POOL_LINK_CONTRACT_FILES = ("schema/pool_link.capnp", "src/wire/tunnel_contract.rs")
-POOL_LINK_VERSION_FILE = "src/wire.rs"
-PROTOCOL_VERSION_LINE = re.compile(r"^pub const PROTOCOL_VERSION: u16 = \d+;$", re.MULTILINE)
+POOL_LINK_CONSTANT_FILES = ("src/wire.rs", "src/wire/control.rs")
+# A constant item, `pub`, `pub(crate)` or private, up to the `;` that ends its last line.
+CONSTANT_ITEM = re.compile(r"^(?:pub(?:\([^)]*\))? )?const [A-Z][A-Z0-9_]*\b.*?;$",
+                           re.MULTILINE | re.DOTALL)
 
 
 def select_matrix(supported_tags, contract_digest):
@@ -123,11 +133,15 @@ def pool_link_contract(source_dir):
             raise ValueError(f"{POOL_LINK_PACKAGE} contract file missing: {file}")
         lines.append(f"{POOL_LINK_PACKAGE}:{relative}="
                      f"{hashlib.sha256(file.read_bytes()).hexdigest()}\n")
-    wire = source_dir / POOL_LINK_VERSION_FILE
-    version = PROTOCOL_VERSION_LINE.search(wire.read_text()) if wire.is_file() else None
-    if version is None:
-        raise ValueError(f"no PROTOCOL_VERSION line in {wire}")
-    lines.append(f"{POOL_LINK_PACKAGE}:{POOL_LINK_VERSION_FILE}:{version.group(0)}\n")
+    for relative in POOL_LINK_CONSTANT_FILES:
+        file = source_dir / relative
+        if not file.is_file():
+            raise ValueError(f"{POOL_LINK_PACKAGE} contract file missing: {file}")
+        constants = CONSTANT_ITEM.findall(file.read_text())
+        if relative == "src/wire.rs" and not any(
+                item.startswith("pub const PROTOCOL_VERSION:") for item in constants):
+            raise ValueError(f"no PROTOCOL_VERSION constant in {file}")
+        lines.extend(f"{POOL_LINK_PACKAGE}:{relative}:{item}\n" for item in constants)
     return lines
 
 

@@ -2167,5 +2167,49 @@ class DrainHarnessTest(unittest.TestCase):
         self.assertNotIn("desired_state", (STACK / "charts/l2-pool/templates/declaration.yaml").read_text())
 
 
+class DrainOperatorViewTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-20, UC-3, OBS-05): the pool attributes, model impact and drain frame as
+    the final /debug/state and metrics show them."""
+
+    PYL = "pool-pylon/l2-e2e/pool-proxy"
+
+    def row(self, **kw):
+        return {"pool_id": self.PYL, "cluster": "pool-pylon", "region": "b", "routing_key": l2.ROUTING_KEY,
+                "models": [l2.MODEL], "members": 2, "in_view": True, "draining": True, **kw}
+
+    def test_pool_attributes_are_compared_with_what_the_harness_deployed(self):
+        pylon = l2.BY_NAME["pool-pylon"]
+        self.assertEqual(l2.pool_attribute_problems(self.row(), pylon, [l2.MODEL], l2.ROUTING_KEY), [])
+        bad = l2.pool_attribute_problems(self.row(region="a", in_view=False, models=["x"]), pylon, [l2.MODEL], l2.ROUTING_KEY)
+        self.assertEqual(len(bad), 3)
+        self.assertEqual(l2.pool_attribute_problems(None, pylon, [l2.MODEL], None), ["the pool has no row in drains.pools"])
+
+    def test_model_rows(self):
+        st = {"drains": {"models": [{"model": "m", "pools": 2, "pools_draining": 1, "drained_pool_share": 0.5}]}}
+        self.assertEqual(l2.drain_model(st, "m")["pools_draining"], 1)
+        self.assertIsNone(l2.drain_model(st, "other"))
+        self.assertIsNone(l2.drain_model({}, "m"))
+
+    def test_drain_frames_are_read_by_frame_and_result(self):
+        body = ('stargate_pool_control_frames_total{frame="drain",result="sent"} 4\n'
+                'stargate_pool_control_frames_total{frame="drain",result="error"} 1\n'
+                'stargate_pool_control_frames_total{frame="go_away",result="sent"} 9\n')
+        self.assertEqual(l2.drain_frames_sent(body), 4)
+        self.assertEqual(l2.drain_frames_sent(""), 0)
+
+    def test_proxy_drain_log_lines(self):
+        text = ("\x1b[2m2026\x1b[0m INFO L2 pool drain started: Stargate places no new conversations\n"
+                "INFO unrelated\nINFO L2 pool drain ended: no live control stream says this pool drains\n")
+        lines = l2.drain_log_lines(text)
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("\x1b", lines[0])
+        self.assertEqual(l2.drain_log_lines(""), [])
+
+    def test_pool_in_view_is_not_the_same_as_known(self):
+        st = {"drains": {"pools": [self.row(in_view=False)]}}
+        self.assertTrue(l2.pool_is_draining(st, self.PYL))
+        self.assertFalse(l2.drain_pool(st, self.PYL)["in_view"])
+
+
 if __name__ == "__main__":
     unittest.main()

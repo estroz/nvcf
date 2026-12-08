@@ -168,6 +168,8 @@ type Sample struct {
 	// Joining and Unresponsive count the Stargate replicas in those states
 	// (ReplicasSeries); 0 from a Pylon without it.
 	Joining, Unresponsive int64
+	// Aggregate is true when the pod exports ReplicasSeries.
+	Aggregate bool
 	// Withdrawal is the pod's withdrawal; nil from a Pylon without
 	// WithdrawnSeries.
 	Withdrawal *Withdrawal
@@ -276,6 +278,7 @@ func Parse(r io.Reader) (Sample, error) {
 		}
 	}
 	if mf := families[ReplicasSeries]; mf != nil {
+		s.Aggregate = true
 		for _, m := range mf.GetMetric() {
 			switch label(m, StateLabel) {
 			case "joining":

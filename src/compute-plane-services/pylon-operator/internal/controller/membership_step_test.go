@@ -541,6 +541,53 @@ func TestProblemKeepsTheDeclarationTime(t *testing.T) {
 		fmt.Sprintf("3m0s after generation %d was declared (%s)", testGeneration, declaredAt.UTC().Format(time.RFC3339)))
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11): a backend that takes an hour to load is a
+// fresh start once Pylon's proxy is seen starting; once the proxy runs, a
+// flapping backend neither restarts the grace nor repeats the Warning.
+// Read through the real scrape.
+func TestRunningProxyGraceIgnoresAFlappingBackend(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	f.pylon.set("# TYPE pylon_http_requests_total counter\npylon_http_requests_total 0\n")
+	f.backend.health.Store(503)
+	f.mustReconcile()
+	f.now = f.now.Add(time.Hour)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
+
+	// The backend answers and the proxy starts, but reaches no Stargate.
+	f.backend.health.Store(200)
+	f.pylon.set("# TYPE pylon_l2_joined gauge\npylon_l2_joined 0\n")
+	f.now = f.now.Add(time.Second)
+	proxySeen := f.now
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
+		"No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by "+
+			proxySeen.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
+	f.events()
+	f.now = proxySeen.Add(membership.NotAppliedGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "3m0s after the earliest pool proxy was seen running")
+
+	// The backend flaps: Ready True for two minutes, False for ten seconds.
+	for range 4 {
+		f.backend.health.Store(503)
+		f.now = f.now.Add(10 * time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		f.backend.health.Store(200)
+		f.now = f.now.Add(time.Second)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+		f.now = f.now.Add(2 * time.Minute)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	}
+	events := f.events()
+	assert.Len(t, conditionEvents(events, "NotMember"), 1, "exactly one Warning")
+	assert.Empty(t, conditionEvents(events, "Pending"))
+}
+
 func TestMembershipStepWithAFakeSource(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))

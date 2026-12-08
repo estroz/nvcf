@@ -322,11 +322,17 @@ Reasons, in order:
   and drains). The remaining Pendings share one grace, 3 minutes from
   `membership.graceStart`: the latest of `status.l2.declaredAt` (passed in
   `transport.State.DeclaredAt` whenever the generation on record is the one
-  rendered, also with a Problem), the earliest Pylon container start among
-  the pods concerned (`Pod.Started`, so a routine restart is a fresh start
-  while an old pod still counts) and, while `Ready` is True, when it last
-  became True (`State.ReadySince`; Pylon starts its pool proxy only once the
-  backend answers, so a slow backend is a fresh start too). Unknown values
+  rendered, also with a Problem) and the earliest start among the pods
+  concerned, so a routine restart is a fresh start while an old pod still
+  counts. A pod's start is its Pylon container's (`Pod.Started`), or its
+  pool proxy's when the Observer saw it start later (`Pod.ProxySince`: the
+  first reading that shows the proxy running after one that did not, for
+  the same container; in memory, so after an operator restart the
+  container's start counts). Pylon starts its pool proxy only once the
+  backend answers, so a slow backend is a fresh start. Before any proxy
+  runs (the `ProxyNotStarted` bound), when `Ready` last became True counts
+  too (`State.ReadySince`); once a proxy runs it does not, so a flapping
+  backend neither restarts the grace nor repeats its Warning. Unknown values
   are left out, and with none known no bound applies (a namespace being
   deleted, or a Problem before the first declaration, without pod starts).
   While no pod reports a Stargate replica (`membership.unlisted`): when no
@@ -341,8 +347,10 @@ Reasons, in order:
   `NotMember` with a Warning, naming the seed the pods dial
   (`transport.State.Seed`) and Stargate's QUIC ingress to check. Else
   Unknown `Pending` while every Stargate replica the proxies track is still
-  joining (`Snapshot.AllJoining`, from `pylon_l2_stargate_replicas`), for
-  the same grace; else `WaitingForUpstream` while `Ready` is not True; else
+  joining (`Snapshot.AllJoining`: none a member or refused, none
+  unresponsive in `pylon_l2_stargate_replicas`; the joining count is not
+  matched against the listed replicas, since a scrape may catch the two
+  series between Pylon's updates), for the same grace; else `WaitingForUpstream` while `Ready` is not True; else
   `NotMember`. `Pending` is always Unknown, never False, for both
   conditions, so a starting pool emits no Warning, and every Pending is
   bounded once a start is known, so a pool that never reaches Stargate is

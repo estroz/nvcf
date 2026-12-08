@@ -140,6 +140,12 @@ type Pod struct {
 	// (status.containerStatuses[].state.running.startedAt); zero when it is
 	// not running or unknown.
 	Started time.Time
+	// ProxySince is when this observer first read the container's pool
+	// proxy running, after a reading that showed it not running (Pylon was
+	// waiting for its backend); zero when it was not seen starting, for
+	// example when the first reading after an operator restart shows it
+	// running already.
+	ProxySince time.Time
 	// Scraped is true when the pod's metrics were read in this observation.
 	Scraped bool
 	// Reused is true when this scrape failed and Sample is the pod's last
@@ -354,17 +360,19 @@ func (s Snapshot) RefusalMessage() string {
 }
 
 // AllJoining reports whether the running pods whose proxy runs track at
-// least one Stargate replica and every one is still joining: per pod,
-// Pylon's pylon_l2_stargate_replicas counts as many joining replicas as the
-// pod lists, and none is a member, refused or unresponsive. False from a
-// Pylon without that series.
+// least one Stargate replica and every one is still joining: per pod, none
+// is a member or refused (pylon_l2_stargate_member), and Pylon's
+// pylon_l2_stargate_replicas counts none unresponsive. The joining count is
+// not matched against the listed replicas: a scrape may catch the two
+// series between Pylon's updates. False from a Pylon without
+// pylon_l2_stargate_replicas.
 func (s Snapshot) AllJoining() bool {
 	tracked := false
 	for _, p := range s.Pods {
 		if !p.Running || !p.Known() || !p.Sample.Proxy || len(p.Sample.Stargates) == 0 {
 			continue
 		}
-		if p.Sample.Joining != int64(len(p.Sample.Stargates)) || p.Sample.Unresponsive > 0 || len(p.Sample.Refusals) > 0 || p.Sample.SeedRefusal != "" {
+		if !p.Sample.Aggregate || p.Sample.Unresponsive > 0 || len(p.Sample.Refusals) > 0 || p.Sample.SeedRefusal != "" {
 			return false
 		}
 		for _, member := range p.Sample.Stargates {
@@ -397,6 +405,11 @@ func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 type reading struct {
 	sample Sample
 	at     time.Time
+	// started is the Pylon container start the reading belongs to.
+	started time.Time
+	// proxySince is when a reading of this container first showed its pool
+	// proxy running after one that did not; zero when not seen starting.
+	proxySince time.Time
 }
 
 // Observer scrapes transport pods. Reader, Client, MetricsURL, Timeout,
@@ -615,12 +628,27 @@ func (o *Observer) remember(items []corev1.Pod, pods []Pod, fresh []bool) {
 	}
 	for i := range items {
 		uid := items[i].UID
+		prev, had := o.last[uid]
+		sameContainer := had && prev.started.Equal(pods[i].Started)
 		switch {
 		case fresh[i]:
-			o.last[uid] = reading{sample: pods[i].Sample, at: now}
+			r := reading{sample: pods[i].Sample, at: now, started: pods[i].Started}
+			switch {
+			case !r.sample.Proxy || !sameContainer:
+			case prev.sample.Proxy:
+				r.proxySince = prev.proxySince
+			default:
+				// D-DEP-12 (SRD MDL-15, OBS-11): the proxy was seen starting.
+				r.proxySince = now
+			}
+			o.last[uid] = r
+			pods[i].ProxySince = r.proxySince
 		case pods[i].Running:
-			if r, ok := o.last[uid]; ok && now.Sub(r.at) <= o.MaxReuse {
-				pods[i].Reused, pods[i].Sample = true, r.sample
+			if had && now.Sub(prev.at) <= o.MaxReuse {
+				pods[i].Reused, pods[i].Sample = true, prev.sample
+				if sameContainer {
+					pods[i].ProxySince = prev.proxySince
+				}
 			}
 		}
 	}
@@ -771,7 +799,7 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	}
 	allJoining := s.AllJoining()
 	if allJoining {
-		if v, ok := joining(s, ready, st, now); ok {
+		if v, ok := joining(s, st, now); ok {
 			return v
 		}
 	}
@@ -808,27 +836,37 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 // when it could last have started.
 //
 // graceStart is when the Pending grace for pods began: the latest of the
-// generation's declaration (st.DeclaredAt), the earliest Pylon container
-// start among pods (Pod.Started), so a routine restart is a fresh start
-// while an older pod still counts, and, while Ready is True, when it last
-// became True (st.ReadySince), since Pylon starts its pool proxy only once
-// the backend answers. what names it for a message. Unknown values are left
-// out: DeclaredAt is zero when the transport step did not declare the pool
-// in this reconcile (a namespace being deleted, or a Problem before the first
-// declaration), and Started when a container is not running. ok is false
-// when none is known; no bound applies then.
+// generation's declaration (st.DeclaredAt), the earliest start among pods,
+// so a routine restart is a fresh start while an older pod still counts,
+// and st.ReadySince when the caller passes it. A pod's start is its Pylon
+// container's (Pod.Started), or, when it was seen starting later, its pool
+// proxy's (Pod.ProxySince): Pylon starts the proxy only once the backend
+// answers, so a slow backend is a fresh start too, while a backend that
+// flaps once the proxy runs is not. what names it for a message. Unknown
+// values are left out: DeclaredAt is zero when the transport step did not
+// declare the pool in this reconcile (a namespace being deleted, or a
+// Problem before the first declaration), and Started when a container is
+// not running. ok is false when none is known; no bound applies then.
 func graceStart(pods []Pod, st transport.State) (since time.Time, what string, ok bool) {
 	if !st.DeclaredAt.IsZero() {
 		since, what = st.DeclaredAt, fmt.Sprintf("generation %d was declared", st.Generation)
 	}
 	var started time.Time
+	proxy := false
 	for _, p := range pods {
-		if !p.Started.IsZero() && (started.IsZero() || p.Started.Before(started)) {
-			started = p.Started
+		start, isProxy := p.Started, false
+		if p.ProxySince.After(start) {
+			start, isProxy = p.ProxySince, true
+		}
+		if !start.IsZero() && (started.IsZero() || start.Before(started)) {
+			started, proxy = start, isProxy
 		}
 	}
 	if started.After(since) {
 		since, what = started, "the earliest running transport pod started"
+		if proxy {
+			what = "the earliest pool proxy was seen running"
+		}
 	}
 	if st.ReadySince.After(since) {
 		since, what = st.ReadySince, "Ready became True"
@@ -848,12 +886,13 @@ func graceStart(pods []Pod, st transport.State) (since time.Time, what string, o
 //     proxy, which it does once the backend answers its own health check
 //     (it may wait up to --upstream-health-wait-ms). WaitingForUpstream
 //     while Ready is not True, without a bound; else Unknown with Pending
-//     until NotAppliedGrace after graceStart of the running pods, then False
-//     with ProxyNotStarted: the backend answers the operator, but Pylon does
-//     not reach it from the transport pod;
+//     until NotAppliedGrace after graceStart of the running pods and Ready
+//     becoming True, then False with ProxyNotStarted: the backend answers
+//     the operator, but Pylon does not reach it from the transport pod;
 //   - otherwise Unknown with Pending until NotAppliedGrace after graceStart
-//     of the running pods whose proxy runs, then False with NotMember,
-//     naming the seed and Stargate's ingress to check.
+//     of the running pods whose proxy runs, which counts a proxy's start but
+//     not Ready's, so a flapping backend does not restart it; then False
+//     with NotMember, naming the seed and Stargate's ingress to check.
 func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
 	var running, proxies []Pod
 	for _, p := range s.Pods {
@@ -868,6 +907,8 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		st.ReadySince = time.Time{}
 	}
 	if len(proxies) == 0 {
+		// Ready's time counts only before any proxy runs: no pod has started
+		// one, and Pylon starts it once the backend answers.
 		if !ready {
 			return Verdict[pylonv1alpha1.L2RoutableReason]{
 				Status: metav1.ConditionFalse,
@@ -896,6 +937,9 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		}
 	}
 	const dialing = "No transport pod reports a Stargate replica yet; Pylon is dialing"
+	// Once a proxy runs, its start counts (Pod.ProxySince), not Ready's: a
+	// backend that flaps does not restart the grace.
+	st.ReadySince = time.Time{}
 	since, what, ok := graceStart(proxies, st)
 	if !ok {
 		return pendingVerdict(dialing)
@@ -925,19 +969,18 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 //
 // joining is L2Routable while every Stargate replica a running proxy
 // tracks is still joining (Snapshot.AllJoining): Unknown with Pending until
-// NotAppliedGrace after graceStart of the running pods whose proxy runs. ok
-// is false after it, or with no start known, and the usual reasons apply:
-// WaitingForUpstream while Ready is not True, else NotMember.
-func joining(s Snapshot, ready bool, st transport.State, now time.Time) (Verdict[pylonv1alpha1.L2RoutableReason], bool) {
+// NotAppliedGrace after graceStart of the running pods whose proxy runs
+// (not Ready's time, as in unlisted). ok is false after it, or with no start
+// known, and the usual reasons apply: WaitingForUpstream while Ready is not
+// True, else NotMember.
+func joining(s Snapshot, st transport.State, now time.Time) (Verdict[pylonv1alpha1.L2RoutableReason], bool) {
 	var proxies []Pod
 	for _, p := range s.Pods {
 		if p.Running && p.Known() && p.Sample.Proxy {
 			proxies = append(proxies, p)
 		}
 	}
-	if !ready {
-		st.ReadySince = time.Time{}
-	}
+	st.ReadySince = time.Time{}
 	since, _, ok := graceStart(proxies, st)
 	if !ok {
 		return Verdict[pylonv1alpha1.L2RoutableReason]{}, false

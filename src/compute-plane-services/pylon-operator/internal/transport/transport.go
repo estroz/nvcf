@@ -116,7 +116,8 @@ type State struct {
 	DeclaredAt time.Time
 	// ReadySince is when Ready last became True; zero while it is not True
 	// or unknown. The membership step sets it: Pylon starts its pool proxy
-	// only once the backend answers.
+	// only once the backend answers, so it bounds ProxyNotStarted; once a
+	// proxy runs, the proxy's own start counts instead.
 	ReadySince time.Time
 	// Seed names the Stargate replicas the transport pods dial, for
 	// condition messages: the discovery seed or the fixed replicas.

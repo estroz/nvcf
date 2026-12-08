@@ -96,8 +96,10 @@ func TestParseBothShapes(t *testing.T) {
 		Joined:     true,
 		Proxy:      true,
 		Joining:    1,
+		Aggregate:  true,
 		Withdrawal: &Withdrawal{},
 	}, s)
+	assert.False(t, old.Aggregate)
 	assert.Equal(t, []string{"region-a/stargate-0", "region-b/stargate-0"}, old.MemberOf())
 	assert.Equal(t, []string{"region-a/sg-0"}, s.MemberOf(), "a query by stargate is unchanged")
 
@@ -476,10 +478,21 @@ func TestUnlisted(t *testing.T) {
 	waiting := noProxy
 	waiting.Name = "pylon-llama-c"
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod, waiting), true, st, later).Reason)
-	// Ready becoming True restarts it: the proxy starts only then.
-	v = Routable(snapshot(dialing("pylon-llama-a", declaredAt)), true, readySince, later)
+	// A proxy seen starting long after its container (a slow backend) is a
+	// fresh start; Ready's time is not counted once a proxy runs, so a
+	// flapping backend does not restart the grace.
+	slow := dialing("pylon-llama-a", declaredAt)
+	slow.ProxySince = later.Add(-time.Minute)
+	v = Routable(snapshot(slow), true, st, later)
 	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
 	assert.Contains(t, v.Message, "by 2026-12-08T12:02:00Z")
+	v = Routable(snapshot(slow), true, st, later.Add(2*time.Minute))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "3m0s after the earliest pool proxy was seen running (2026-12-08T11:59:00Z)")
+	flapped := st
+	flapped.ReadySince = later.Add(time.Minute)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(dialing("pylon-llama-a", declaredAt)), true, flapped, later.Add(2*time.Minute)).Reason,
+		"Ready's time does not count once a proxy runs")
 	// Unknown values are left out: an unknown start leaves the declaration;
 	// an unknown declaration leaves the start; with neither, no bound.
 	unknown := dialing("pylon-llama-a", time.Time{})
@@ -505,7 +518,7 @@ func TestAllJoining(t *testing.T) {
 	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 1, Generation: declared, DeclaredAt: declaredAt}
 	joiningPod := func(name string, joining int64, stargates map[string]bool) Pod {
 		return Pod{Name: name, Running: true, Scraped: true, Started: declaredAt,
-			Sample: Sample{Proxy: true, Stargates: stargates, Joining: joining, Withdrawal: &Withdrawal{}}}
+			Sample: Sample{Proxy: true, Stargates: stargates, Joining: joining, Aggregate: true, Withdrawal: &Withdrawal{}}}
 	}
 	both := map[string]bool{"region-a/sg-0": false, "region-a/sg-1": false}
 	a := joiningPod("pylon-llama-a", 2, both)
@@ -532,17 +545,25 @@ func TestAllJoining(t *testing.T) {
 	unresponsive := joiningPod("pylon-llama-a", 1, both)
 	unresponsive.Sample.Unresponsive = 1
 	old := joiningPod("pylon-llama-a", 0, both)
+	old.Sample.Aggregate = false
+	oldSibling := joiningPod("pylon-llama-b", 0, map[string]bool{"region-a/sg-0": false})
+	oldSibling.Sample.Aggregate = false
 	for name, pods := range map[string][]Pod{
 		"refused":       {refused},
 		"unresponsive":  {unresponsive},
 		"old Pylon":     {old},
-		"another lists": {a, joiningPod("pylon-llama-b", 0, map[string]bool{"region-a/sg-0": false})},
+		"another lists": {a, oldSibling},
 	} {
 		assert.False(t, snapshot(pods...).AllJoining(), name)
 		assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(pods...), true, st, declaredAt.Add(time.Minute)).Reason, name)
 	}
 	// A pod that lists nothing beside joining ones does not change it.
 	assert.True(t, snapshot(a, joiningPod("pylon-llama-b", 0, map[string]bool{})).AllJoining())
+	// The aggregate caught between Pylon's updates (one joining counted, two
+	// listed): still joining, not NotMember for a read.
+	between := joiningPod("pylon-llama-a", 1, both)
+	assert.True(t, snapshot(between).AllJoining())
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(between), true, st, declaredAt.Add(time.Minute)).Reason)
 	// A restart is a fresh start here too.
 	restarted := a
 	restarted.Started = declaredAt.Add(time.Hour)

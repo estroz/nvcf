@@ -254,8 +254,10 @@ health check: until then `L2Routable` is `WaitingForUpstream` while `Ready` is
 `False`, however long the backend takes to start. While `Ready` is `True` but
 no proxy has started, while the proxies report no Stargate replica, and while
 every replica they report is still joining, both conditions read `Pending`
-for three minutes from the latest of the generation's declaration, the
-earliest start of the transport pods concerned and `Ready` becoming `True`.
+for three minutes from the latest of the generation's declaration and the
+earliest start of the transport pods concerned (of their pool proxy, once
+seen starting), and, before any proxy runs, `Ready` becoming `True`. A
+backend that flaps once the proxies run does not restart them.
 After that `L2Routable` is `False` with a Warning: `ProxyNotStarted` when no
 proxy started (check the transport pods' logs, and that a NetworkPolicy lets
 them reach the backend), else `NotMember`, whose message names the seed the

@@ -47,8 +47,9 @@ import (
 //
 // D-SG-23 (SRD MDL-07, DSC-11): drains are managed top-down by Stargate, so
 // pool-link accepts the keys desired_state, drain_started_unix_ms and
-// drain_deadline_unix_ms only as deprecated input and ignores them. The copy
-// checks their JSON types, as serde does, and applies no rule to their values.
+// drain_deadline_unix_ms only as deprecated input and drops them fully: any
+// JSON value is accepted, including null and a wrong type. The copy does no
+// type check and applies no rule to them.
 // pool-link's own fixtures with "draining" stay valid input.
 //
 // Not copied: serde's refusal of a duplicate key (encoding/json keeps the last
@@ -68,11 +69,11 @@ type poolLinkFile struct {
 	RoutingKey  *string              `json:"routing_key"`
 	Models      *[]poolLinkFileModel `json:"models"`
 	// Deprecated and ignored: already-rendered files carry desired_state.
-	DesiredState        *string `json:"desired_state"`
-	DrainStartedUnixMs  *uint64 `json:"drain_started_unix_ms"`
-	DrainDeadlineUnixMs *uint64 `json:"drain_deadline_unix_ms"`
-	Weight              *uint8  `json:"weight"`
-	Generation          *uint64 `json:"generation"`
+	DesiredState        json.RawMessage `json:"desired_state"`
+	DrainStartedUnixMs  json.RawMessage `json:"drain_started_unix_ms"`
+	DrainDeadlineUnixMs json.RawMessage `json:"drain_deadline_unix_ms"`
+	Weight              *uint8          `json:"weight"`
+	Generation          *uint64         `json:"generation"`
 }
 
 type poolLinkFileModel struct {
@@ -250,6 +251,9 @@ func TestPoolLinkCopyAcceptsTheFixtures(t *testing.T) {
 		`{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}`,
 		`{"desired_state": "active", "drain_started_unix_ms": 1, "models": [{"name": "a"}]}`,
 		`{"desired_state": "draining", "drain_started_unix_ms": 1000, "drain_deadline_unix_ms": 2000, "models": [{"name": "a"}]}`,
+		// Odd values are dropped too: no type check on the deprecated keys.
+		`{"desired_state": 7, "drain_deadline_unix_ms": "x", "models": [{"name": "a"}]}`,
+		`{"desired_state": null, "drain_started_unix_ms": -1, "drain_deadline_unix_ms": {"a": [1]}, "models": [{"name": "a"}]}`,
 	} {
 		got, err := poolLinkParse(text, "dynamo")
 		require.NoError(t, err, text)

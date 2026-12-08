@@ -120,7 +120,7 @@ pub(super) struct RegistrationClusterGeneration {
 ///
 /// Stored as milliseconds after a process-wide base instant, plus one, so `0` means "not
 /// draining". Millisecond resolution is enough for a deadline measured in minutes.
-// D-SG-23 (SRD MDL-07, UC-3): the drain placement reads, from the pool's desired state.
+// D-SG-23 (SRD MDL-07, UC-3): the drain placement reads, from the replica's drain set.
 #[derive(Debug, Default)]
 pub(super) struct PoolDrainDeadline(AtomicU64);
 

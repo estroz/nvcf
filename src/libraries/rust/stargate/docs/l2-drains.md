@@ -14,7 +14,7 @@ Pylon side is in [Pylon pool path](pylon-pool-path.md). The Helm chart values
 are in the chart README (`deploy/helm/llm-request-router/README.md`, "Top-Down
 Drains").
 
-Design items (L2 SDD 0.62): D-SG-23 (SDD 3.4), D-API-05 (SDD 3.8), D-PXY-06
+Design items (L2 SDD 0.63): D-SG-23 (SDD 3.4), D-API-05 (SDD 3.8), D-PXY-06
 (SDD 3.5), D-DEP-17 (SDD 5, documented here and in the GitOps page, not built
 as Stargate code), D-SG-08 (membership, SDD 3.3), D-API-06 (read API, SDD 3.8),
 D-PERF-03 (SDD 4.3). Requirements: SRD MDL-07, MDL-09, MDL-20, DSC-11, RES-12,
@@ -263,8 +263,11 @@ An entry is invalid when any of these holds:
 - the key has no `.yaml` suffix, or its name is empty;
 - the value is over 16 KiB;
 - the value is not a YAML mapping, or has a field the format does not define
-  (at the top level or in `select`), or a field has the wrong type (for example
-  a number where a string is expected);
+  (at the top level or in `select`), or a field has the wrong shape (a list or
+  mapping where a string is expected, a string where a list is expected).
+  Stargate reads a scalar of another type as a string (`reason: 123`,
+  `clusters: [1]`), so those are valid to it; the CI validator in the GitOps page
+  refuses them on purpose;
 - `reason` is missing or blank;
 - `select` has no non-empty field, or a value breaks its field's rule (a pool
   ID without three parts, an empty cluster, region or model, a cluster with `/`),
@@ -397,7 +400,10 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that has a connected member drains (the MDL-20 alert input) |
 | `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a proxy sent a `drain` frame, which is a protocol violation) |
 
-The `l2_drain_*` series are created when the feature is on. All are per replica;
+`l2_pools_draining` and `l2_models_without_capacity` exist, at 0, also with the
+feature off; the `l2_drain_*` series are created when the feature is on. The
+`pool_control_frames_total{frame="drain"}` series for `sent`, `error` and
+`rejected` start at 0. All are per replica;
 aggregate with `max by (...)` or alert per pod. Example alerts are in the
 [GitOps page](l2-drains-gitops.md#verification-and-alerts).
 
@@ -541,8 +547,11 @@ every placement path applies it (`refresh_routing_exclusions`, `drain_admits`):
   other algorithm every request counts as new;
 - past the deadline the pool has no routes and takes nothing;
 - when every pool of a model drains, a new conversation for it has no eligible
-  pool and is refused with `503`; this is the `l2_models_without_capacity`
-  condition;
+  pool and is refused with `503`, header `x-stargate-error-code: no_ready_backends`
+  and `Retry-After: 5` (the same refusal as a model with no ready backend; there
+  is no separate code for a drain, and no routing retry wait because no pool is
+  eligible). This is the `l2_models_without_capacity` condition. A continuing
+  turn on a pool before its deadline is still served;
 - the exclusions also apply to retries, and the pool is skipped before any load
   balancer sees the candidates.
 
@@ -572,6 +581,13 @@ struct Drain {
   names @2 :List(Text);        # names of the matching drain entries, for logs
 }
 ```
+
+Limits on the wire: at most 64 names (`MAX_DRAIN_NAMES`), each at most 253 bytes
+(`MAX_DRAIN_NAME_BYTES`); a writer is refused a frame over them, and Stargate's
+`Drain::in_force` cuts each name to 253 bytes on a character boundary, sorts and
+deduplicates, and keeps the first 64. A `deadlineUnixMs` of 0 means none, so an
+eject (a deadline in the past, even 0) is sent as 1, and a `draining: false`
+frame must carry 0.
 
 `PROTOCOL_VERSION` and `DRAIN_PROTOCOL_VERSION` are 3
 (`MIN_SUPPORTED_PROTOCOL_VERSION` is unchanged). The handshake ack carries the
@@ -678,8 +694,8 @@ side); it is not what drains the pool.
 - A model selector drains the whole pool. Check
   `l2_models_without_capacity` and the `models` section before and after a change:
   a drain that leaves a model with no capacity is the alert case (MDL-20), new
-  conversations for it get `503`, and the impact job in CI is there to stop it
-  before merge.
+  conversations for it get `503` with `no_ready_backends`, and the impact job in
+  CI is there to stop it before merge.
 - A drained pool is not unhealthy. It keeps serving its continuing turns
   until the deadline and its replicas stay members. `complete` tells when
   nothing is in flight.
@@ -704,11 +720,10 @@ side); it is not what drains the pool.
   metric today.
 - Region in placement. Selectors match the pool principal's region from the
   issuer registry. Placement itself does not use region yet.
-- Default grace per pool and first-seen per key. The SDD counts the default
-  deadline from first sight of the entry; here it is counted per pool, from the
-  entry's first match of that pool, so a pool selected later gets a full grace.
-  The break-glass window is per entry, from the first valid value of its key.
-  Both are per replica.
+- Break-glass window. The SDD says a break-glass entry's end time is "no more
+  than 4 h away"; Stargate counts the limit from this replica's first sight of a
+  valid value of the key (kept across edits), per replica. An `endsAt` at most
+  4 h after the apply time always passes.
 - A replica's own list-watch loop replaces `kube::runtime::watcher`: that
   watcher consumes bookmarks and re-watches silently, so it cannot stamp a sync
   time without a change.

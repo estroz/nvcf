@@ -16,7 +16,7 @@ What exists and what does not:
 Where this page states what Stargate does, it follows the contract page and the
 code it cites.
 
-Design items (L2 SDD 0.62): D-DEP-17 (SDD 5), D-SG-23 (SDD 3.4). Requirements:
+Design items (L2 SDD 0.63): D-DEP-17 (SDD 5), D-SG-23 (SDD 3.4). Requirements:
 SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3.
 
 ## Source Checked
@@ -101,7 +101,6 @@ generatorOptions:
   annotations:
     # Never prune or delete this ConfigMap (see "Keeping the other Argo CD application away").
     argocd.argoproj.io/sync-options: Prune=false,Delete=false
-    argocd.argoproj.io/compare-options: IgnoreExtraneous
 ```
 
 Rules this file must keep (the validate job checks them):
@@ -122,8 +121,12 @@ Rules this file must keep (the validate job checks them):
   `POD_NAMESPACE`, or `--drains-namespace` if you set it), which is where
   Stargate reads. The chart's default release namespace is whatever you
   installed it into; record it per cluster (next section).
-- Do not add `app.kubernetes.io/instance` or any label or annotation that names
-  another Argo CD application.
+- Add nothing else: no `resources`, `patches`, `namePrefix`, `namespace`, or
+  `commonLabels`, and no `app.kubernetes.io/instance` label or tracking
+  annotation, which would make another Argo CD application claim the ConfigMap.
+  The validate job rejects any top-level key except `apiVersion`, `kind`,
+  `configMapGenerator` and `generatorOptions`, and the keys it cannot allow
+  inside them.
 
 Sample files to start from are in [Entry schema](l2-drains.md#examples).
 
@@ -203,8 +206,9 @@ spec:
 
 The project limits kind and namespace; it cannot limit a ConfigMap name. What
 makes the application manage only `l2-drains` is the kustomization, which
-renders exactly that one ConfigMap, and the validate job, which fails a
-kustomization that renders anything else.
+renders exactly that one ConfigMap. The validate job rejects a kustomization
+with any other top-level key, and the `kustomize_build` job asserts that the
+rendered output is a single ConfigMap named `l2-drains`.
 
 ### ApplicationSet: one Application per cluster
 
@@ -228,6 +232,8 @@ spec:
   template:
     metadata:
       name: 'l2-drains-{{ .name }}'
+      annotations:
+        argocd.argoproj.io/manifest-generate-paths: .   # refresh only when drains/ changes
       labels:
         nvcf.nvidia.com/l2-drains: "true"
         nvcf.nvidia.com/region: '{{ index .metadata.labels "nvcf.nvidia.com/region" }}'
@@ -294,18 +300,20 @@ Layers, from the strongest:
    chart does not create them, so keep them out of its values and overlays.
    Argo CD prunes only resources it tracks for that application, so a
    ConfigMap it does not render is not pruned.
-2. Do not let the drain ConfigMaps look tracked by it. With the default label
-   tracking, Argo CD recognizes an application's resources by the
-   `app.kubernetes.io/instance` label. Do not set that label (or any label
-   copied from the chart) in `generatorOptions`, and do not put the chart's
+2. Do not let the drain ConfigMaps look tracked by it. With label tracking
+   (the default in Argo CD 2.x; 3.x defaults to annotation tracking, so check
+   `application.resourceTrackingMethod` in `argocd-cm`), Argo CD recognizes an
+   application's resources by the `app.kubernetes.io/instance` label. Do not
+   set that label (or any label copied from the chart) in `generatorOptions`, and do not put the chart's
    common labels on `l2-drains-breakglass`. For a stricter separation set
    `application.resourceTrackingMethod: annotation` (or `annotation+label`)
    in `argocd-cm`; tracking then uses the `argocd.argoproj.io/tracking-id`
    annotation, which names the owning application.
 3. On `l2-drains`, the annotations in the kustomization: `Prune=false,Delete=false`
-   protect it even if an application did track it, and
-   `compare-options: IgnoreExtraneous` keeps it from counting as an extraneous
-   resource in any application's sync status.
+   protect it even if another application did track it. (Argo CD's
+   `compare-options: IgnoreExtraneous` is not used: it only affects live
+   resources that are not in git, so it does nothing for the drains
+   application that owns `l2-drains`.)
 4. In the environment's AppProject, if it monitors orphaned resources, list both
    ConfigMaps as ignored, so they do not show as warnings:
 
@@ -358,9 +366,10 @@ kubectl -n argocd patch secret argocd-secret --type merge \
    webhooks to the local network (Admin area, Settings, Network, Outbound
    requests), or GitLab refuses to call it.
 4. Test from the webhook's Test menu (Push events): Argo CD answers 200. After a
-   real merge, the Applications whose source is this repository, revision `main`
-   and path `drains` refresh; the Argo CD server log shows the received push
-   event.
+   real merge, Argo CD refreshes the Applications whose source is this
+   repository and revision `main` (with the `manifest-generate-paths` annotation
+   of the ApplicationSet template, only when files under the Application's path
+   changed); the Argo CD server log shows the received push event.
 
 The Application `source.repoURL` must match the repository URL GitLab reports
 (scheme and host included). Give Argo CD read access to the repository with a
@@ -409,14 +418,21 @@ stringData:
 /CODEOWNERS @nvcf/l2-platform
 ```
 
-  If you want one approval instead of none for drains, use
-  `[L2 drains][1]` and allow approval by the author for that group.
+  If you want one approval instead of none for drains, use `[L2 drains][1]`:
+  another on-call member approves (the author cannot approve their own merge
+  request under the settings below).
   A merge request that touches both `drains/` and tooling needs the tooling
   approvals; keep them separate.
 - Merge request approval settings: prevent approval by the author, prevent
   editing approval rules in merge requests, and remove approvals when new commits
   are added. Merge requests need a successful pipeline; skipped pipelines do not
   count as successful.
+- Groups: `@nvcf/l2-sre-oncall` and `@nvcf/l2-platform` must be members of the
+  project (invite the groups with Developer or Maintainer access); otherwise
+  their code-owner approvals do not count.
+- Branch hygiene: protected `drain/*` branches are not removed when a merge
+  request merges, so they accumulate. Remove merged ones periodically (a
+  scheduled job could; none is provided).
 - Labels: create the project label `drain-force` (description: "Override the
   impact check; on-call only"). The impact job reads it
   ([The impact job](#the-impact-job)). Only people who may merge matter: the
@@ -445,7 +461,7 @@ default:
 variables:
   GIT_DEPTH: "0"
   PYTHON_IMAGE: python:3.12-bookworm
-  KUSTOMIZE_IMAGE: registry.k8s.io/kustomize/kustomize:v5.4.3
+  KUSTOMIZE_IMAGE: registry.example.com/tools/kustomize-sh:v5.4.3   # needs kustomize and a POSIX shell
   DRAIN_MAX_SHARE: "0.5"           # fail above this share of a model's capacity
   PYTHONPATH: scripts
 
@@ -468,8 +484,10 @@ kustomize_build:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
   script:
     - kustomize build drains > rendered.yaml
-    - test "$(grep -c '^kind: ConfigMap' rendered.yaml)" = 1
+    - test "$(grep -c '^kind:' rendered.yaml)" = 1
+    - grep -q '^kind: ConfigMap$' rendered.yaml
     - grep -q '^  name: l2-drains$' rendered.yaml
+    - '! grep -q "app.kubernetes.io/instance" rendered.yaml'
   artifacts:
     paths: [rendered.yaml]
     expire_in: 1 week
@@ -480,8 +498,9 @@ impact:
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: ["drains/**/*"]
-  variables:
-    GITLAB_API_TOKEN: $GITLAB_READ_TOKEN
+  environment:
+    name: drains-impact              # scopes GITLAB_READ_TOKEN, L2_DEBUG_*
+    action: access
   script:
     - |
       case "$CI_MERGE_REQUEST_SOURCE_BRANCH_NAME" in
@@ -496,22 +515,33 @@ expired_drains:
   stage: report
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule" && $SCHEDULE == "expired-drains"
+  environment:
+    name: drains-expired             # scopes GITLAB_ISSUE_TOKEN
+    action: access
   script:
     - python3 scripts/expired_drains.py
 ```
 
 CI/CD variables (Settings, CI/CD, Variables). Mark secrets masked and
-protected; protected variables reach only protected refs (`main`, `drain/*`,
-and the schedule, which runs on `main`).
+protected. Protected variables reach only protected refs (`main`, `drain/*`, and
+the schedule, which runs on `main`). Give each token its own name and its own
+environment scope, and do not define a project variable with a name that a job
+also sets in `variables:`: GitLab gives a project variable precedence over a
+variable of the same name in `.gitlab-ci.yml`, so such an alias would silently
+hand the broader token to the job. The scripts read the token variables by their
+own names, with no aliasing. The `environment:` keyword on the `impact` and
+`expired_drains` jobs (with `action: access`, so no deployment is recorded) is
+what makes an environment-scoped variable available to them and to no other job.
+Verify the scoping on your GitLab version.
 
-| Variable | Masked | Protected | Meaning |
-| --- | --- | --- | --- |
-| `L2_DEBUG_ENDPOINTS` | no | yes | One `region=https://host` per line, one line per Stargate replica (each shows its own view): the read-only path to that replica's `GET /debug/state` |
-| `L2_DEBUG_TOKEN` | yes | yes | Bearer token sent to those endpoints: a service-account token whose `<namespace>/<service account>` is in the cluster's `ingress_callers` when Stargate runs with `--require-upstream-auth` |
-| `GITLAB_READ_TOKEN` | yes | yes | Project access token, role Reporter, scope `read_api`: the impact job reads the merge request's current labels |
-| `GITLAB_API_TOKEN` | yes | yes | Project access token, scope `api`, for the schedule: it opens an issue. Used only by the scheduled job. |
-| `PYTHON_IMAGE`, `KUSTOMIZE_IMAGE` | no | no | Image mirrors your runners can pull |
-| `DRAIN_MAX_SHARE` | no | no | Share of a model's capacity above which the impact job fails (default 0.5) |
+| Variable | Masked | Protected | Environment scope | Meaning |
+| --- | --- | --- | --- | --- |
+| `L2_DEBUG_ENDPOINTS` | no | yes | `drains-impact` | One `region=https://host` per line, one line per Stargate replica (each shows its own view): the read-only path to that replica's `GET /debug/state` |
+| `L2_DEBUG_TOKEN` | yes | yes | `drains-impact` | Bearer token sent to those endpoints: a service-account token whose `<namespace>/<service account>` is in the cluster's `ingress_callers` when Stargate runs with `--require-upstream-auth` |
+| `GITLAB_READ_TOKEN` | yes | yes | `drains-impact` | Project access token, role Reporter, scope `read_api` (the least that reads a merge request): the impact job reads the merge request's current labels |
+| `GITLAB_ISSUE_TOKEN` | yes | yes | `drains-expired` | Project access token, role Reporter, scope `api`: GitLab has no narrower scope that can create or edit an issue, so confine it by role, by protected refs and by environment scope, and keep it out of every other job |
+| `PYTHON_IMAGE`, `KUSTOMIZE_IMAGE` | no | no | all | Image mirrors your runners can pull |
+| `DRAIN_MAX_SHARE` | no | no | all | Share of a model's capacity above which the impact job fails (default 0.5) |
 
 Create a pipeline schedule (CI/CD, Schedules) on `main`, for example daily, with
 the variable `SCHEDULE=expired-drains`.
@@ -520,7 +550,11 @@ the variable `SCHEDULE=expired-drains`.
 
 `scripts/validate_drains.py` lints every `drains/*.yaml` with the rules of
 Stargate's parser (`drains/entry.rs`), so a file that CI passes is a valid
-entry, and a file Stargate would refuse fails the merge request. It checks:
+entry, and a file Stargate would refuse fails the merge request. It is stricter
+than Stargate in a few places, on purpose (so a passing file is unambiguous):
+Stargate reads a scalar of the wrong type as a string (`reason: 123`,
+`clusters: [1]`), the script refuses it; it also requires the RFC 3339 form
+below and the file-name convention. It checks:
 
 - the key and name: `<name>.yaml`, a valid ConfigMap key; plus the repository's
   naming convention `<YYYY-MM-DD>-<slug>.yaml`;
@@ -532,9 +566,11 @@ entry, and a file Stargate would refuse fails the merge request. It checks:
   `routingKeys` may hold `""`;
 - `deadline` and `endsAt` as RFC 3339 times with an offset. This script is
   stricter than Stargate on the form: a capital `T` and a numeric or `Z` offset;
-- the kustomization: one generator named `l2-drains`, `disableNameSuffixHash`,
-  `files:` only, no `namespace:`, and a `files:` list equal to the `drains/`
-  directory;
+- the kustomization: only the keys `apiVersion`, `kind`, `configMapGenerator`
+  and `generatorOptions` (with only `disableNameSuffixHash`, `labels`,
+  `annotations`); one generator named `l2-drains` with only `name` and `files:`;
+  `disableNameSuffixHash: true`; no `app.kubernetes.io/instance` label or Argo CD
+  tracking annotation; and a `files:` list equal to the `drains/` directory;
 - warnings for an `endsAt` in the past or before the `deadline`.
 
 The break-glass rule (the `endsAt` limit after first sight) does not apply to
@@ -574,7 +610,9 @@ KEY_NAME = re.compile(r"^[-._a-zA-Z0-9]+$")                              # Confi
 
 class Loader(yaml.SafeLoader):
     """SafeLoader that keeps timestamps as strings (as Stargate reads them) and refuses
-    duplicate keys."""
+    duplicate keys. Stricter than Stargate on scalar types, on purpose: Stargate reads
+    `reason: 123` or `clusters: [1]` as strings, this script refuses them, so a file that
+    passes here is unambiguous for any YAML reader."""
 
     def construct_mapping(self, node, deep=False):
         seen = set()
@@ -683,19 +721,32 @@ def check_key(key):
 
 
 def check_kustomization(drains_dir, files):
+    """The kustomization may render exactly one ConfigMap, l2-drains, from `files:` only."""
     path = drains_dir / "kustomization.yaml"
-    doc = yaml.safe_load(path.read_text())
-    generators = [g for g in doc.get("configMapGenerator", []) if g.get("name") == "l2-drains"]
+    doc = yaml.safe_load(path.read_text()) or {}
     errors = []
-    if len(doc.get("configMapGenerator", [])) != 1 or len(generators) != 1:
+    allowed = {"apiVersion", "kind", "configMapGenerator", "generatorOptions"}
+    for key in sorted(set(doc) - allowed):
+        errors.append(f"top-level key {key!r} is not allowed (only {sorted(allowed)}): "
+                      "the application must render the l2-drains ConfigMap and nothing else")
+    generators = doc.get("configMapGenerator") or []
+    if len(generators) != 1 or generators[0].get("name") != "l2-drains":
         errors.append("configMapGenerator must have exactly one generator, named l2-drains")
         return errors
     generator = generators[0]
-    if (doc.get("generatorOptions") or {}).get("disableNameSuffixHash") is not True:
+    for key in sorted(set(generator) - {"name", "files"}):
+        errors.append(f"generator key {key!r} is not allowed (only name and files)")
+    options = doc.get("generatorOptions") or {}
+    for key in sorted(set(options) - {"disableNameSuffixHash", "labels", "annotations"}):
+        errors.append(f"generatorOptions key {key!r} is not allowed")
+    if options.get("disableNameSuffixHash") is not True:
         errors.append("generatorOptions.disableNameSuffixHash must be true "
                       "(Stargate reads the ConfigMap by name)")
-    if generator.get("literals") or generator.get("envs"):
-        errors.append("l2-drains takes only files: every key must be <name>.yaml")
+    for kind in ("labels", "annotations"):
+        for key in options.get(kind) or {}:
+            if key == "app.kubernetes.io/instance" or key.startswith("argocd.argoproj.io/tracking"):
+                errors.append(f"generatorOptions.{kind} must not set {key!r}: it would make "
+                              "another Argo CD application track the ConfigMap")
     listed = []
     for item in generator.get("files") or []:
         if "=" in item:
@@ -705,8 +756,6 @@ def check_kustomization(drains_dir, files):
         errors.append("kustomization files differ from drains/*.yaml: "
                       f"missing {sorted(set(files) - set(listed))}, "
                       f"extra {sorted(set(listed) - set(files))}")
-    if doc.get("namespace"):
-        errors.append("do not set namespace: Argo CD applies each cluster's destination namespace")
     return errors
 
 
@@ -792,6 +841,11 @@ runs on merge requests that change `drains/`:
    adding the label and re-running only this job is enough), it prints the problems
    and passes.
 
+`/debug/state` lists a pool's entry names without their source. When a name
+also exists in the break-glass ConfigMap (the entry list says which source each
+name has), the job treats it as not touched by the merge request, so the pool
+stays in the baseline; this is the conservative reading of the ambiguity.
+
 Evaluation is per Stargate region, because each Stargate enforces drains on its
 own view; a pool can appear in several regions' views. Listing every replica
 matters: a replica that is missing from the list is a view the check never saw.
@@ -835,7 +889,7 @@ def get_json(url, token=None):
 def has_force_label():
     api, project, iid = (os.environ.get(v) for v in
                          ("CI_API_V4_URL", "CI_PROJECT_ID", "CI_MERGE_REQUEST_IID"))
-    token = os.environ.get("GITLAB_API_TOKEN")
+    token = os.environ.get("GITLAB_READ_TOKEN")
     if api and project and iid and token:
         request = urllib.request.Request(
             f"{api}/projects/{project}/merge_requests/{iid}", headers={"PRIVATE-TOKEN": token})
@@ -877,7 +931,9 @@ def selects(select, pool):
 def merge(states):
     """Merge the replicas' views of one region by pool_id. A replica sees only the pools
     connected to it, so take the most any replica reports (members, capacity) and treat a
-    pool as draining when any replica says so."""
+    pool as draining when any replica says so. A pool lists entry names without their
+    source; a name that also exists in the break-glass ConfigMap is ambiguous, and the
+    caller treats it as not touched by the merge request (the pool stays drained)."""
     pools = {}
     for state in states:
         for pool in state["pools"]:
@@ -912,6 +968,7 @@ def main():
             continue
         entries[name] = entry
     touched = set(changed) | removed
+    breakglass = set()
     token = os.environ.get("L2_DEBUG_TOKEN")
     regions = {}
     for line in os.environ.get("L2_DEBUG_ENDPOINTS", "").split():
@@ -923,6 +980,7 @@ def main():
         except Exception as error:  # fail closed: an unreadable replica is unchecked
             problems.append(f"{region}: cannot use {base}: {error}")
             continue
+        breakglass |= {e["name"] for e in state["entries"] if e["source"] == "breakglass"}
         regions.setdefault(region, []).append(state)
     if not regions:
         problems.append("no Stargate replica could be read")
@@ -930,7 +988,7 @@ def main():
         pools = merge(states)
         print(f"{region}: {len(states)} replica(s), {len(pools)} pool(s) with members")
         baseline = {pid for pid, p in pools.items()
-                    if p["draining"] and not p["names"] <= touched}
+                    if p["draining"] and not p["names"] <= touched - breakglass}
         new = {}
         for name, entry in entries.items():
             for pid, pool in pools.items():
@@ -976,16 +1034,19 @@ if __name__ == "__main__":
 An entry whose `endsAt` has passed no longer applies, but its file stays in git
 and its key in the ConfigMap, shown as `expired`. A scheduled pipeline lists
 those files, and files without `endsAt` that are older than `STALE_DAYS`
-(default 14, from the date in the file name), and opens or updates one issue
-labelled `drain-expired`. Delete the files in a merge request. (Opening a merge
+(default 14, from the date in the file name), and opens one issue labelled
+`drain-expired`. A later run replaces the open issue's description (no new note
+each day) and closes the issue when nothing is left. Delete the files in a merge
+request. (Opening a merge
 request that deletes them is a variant; it needs a token that can push branches.)
 
 ```python
 #!/usr/bin/env python3
-"""Scheduled check: open (or update) one GitLab issue listing drain files whose endsAt has
-passed, or that have no endsAt and a file-name date older than STALE_DAYS (default 14).
-Needs GITLAB_API_TOKEN (api scope), CI_API_V4_URL, CI_PROJECT_ID. Prints and exits 0 when
-there is nothing to report; DRY_RUN=1 prints only."""
+"""Scheduled check: open one GitLab issue listing drain files whose endsAt has passed, or that
+have no endsAt and a file-name date older than STALE_DAYS (default 14). An issue that is
+already open gets its description replaced, so a daily run adds no noise; when nothing is
+found, the open issue is closed. Needs GITLAB_ISSUE_TOKEN (api scope), CI_API_V4_URL,
+CI_PROJECT_ID. DRY_RUN=1 prints only."""
 import datetime as dt
 import json
 import os
@@ -1004,7 +1065,7 @@ def api(method, path, **form):
     url = f"{os.environ['CI_API_V4_URL']}/projects/{os.environ['CI_PROJECT_ID']}{path}"
     data = urllib.parse.urlencode(form).encode() if form else None
     request = urllib.request.Request(
-        url, data=data, method=method, headers={"PRIVATE-TOKEN": os.environ["GITLAB_API_TOKEN"]})
+        url, data=data, method=method, headers={"PRIVATE-TOKEN": os.environ["GITLAB_ISSUE_TOKEN"]})
     with urllib.request.urlopen(request, timeout=20) as response:
         return json.load(response)
 
@@ -1030,21 +1091,20 @@ def main():
             except ValueError:
                 continue
             if (now - day).days > STALE_DAYS:
-                findings.append(f"- `{path}`: no endsAt, added {(now - day).days} days ago; "
-                                "is the drain still needed?")
-    if not findings:
-        print("no expired or stale drains")
-        return 0
+                findings.append(f"- `{path}`: no endsAt, dated {path.name[:10]}; "
+                                f"is the drain still needed? (over {STALE_DAYS} days)")
     body = "\n".join(findings)
-    print(body)
+    print(body or "no expired or stale drains")
     if os.environ.get("DRY_RUN"):
         return 0
-    title = "Expired or stale L2 drains"
     open_issues = api("GET", f"/issues?state=opened&labels={LABEL}")
-    if open_issues:
-        api("POST", f"/issues/{open_issues[0]['iid']}/notes", body=body)
-    else:
-        api("POST", "/issues", title=title, description=body, labels=LABEL)
+    if findings and open_issues:
+        api("PUT", f"/issues/{open_issues[0]['iid']}", description=body)
+    elif findings:
+        api("POST", "/issues", title="Expired or stale L2 drains", description=body,
+            labels=LABEL)
+    elif open_issues:
+        api("PUT", f"/issues/{open_issues[0]['iid']}", state_event="close")
     return 0
 
 
@@ -1092,7 +1152,11 @@ data:
 3. Apply it:
    `kubectl --context <region> -n <namespace> apply -f breakglass.yaml`.
    For an additive change that cannot drop another SRE's key, patch instead:
-   `kubectl --context <region> -n <namespace> patch cm l2-drains-breakglass --type merge -p '{"data":{"inc-1234-cluster-a.yaml":"<the YAML as one JSON string>"}}'`.
+
+   ```sh
+   kubectl --context <region> -n <namespace> patch cm l2-drains-breakglass \
+     --type merge -p '{"data":{"inc-1234-cluster-a.yaml":"<the YAML as one JSON string>"}}'
+   ```
 4. Verify on a replica of that cluster: the entry is `in_force` and the pools
    you expect are `draining` (commands under [Verification](#verification-and-alerts)).
    An `invalid` entry is ignored: the error text says why (usually `endsAt`).
@@ -1105,7 +1169,12 @@ data:
    effective set is the union, so both may apply at once.
 6. When the managed entry is `in_force` on the same pools (`/debug/state`,
    `source: managed`), remove the break-glass key:
-   `kubectl --context <region> -n <namespace> patch cm l2-drains-breakglass --type json -p '[{"op":"remove","path":"/data/inc-1234-cluster-a.yaml"}]'`.
+
+   ```sh
+   kubectl --context <region> -n <namespace> patch cm l2-drains-breakglass \
+     --type json -p '[{"op":"remove","path":"/data/inc-1234-cluster-a.yaml"}]'
+   ```
+
    Left in place it only expires, and stays visible as `expired`.
 
 Things that bite:
@@ -1133,11 +1202,16 @@ Three sets of permissions in every L2 cluster, in the Stargate namespace:
   (a rule in the router's Role: `get`, `list`, `watch` on `configmaps` with
   `resourceNames` `l2-drains` and `l2-drains-breakglass`). Stargate never writes
   them.
-- Argo CD: the credential in the cluster Secret should reach only that namespace
-  and only ConfigMaps. If it is a dedicated service account (when the cluster is
-  not registered for the environment already), give it this Role and set
-  `namespaces: <stargate namespace>` and `clusterResources: "false"` in the
-  cluster Secret:
+- Argo CD: the credential in the cluster Secret. Argo CD's application
+  controller builds a cluster cache by listing and watching every resource kind
+  it is allowed to see in the namespace, and it does so without a name field
+  selector, so a `list` or `watch` limited by `resourceNames` is refused and the
+  cache for that kind fails (the application then shows Unknown or a comparison
+  error). It therefore needs namespace-wide `get`, `list` and `watch` on
+  ConfigMaps, not name-limited ones. If the credential is a dedicated service
+  account (the cluster is not already registered for the environment), give it
+  this Role, and set `namespaces: <stargate namespace>` and
+  `clusterResources: "false"` in the cluster Secret:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -1148,16 +1222,29 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["create"]                 # create cannot be limited by name
+    verbs: ["get", "list", "watch", "create"]   # the cache needs unnamed list and watch;
+                                                # create cannot be limited by name
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["l2-drains"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["update", "patch"]                  # writes only to l2-drains
 ```
 
-  (No `delete`: Argo CD cannot remove `l2-drains`. A key is removed by an
-  update, not a delete. The `Prune=false,Delete=false` annotations agree with
-  that. The AppProject, not this Role, is what Argo CD checks first.)
+  Trade-offs. The credential can read every ConfigMap in the Stargate namespace
+  (not Secrets) and create any ConfigMap there; Kubernetes cannot limit `create`
+  or a list by name. What it can change is limited to `l2-drains` by name, and
+  what Argo CD will deploy is limited by the AppProject (ConfigMaps only, listed
+  namespaces) and by the kustomization. There is no `delete`: Argo CD cannot
+  remove `l2-drains` (a key is removed by an update, and the `Prune=false,Delete=false`
+  annotations agree). Because the Role covers only ConfigMaps, the cache must not
+  try to list other kinds. Either narrow the cache for that cluster with
+  `resource.inclusions` in `argocd-cm` (ConfigMap only; this applies to every
+  application on that cluster, so use it only when the cluster is registered for
+  the drains application alone), or set `resource.respectRBAC: normal` so Argo CD
+  skips kinds it cannot list. Check both settings against your Argo CD version.
+  When the cluster is shared with the environment's application, that
+  application's own credential is what Argo CD uses, and the AppProject is the
+  only limit on the drains application.
 - SREs: who may write `l2-drains-breakglass`. Create the empty ConfigMap once
   per cluster in cluster bootstrap (not through Argo CD), then grant the on-call
   group update on it only:

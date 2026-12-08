@@ -7,8 +7,8 @@ frontend, through pool-link's tunnel client and relay role) is listed under
 [What a pool proxy must send](#what-a-pool-proxy-must-send).
 
 Design items (L2 SDD): D-API-04 and D-API-05 (SDD 3.8); D-SG-07, D-SG-08,
-D-SG-19, D-SG-21 (SDD 3.3); D-SG-23, D-SG-30 (SDD 3.4); D-PXY-06 (SDD 3.5), D-DEP-17 (SDD 5); D-PRL-01, D-PRL-02,
-D-PRL-03, D-PRL-04, D-PRL-08 (SDD 3.6); D-DSC-05 (SDD 3.7); D-SEC-03 (server
+D-SG-19, D-SG-21 (SDD 3.3); D-SG-23, D-SG-30 (SDD 3.4); D-PXY-06 (SDD 3.5);
+D-DEP-17 (SDD 5); D-PRL-01, D-PRL-02, D-PRL-03, D-PRL-04, D-PRL-08 (SDD 3.6); D-DSC-05 (SDD 3.7); D-SEC-03 (server
 side), D-SEC-05, D-SEC-07 (SDD 4.7). Requirements: SRD PXY-01, SVC-04, PRL-01,
 PRL-02, PRL-03, PRL-04, PRL-06, DSC-04, DSC-05, DSC-06, DSC-07, DSC-11,
 DSC-12, DSC-14, SEL-04, SEL-13, RES-08, RES-09, RES-12, MDL-07, MDL-20, SLO-07,
@@ -347,8 +347,9 @@ it closes the remaining (v1) tunnels.
 | `--drain-breakglass-max-ms` | `STARGATE_DRAIN_BREAKGLASS_MAX_MS` | `14400000` | Longest a break-glass entry may last after this replica first saw it |
 | `--drain-sync-alert-ms` | `STARGATE_DRAIN_SYNC_ALERT_MS` | `60000` | After this long without a first read of both ConfigMaps, log at error and set `l2_drain_sync_overdue` |
 
-The default drain deadline (5 minutes after first sight of an entry) is a
-constant (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
+The default drain grace (5 minutes from this replica's first match of a pool by
+an entry without a deadline) is a constant
+(`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`).
 
 ## Metrics
 

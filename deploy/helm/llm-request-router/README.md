@@ -255,8 +255,9 @@ regions, models, routing keys), an optional `deadline` and an optional `endsAt`
 (required in the break-glass set, at most 4 hours after Stargate first sees it).
 Stargate watches both through the Kubernetes API and stops sending new
 conversations to the pools an entry selects; continuing turns reach them until
-the entry's deadline (when it has none, each pool gets 5 minutes from when Stargate first sees the entry select it). A pool's
-own announced desired state no longer drains it, with or without this value.
+the entry's deadline (when it has none, each pool gets 5 minutes from when
+Stargate first sees the entry select it). A pool's own announced desired state
+no longer drains it, with or without this value.
 
 ```yaml
 llmRequestRouter:

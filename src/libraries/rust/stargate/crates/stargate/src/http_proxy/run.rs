@@ -24,12 +24,12 @@ use tracing::Span;
 
 use crate::load_balancer::{
     LoadBalancerAlgorithmResolution, LoadBalancerCandidateSelection, LoadBalancerDecision,
-    LoadBalancerRequest,
+    LoadBalancerRequest, drain_admits,
 };
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
-    RegistrationKey, RoutedInferenceServerSnapshot, RoutingTargetKey, RoutingTargetSnapshot,
-    SelectedRoutedCluster,
+    RegistrationKey, RoutedClusterSnapshot, RoutedInferenceServerSnapshot, RoutingTargetKey,
+    RoutingTargetSnapshot, SelectedRoutedCluster,
 };
 
 use super::ProxyAppState;
@@ -74,6 +74,9 @@ pub(super) struct ProxyRequestRun<'a> {
     // D-SEC-05 (SRD PSA-09): retry exclusion is scoped by pool like registrations.
     pub(super) failed_backend_ids: HashSet<RegistrationKey>,
     failed_cluster_ids: HashSet<String>,
+    /// The clusters placement must not use in this routing attempt: the failed ones, and the
+    /// pools a drain closes to this request (D-SG-23).
+    routing_exclusions: HashSet<String>,
     pub(super) attempt_counters: ProxyAttemptCounters,
     pub(super) last_attempt_capacity_rejected: bool,
     routing_capacity_rejected: bool,
@@ -98,6 +101,7 @@ impl<'a> ProxyRequestRun<'a> {
             routing_retry_attempts: 0,
             failed_backend_ids: HashSet::new(),
             failed_cluster_ids: HashSet::new(),
+            routing_exclusions: HashSet::new(),
             attempt_counters: ProxyAttemptCounters::default(),
             last_attempt_capacity_rejected: false,
             routing_capacity_rejected: false,
@@ -113,7 +117,23 @@ impl<'a> ProxyRequestRun<'a> {
     }
 
     fn excluded_cluster_ids(&self) -> Option<&HashSet<String>> {
-        (!self.failed_cluster_ids.is_empty()).then_some(&self.failed_cluster_ids)
+        (!self.routing_exclusions.is_empty()).then_some(&self.routing_exclusions)
+    }
+
+    // D-SG-09 (SRD SEL-01), D-SG-23 (SRD MDL-07, UC-3): a draining pool takes no new
+    // conversation from any placement path, and only continuing turns until its deadline.
+    /// Recomputes the exclusions of this routing attempt from `candidates`: the failed clusters,
+    /// and every candidate a drain closes to this request (`drain_admits`). Every algorithm
+    /// honours exclusions, so no fallback or keyless path reaches a draining pool.
+    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) {
+        self.routing_exclusions.clone_from(&self.failed_cluster_ids);
+        let continuing_turn = self.request.request_inputs.continuing_turn;
+        self.routing_exclusions.extend(
+            candidates
+                .iter()
+                .filter(|candidate| !drain_admits(candidate, continuing_turn))
+                .map(|candidate| candidate.cluster_id.clone()),
+        );
     }
 
     // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
@@ -123,9 +143,11 @@ impl<'a> ProxyRequestRun<'a> {
             .routing_target_snapshot(&self.request.request_inputs.target)
             .await
             .is_some_and(|snapshot| {
+                let continuing_turn = self.request.request_inputs.continuing_turn;
                 snapshot.clusters().iter().any(|candidate| {
                     candidate.cluster_id != current_cluster_id
                         && !self.failed_cluster_ids.contains(&candidate.cluster_id)
+                        && drain_admits(candidate, continuing_turn)
                 })
             })
     }
@@ -158,6 +180,7 @@ impl<'a> ProxyRequestRun<'a> {
             .map(|snapshot| snapshot.clusters())
             .unwrap_or_default();
         let num_candidates = candidates.len();
+        self.refresh_routing_exclusions(candidates);
         let eligible_candidate_count =
             eligible_cluster_candidate_count(candidates, self.excluded_cluster_ids());
         if eligible_candidate_count == 0 {
@@ -722,6 +745,7 @@ mod tests {
         let mut proxy_run = ProxyRequestRun::new(&app, prepared_request(&app, request_inputs()));
 
         proxy_run.failed_cluster_ids.insert("cluster-a".to_string());
+        proxy_run.refresh_routing_exclusions(&[]);
         let request = proxy_run.load_balancer_request();
         let excluded = request
             .excluded_cluster_ids
@@ -729,6 +753,51 @@ mod tests {
 
         assert_eq!(excluded.len(), 1);
         assert!(excluded.contains("cluster-a"));
+    }
+
+    fn cluster(id: &str, drain_deadline: Option<Instant>) -> RoutedClusterSnapshot {
+        RoutedClusterSnapshot {
+            cluster_id: id.to_owned(),
+            stats: Default::default(),
+            rtt: Duration::ZERO,
+            snapshot_updated_at: Instant::now(),
+            status: stargate_proto::pb::InferenceServerStatus::Active,
+            active_backend_count: 1,
+            drain_deadline,
+        }
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3), D-SG-09 (SRD SEL-01): a draining pool is excluded for a new
+    // (or unknown) conversation, a pool past its deadline for every request; failed clusters
+    // stay excluded.
+    #[tokio::test]
+    async fn drains_exclude_pools_from_every_placement_path() {
+        let app = super::super::test_support::test_proxy_app_state();
+        let now = Instant::now();
+        let candidates = [
+            cluster("serving", None),
+            cluster("draining", Some(now + Duration::from_secs(60))),
+            cluster("ejected", Some(now - Duration::from_millis(1))),
+        ];
+        for (continuing_turn, expected) in [
+            (false, vec!["draining", "ejected", "failed"]),
+            (true, vec!["ejected", "failed"]),
+        ] {
+            let mut inputs = request_inputs();
+            inputs.continuing_turn = continuing_turn;
+            let mut run = ProxyRequestRun::new(&app, prepared_request(&app, inputs));
+            run.failed_cluster_ids.insert("failed".to_owned());
+            run.refresh_routing_exclusions(&candidates);
+            let mut excluded: Vec<&str> = run
+                .load_balancer_request()
+                .excluded_cluster_ids
+                .expect("exclusions")
+                .iter()
+                .map(String::as_str)
+                .collect();
+            excluded.sort_unstable();
+            assert_eq!(excluded, expected, "continuing turn: {continuing_turn}");
+        }
     }
 
     #[tokio::test]

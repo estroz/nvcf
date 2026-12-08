@@ -430,6 +430,17 @@ impl Fleet {
         (pool.clone(), self.last_received(&pool))
     }
 
+    /// Publishes `pool`'s drain deadline to placement, as its control sessions do (D-SG-23).
+    fn set_drain(&self, pool: &str, deadline: Option<std::time::Instant>) {
+        self.pools
+            .iter()
+            .find(|(cluster_id, _, _)| cluster_id == pool)
+            .expect("known pool")
+            .2
+            .generation()
+            .set_pool_drain_deadline(deadline);
+    }
+
     fn set_refusing(&self, pool: &str, refuse: bool) {
         self.pools
             .iter()
@@ -1664,5 +1675,45 @@ async fn measure_time_to_first_byte(reply: Reply) {
             );
         }
     }
+    fleet.shutdown().await;
+}
+
+// D-SG-23 (SRD MDL-07, UC-3), D-SG-09 (SRD SEL-01): a draining pool takes no new conversation
+// from any placement path: keyed first turns, keyless requests (the fallback algorithm), or
+// another algorithm (which reads no turn, so even continuing turns move); a continuing turn
+// homed on it still reaches it until the deadline. With every pool draining, a new
+// conversation is refused while a continuing turn is still served.
+#[tokio::test]
+async fn a_draining_pool_takes_only_continuing_turns_from_any_path() {
+    let fleet = Fleet::start(2, Reply::AfterBody).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    fleet.set_drain("pool-0", Some(deadline));
+    for conversation in 0..16 {
+        let (pool, _) = fleet.chat(KEYED, &[], &first_turn(conversation)).await;
+        assert_eq!(pool, "pool-1", "a new conversation");
+        let (pool, _) = fleet.chat(KEYED, &[], &keyless(conversation)).await;
+        assert_eq!(pool, "pool-1", "a keyless request, placed by the fallback");
+        let (pool, _) = fleet.chat(PLAIN, &[], &continuing_turn(conversation)).await;
+        assert_eq!(pool, "pool-1", "another algorithm: the turn is unknown");
+    }
+    let mut homed_on_draining = None;
+    for conversation in 0..64 {
+        let (pool, _) = fleet.chat(KEYED, &[], &continuing_turn(conversation)).await;
+        if pool == "pool-0" {
+            homed_on_draining = Some(conversation);
+            break;
+        }
+    }
+    let conversation =
+        homed_on_draining.expect("a continuing turn still reaches its draining home");
+
+    fleet.set_drain("pool-1", Some(deadline));
+    let refused = fleet.send(CHAT, KEYED, &[], first_turn(1000)).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    let (pool, _) = fleet.chat(KEYED, &[], &continuing_turn(conversation)).await;
+    assert_eq!(
+        pool, "pool-0",
+        "continuing turns keep their pool until the deadline"
+    );
     fleet.shutdown().await;
 }

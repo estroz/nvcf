@@ -62,8 +62,7 @@ pub use config::{
 };
 pub use factory::create_load_balancer_with_config;
 pub(crate) use first_turn_rendezvous::weight_source as first_turn_weight_source;
-#[cfg(test)]
-pub(crate) use first_turn_rendezvous::{DrainState, pool_drain_state};
+pub(crate) use first_turn_rendezvous::{DrainState, drain_admits, pool_drain_state};
 pub use request::{
     LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, PlacementLabel,
 };

@@ -37,6 +37,7 @@ kubectl, helm, openssl.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import copy
 import json
@@ -1025,6 +1026,11 @@ def deploy_l2(c: Cluster, imgs: dict, peer: Cluster, registry_path: Path | None 
         values["llmRequestRouter"]["discovery"].update(
             {"region": c.region, "remoteRegions": {peer.region: f"http://{peer_ip}:50071"}})
         values["llmRequestRouter"]["loadBalancer"] = {"config": json.dumps(LB_MODEL_CONFIG) + "\n"}
+        # D-SG-23 (SRD MDL-07, DSC-11, UC-3): Stargate watches the drain ConfigMaps l2-drains and
+        # l2-drains-breakglass (the chart's default names) in its namespace; the drain scenarios
+        # write them, one set per L2 cluster. Without entries nothing drains, but /readyz waits
+        # for the first read of both.
+        values["llmRequestRouter"]["drains"] = {"enabled": True}
         # Request spans to the collector: they carry each placement's pool weight and its source.
         deploy_collector(c, imgs)
         values["llmRequestRouter"]["observability"] = {
@@ -1174,7 +1180,7 @@ def stamped_generation(c: Cluster) -> int:
 def declaration_for(c: Cluster, generation: int | None = None) -> dict:
     """The pool declaration (docs/pylon-pool-path.md) the harness writes for pool `c`."""
     decl = {"backend_kind": "dynamo" if pool_kind(c) == "dynamo" else "openai_http",
-            "models": [{"name": MODEL}], "routing_key": ROUTING_KEY, "desired_state": "active"}
+            "models": [{"name": MODEL}], "routing_key": ROUTING_KEY}
     if generation is not None:
         decl["generation"] = generation
     return decl
@@ -5489,6 +5495,1155 @@ def op_withdraw_all(via: str):
 
 
 
+# --------------------------------------------------------------------------
+# Top-down drains (D-SG-23): the drain ConfigMaps and their entries
+# --------------------------------------------------------------------------
+#
+# Stargate (`llmRequestRouter.drains.enabled`, set by deploy_l2 on the L2 path) watches two
+# ConfigMaps in its namespace of the L2 cluster: l2-drains (managed; Argo CD in production,
+# D-DEP-17, not built here) and l2-drains-breakglass (written by hand with kubectl in one
+# region). Each data key `<name>.yaml` is one entry. The harness writes both with kubectl, one
+# set per L2 cluster, and only ever touches keys that start with DRAIN_ENTRY_PREFIX.
+
+DRAIN_CONFIGMAPS = {"managed": "l2-drains", "breakglass": "l2-drains-breakglass"}
+DRAIN_ENTRY_PREFIX = "e2e-"
+DRAIN_NEW_BOUND_S = 10.0       # no new conversation lands on a drained pool later than this after the apply
+DRAIN_VISIBLE_BOUND_S = 10.0   # a drain shows in every replica's /debug/state within this of the apply
+DRAIN_RETURN_BOUND_S = 15.0    # after the entry is deleted the pool takes new conversations again
+DRAIN_ENDS_BOUND_S = 10.0      # after endsAt the pool takes new conversations again (the timer fires at endsAt)
+DRAIN_DEADLINE_S = 60.0        # drain-topdown: the entry's deadline, from the apply
+DRAIN_BREAKGLASS_S = 90.0      # drain-breakglass: endsAt, from the apply
+DRAIN_BREAKGLASS_MAX_S = 4 * 3600   # Stargate's --drain-breakglass-max-ms default
+DRAIN_TURN_BEFORE_S = 3.0      # a continuing turn this far before the deadline must still reach the pool
+DRAIN_TURN_AFTER_S = 5.0       # a continuing turn this far after the deadline (or the apply of an eject) must not
+DRAIN_GRACE_S = 1.0            # a request that started this long after a replica showed the drain must not land
+DRAIN_EJECT_QUIET_S = 20.0     # drain-eject: the window in which the pool's own request counters must stand still
+
+
+def rfc3339_utc(t: float) -> str:
+    """Unix seconds as the RFC 3339 UTC time a drain entry states (millisecond precision,
+    which Stargate's parser keeps), for example `2026-12-09T10:00:00.250Z`."""
+    seconds, millis = divmod(int(t * 1000), 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{millis:03d}Z"
+
+
+RFC3339_RE = re.compile(r"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+
+def parse_rfc3339(text: str) -> float:
+    """Unix seconds of an RFC 3339 time with an offset (what `/debug/state` shows for a drain's
+    deadline and endsAt). Raises ValueError for anything else."""
+    m = RFC3339_RE.match(text or "")
+    if not m:
+        raise ValueError(f"not an RFC 3339 time with an offset: {text!r}")
+    year, month, day, hour, minute, second = (int(x) for x in m.groups()[:6])
+    frac = float(f"0.{m.group(7)}") if m.group(7) else 0.0
+    tz = m.group(8)
+    offset = 0 if tz == "Z" else (1 if tz[0] == "+" else -1) * (int(tz[1:3]) * 3600 + int(tz[4:6]) * 60)
+    return calendar.timegm((year, month, day, hour, minute, second)) + frac - offset
+
+
+def drain_time_text(value) -> str:
+    """A drain entry time: a float is Unix seconds (rendered RFC 3339 UTC), a string is used as written
+    (so a scenario can write a malformed time)."""
+    return value if isinstance(value, str) else rfc3339_utc(value)
+
+
+def drain_entry_yaml(reason, select: dict, deadline=None, ends_at=None, extra: dict | None = None) -> str:
+    """The YAML value of one drain entry (the format of SDD D-SG-23). Scalars and lists are written
+    as JSON, which is valid YAML. `reason` None leaves the field out; `select` is a mapping of
+    selector field (pools, clusters, regions, models, routingKeys) to a list of values; `deadline`
+    and `ends_at` are Unix seconds or text; `extra` adds raw top-level keys (an unknown field makes
+    the entry invalid)."""
+    lines = []
+    if reason is not None:
+        lines.append(f"reason: {json.dumps(reason)}")
+    if select:
+        lines.append("select:")
+        lines += [f"  {field}: {json.dumps(list(values))}" for field, values in select.items()]
+    else:
+        lines.append("select: {}")
+    if deadline is not None:
+        lines.append(f"deadline: {json.dumps(drain_time_text(deadline))}")
+    if ends_at is not None:
+        lines.append(f"endsAt: {json.dumps(drain_time_text(ends_at))}")
+    for key, value in (extra or {}).items():
+        lines.append(f"{key}: {json.dumps(value)}")
+    return "\n".join(lines) + "\n"
+
+
+def drain_key(name: str) -> str:
+    """The ConfigMap data key of the entry `name`: `<name>.yaml`."""
+    return name if name.endswith(".yaml") else name + ".yaml"
+
+
+def drain_configmap_manifest(source: str, entries: dict | None = None, namespace: str = NAMESPACE) -> dict:
+    """The ConfigMap of a drain source (`managed` or `breakglass`) holding `entries`, a mapping of
+    data key to entry YAML."""
+    manifest = {"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": DRAIN_CONFIGMAPS[source], "namespace": namespace,
+                             "labels": {HARNESS_LABEL: "1"}}}
+    if entries:
+        manifest["data"] = dict(entries)
+    return manifest
+
+
+def drain_merge_patch(changes: dict) -> dict:
+    """A JSON merge patch that sets (text) or removes (None) data keys of a drain ConfigMap."""
+    return {"data": dict(changes)}
+
+
+def drain_get(c: Cluster, source: str) -> dict:
+    """The data keys of a drain ConfigMap of L2 cluster `c` (empty when it does not exist)."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "configmap", DRAIN_CONFIGMAPS[source], "-o", "json",
+                check=False)
+    if r.returncode != 0:
+        return {}
+    return json.loads(r.stdout).get("data") or {}
+
+
+def drain_patch(c: Cluster, source: str, changes: dict) -> float:
+    """Set (text) or remove (None) data keys of L2 cluster `c`'s drain ConfigMap, creating the
+    ConfigMap when it is missing. Returns the monotonic time just before the first kubectl call
+    started, so a measured lag is never short of the apply."""
+    t0 = time.monotonic()
+    r = kubectl(c.context, "-n", NAMESPACE, "patch", "configmap", DRAIN_CONFIGMAPS[source], "--type", "merge",
+                "-p", json.dumps(drain_merge_patch(changes)), check=False)
+    if r.returncode != 0:
+        if "NotFound" not in r.stderr and "not found" not in r.stderr:
+            raise L2Error(f"{c.name}: patching {DRAIN_CONFIGMAPS[source]} failed: {r.stderr.strip()[-300:]}")
+        apply_json(c.context, drain_configmap_manifest(source, {k: v for k, v in changes.items() if v is not None}))
+    return t0
+
+
+def drain_set(c: Cluster, source: str, name: str, text: str) -> float:
+    """Write (or replace) the entry `name` of `source` in L2 cluster `c`; the monotonic start time."""
+    return drain_patch(c, source, {drain_key(name): text})
+
+
+def drain_remove(c: Cluster, source: str, name: str) -> float:
+    """Delete the entry `name` of `source` in L2 cluster `c`; the monotonic start time."""
+    return drain_patch(c, source, {drain_key(name): None})
+
+
+def drain_clear(c: Cluster, prefix: str = DRAIN_ENTRY_PREFIX) -> list:
+    """Delete every entry the harness wrote (keys starting with `prefix`) from both ConfigMaps of
+    L2 cluster `c`; the keys removed."""
+    removed = []
+    for source in DRAIN_CONFIGMAPS:
+        stale = sorted(k for k in drain_get(c, source) if k.startswith(prefix))
+        if stale:
+            drain_patch(c, source, {k: None for k in stale})
+            removed += stale
+    return removed
+
+
+def drain_clear_all() -> None:
+    """Delete the harness's drain entries from every L2 cluster. Logs a failure instead of raising,
+    so a cleanup never hides the error of the scenario it follows."""
+    for c in L2_CLUSTERS:
+        try:
+            removed = drain_clear(c)
+            if removed:
+                log(f"{c.name}: removed drain entries {removed}")
+        except L2Error as error:
+            log(f"WARNING {c.name}: could not remove the drain entries: {error}")
+
+
+# ---- reading the drain state of a Stargate replica ----------------------------------------
+
+
+def drains_of(state: dict) -> dict:
+    """The `drains` section of a replica's /debug/state (empty when the replica has none)."""
+    return (state or {}).get("drains") or {}
+
+
+def drain_pool(state: dict, pool_id: str) -> dict | None:
+    """The pool's row in `drains.pools` (pool_id, draining, deadline, names, members, in_flight,
+    complete), or None when the pool is not in the replica's view."""
+    return next((p for p in drains_of(state).get("pools") or [] if p.get("pool_id") == pool_id), None)
+
+
+def drain_entry(state: dict, name: str) -> dict | None:
+    """The entry `name` in `drains.entries`: name, source, reason, deadline, endsAt, state
+    (in_force, expired, invalid), applies, and error for an invalid one. A name that is a
+    substring also matches, so an entry keyed without the `.yaml` suffix can be found."""
+    entries = drains_of(state).get("entries") or []
+    return next((e for e in entries if e.get("name") == name), None) or \
+        next((e for e in entries if name in (e.get("name") or "")), None)
+
+
+def draining_pools(state: dict) -> set:
+    """The pool IDs `drains.pools` shows draining."""
+    return {p["pool_id"] for p in drains_of(state).get("pools") or [] if p.get("draining")}
+
+
+def pool_is_draining(state: dict, pool_id: str) -> bool:
+    return bool((drain_pool(state, pool_id) or {}).get("draining"))
+
+
+def drain_complete_consistent(row: dict | None, now: float) -> bool:
+    """The `complete` flag of a draining pool's row obeys its rule: true when no member has a
+    request in flight (in_flight 0) or the deadline passed. An unknown in-flight count (null)
+    leaves only the deadline."""
+    if not row or not row.get("draining"):
+        return True
+    deadline = parse_rfc3339(row["deadline"]) if row.get("deadline") else None
+    in_flight = row.get("in_flight")
+    must = (in_flight == 0) or (deadline is not None and now >= deadline + 1.0)
+    must_not = (in_flight is not None and in_flight > 0) and (deadline is None or now < deadline - 1.0)
+    if row.get("complete"):
+        return not must_not
+    return not must
+
+
+def metric_samples(body: str, name: str) -> list:
+    """Every sample of the metric `stargate_<name>` in a /metrics body as (labels dict, value)."""
+    out = []
+    pattern = rf"^(?:stargate|llm_request_router)_{re.escape(name)}(?:\{{([^}}]*)\}})?\s+([0-9.eE+-]+|NaN|[+-]?Inf)\s*$"
+    for m in re.finditer(pattern, body, re.M):
+        labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1) or ""))
+        out.append((labels, float(m.group(2))))
+    return out
+
+
+def metric_value(body: str, name: str, **labels) -> float:
+    """The sum of the samples of `stargate_<name>` whose labels include `labels`; 0 when no series
+    exists (a gauge that was never set has no line)."""
+    return sum(v for lab, v in metric_samples(body, name) if all(lab.get(k) == w for k, w in labels.items()))
+
+
+def drain_entry_gauges(body: str) -> dict:
+    """`l2_drain_entries{source,state}` as {(source, state): count}."""
+    return {(lab.get("source"), lab.get("state")): int(v) for lab, v in metric_samples(body, "l2_drain_entries")}
+
+
+def replica_metrics(c: Cluster, pod: str) -> str:
+    with forward(c.context, pod, [9090]) as ports:
+        return http_get(f"http://127.0.0.1:{ports[9090]}/metrics")
+
+
+def wall_to_mono(wall: float) -> float:
+    """The monotonic time of the wall-clock instant `wall` (Unix seconds)."""
+    return time.monotonic() + (wall - time.time())
+
+
+def wait_until(fn, timeout: float, interval: float = 0.25):
+    """Poll `fn()` until it returns something truthy (returned) or `timeout` passes (None)."""
+    end = time.monotonic() + timeout
+    while True:
+        value = fn()
+        if value:
+            return value
+        if time.monotonic() >= end:
+            return None
+        time.sleep(interval)
+
+
+def replica_state(port: int) -> dict:
+    """/debug/state of a replica through a forward to its HTTP port."""
+    return json.loads(http_get(f"http://127.0.0.1:{port}/debug/state", timeout=10))
+
+
+def wait_drain(entries: list, check, timeout: float, interval: float = 0.25) -> dict:
+    """Poll every replica in `entries` (Replicas.entries: (cluster, pod, port)) until `check(state)`
+    holds on it. Returns {`cluster/pod`: monotonic time of the first poll that held, or None when it
+    never did within `timeout`}. The time is the time of the poll that saw it, so it is an upper
+    bound by at most one interval plus the request."""
+    seen = {f"{c.name}/{pod}": None for c, pod, _ in entries}
+    end = time.monotonic() + timeout
+    while True:
+        for c, pod, port in entries:
+            key = f"{c.name}/{pod}"
+            if seen[key] is not None:
+                continue
+            try:
+                if check(replica_state(port)):
+                    seen[key] = time.monotonic()
+            except Exception:  # noqa: BLE001 - a failed read is a missed poll
+                pass
+        if all(v is not None for v in seen.values()) or time.monotonic() >= end:
+            return seen
+        time.sleep(interval)
+
+
+class StateSampler:
+    """Samples /debug/state of the replicas in `entries` in the background and keeps the pool's row
+    of `drains.pools` and `drains.synced`: (monotonic time, `cluster/pod`, row or None, synced)."""
+
+    def __init__(self, entries: list, pool_id: str, interval: float = 0.25):
+        self.entries, self.pool_id, self.interval = entries, pool_id, interval
+        self.samples = []
+        self._stop = threading.Event()
+        self._thread = None
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _loop(self):
+        while not self._stop.is_set():
+            for c, pod, port in self.entries:
+                try:
+                    state = replica_state(port)
+                except Exception:  # noqa: BLE001 - a missed sample is a gap
+                    continue
+                self.samples.append((time.monotonic(), f"{c.name}/{pod}", drain_pool(state, self.pool_id),
+                                     bool(drains_of(state).get("synced"))))
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=15)
+
+    def first(self, key: str, pred, after: float = 0.0):
+        """Monotonic time of the first sample of `key` at or after `after` whose row satisfies `pred`."""
+        for t, k, row, _ in list(self.samples):
+            if k == key and t >= after and pred(row):
+                return t
+        return None
+
+
+# ---- analysing the placement of requests --------------------------------------------------
+
+
+def landings(results: list, pool_id: str, since: float = 0.0, until: float | None = None) -> list:
+    """The Load results (t, ok, status, server, error, pool) that started in [since, until) and
+    reached `pool_id` (whatever their status: the pool header shows where Stargate sent them)."""
+    return [r for r in results if r[5] == pool_id and r[0] >= since and (until is None or r[0] < until)]
+
+
+def last_landing_lag(results: list, pool_id: str, t_apply: float, until: float | None = None) -> float | None:
+    """Seconds from `t_apply` to the start of the last request that reached `pool_id` in
+    [t_apply, until), or None when none did."""
+    later = landings(results, pool_id, t_apply, until)
+    return max(r[0] for r in later) - t_apply if later else None
+
+
+def percentile(values: list, q: float) -> float | None:
+    """The `q` quantile (0 to 1) of `values` by linear interpolation; None for no values."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    pos = q * (len(ordered) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+def turn_problems(records: list, pool_id: str, t_deadline: float, before: float = DRAIN_TURN_BEFORE_S,
+                  after: float = DRAIN_TURN_AFTER_S) -> tuple:
+    """Check the continuing turns of conversations that started on `pool_id` against a drain whose
+    deadline is `t_deadline` (monotonic; for an eject, the apply). `records`: dicts with t (start),
+    pool, ok. Turns that started more than `before` s before the deadline must have reached the
+    pool; turns that started more than `after` s after it must not; a failed turn is a problem.
+    Returns (problems, summary) with the start of the last turn on the pool and of the first turn
+    off it, relative to the deadline."""
+    problems = []
+    ordered = sorted(records, key=lambda r: r["t"])
+    for r in ordered:
+        if not r["ok"]:
+            problems.append(f"a continuing turn at {r['t'] - t_deadline:+.1f}s failed (status {r.get('status')})")
+        elif r["t"] < t_deadline - before and r["pool"] != pool_id:
+            problems.append(f"a continuing turn {t_deadline - r['t']:.1f}s before the deadline went to "
+                            f"{r['pool']}, not {pool_id}")
+        elif r["t"] > t_deadline + after and r["pool"] == pool_id:
+            problems.append(f"a continuing turn {r['t'] - t_deadline:.1f}s after the deadline still went to {pool_id}")
+    on = [r["t"] - t_deadline for r in ordered if r["ok"] and r["pool"] == pool_id]
+    off = [r["t"] - t_deadline for r in ordered if r["ok"] and r["pool"] != pool_id]
+    return problems, {"turns": len(ordered), "last_on": max(on) if on else None,
+                      "first_off": min(off) if off else None}
+
+
+def mono_to_wall(t: float) -> float:
+    """The wall-clock Unix time of the monotonic instant `t`."""
+    return time.time() - (time.monotonic() - t)
+
+
+def landings_late(results: list, pool_id: str, seen: dict, replicas: list, until: float | None = None,
+                  grace: float = DRAIN_GRACE_S) -> list:
+    """The requests that reached `pool_id` through a replica later than `grace` s after that replica
+    showed the drain. `results`: one Load result list per replica in `replicas` (`cluster/pod`
+    keys); `seen`: {replica key: monotonic time its /debug/state first showed the drain}. A
+    replica that never showed it has no time, so every landing through it counts."""
+    late = []
+    for key, rows in zip(replicas, results):
+        since = (seen.get(key) or 0.0) + grace
+        late += [(key, r) for r in landings(rows, pool_id, since, until)]
+    return late
+
+
+# ---- drivers: conversations that continue, and new ones ----------------------------------
+
+
+def find_conversations(port: int, want: dict, max_tries: int = 150) -> dict:
+    """Start conversations (first turns) through one replica until each pool in `want`
+    ({pool ID: count}) has that many. Returns {pool ID: [first message text]}; placement is by the
+    first message, so every replica sends a later turn of one to the same pool."""
+    found = {pool: [] for pool in want}
+    for i in range(max_tries):
+        if all(len(found[p]) >= n for p, n in want.items()):
+            return found
+        text = f"drain conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
+        r = chat(port, f"find-{uuid.uuid4().hex[:8]}", messages=first_turn(text))
+        pool = r["headers"].get("x-stargate-cluster-id")
+        if chat_ok(r) and pool in found and len(found[pool]) < want[pool]:
+            found[pool].append(text)
+    raise L2Error(f"could not start conversations on every pool in {max_tries} tries: "
+                  f"{ {p: len(t) for p, t in found.items()} } of {want}")
+
+
+def new_conversations(port: int, n: int) -> list:
+    """`n` new conversations through one replica, one after the other: [(pool ID or None, status)]."""
+    out = []
+    for i in range(n):
+        r = chat(port, f"new-{uuid.uuid4().hex[:8]}", messages=first_turn(f"new conversation {uuid.uuid4().hex}"),
+                 timeout=15)
+        out.append((r["headers"].get("x-stargate-cluster-id"), r["status"]))
+    return out
+
+
+class Turns:
+    """Continuing turns of running conversations. Each conversation sends its next turn (same first
+    message, an assistant message, a new follow-up) every `interval` s through the replicas in
+    turn, so turns cross replicas and regions. Records dicts: t (monotonic start), text, origin
+    (the pool the conversation started on), via (`cluster/pod`), pool, ok, status."""
+
+    def __init__(self, entries: list, texts: dict, interval: float = 1.0):
+        self.entries, self.texts, self.interval = entries, texts, interval
+        self.records = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._threads = []
+
+    def __enter__(self):
+        for i, (text, origin) in enumerate(self.texts.items()):
+            t = threading.Thread(target=self._loop, args=(i, text, origin), daemon=True)
+            t.start()
+            self._threads.append(t)
+        return self
+
+    def _loop(self, index: int, text: str, origin: str):
+        self._stop.wait(self.interval * index / max(1, len(self.texts)))
+        n = 0
+        while not self._stop.is_set():
+            c, pod, port = self.entries[(index + n) % len(self.entries)]
+            t = time.monotonic()
+            r = chat(port, f"turn-{uuid.uuid4().hex[:8]}", messages=second_turn(text, follow_up=f"and then, step {n}?"))
+            rec = {"t": t, "text": text, "origin": origin, "via": f"{c.name}/{pod}",
+                   "pool": r["headers"].get("x-stargate-cluster-id"), "ok": chat_ok(r), "status": r["status"]}
+            with self._lock:
+                self.records.append(rec)
+            n += 1
+            self._stop.wait(self.interval)
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        for t in self._threads:
+            t.join(timeout=30)
+
+    def of(self, origin: str) -> list:
+        """The records of the conversations that started on pool `origin`."""
+        with self._lock:
+            return [r for r in self.records if r["origin"] == origin]
+
+
+def drain_scenario_setup(name: str) -> tuple:
+    """Common start of the drain scenarios: the L2 path, a healthy fleet, no entries left by an
+    earlier run. Returns (pool-pylon, pool-dyn)."""
+    require_l2_path(name)
+    wait_fleet(TOTAL_BACKENDS, 60)
+    drain_clear_all()
+    return BY_NAME["pool-pylon"], BY_NAME["pool-dyn"]
+
+
+def require_drains(entries: list) -> None:
+    """Every replica has drains enabled and has read both ConfigMaps, and no pool drains (the
+    harness's entries were removed)."""
+    for c, pod, port in entries:
+        d = drains_of(replica_state(port))
+        if not d.get("enabled") or not d.get("synced"):
+            raise L2Error(f"{c.name}/{pod}: /debug/state drains enabled={d.get('enabled')} synced={d.get('synced')}; "
+                          "the L2 deploy turns drains on (llmRequestRouter.drains.enabled): run `l2.py deploy` "
+                          "with a Stargate image that has --drain-configmaps")
+    seen = wait_drain(entries, lambda st: not draining_pools(st), 20)
+    stuck = [k for k, t in seen.items() if t is None]
+    if stuck:
+        raise L2Error(f"pools still drain on {stuck} with no harness entry left: an entry outside the harness's "
+                      f"{DRAIN_ENTRY_PREFIX!r} keys is in force")
+
+
+def keyed(entries: list) -> list:
+    return [f"{c.name}/{pod}" for c, pod, _ in entries]
+
+
+def report_problems(name: str, problems: list) -> None:
+    if problems:
+        for p_ in problems:
+            print("FAIL", p_)
+        raise L2Error(f"{name}: " + "; ".join(problems[:3]))
+    log(f"scenario {name} PASSED")
+
+
+def pin_long_streams(entries: list, pool: Cluster, want: int = 2, tries: int = 10) -> tuple:
+    """Start long streams through the replicas in turn until `want` of them are on `pool`. Returns
+    (LongStreams, replica IDs of the pinned ones)."""
+    streams, pinned = LongStreams(), []
+    for i in range(tries):
+        sid = streams.start(entries[i % len(entries)][2])
+        if is_pool_server(pool, sid):
+            pinned.append(sid)
+        if len(pinned) >= want:
+            break
+    return streams, pinned
+
+
+def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "drain-topdown") -> None:
+    """D-TST-03 (SRD RES-05): top-down drain of a pool, exercising D-SG-23 (SRD MDL-07, DSC-11, RES-12, PER-07, UC-3).
+
+    Under load (new conversations through every Stargate replica) and running conversations (their
+    next turns, every 1 s, through the replicas in turn), a managed drain entry selecting
+    pool-pylon's pool ID is written to l2-drains in BOTH L2 clusters, with a deadline
+    `--deadline` seconds ahead (60 by default), while two long streams are in flight on the pool.
+    Asserts:
+    (a) every replica shows the pool draining in /debug/state within DRAIN_VISIBLE_BOUND_S (10 s)
+    of the apply, with the entry in force, its deadline and name;
+    (b) no new conversation lands on the pool later than DRAIN_NEW_BOUND_S (10 s) after the
+    apply, and none later than 1 s after the replica showed the drain; the measured lag (the last
+    landing, per replica; max and p99 over the replicas) is printed;
+    (c) continuing turns of conversations on the pool keep reaching it until the deadline (3 s
+    margin) and are all on the other pool 5 s after it; conversations on the other pool never
+    move; no turn fails;
+    (d) the long streams complete (a drain never cuts an in-flight request), the pool's row is
+    draining and `complete` follows its rule (in_flight 0 or the deadline passed), and it is
+    complete after the deadline; the metrics show the entry in force and one pool draining;
+    (e) deleting the entry ends the drain on every replica within 10 s and new conversations land on
+    the pool again within DRAIN_RETURN_BOUND_S (15 s).
+    The `drain-deadline` scenario is this one with a deadline of 5 s, shorter than the long streams.
+    """
+    deadline_s = deadline_s if deadline_s is not None else (getattr(args, "deadline", None) or DRAIN_DEADLINE_S)
+    pylon, dyn = drain_scenario_setup(name)
+    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    entry_name = DRAIN_ENTRY_PREFIX + "topdown"
+    before_margin = min(DRAIN_TURN_BEFORE_S, deadline_s / 4)
+    problems = []
+    with contextlib.ExitStack() as stack:
+        stack.callback(drain_clear_all)
+        reps = stack.enter_context(Replicas())
+        entries = reps.entries
+        keys = keyed(entries)
+        require_drains(entries)
+        found = find_conversations(entries[0][2], {pylon_id: 6, dyn_id: 4})
+        texts = {t: pid for pid, ts in found.items() for t in ts}
+        sampler = stack.enter_context(StateSampler(entries, pylon_id))
+        loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
+        turns = stack.enter_context(Turns(entries, texts))
+        time.sleep(5)
+        landed_before = sum(len(landings(l.results, pylon_id)) for l in loads)
+        if landed_before == 0:
+            problems.append("no new conversation reached the pool before the drain: nothing to measure")
+        streams, pinned = pin_long_streams(entries, pylon)
+        if not pinned:
+            problems.append("could not pin a long stream on the pool")
+        deadline_wall = time.time() + deadline_s
+        text = drain_entry_yaml(f"l2-e2e {name}: drain {pylon_id}", {"pools": [pylon_id]}, deadline=deadline_wall)
+        t_apply = {c.name: drain_set(c, "managed", entry_name, text) for c in L2_CLUSTERS}
+        t_deadline = wall_to_mono(deadline_wall)
+        seen = wait_drain(entries, lambda st: pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
+        visible = {k: (t - t_apply[k.split("/")[0]]) if t else None for k, t in seen.items()}
+        for k, v in visible.items():
+            if v is None:
+                problems.append(f"{k}: /debug/state did not show the pool draining within {DRAIN_VISIBLE_BOUND_S:.0f} s")
+        # (a) the entry and the pool row, as the replicas show them
+        for c, pod, port in entries:
+            st = replica_state(port)
+            e, row = drain_entry(st, entry_name), drain_pool(st, pylon_id)
+            if not e or e.get("state") != "in_force" or e.get("source") != "managed":
+                problems.append(f"{c.name}/{pod}: entry {entry_name}: {e}")
+            elif abs(parse_rfc3339(e["deadline"]) - deadline_wall) > 1.5:
+                problems.append(f"{c.name}/{pod}: the entry's deadline {e['deadline']} is not the one written")
+            if row and entry_name not in (row.get("names") or []):
+                problems.append(f"{c.name}/{pod}: the pool's row does not name the entry: {row}")
+        # (d) metrics while the drain is in force
+        for c in L2_CLUSTERS:
+            pod = next(p for cc, p, _ in entries if cc is c)
+            ok = wait_until(lambda: (lambda body: drain_entry_gauges(body).get(("managed", "in_force")) == 1
+                                     and metric_value(body, "l2_pools_draining") == 1)(replica_metrics(c, pod)), 8, 1.0)
+            if not ok:
+                body = replica_metrics(c, pod)
+                problems.append(f"{c.name}/{pod}: metrics show entries {drain_entry_gauges(body)} and "
+                                f"{metric_value(body, 'l2_pools_draining')} pool(s) draining, want 1 in force and 1")
+        time.sleep(max(0.0, t_deadline + DRAIN_TURN_AFTER_S + 3 - time.monotonic()))
+        streams.join(40)
+        # (e) delete the entry
+        t_del = {c.name: drain_remove(c, "managed", entry_name) for c in L2_CLUSTERS}
+        gone = wait_drain(entries, lambda st: drain_pool(st, pylon_id) is not None and not pool_is_draining(st, pylon_id),
+                          DRAIN_VISIBLE_BOUND_S)
+        for k, t in gone.items():
+            if t is None:
+                problems.append(f"{k}: the pool still drains {DRAIN_VISIBLE_BOUND_S:.0f} s after the entry was deleted")
+        back_by = DRAIN_RETURN_BOUND_S + 5
+        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, _, _) in zip(loads, entries)),
+                   back_by, 0.5)
+        time.sleep(3)
+        t_end = time.monotonic()
+        results = [list(l.results) for l in loads]
+        records = list(turns.records)
+        samples = list(sampler.samples)
+    # ---- evaluation (the loads and the turns have stopped) ----
+    lags = {}
+    for k, (c, _, _) in zip(keys, entries):
+        lag = last_landing_lag(results[keys.index(k)], pylon_id, t_apply[c.name], until=t_del[c.name])
+        lags[k] = 0.0 if lag is None else lag
+    worst, p99 = max(lags.values()), percentile(list(lags.values()), 0.99)
+    late = landings_late(results, pylon_id, seen, keys, until=min(t_del.values()))
+    print(f"  entry applied to l2-a and l2-b; the pool showed draining after "
+          f"{ {k: (round(v, 2) if v is not None else None) for k, v in visible.items()} } s")
+    print(f"  new conversations on {pylon_id} after the apply: last landing {worst:.2f} s after it "
+          f"(max over the {len(lags)} replicas, p99 {p99:.2f} s; target <= {DRAIN_NEW_BOUND_S:.0f} s); "
+          f"per replica { {k: round(v, 2) for k, v in lags.items()} }; {len(late)} later than {DRAIN_GRACE_S:.0f} s "
+          f"after the replica showed the drain")
+    if worst > DRAIN_NEW_BOUND_S:
+        problems.append(f"a new conversation landed on the drained pool {worst:.1f} s after the apply (bound {DRAIN_NEW_BOUND_S:.0f} s)")
+    if late:
+        problems.append(f"{len(late)} new conversation(s) landed on the pool after the replica showed the drain, "
+                        f"first via {late[0][0]} (status {late[0][1][2]})")
+    for k, (c, _, _) in zip(keys, entries):
+        rows = results[keys.index(k)]
+        other = landings(rows, dyn_id, t_apply[c.name], t_del[c.name])
+        if len(other) < 10:
+            problems.append(f"{k}: only {len(other)} load requests reached the other pool during the drain")
+    failed = [r for rows in results for r in rows if not r[1] and t_apply["l2-a"] <= r[0] < t_del["l2-a"]]
+    print(f"  load: {sum(len(r) for r in results)} requests, {len(failed)} failed during the drain")
+    if failed:
+        problems.append(f"{len(failed)} load request(s) failed during the drain, e.g. status={failed[0][2]} err={failed[0][4]}")
+    # (c) continuing turns, while the entry was in force
+    t_gone = min(t_del.values())
+    records_in = [r for r in records if r["t"] < t_gone]
+    mine = [r for r in records_in if r["origin"] == pylon_id]
+    tp, summary = turn_problems(mine, pylon_id, t_deadline, before=before_margin)
+    on_before = [r for r in mine if r["ok"] and r["pool"] == pylon_id and max(t_apply.values()) < r["t"] < t_deadline - before_margin]
+    ctrl = [r for r in records_in if r["origin"] == dyn_id]
+    ctrl_bad = [r for r in ctrl if not r["ok"] or r["pool"] != dyn_id]
+    fmt = lambda v: "none" if v is None else f"{v:+.1f} s"  # noqa: E731
+    print(f"  continuing turns of {len(found[pylon_id])} conversations on the pool: {summary['turns']} turns; "
+          f"{len(on_before)} reached it between the apply and the deadline; last on the pool {fmt(summary['last_on'])}, "
+          f"first on the other pool {fmt(summary['first_off'])} (relative to the deadline); "
+          f"{len(ctrl)} turns of the {len(found[dyn_id])} conversations on the other pool, {len(ctrl_bad)} off it or failed")
+    problems += tp
+    if deadline_s >= 15 and len(on_before) < 10:
+        problems.append(f"only {len(on_before)} continuing turns reached the draining pool before its deadline")
+    if ctrl_bad:
+        problems.append(f"{len(ctrl_bad)} turn(s) of conversations on the other pool moved or failed")
+    # (d) long streams and completion
+    incomplete = [r for r in streams.results if not streams.completed(r)]
+    print(f"  long streams: {len(streams.results)} started, {len(pinned)} on the pool ({pinned}), {len(incomplete)} not completed")
+    if incomplete:
+        problems.append(f"{len(incomplete)} long stream(s) did not complete: status {incomplete[0]['status']} {incomplete[0]['error']}")
+    incons = [(k, row) for t, k, row, _ in samples if t < min(t_del.values()) and
+              not drain_complete_consistent(row, mono_to_wall(t))]
+    if incons:
+        problems.append(f"{len(incons)} state sample(s) have a `complete` flag against its rule, e.g. {incons[0]}")
+    for k in keys:
+        late_rows = [row for t, kk, row, _ in samples
+                     if kk == k and t_deadline + 1.5 <= t < min(t_del.values())]
+        if not late_rows or not all(row and row["draining"] and row["complete"] for row in late_rows):
+            problems.append(f"{k}: the pool is not shown draining and complete after the deadline ({len(late_rows)} samples)")
+    open_seen = {k: max([(row or {}).get("in_flight") or 0 for t, kk, row, _ in samples
+                         if kk == k and t_apply[k.split('/')[0]] <= t < t_deadline] or [0]) for k in keys}
+    first_complete = {k: sampler_first(samples, k, lambda row: bool(row and row["draining"] and row["complete"]),
+                                       max(t_apply.values())) for k in keys}
+    print(f"  /debug/state: highest in_flight seen while draining {open_seen}; first complete "
+          f"{ {k: (round(v - t_deadline, 1) if v else None) for k, v in first_complete.items()} } s relative to the deadline")
+    if pinned and not any(open_seen.values()):
+        problems.append("in_flight never rose above 0 on any replica although long streams were pinned on the pool")
+    # (e) the pool returns
+    returned = {}
+    for k, (c, _, _) in zip(keys, entries):
+        first = landings(results[keys.index(k)], pylon_id, t_del[c.name])
+        returned[k] = (min(r[0] for r in first) - t_del[c.name]) if first else None
+        if returned[k] is None or returned[k] > DRAIN_RETURN_BOUND_S:
+            problems.append(f"{k}: no new conversation reached the pool within {DRAIN_RETURN_BOUND_S:.0f} s of the delete")
+    back = [r for r in records if r["origin"] == pylon_id and r["t"] > t_end - 6 and r["ok"]]
+    print(f"  entry deleted: drain gone after "
+          f"{ {k: (round(t - t_del[k.split('/')[0]], 2) if t else None) for k, t in gone.items()} } s; "
+          f"new conversations reached the pool again after { {k: (round(v, 2) if v is not None else None) for k, v in returned.items()} } s; "
+          f"{sum(r['pool'] == pylon_id for r in back)} of {len(back)} later turns of its conversations are back on it")
+    report_problems(name, problems)
+
+
+def sampler_first(samples: list, key: str, pred, after: float):
+    """The monotonic time of the first of `samples` ((t, key, row, synced)) for `key` at or after
+    `after` whose row satisfies `pred`."""
+    return next((t for t, k, row, _ in samples if k == key and t >= after and pred(row)), None)
+
+
+def scenario_drain_deadline(args) -> None:
+    """D-TST-03 (SRD RES-05): drain with a deadline shorter than the longest in-flight request, exercising
+    D-SG-23 (SRD MDL-07, RES-12, PER-07). The `drain-topdown` scenario with a deadline of 5 s while
+    long streams (about 12 s) are in flight on the pool: the pool's `complete` flag turns true at the
+    deadline although a stream still runs, continuing turns move at the deadline, and every stream
+    completes (a deadline stops new work, it does not cut a stream)."""
+    scenario_drain_topdown(args, deadline_s=5.0, name="drain-deadline")
+
+
+def scenario_drain_eject(args) -> None:
+    """D-TST-03 (SRD RES-05): eject, exercising D-SG-23 (SRD MDL-07, RES-12, UC-3).
+
+    A managed entry selecting pool-pylon with a deadline in the past (60 s ago: immediate) is
+    written to both L2 clusters under load: new conversations through every replica, a pool-hint
+    load (x-stargate-last-cluster-id names the pool) through a replica of each region, and running
+    conversations' next turns. Asserts: every replica shows the pool draining, complete and with a
+    deadline in the past; no request of any kind (new conversation, hinted, continuing turn)
+    starts later than 1 s after a replica showed the drain and reaches the pool; the pool's own
+    request counters (Pylon's, on every replica of the pool) do not move over a 20 s window that
+    starts 2 s after the last replica showed it; continuing turns move on the first turn after the
+    apply (the last turn on the pool is no later than DRAIN_NEW_BOUND_S after it). Then the entry is
+    deleted: the drain ends on every replica and new conversations land on the pool again within
+    DRAIN_RETURN_BOUND_S."""
+    pylon, dyn = drain_scenario_setup("drain-eject")
+    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    entry_name = DRAIN_ENTRY_PREFIX + "eject"
+    problems = []
+    with contextlib.ExitStack() as stack:
+        stack.callback(drain_clear_all)
+        reps = stack.enter_context(Replicas())
+        entries = reps.entries
+        keys = keyed(entries)
+        require_drains(entries)
+        found = find_conversations(entries[0][2], {pylon_id: 6, dyn_id: 3})
+        texts = {t: pid for pid, ts in found.items() for t in ts}
+        loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
+        hint = {"x-stargate-last-cluster-id": pylon_id}
+        hinted_entries = [entries[0], entries[-1]]
+        hinted = [stack.enter_context(Load(c.context, pod, headers=hint)) for c, pod, _ in hinted_entries]
+        turns = stack.enter_context(Turns(entries, texts))
+        time.sleep(5)
+        reached_before = sum(len(landings(l.results, pylon_id)) for l in loads + hinted)
+        turns_before = sum(1 for r in turns.records if r["pool"] == pylon_id)
+        if not reached_before or not turns_before:
+            problems.append(f"before the eject {reached_before} requests and {turns_before} turns reached the pool: nothing to eject")
+        text = drain_entry_yaml(f"l2-e2e drain-eject: eject {pylon_id}", {"pools": [pylon_id]}, deadline=time.time() - 60)
+        t_apply = {c.name: drain_set(c, "managed", entry_name, text) for c in L2_CLUSTERS}
+        seen = wait_drain(entries, lambda st: pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
+        for k, t in seen.items():
+            if t is None:
+                problems.append(f"{k}: /debug/state did not show the pool draining within {DRAIN_VISIBLE_BOUND_S:.0f} s")
+        for c, pod, port in entries:
+            row = drain_pool(replica_state(port), pylon_id)
+            if not row or not row.get("draining") or not row.get("complete") or parse_rfc3339(row["deadline"]) > time.time():
+                problems.append(f"{c.name}/{pod}: the pool's row is not draining, complete and past its deadline: {row}")
+        # the pool's own counters over a quiet window
+        t_quiet = max([t for t in seen.values() if t] or [time.monotonic()]) + 2.0
+        time.sleep(max(0.0, t_quiet - time.monotonic()))
+        counters0 = pylon_pool_requests()
+        time.sleep(DRAIN_EJECT_QUIET_S)
+        counters1 = pylon_pool_requests()
+        moved = {k: counters1[k] - counters0[k] for k in counters1}
+        t_del = {c.name: drain_remove(c, "managed", entry_name) for c in L2_CLUSTERS}
+        gone = wait_drain(entries, lambda st: drain_pool(st, pylon_id) is not None and not pool_is_draining(st, pylon_id),
+                          DRAIN_VISIBLE_BOUND_S)
+        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, _, _) in zip(loads, entries)),
+                   DRAIN_RETURN_BOUND_S + 5, 0.5)
+        results = [list(l.results) for l in loads]
+        hinted_results = [list(h.results) for h in hinted]
+        records = list(turns.records)
+    first_t_apply = min(t_apply.values())
+    t_gone = min(t_del.values())
+    late = landings_late(results, pylon_id, seen, keys, until=t_gone)
+    late_hint = landings_late(hinted_results, pylon_id, seen, keyed(hinted_entries), until=t_gone)
+    late_turns = [r for r in records if r["pool"] == pylon_id and r["t"] >= (seen.get(r["via"]) or 0.0) + DRAIN_GRACE_S
+                  and r["t"] < t_gone]
+    tp, summary = turn_problems([r for r in records if r["origin"] == pylon_id and r["t"] < t_gone], pylon_id,
+                                first_t_apply, before=0.0, after=DRAIN_NEW_BOUND_S)
+    hint_status = sorted({r[2] for h in hinted_results for r in h if r[0] > first_t_apply and r[0] < t_gone})
+    visible = {k: round(t - t_apply[k.split("/")[0]], 2) if t else None for k, t in seen.items()}
+    print(f"  entry with a deadline in the past; the pool showed draining after {visible} s")
+    print(f"  after the replicas showed it: {len(late)} new conversations, {len(late_hint)} hinted requests and "
+          f"{len(late_turns)} continuing turns reached the pool; hinted requests got status {hint_status}")
+    print(f"  the pool's own request counters over the {DRAIN_EJECT_QUIET_S:.0f} s window: {moved}; last continuing turn "
+          f"on the pool {summary['last_on'] if summary['last_on'] is None else round(summary['last_on'], 1)} s after the apply")
+    if late:
+        problems.append(f"{len(late)} new conversation(s) reached the ejected pool, first via {late[0][0]}")
+    if late_hint:
+        problems.append(f"{len(late_hint)} hinted request(s) reached the ejected pool, first via {late_hint[0][0]}")
+    if late_turns:
+        problems.append(f"{len(late_turns)} continuing turn(s) reached the ejected pool, first via {late_turns[0]['via']}")
+    if moved.get(pylon.name):
+        problems.append(f"the pool served {moved[pylon.name]} request(s) over the quiet window (its own counters)")
+    problems += tp
+    for k, t in gone.items():
+        if t is None:
+            problems.append(f"{k}: the pool still drains {DRAIN_VISIBLE_BOUND_S:.0f} s after the entry was deleted")
+    for k, (c, _, _) in zip(keys, entries):
+        back = landings(results[keys.index(k)], pylon_id, t_del[c.name])
+        if not back or min(r[0] for r in back) - t_del[c.name] > DRAIN_RETURN_BOUND_S:
+            problems.append(f"{k}: no new conversation reached the pool within {DRAIN_RETURN_BOUND_S:.0f} s of the delete")
+    report_problems("drain-eject", problems)
+
+
+def scenario_drain_breakglass(args) -> None:
+    """D-TST-03 (SRD RES-05): break-glass drain in one region, exercising D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3).
+
+    An entry in l2-drains-breakglass in l2-a ONLY, selecting pool-pylon, with endsAt about 90 s
+    ahead (no deadline: the default of 5 minutes). Under new conversations through every replica
+    (the replicas of l2-b are the other region's entry point): the pool drains on both l2-a replicas
+    (entry source breakglass, in force) and on no l2-b replica, no new conversation through l2-a
+    lands on it from 1 s after the replica showed the drain until 1 s before endsAt, and l2-b keeps
+    routing new conversations to it (at least 10 landings). After endsAt the entry is `expired`,
+    the pool no longer drains on l2-a and takes new conversations through both l2-a replicas again
+    within DRAIN_ENDS_BOUND_S (10 s; the delay is printed). Then two invalid break-glass entries
+    are written to l2-a: endsAt 5 h ahead (over the 4 h limit) and no endsAt (required for
+    break-glass). Both are reported invalid (state, error, metrics
+    l2_drain_entries{source="breakglass",state="invalid"} 2) and have no effect: the pool does not
+    drain and keeps taking new conversations."""
+    pylon, dyn = drain_scenario_setup("drain-breakglass")
+    a, b = BY_NAME["l2-a"], BY_NAME["l2-b"]
+    pylon_id = pool_identity(pylon)
+    name = DRAIN_ENTRY_PREFIX + "breakglass"
+    problems = []
+    with contextlib.ExitStack() as stack:
+        stack.callback(drain_clear_all)
+        reps = stack.enter_context(Replicas())
+        entries = reps.entries
+        keys = keyed(entries)
+        a_entries = [e for e in entries if e[0] is a]
+        b_entries = [e for e in entries if e[0] is b]
+        require_drains(entries)
+        loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
+        time.sleep(4)
+        ends_wall = time.time() + DRAIN_BREAKGLASS_S
+        text = drain_entry_yaml(f"l2-e2e drain-breakglass: {pylon_id} in region {a.region}", {"pools": [pylon_id]},
+                                ends_at=ends_wall)
+        t_apply = drain_set(a, "breakglass", name, text)
+        t_ends = wall_to_mono(ends_wall)
+        seen = wait_drain(a_entries, lambda st: pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
+        for k, t in seen.items():
+            if t is None:
+                problems.append(f"{k}: /debug/state did not show the pool draining within {DRAIN_VISIBLE_BOUND_S:.0f} s")
+        # the entry is in l2-a only: shown there as a break-glass entry in force, nowhere in l2-b
+        for c, pod, port in a_entries:
+            e = drain_entry(replica_state(port), name)
+            if not e or e.get("source") != "breakglass" or e.get("state") != "in_force" or not e.get("endsAt"):
+                problems.append(f"{c.name}/{pod}: entry {name}: {e}")
+        for c, pod, port in b_entries:
+            st = replica_state(port)
+            if drain_entry(st, name) or pool_is_draining(st, pylon_id):
+                problems.append(f"{c.name}/{pod}: shows the entry or the pool draining, but the entry is in l2-a only")
+        a_pod, b_pod = a_entries[0][1], b_entries[0][1]
+        ga, gb = drain_entry_gauges(replica_metrics(a, a_pod)), drain_entry_gauges(replica_metrics(b, b_pod))
+        print(f"  l2_drain_entries on {a.name}: {ga}; on {b.name}: {gb}")
+        if ga.get(("breakglass", "in_force")) != 1 or gb.get(("breakglass", "in_force"), 0) != 0:
+            problems.append(f"l2_drain_entries{{source=breakglass,state=in_force}}: l2-a {ga.get(('breakglass', 'in_force'))}, "
+                            f"l2-b {gb.get(('breakglass', 'in_force'), 0)}; want 1 and 0")
+        time.sleep(max(0.0, t_ends - time.monotonic()))
+        # after endsAt: the entry expires and the pool returns on l2-a
+        wait_until(lambda: all(landings(l.results, pylon_id, t_ends) for l, (c, _, _) in zip(loads, entries) if c is a),
+                   DRAIN_ENDS_BOUND_S + 3, 0.5)
+        states_a = [replica_state(port) for _, _, port in a_entries]
+        gx = drain_entry_gauges(replica_metrics(a, a_pod))
+        t_valid_end = time.monotonic()
+        # invalid break-glass entries: no effect
+        toolong, noends = DRAIN_ENTRY_PREFIX + "bg-toolong", DRAIN_ENTRY_PREFIX + "bg-noends"
+        select = {"pools": [pylon_id]}
+        drain_patch(a, "breakglass", {
+            drain_key(toolong): drain_entry_yaml("l2-e2e: endsAt over the 4 h limit", select,
+                                                 ends_at=time.time() + DRAIN_BREAKGLASS_MAX_S + 3600),
+            drain_key(noends): drain_entry_yaml("l2-e2e: break-glass entry without endsAt", select)})
+        t_bad = time.monotonic()
+
+        def invalid_shown(st):
+            es = [drain_entry(st, n) for n in (toolong, noends)]
+            return all(e and e.get("state") == "invalid" and e.get("error") for e in es)
+        bad_seen = wait_drain(a_entries, invalid_shown, DRAIN_VISIBLE_BOUND_S)
+        for k, t in bad_seen.items():
+            if t is None:
+                problems.append(f"{k}: /debug/state does not report both invalid break-glass entries as invalid")
+        time.sleep(8)
+        bad_states = [replica_state(port) for _, _, port in a_entries]
+        gb2 = drain_entry_gauges(replica_metrics(a, a_pod))
+        errors = {n: (drain_entry(bad_states[0], n) or {}).get("error") for n in (toolong, noends)}
+        results = [list(l.results) for l in loads]
+    # ---- evaluation ----
+    a_keys = keyed(a_entries)
+    a_results = [results[keys.index(k)] for k in a_keys]
+    b_results = [results[keys.index(k)] for k in keyed(b_entries)]
+    during = landings_late(a_results, pylon_id, seen, a_keys, until=t_ends - DRAIN_GRACE_S)
+    b_landed = sum(len(landings(r, pylon_id, t_apply, t_ends)) for r in b_results)
+    print(f"  l2-a through endsAt: {len(during)} new conversations reached the pool after the replicas showed the drain; "
+          f"l2-b: {b_landed} reached it in the same window")
+    if during:
+        problems.append(f"{len(during)} new conversation(s) through l2-a reached the pool while the break-glass drain was in force")
+    if b_landed < 10:
+        problems.append(f"l2-b kept routing to the pool only {b_landed} time(s) (want at least 10): the drain must not spread")
+    returned = {}
+    for k, rows in zip(a_keys, a_results):
+        first = landings(rows, pylon_id, t_ends)
+        returned[k] = (min(r[0] for r in first) - t_ends) if first else None
+        if returned[k] is None or returned[k] > DRAIN_ENDS_BOUND_S:
+            problems.append(f"{k}: no new conversation reached the pool within {DRAIN_ENDS_BOUND_S:.0f} s after endsAt")
+    print(f"  after endsAt the pool took new conversations through l2-a again after "
+          f"{ {k: (round(v, 2) if v is not None else None) for k, v in returned.items()} } s; "
+          f"entry state {[(drain_entry(s, name) or {}).get('state') for s in states_a]}, "
+          f"pool draining {[pool_is_draining(s, pylon_id) for s in states_a]}; l2_drain_entries on l2-a {gx}")
+    for s in states_a:
+        if (drain_entry(s, name) or {}).get("state") != "expired" or pool_is_draining(s, pylon_id):
+            problems.append("after endsAt the entry is not `expired` or the pool still drains on l2-a")
+            break
+    if gx.get(("breakglass", "in_force"), 0) != 0 or gx.get(("breakglass", "expired")) != 1:
+        problems.append(f"after endsAt l2_drain_entries on l2-a is {gx}, want in_force 0 and expired 1")
+    # invalid entries: reported and without effect
+    still = [pool_is_draining(s, pylon_id) for s in bad_states]
+    on_pool = sum(len(landings(r, pylon_id, t_bad + 3)) for r in a_results)
+    print(f"  invalid break-glass entries: errors {errors}; l2_drain_entries on l2-a {gb2}; pool draining {still}; "
+          f"{on_pool} new conversations through l2-a reached the pool afterwards")
+    if gb2.get(("breakglass", "invalid")) != 2:
+        problems.append(f"l2_drain_entries{{source=breakglass,state=invalid}} is {gb2.get(('breakglass', 'invalid'))}, want 2")
+    if any(still):
+        problems.append("an invalid break-glass entry drained the pool")
+    if on_pool < 5:
+        problems.append(f"only {on_pool} new conversation(s) reached the pool through l2-a while the entries were invalid")
+    report_problems("drain-breakglass", problems)
+
+
+def selector_cases(pylon: Cluster, dyn: Cluster, pylon_id: str, dyn_id: str) -> list:
+    """The selector cases of the drain-selector scenario as (label, select, set of pool IDs that
+    must drain). The topology has two pools, both serving MODEL under ROUTING_KEY, in regions a
+    (pool-dyn) and b (pool-pylon). Within a field values are ORed, set fields are ANDed, and a
+    `models` match drains the whole pool."""
+    both = {pylon_id, dyn_id}
+    return [
+        ("pools", {"pools": [pylon_id]}, {pylon_id}),
+        ("clusters, ORed with an unknown cluster", {"clusters": [pylon.name, "no-such-cluster"]}, {pylon_id}),
+        ("region of pool-pylon", {"regions": [pylon.region]}, {pylon_id}),
+        ("region of pool-dyn", {"regions": [dyn.region]}, {dyn_id}),
+        ("region a AND cluster pool-pylon (region b): no pool", {"regions": [dyn.region], "clusters": [pylon.name]}, set()),
+        ("model AND cluster pool-dyn: the whole pool", {"models": [MODEL], "clusters": [dyn.name]}, {dyn_id}),
+        ("a model no pool serves", {"models": ["no-such-model"]}, set()),
+        ("routing key AND cluster pool-pylon", {"routingKeys": [ROUTING_KEY], "clusters": [pylon.name]}, {pylon_id}),
+        ("a routing key no pool has", {"routingKeys": ["no-such-key"]}, set()),
+        ("the model alone: both pools (no capacity for it)", {"models": [MODEL]}, both),
+    ]
+
+
+def scenario_drain_selector(args) -> None:
+    """D-TST-03 (SRD RES-05): drain selectors and invalid entries, exercising D-SG-23 (SRD MDL-07, DSC-11, UC-3).
+
+    On l2-a only, one managed entry is rewritten through the cases of `selector_cases` (pool ID,
+    cluster list, region, models, routing keys, ANDed fields, selectors that match nothing). For
+    each, both l2-a replicas show exactly the expected pools draining, `l2_pools_draining` agrees,
+    new conversations through each replica land only on pools that do not drain (and none succeed
+    when every pool drains, where `models_without_capacity` names the model and
+    `l2_models_without_capacity` is 1). Then four entries side by side: one valid, one with an
+    unknown field, one with an empty selector and one whose key lacks the `.yaml` suffix. The valid
+    one applies; the others are ignored and reported (`invalid` with an error, and
+    l2_drain_entries{source="managed",state="invalid"} 3)."""
+    pylon, dyn = drain_scenario_setup("drain-selector")
+    a = BY_NAME["l2-a"]
+    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    name = DRAIN_ENTRY_PREFIX + "sel"
+    problems = []
+    with contextlib.ExitStack() as stack:
+        stack.callback(drain_clear_all)
+        reps = stack.enter_context(Replicas())
+        entries = reps.entries
+        require_drains(entries)
+        a_entries = [e for e in entries if e[0] is a]
+        for case, (label, select, expected) in enumerate(selector_cases(pylon, dyn, pylon_id, dyn_id)):
+            reason = f"l2-e2e drain-selector case {case}: {label}"
+            t0 = time.monotonic()
+            drain_set(a, "managed", name, drain_entry_yaml(reason, select))
+            shown = wait_drain(a_entries, lambda st: (drain_entry(st, name) or {}).get("reason") == reason
+                               and draining_pools(st) == expected, DRAIN_VISIBLE_BOUND_S)
+            took = {k: (round(t - t0, 2) if t else None) for k, t in shown.items()}
+            if any(t is None for t in shown.values()):
+                problems.append(f"case {case} ({label}): a replica did not show exactly {sorted(expected)} draining "
+                                f"within {DRAIN_VISIBLE_BOUND_S:.0f} s")
+            landed, statuses, gauges = set(), set(), []
+            for c, pod, port in a_entries:
+                st = replica_state(port)
+                want_empty = [MODEL] if expected == {pylon_id, dyn_id} else []
+                if drains_of(st).get("models_without_capacity") != want_empty:
+                    problems.append(f"case {case} ({label}): {c.name}/{pod} models_without_capacity is "
+                                    f"{drains_of(st).get('models_without_capacity')}, want {want_empty}")
+                body = wait_until(lambda: (lambda b: b if metric_value(b, "l2_pools_draining") == len(expected)
+                                           and metric_value(b, "l2_models_without_capacity") == len(want_empty) else None)(
+                                               replica_metrics(c, pod)), 6, 1.0)
+                gauges.append(body is not None)
+                if body is None:
+                    problems.append(f"case {case} ({label}): {c.name}/{pod} metrics: l2_pools_draining != {len(expected)} "
+                                    f"or l2_models_without_capacity != {len(want_empty)}")
+                for pool, status in new_conversations(port, 6):
+                    statuses.add(status)
+                    if pool:
+                        landed.add(pool)
+            allowed = {pylon_id, dyn_id} - expected
+            if landed - allowed:
+                problems.append(f"case {case} ({label}): new conversations landed on drained pool(s) {sorted(landed - allowed)}")
+            if allowed and 200 not in statuses:
+                problems.append(f"case {case} ({label}): no new conversation succeeded although {sorted(allowed)} does not drain")
+            if not allowed and 200 in statuses:
+                problems.append(f"case {case} ({label}): a new conversation succeeded although every pool drains")
+            print(f"  case {case} ({label}): draining {sorted(expected) or 'none'} after {took} s; "
+                  f"new conversations landed on {sorted(landed) or 'no pool'} (statuses {sorted(statuses)}); metrics agree {all(gauges)}")
+        # invalid entries next to a valid one
+        drain_remove(a, "managed", name)
+        wait_drain(a_entries, lambda st: not draining_pools(st), DRAIN_VISIBLE_BOUND_S)
+        good, typo, empty, nosuffix = (DRAIN_ENTRY_PREFIX + n for n in ("sel-good", "sel-typo", "sel-empty", "sel-nosuffix"))
+        drain_patch(a, "managed", {
+            drain_key(good): drain_entry_yaml("l2-e2e valid entry", {"pools": [pylon_id]}),
+            drain_key(typo): drain_entry_yaml("l2-e2e unknown field", {"pools": [dyn_id]}, extra={"deadlin": "2030-01-01T00:00:00Z"}),
+            drain_key(empty): drain_entry_yaml("l2-e2e empty selector", {}),
+            nosuffix: drain_entry_yaml("l2-e2e key without .yaml", {"pools": [dyn_id]})})
+
+        def shown_ok(st):
+            g = drain_entry(st, good)
+            bad = [drain_entry(st, n) for n in (typo, empty, nosuffix)]
+            return (g and g.get("state") == "in_force" and draining_pools(st) == {pylon_id}
+                    and all(e and e.get("state") == "invalid" and e.get("error") for e in bad))
+        shown = wait_drain(a_entries, shown_ok, DRAIN_VISIBLE_BOUND_S)
+        for k, t in shown.items():
+            if t is None:
+                problems.append(f"{k}: the valid entry did not apply alone, or an invalid one was not reported invalid")
+        for c, pod, port in a_entries:
+            st = replica_state(port)
+            body = replica_metrics(c, pod)
+            g = drain_entry_gauges(body)
+            errors = {n: (drain_entry(st, n) or {}).get("error") for n in (typo, empty, nosuffix)}
+            print(f"  {c.name}/{pod}: valid entry {(drain_entry(st, good) or {}).get('state')}, draining {sorted(draining_pools(st))}; "
+                  f"l2_drain_entries {g}; errors {errors}")
+            if g.get(("managed", "invalid")) != 3 or g.get(("managed", "in_force")) != 1:
+                problems.append(f"{c.name}/{pod}: l2_drain_entries is {g}, want managed in_force 1 and invalid 3")
+            landed = {p for p, _ in new_conversations(port, 6) if p}
+            if landed != {dyn_id}:
+                problems.append(f"{c.name}/{pod}: with only the valid entry applying, new conversations landed on {sorted(landed)}, "
+                                f"want only {dyn_id}")
+    report_problems("drain-selector", problems)
+
+
+def scenario_drain_restart(args) -> None:
+    """D-TST-03 (SRD RES-05, RES-12), exercising D-SG-23 (SRD MDL-07, RES-12, PER-07).
+
+    With a drain entry in force on l2-a (managed, selecting pool-pylon, deadline 15 minutes
+    ahead), one of the two l2-a Stargate Pods is deleted. The replacement is probed from the moment
+    its HTTP port answers: every 0.2 s a new conversation is sent straight to the Pod (a port-forward
+    reaches a Pod that is not Ready), its /readyz and its /debug/state are read. Asserts: no
+    new conversation reaches the drained pool through the replacement at any time, nor through the
+    surviving replica under load; /readyz is never 200 before `drains.synced` is true; the pool is
+    never in the replacement's view without draining; the replacement becomes Ready; once the pool
+    is back in its view, continuing turns of conversations that started on the pool still reach it
+    (the deadline is far), and new conversations still do not."""
+    pylon, dyn = drain_scenario_setup("drain-restart")
+    a = BY_NAME["l2-a"]
+    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    name = DRAIN_ENTRY_PREFIX + "restart"
+    problems = []
+    victim, survivor = expect_replicas(a)
+    with contextlib.ExitStack() as stack:
+        stack.callback(drain_clear_all)
+        reps = stack.enter_context(Replicas())
+        entries = reps.entries
+        require_drains(entries)
+        a_entries = [e for e in entries if e[0] is a]
+        found = find_conversations(a_entries[0][2], {pylon_id: 4, dyn_id: 2})
+        text = drain_entry_yaml(f"l2-e2e drain-restart: {pylon_id}", {"pools": [pylon_id]}, deadline=time.time() + 900)
+        drain_set(a, "managed", name, text)
+        seen = wait_drain(a_entries, lambda st: pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
+        if any(t is None for t in seen.values()):
+            problems.append("the drain did not show on both l2-a replicas before the restart")
+        load = stack.enter_context(Load(a.context, survivor))
+        time.sleep(3)
+        t_del = time.monotonic()
+        kubectl(a.context, "-n", NAMESPACE, "delete", "pod", victim, "--wait=false")
+        new_pod, fwd, probes = None, None, []
+        t_first = t_ready = t_synced = t_in_view = None
+        end = time.monotonic() + 150
+        extra = 0
+        while time.monotonic() < end and extra < 15:
+            if new_pod is None:
+                fresh = [p for p in stargate_pods(a, ready_only=False) if p not in (victim, survivor)]
+                new_pod = fresh[0] if fresh else None
+            if new_pod and fwd is None:
+                try:
+                    fwd = Forward(a.context, new_pod, [8000])
+                    stack.callback(fwd.close)
+                except L2Error:
+                    fwd = None   # the container is not running yet
+            if fwd is None:
+                time.sleep(0.5)
+                continue
+            port = fwd.ports[8000]
+            t = time.monotonic()
+            ready = http_status(f"http://127.0.0.1:{port}/readyz", timeout=2)
+            try:
+                st = replica_state(port)
+            except Exception:  # noqa: BLE001 - the HTTP server is not up yet
+                st = None
+            probe = chat(port, f"restart-{uuid.uuid4().hex[:8]}", messages=first_turn(f"restart probe {uuid.uuid4().hex}"),
+                         timeout=5)
+            synced = bool(st and drains_of(st).get("synced"))
+            row = drain_pool(st, pylon_id) if st else None
+            probes.append({"t": t, "ready": ready, "state": st is not None, "synced": synced, "row": row,
+                           "pool": probe["headers"].get("x-stargate-cluster-id"), "status": probe["status"]})
+            if t_first is None and (st is not None or probe["status"]):
+                t_first = t
+            if t_synced is None and synced:
+                t_synced = t
+            if t_in_view is None and row:
+                t_in_view = t
+            if t_ready is None and ready == 200:
+                t_ready = t
+            if t_ready is not None and t_in_view is not None:
+                extra += 1
+            time.sleep(0.2)
+        # after the replacement is Ready and has the pool: turns and new conversations through it
+        turn_pools, new_pools = [], []
+        if fwd is not None and t_in_view is not None:
+            for text_ in found[pylon_id]:
+                r = chat(fwd.ports[8000], f"restart-turn-{uuid.uuid4().hex[:8]}", messages=second_turn(text_))
+                turn_pools.append((r["headers"].get("x-stargate-cluster-id"), chat_ok(r)))
+            new_pools = new_conversations(fwd.ports[8000], 8)
+        survivor_results = list(load.results)
+    # ---- evaluation ----
+    on_pool = [p for p in probes if p["pool"] == pylon_id]
+    not_synced_ready = [p for p in probes if p["ready"] == 200 and p["state"] and not p["synced"]]
+    undrained = [p for p in probes if p["row"] and not p["row"].get("draining")]
+    ok_probes = [p for p in probes if p["status"] == 200]
+    late = landings(survivor_results, pylon_id)   # the load started after both replicas showed the drain
+    rel = lambda t: "never" if t is None else f"{t - t_del:.1f} s"  # noqa: E731
+    print(f"  deleted {victim}; replacement {new_pod}: first answered {rel(t_first)}, drains synced {rel(t_synced)}, "
+          f"/readyz 200 {rel(t_ready)}, pool in its view {rel(t_in_view)} after the delete")
+    print(f"  {len(probes)} probes of the replacement ({len(ok_probes)} served): {len(on_pool)} on the drained pool, "
+          f"{len(not_synced_ready)} with /readyz 200 before drains synced, {len(undrained)} with the pool in view and not draining; "
+          f"survivor under load: {len(survivor_results)} requests, {len(late)} on the drained pool")
+    print(f"  continuing turns through the replacement: {turn_pools}; new conversations: {sorted(set(new_pools))}")
+    if new_pod is None or fwd is None:
+        problems.append("no replacement Pod could be probed within 150 s")
+    if on_pool:
+        problems.append(f"{len(on_pool)} new conversation(s) reached the drained pool through the replacement, "
+                        f"first {on_pool[0]['t'] - t_del:.1f} s after the delete (/readyz {on_pool[0]['ready']}, "
+                        f"synced {on_pool[0]['synced']})")
+    if not_synced_ready:
+        problems.append(f"the replacement answered /readyz 200 before it had read the drain ConfigMaps ({len(not_synced_ready)} probes)")
+    if undrained:
+        problems.append(f"the pool was in the replacement's view without draining in {len(undrained)} probe(s), "
+                        f"first {undrained[0]['t'] - t_del:.1f} s after the delete (synced {undrained[0]['synced']}, "
+                        f"/readyz {undrained[0]['ready']})")
+    if late:
+        problems.append(f"{len(late)} new conversation(s) reached the drained pool through the surviving replica")
+    if t_ready is None:
+        problems.append("the replacement did not become Ready (/readyz 200) within 150 s")
+    if t_in_view is None:
+        problems.append("the pool never appeared in the replacement's view within 150 s")
+    elif not turn_pools or not all(p == pylon_id and ok for p, ok in turn_pools):
+        problems.append(f"continuing turns through the replacement did not all reach the draining pool: {turn_pools}")
+    if t_in_view is not None and any(p == pylon_id for p, _ in new_pools):
+        problems.append("a new conversation through the replacement reached the drained pool")
+    report_problems("drain-restart", problems)
+
+
+
 def not_implemented(name, sdd):
     def run_it(_args):
         raise L2Error(f"scenario {name} is a skeleton: {sdd}")
@@ -5513,9 +6668,12 @@ SCENARIOS = {
     "coverage": (scenario_coverage, "an unreachable seed shows in pool_coverage_missing_stargates (L2 path)"),
     "pool-join": (scenario_pool_join, "pool join and routable time"),
     "drain": (scenario_drain, "drain without deadline (graceful SIGTERM)"),
-    "drain-deadline": (not_implemented("drain-deadline",
-        "drain with a deadline shorter than the longest in-flight request; needs a long-stream "
-        "mock setting and the pool proxy drain deadline flag"), "drain with deadline"),
+    "drain-deadline": (scenario_drain_deadline, "top-down drain with a deadline shorter than the longest in-flight request (L2 path)"),
+    "drain-topdown": (scenario_drain_topdown, "managed drain of a pool in both regions under load; new conversations stop, turns continue to the deadline (L2 path)"),
+    "drain-eject": (scenario_drain_eject, "drain with a deadline in the past: no request reaches the pool (L2 path)"),
+    "drain-breakglass": (scenario_drain_breakglass, "break-glass drain in l2-a only, ends at endsAt; invalid entries have no effect (L2 path)"),
+    "drain-selector": (scenario_drain_selector, "drain selectors, and invalid entries next to a valid one (L2 path)"),
+    "drain-restart": (scenario_drain_restart, "restart a Stargate Pod with a drain in force: not ready before it read the drains (L2 path)"),
     "proxy-kill": (not_implemented("proxy-kill",
         "kubectl delete pod --force --grace-period=0 on one pool Pylon under load; assert "
         "requests are retried on the sibling backend and the fleet count drops by one"),
@@ -5582,6 +6740,8 @@ def main(argv=None) -> int:
     sc = sub.add_parser("scenario", help="D-TST-03 failure scenarios (`scenario list`)")
     sc.add_argument("name")
     sc.add_argument("--conversations", type=int, default=24, help="conversation scenario: number of conversations")
+    sc.add_argument("--deadline", type=float, default=None,
+                    help="drain-topdown scenario: the entry's deadline in seconds from the apply (default 60)")
     sc.add_argument("--replicas", type=int, default=None,
                     help="pool-withdraw scenario: run the pool with this many replicas (helm scales it first and back "
                          "afterwards), for example --pool pool-dyn --replicas 2 with --dyn-pool dynamo")

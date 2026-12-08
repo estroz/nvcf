@@ -56,7 +56,6 @@ l2:
 declaration:
   backend_kind: openai_http
   models: []
-  desired_state: active
   # Optional, D-PRL-02 (SRD PRL-02): the owning object's creation time in Unix milliseconds, as
   # a string of digits. It fences a withdrawal: the pool rejoins only on a higher one.
   # generation: "1764900000000"

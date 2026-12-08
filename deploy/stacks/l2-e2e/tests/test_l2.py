@@ -1869,5 +1869,303 @@ class PoolChartTest(unittest.TestCase):
         self.assertNotIn("kind: Deployment", out)
 
 
+class DrainHarnessTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-07, DSC-11, RES-12, PER-07, UC-3): the drain entry builders, the readers of
+    /debug/state and metrics, and the analysis the drain scenarios run on their samples."""
+
+    PYL, DYN = "pool-pylon/l2-e2e/pool-proxy", "pool-dyn/l2-e2e/pool-proxy"
+
+    def test_times_are_rfc3339_utc_with_milliseconds_and_round_trip(self):
+        self.assertEqual(l2.rfc3339_utc(0), "1970-01-01T00:00:00.000Z")
+        self.assertEqual(l2.rfc3339_utc(1796810400.25), "2026-12-09T10:00:00.250Z")
+        for t in (0.0, 1796810400.25, 1796810400.999):
+            self.assertAlmostEqual(l2.parse_rfc3339(l2.rfc3339_utc(t)), t, places=3)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T10:00:00Z"), 1796810400.0)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T12:00:00+02:00"), 1796810400.0)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T08:30:00-01:30"), 1796810400.0)
+        for bad in ("", "2026-12-09", "2026-12-09T10:00:00", "soon"):
+            with self.assertRaises(ValueError):
+                l2.parse_rfc3339(bad)
+
+    def test_entry_yaml_has_the_documented_fields(self):
+        text = l2.drain_entry_yaml("driver upgrade, INC-1", {"pools": [self.PYL], "regions": ["b", "c"]},
+                                   deadline=1796810400.0, ends_at="2026-12-09T18:00:00Z")
+        self.assertEqual(text, 'reason: "driver upgrade, INC-1"\nselect:\n'
+                               f'  pools: ["{self.PYL}"]\n  regions: ["b", "c"]\n'
+                               'deadline: "2026-12-09T10:00:00.000Z"\nendsAt: "2026-12-09T18:00:00Z"\n')
+        bare = l2.drain_entry_yaml("r", {"clusters": ["c"]})
+        self.assertNotIn("deadline", bare)
+        self.assertNotIn("endsAt", bare)
+
+    def test_entry_yaml_parses_as_yaml_when_pyyaml_is_there(self):
+        yaml = None
+        try:
+            import yaml  # noqa: F811
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        text = l2.drain_entry_yaml('quote " and \\ and: colon', {"models": ["a/b"], "routingKeys": [""]},
+                                   deadline=100.5, ends_at=200.0, extra={"unknown": ["x"]})
+        doc = yaml.safe_load(text)
+        self.assertEqual(doc["reason"], 'quote " and \\ and: colon')
+        self.assertEqual(doc["select"], {"models": ["a/b"], "routingKeys": [""]})
+        self.assertEqual(doc["deadline"], "1970-01-01T00:01:40.500Z")
+        self.assertEqual(doc["endsAt"], "1970-01-01T00:03:20.000Z")
+        self.assertEqual(doc["unknown"], ["x"])
+        self.assertEqual(yaml.safe_load(l2.drain_entry_yaml("r", {}))["select"], {})
+        self.assertNotIn("reason", yaml.safe_load(l2.drain_entry_yaml(None, {"pools": ["p"]})))
+
+    def test_malformed_times_and_unknown_fields_can_be_written_for_the_invalid_cases(self):
+        text = l2.drain_entry_yaml("r", {"pools": ["p"]}, deadline="tomorrow", extra={"deadlin": "x"})
+        self.assertIn('deadline: "tomorrow"', text)
+        self.assertIn('deadlin: "x"', text)
+
+    def test_keys_manifests_and_patches(self):
+        self.assertEqual(l2.drain_key("e2e-a"), "e2e-a.yaml")
+        self.assertEqual(l2.drain_key("e2e-a.yaml"), "e2e-a.yaml")
+        m = l2.drain_configmap_manifest("breakglass", {"e2e-a.yaml": "x: 1\n"})
+        self.assertEqual((m["kind"], m["metadata"]["name"], m["metadata"]["namespace"]),
+                         ("ConfigMap", "l2-drains-breakglass", l2.NAMESPACE))
+        self.assertEqual(m["data"], {"e2e-a.yaml": "x: 1\n"})
+        self.assertEqual(l2.drain_configmap_manifest("managed")["metadata"]["name"], "l2-drains")
+        self.assertNotIn("data", l2.drain_configmap_manifest("managed"))
+        self.assertEqual(l2.drain_merge_patch({"e2e-a.yaml": None, "e2e-b.yaml": "t"}),
+                         {"data": {"e2e-a.yaml": None, "e2e-b.yaml": "t"}})
+
+    def test_the_configmap_names_are_the_charts_defaults(self):
+        values = (l2.REPO_ROOT / "deploy/helm/llm-request-router/llm-request-router/values.yaml").read_text()
+        for name in l2.DRAIN_CONFIGMAPS.values():
+            self.assertIn(name, values)
+
+    def test_patch_creates_the_configmap_when_it_is_missing_and_never_otherwise(self):
+        a = l2.BY_NAME["l2-a"]
+        calls = []
+
+        def kubectl(ctx, *args, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): configmaps "l2-drains" not found')
+        with mock.patch.object(l2, "kubectl", kubectl), mock.patch.object(l2, "apply_json") as apply_json:
+            l2.drain_set(a, "managed", "e2e-x", "reason: r\n")
+            created = apply_json.call_args[0][1]
+        self.assertEqual(created["data"], {"e2e-x.yaml": "reason: r\n"})
+        self.assertEqual(calls[0][:5], ("-n", l2.NAMESPACE, "patch", "configmap", "l2-drains"))
+        self.assertEqual(json.loads(calls[0][calls[0].index("-p") + 1]), {"data": {"e2e-x.yaml": "reason: r\n"}})
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, "", "")), \
+                mock.patch.object(l2, "apply_json") as apply_json:
+            l2.drain_remove(a, "managed", "e2e-x")
+        apply_json.assert_not_called()
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 1, "", "Forbidden")), \
+                mock.patch.object(l2, "apply_json"):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_set(a, "managed", "e2e-x", "t")
+
+    def test_clear_removes_only_the_harness_keys(self):
+        a = l2.BY_NAME["l2-a"]
+        data = {"managed": {"e2e-a.yaml": "x", "argo.yaml": "y"}, "breakglass": {"e2e-nosuffix": "z"}}
+        patches = []
+        with mock.patch.object(l2, "drain_get", lambda c, source: data[source]), \
+                mock.patch.object(l2, "drain_patch", lambda c, source, ch: patches.append((source, ch))):
+            removed = l2.drain_clear(a)
+        self.assertEqual(removed, ["e2e-a.yaml", "e2e-nosuffix"])
+        self.assertEqual(patches, [("managed", {"e2e-a.yaml": None}), ("breakglass", {"e2e-nosuffix": None})])
+
+    STATE = {"drains": {"enabled": True, "synced": True, "models_without_capacity": [],
+                        "entries": [{"name": "e2e-a", "source": "managed", "state": "in_force", "reason": "r"},
+                                    {"name": "e2e-bad", "source": "managed", "state": "invalid", "error": "unknown field"}],
+                        "pools": [{"pool_id": PYL, "draining": True, "deadline": "2026-12-09T10:00:00Z", "names": ["e2e-a"],
+                                   "members": 2, "in_flight": 0, "complete": True},
+                                  {"pool_id": DYN, "draining": False, "deadline": None, "names": [], "members": 1,
+                                   "in_flight": 0, "complete": False}]}}
+
+    def test_state_readers(self):
+        st = self.STATE
+        self.assertEqual(l2.draining_pools(st), {self.PYL})
+        self.assertTrue(l2.pool_is_draining(st, self.PYL))
+        self.assertFalse(l2.pool_is_draining(st, self.DYN))
+        self.assertFalse(l2.pool_is_draining(st, "not/a/pool"))
+        self.assertIsNone(l2.drain_pool(st, "not/a/pool"))
+        self.assertEqual(l2.drain_entry(st, "e2e-a")["state"], "in_force")
+        self.assertEqual(l2.drain_entry(st, "bad")["name"], "e2e-bad")   # a key without the suffix is found by part of its name
+        self.assertIsNone(l2.drain_entry(st, "e2e-missing"))
+        self.assertEqual(l2.draining_pools({}), set())
+        self.assertEqual(l2.drains_of(None), {})
+
+    def test_the_complete_flag_follows_its_rule(self):
+        deadline = "2026-12-09T10:00:00Z"
+        t = l2.parse_rfc3339(deadline)
+
+        def row(**kw):
+            return {"draining": True, "deadline": deadline, "in_flight": 3, "complete": False, **kw}
+        check = l2.drain_complete_consistent
+        self.assertTrue(check(row(), t - 30))                              # running requests, before the deadline
+        self.assertFalse(check(row(complete=True), t - 30))                # complete with work in flight
+        self.assertTrue(check(row(in_flight=0, complete=True), t - 30))    # nothing in flight
+        self.assertFalse(check(row(in_flight=0), t - 30))                  # nothing in flight but not complete
+        self.assertTrue(check(row(complete=True), t + 5))                  # the deadline passed
+        self.assertFalse(check(row(), t + 5))
+        self.assertTrue(check(row(in_flight=None), t - 30))                # unknown count: only the deadline counts
+        self.assertTrue(check(row(in_flight=None, complete=True), t - 30))
+        self.assertTrue(check(row(complete=True), t - 0.5))                # inside the 1 s clock margin either way
+        self.assertTrue(check(row(), t - 0.5))
+        self.assertTrue(check({"draining": False, "complete": False}, t))
+        self.assertTrue(check(None, t))
+
+    BODY = (
+        "# HELP stargate_l2_drain_entries x\n"
+        'stargate_l2_drain_entries{source="managed",state="in_force"} 1\n'
+        'stargate_l2_drain_entries{source="managed",state="invalid"} 3\n'
+        'stargate_l2_drain_entries{source="breakglass",state="expired"} 1\n'
+        "stargate_l2_pools_draining 2\n"
+        "stargate_l2_drain_synced 1\n"
+        'stargate_l2_drain_watch_errors_total{source="managed"} 0\n'
+        'stargate_pool_members{pool_id="a/b/c"} 2\n')
+
+    def test_metric_readers(self):
+        self.assertEqual(l2.drain_entry_gauges(self.BODY),
+                         {("managed", "in_force"): 1, ("managed", "invalid"): 3, ("breakglass", "expired"): 1})
+        self.assertEqual(l2.metric_value(self.BODY, "l2_pools_draining"), 2)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_entries", source="managed"), 4)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_entries", source="managed", state="invalid"), 3)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_models_without_capacity"), 0)    # never set: no series
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_synced"), 1)
+        self.assertEqual(l2.drain_entry_gauges("llm_request_router_l2_drain_entries{source=\"managed\",state=\"in_force\"} 2\n"),
+                         {("managed", "in_force"): 2})
+        self.assertEqual(l2.metric_value(self.BODY, "pool_members", pool_id="a/b/c"), 2)
+
+    def result(self, t, pool, ok=True):
+        return (t, ok, 200 if ok else 503, "srv", None, pool)
+
+    def test_landing_lag_is_measured_from_the_apply_and_ignores_what_came_before_or_after(self):
+        rows = [self.result(1, self.PYL), self.result(10.5, self.PYL), self.result(12, self.DYN),
+                self.result(11.2, self.PYL), self.result(40, self.PYL)]
+        self.assertAlmostEqual(l2.last_landing_lag(rows, self.PYL, 10.0, until=30), 1.2)
+        self.assertAlmostEqual(l2.last_landing_lag(rows, self.PYL, 10.0), 30.0)
+        self.assertIsNone(l2.last_landing_lag(rows, self.PYL, 41.0))
+        self.assertEqual(len(l2.landings(rows, self.PYL, 10.0, 11.2)), 1)
+        self.assertEqual(len(l2.landings([self.result(5, self.PYL, ok=False)], self.PYL)), 1)   # a refused request still shows where it went
+
+    def test_late_landings_use_each_replicas_own_time_and_a_replica_that_never_showed_it_counts_from_zero(self):
+        a_rows = [self.result(5.5, self.PYL), self.result(6.5, self.PYL)]
+        b_rows = [self.result(5.5, self.PYL)]
+        late = l2.landings_late([a_rows, b_rows], self.PYL, {"l2-a/x": 5.0, "l2-b/y": None}, ["l2-a/x", "l2-b/y"])
+        self.assertEqual([(k, r[0]) for k, r in late], [("l2-a/x", 6.5), ("l2-b/y", 5.5)])
+        self.assertEqual(l2.landings_late([a_rows], self.PYL, {"l2-a/x": 5.0}, ["l2-a/x"], until=6.0), [])
+
+    def test_percentile(self):
+        self.assertIsNone(l2.percentile([], 0.99))
+        self.assertEqual(l2.percentile([3.0], 0.99), 3.0)
+        self.assertEqual(l2.percentile([1, 2, 3, 4, 5], 0.5), 3)
+        self.assertEqual(l2.percentile([5, 1], 1.0), 5)
+        self.assertAlmostEqual(l2.percentile([0, 10], 0.99), 9.9)
+
+    def turn(self, t, pool, ok=True):
+        return {"t": t, "pool": pool, "ok": ok, "status": 200 if ok else 503}
+
+    def test_turns_stay_on_the_pool_until_the_deadline_and_move_after_it(self):
+        good = [self.turn(t, self.PYL) for t in (0, 20, 55)] + [self.turn(t, self.DYN) for t in (64, 70)]
+        problems, summary = l2.turn_problems(good, self.PYL, 60.0)
+        self.assertEqual(problems, [])
+        self.assertEqual((summary["last_on"], summary["first_off"], summary["turns"]), (-5.0, 4.0, 5))
+        # the margins: 3 s before the deadline and 5 s after are not asserted
+        edge = [self.turn(58, self.DYN), self.turn(64, self.PYL)]
+        self.assertEqual(l2.turn_problems(edge, self.PYL, 60.0)[0], [])
+        early = l2.turn_problems([self.turn(20, self.DYN)], self.PYL, 60.0)[0]
+        self.assertEqual(len(early), 1)
+        self.assertIn("before the deadline went to", early[0])
+        late = l2.turn_problems([self.turn(70, self.PYL)], self.PYL, 60.0)[0]
+        self.assertEqual(len(late), 1)
+        self.assertIn("after the deadline still went to", late[0])
+        failed = l2.turn_problems([self.turn(10, None, ok=False)], self.PYL, 60.0)[0]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("failed", failed[0])
+
+    def test_an_eject_has_no_turns_allowed_after_the_bound(self):
+        before = [self.turn(1, self.PYL), self.turn(9.9, self.PYL)]
+        after = [self.turn(10.5, self.DYN), self.turn(11, self.DYN)]
+        self.assertEqual(l2.turn_problems(before + after, self.PYL, 10.0, before=0.0, after=5.0)[0], [])
+        self.assertEqual(len(l2.turn_problems(before + [self.turn(16, self.PYL)], self.PYL, 10.0, before=0.0, after=5.0)[0]), 1)
+        self.assertEqual(len(l2.turn_problems([self.turn(9.0, self.DYN)], self.PYL, 10.0, before=0.0, after=5.0)[0]), 1)
+
+    @staticmethod
+    def selects(select, pool):
+        """A mirror of the documented selector semantics (D-SG-23): values ORed within a field, set
+        fields ANDed, `models` matches a pool serving any listed model."""
+        def field(key, value):
+            return not select.get(key) or value in select[key]
+        return (field("pools", pool["pool_id"]) and field("clusters", pool["cluster"]) and field("regions", pool["region"])
+                and field("routingKeys", pool["routing_key"])
+                and (not select.get("models") or any(m in select["models"] for m in pool["models"])))
+
+    def test_selector_cases_expect_what_the_documented_semantics_select(self):
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        pools = [{"pool_id": self.PYL, "cluster": pylon.name, "region": pylon.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]},
+                 {"pool_id": self.DYN, "cluster": dyn.name, "region": dyn.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]}]
+        cases = l2.selector_cases(pylon, dyn, self.PYL, self.DYN)
+        self.assertGreaterEqual(len(cases), 8)
+        for label, select, expected in cases:
+            got = {p["pool_id"] for p in pools if self.selects(select, p)}
+            self.assertEqual(got, expected, label)
+        fields = {f for _, select, _ in cases for f in select}
+        self.assertEqual(fields, {"pools", "clusters", "regions", "models", "routingKeys"})
+        self.assertTrue(any(not e for _, _, e in cases) and any(len(e) == 2 for _, _, e in cases))
+        self.assertNotEqual(pylon.region, dyn.region)
+
+    def test_every_selector_case_is_a_valid_entry(self):
+        yaml = None
+        try:
+            import yaml  # noqa: F811
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        for label, select, _ in l2.selector_cases(pylon, dyn, self.PYL, self.DYN):
+            doc = yaml.safe_load(l2.drain_entry_yaml("r", select))
+            self.assertEqual(doc["select"], select, label)
+
+    def test_the_drain_scenarios_are_registered_and_the_deadline_stub_is_replaced(self):
+        for name in ("drain-topdown", "drain-eject", "drain-breakglass", "drain-selector", "drain-restart", "drain-deadline"):
+            self.assertIn(name, l2.SCENARIOS)
+            self.assertNotIn("skeleton", (l2.SCENARIOS[name][0].__doc__ or ""))
+        self.assertIs(l2.SCENARIOS["drain"][0], l2.scenario_drain)   # the SIGTERM drain is unchanged
+        for name in ("drain-topdown", "drain-eject", "drain-breakglass", "drain-selector", "drain-restart", "drain-deadline"):
+            doc = l2.SCENARIOS[name][0].__doc__
+            self.assertIn("D-TST-03 (SRD", doc)
+            self.assertIn("D-SG-23 (SRD", doc)
+
+    def test_the_bounds_match_the_contract(self):
+        self.assertEqual(l2.DRAIN_NEW_BOUND_S, 10.0)
+        self.assertEqual(l2.DRAIN_BREAKGLASS_MAX_S, 4 * 3600)
+        self.assertLess(l2.DRAIN_BREAKGLASS_S, l2.DRAIN_BREAKGLASS_MAX_S)
+
+    def test_the_l2_path_turns_drains_on_in_both_clusters_and_the_grpc_path_does_not(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        written = {}
+
+        def fake_write(name, values):
+            written[name] = values
+            return Path(tmp.name) / "v.json"
+        imgs = {"stargate": "r/stargate@sha256:a", "stargate-dev-auth": "r/auth@sha256:b", "otel-collector": "r/o@sha256:c"}
+        a, b = l2.BY_NAME["l2-a"], l2.BY_NAME["l2-b"]
+        for path in (True, False):
+            for c, peer in ((a, b), (b, a)):
+                written.clear()
+                with mock.patch.object(l2, "l2_path", return_value=path), \
+                        mock.patch.object(l2, "write_values", fake_write), \
+                        mock.patch.object(l2, "node_ip", lambda c_: "172.21.0.4"), \
+                        mock.patch.object(l2, "credentials", lambda: {"serviceToken": "s", "workerToken": "w"}), \
+                        mock.patch.object(l2, "helm"), mock.patch.object(l2, "deploy_collector"), \
+                        mock.patch.object(l2, "strip_registry_patch"):
+                    l2.deploy_l2(c, imgs, peer, None)
+                values = written[f"{c.name}-router"]["llmRequestRouter"]
+                self.assertEqual(values.get("drains"), {"enabled": True} if path else None, (c.name, path))
+
+    def test_the_declaration_no_longer_carries_a_desired_state(self):
+        for c in l2.POOL_CLUSTERS:
+            decl = l2.declaration_for(c, 123)
+            self.assertNotIn("desired_state", decl)
+            self.assertNotIn("desired_state", l2.declaration_text(c, 123))
+        self.assertNotIn("desired_state", (STACK / "charts/l2-pool/values.yaml").read_text())
+        self.assertNotIn("desired_state", (STACK / "charts/l2-pool/templates/declaration.yaml").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -143,8 +143,8 @@ What the L2 path changes:
 
 - Pools (`charts/l2-pool`, `path: l2`): Pylon gets `--l2-pool-config`
   (`/etc/l2/pool/pool.json`, a ConfigMap shared by the pool's replicas, rendered
-  from `declaration`: `backend_kind openai_http`, the model, `routing_key l2-e2e`,
-  `desired_state active`), `--l2-token-file` (the projected token), `--l2-replica-id`
+  from `declaration`: `backend_kind openai_http`, the model, `routing_key l2-e2e`;
+  the pool's drain state is not part of it, Stargate holds that, see "Drains"), `--l2-token-file` (the projected token), `--l2-replica-id`
   (`pool-pylon-0`, ...) and one `--l2-discovery-seed=http://<seed region router IP>:50071`
   (the same value as `stargate.seedAddress`; plaintext http in the harness, so Pylon
   warns that the token travels over http). Pylon follows Stargate's replica list from it
@@ -173,6 +173,46 @@ What the L2 path changes:
   a pool (`x-stargate-cluster-id`) and the replica IDs (`pool-pylon-0`) as backend
   IDs (`x-inference-server-id`); `stargate_pool_members{pool_id}` counts a pool's
   replicas that hold a control stream.
+
+### Drains (D-SG-23)
+
+On the L2 path `up` turns top-down drains on in both L2 clusters:
+`deploy_l2` adds `llmRequestRouter.drains.enabled: true` to the router values (the chart passes
+`--drain-configmaps=l2-drains,l2-drains-breakglass` and gives Stargate a read-only Role for the two
+ConfigMaps, `llmRequestRouter.drains.configMaps` defaults to those names). Stargate watches both in
+its own namespace (`l2-e2e`) of its own L2 cluster, so a drain is written to each L2 cluster
+separately: `l2-drains` is the managed set (Argo CD in production, D-DEP-17, not built here),
+`l2-drains-breakglass` is the hand-written set of one region. The chart does not create them; a
+missing ConfigMap is an empty set, and `/readyz` is 503 until both were read once. The grpc path
+(`--pool-path grpc`) and legacy mode leave drains off. A pool no longer announces its own drain: the
+chart's declaration has no `desired_state` (Pylon still accepts and ignores the key).
+
+Each data key `<name>.yaml` is one entry:
+
+```yaml
+reason: "driver upgrade on pool-pylon"          # required
+select:                                         # required, at least one field
+  pools: ["pool-pylon/l2-e2e/pool-proxy"]       # also clusters, regions (a, b), models, routingKeys
+deadline: "2026-12-09T10:00:00Z"                # optional; at or before now means eject
+endsAt: "2026-12-09T18:00:00Z"                  # optional; required (at most 4 h) for break-glass
+```
+
+By hand, in one region (`patch` needs the ConfigMap to exist: `kubectl create configmap
+l2-drains-breakglass` first, or let a scenario create it):
+
+```sh
+kubectl --kubeconfig deploy/stacks/l2-e2e/.state/kubeconfig --context k3d-l2-a -n l2-e2e \
+  patch configmap l2-drains-breakglass --type merge \
+  -p '{"data":{"ops-1.yaml":"reason: \"INC-1\"\nselect: {pools: [\"pool-pylon/l2-e2e/pool-proxy\"]}\nendsAt: \"2026-12-09T18:00:00Z\"\n"}}'
+```
+
+The scenarios do the same through `drain_set`, `drain_remove` and `drain_clear` (they write the
+ConfigMaps with `kubectl patch`, creating them when missing, and only ever touch keys that start with
+`e2e-`; every drain scenario removes its entries in a `finally`). `wait_drain` polls each Stargate
+replica's `/debug/state` (`drains.pools`, `drains.entries`, `drains.synced`) and the metrics
+`stargate_l2_drain_entries{source,state}`, `stargate_l2_pools_draining`,
+`stargate_l2_models_without_capacity` give the same view. A scenario fails with a clear message when
+a replica reports `drains.enabled` false or not synced (an image or deploy without the feature).
 
 The mode is recorded in `.state/auth-mode`. `down` forgets it, so a plain `up`
 is always legacy. `up --auth legacy` over a projected deployment removes the
@@ -482,8 +522,61 @@ distinct first messages on the L2 path, since placement is by conversation key).
   `backendRouter.pylonReverseTunnelDialAddress`) when `discovery.region` is set, and
   Stargate defaults each replica's SNI to the advertised-hostname template.
 
-Skeletons that print the intended assertion and exit 1: `drain-deadline`,
-`proxy-kill`, `region-down`. Not listed: seed unreachable,
+Top-down drain scenarios (D-SG-23; need the L2 path, see "Drains"). Each starts from no entries and
+removes its own in a `finally`. They use first turns as "new conversations" (the load of every
+Stargate replica, a fresh first message each) and the next turns of running conversations (same first
+message) as "continuing turns", read the pool from `x-stargate-cluster-id`, and time everything on the
+harness's monotonic clock from just before the `kubectl` call that wrote the entry:
+
+- `drain-topdown` (`--deadline SECONDS`, default 60): under load and 10 running conversations, a
+  managed entry selecting pool-pylon's pool ID is written to `l2-drains` in BOTH L2 clusters with a
+  deadline 60 s ahead, while two long streams are in flight on the pool. Asserts: every replica shows
+  the pool draining within 10 s (entry in force, deadline and name as written); no new conversation
+  lands on the pool later than 10 s after the apply (target; the last landing per replica, max and p99
+  are printed) and none later than 1 s after a replica showed the drain; continuing turns of the
+  conversations on the pool keep reaching it until the deadline (3 s margin) and all moved to the other
+  pool 5 s after it, conversations on the other pool never move, no turn fails; the long streams
+  complete; `drains.pools[].complete` follows its rule (in flight 0, or the deadline passed) and is true
+  after the deadline; `stargate_l2_drain_entries{source="managed",state="in_force"}` is 1 and
+  `stargate_l2_pools_draining` 1; deleting the entry ends the drain on every replica and new
+  conversations land on the pool again within 15 s.
+- `drain-deadline`: `drain-topdown` with a deadline of 5 s, shorter than the long streams (about 12 s):
+  `complete` turns true at the deadline while a stream still runs, turns move at the deadline, and every
+  stream still completes.
+- `drain-eject`: a deadline 60 s in the past. Under new conversations, a pool-hint load
+  (`x-stargate-last-cluster-id` names the pool) through a replica of each region and continuing turns:
+  every replica shows the pool draining, `complete` and past its deadline; from 1 s after a replica
+  showed it no request of any kind reaches the pool; Pylon's own request counters on the pool stand
+  still over a 20 s window; continuing turns move at once (the last turn on the pool is at most 10 s
+  after the apply). Deleting the entry returns the pool within 15 s.
+- `drain-breakglass`: an entry in `l2-drains-breakglass` in l2-a only, endsAt 90 s ahead. The pool
+  drains on both l2-a replicas (source `breakglass`, in force) and on no l2-b replica; no new
+  conversation through l2-a lands on it until endsAt, and l2-b (the other region's entry point) keeps
+  routing at least 10 to it; after endsAt the entry is `expired`, `l2_drain_entries{source="breakglass"}`
+  is `expired` 1 and `in_force` 0, and l2-a takes new conversations on the pool again within 10 s (the
+  delay is printed). Then two invalid break-glass entries are written to l2-a, endsAt 5 h ahead (over the
+  4 h limit) and no endsAt: both are reported `invalid` with an error, the metric shows `invalid` 2, the
+  pool does not drain and keeps taking new conversations.
+- `drain-selector`: on l2-a only, one managed entry is rewritten through ten selector cases (pool ID;
+  clusters ORed with an unknown one; region b; region a; region a AND cluster pool-pylon, which selects
+  nothing; models AND cluster pool-dyn, which drains the whole pool; a model nobody serves; routing key
+  AND cluster; a routing key nobody has; the model alone, which drains both pools). For each: both l2-a
+  replicas show exactly the expected pools draining, `l2_pools_draining` agrees, new conversations land
+  only on pools that do not drain (none succeeds when both drain), and `models_without_capacity` and
+  `l2_models_without_capacity` name the model exactly when both drain. Then a valid entry next to an entry
+  with an unknown field, one with an empty selector and one whose key lacks `.yaml`: the valid one
+  applies, the others are reported `invalid` with an error (`l2_drain_entries{source="managed",
+  state="invalid"}` 3) and have no effect. The topology has one routing key and one model, so the
+  routing-key and model selectors are tested with ANDed `clusters` and with values nobody has.
+- `drain-restart`: with a managed drain in force on l2-a (deadline 15 min ahead), one l2-a Stargate Pod is
+  deleted. The replacement is probed every 0.2 s from the moment its HTTP port answers (a port-forward
+  reaches a Pod that is not Ready): a new conversation straight to the Pod, its `/readyz` and its
+  `/debug/state`. Asserts: no new conversation reaches the pool through the replacement or through the
+  surviving replica under load at any time; `/readyz` is never 200 before `drains.synced`; the pool is
+  never in the replacement's view without draining; the replacement becomes Ready; once the pool is in its
+  view, continuing turns still reach it and new conversations still do not.
+
+Skeletons that print the intended assertion and exit 1: `proxy-kill`, `region-down`. Not listed: seed unreachable,
 issuer JWKS unreachable, capacity refusal, EC scope with no EC pool, hot key,
 last-pool hint lost (they need the new code or auth slices).
 

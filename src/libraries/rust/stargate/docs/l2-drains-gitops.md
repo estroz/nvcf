@@ -485,8 +485,8 @@ kustomize_build:
   script:
     - kustomize build drains > rendered.yaml
     - test "$(grep -c '^kind:' rendered.yaml)" = 1
-    - grep -q '^kind: ConfigMap$' rendered.yaml
-    - grep -q '^  name: l2-drains$' rendered.yaml
+    - "grep -q '^kind: ConfigMap$' rendered.yaml"
+    - "grep -q '^  name: l2-drains$' rendered.yaml"
     - '! grep -q "app.kubernetes.io/instance" rendered.yaml'
   artifacts:
     paths: [rendered.yaml]

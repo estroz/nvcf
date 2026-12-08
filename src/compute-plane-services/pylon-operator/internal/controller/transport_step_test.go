@@ -130,7 +130,7 @@ func TestTransportStepRendersThePool(t *testing.T) {
 
 	assert.Equal(t, int32(1), *f.deployment().Spec.Replicas)
 	assert.Equal(t, `{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
-		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","weight":40,"generation":1796346000000}`+"\n", f.declaration())
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"weight":40,"generation":1796346000000}`+"\n", f.declaration())
 	sa := &corev1.ServiceAccount{}
 	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: "pylon-llama"}, sa))
 

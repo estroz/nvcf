@@ -488,7 +488,7 @@ kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.js
 ```
 
 ```json
-{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"e2e","models":[{"name":"test-model"}],"desired_state":"active","weight":100,"generation":1796342400000}
+{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"e2e","models":[{"name":"test-model"}],"weight":100,"generation":1796342400000}
 ```
 
 Forward the gateway port in one terminal:

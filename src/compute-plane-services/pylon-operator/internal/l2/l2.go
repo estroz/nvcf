@@ -56,9 +56,11 @@ limitations under the License.
 // the allow-list here is one list for every endpoint the operator serves.
 // A per-model allow-list would be a map in the same configuration.
 //
-// Design note: the declaration's desired state is always active. The
-// platform drain (D-DEP-15, L2Drain) is out of scope of this slice; see
-// desiredState.
+// Design note: the declaration carries no desired state. Drains are managed
+// top-down by Stargate (SDD D-SG-23), which holds the drain state and enforces
+// it whatever the pool reports. pool-link still accepts the keys
+// desired_state, drain_started_unix_ms and drain_deadline_unix_ms as
+// deprecated input and ignores them, so the operator no longer writes them.
 package l2
 
 import (
@@ -98,10 +100,6 @@ const (
 	// operator writes at most now, or one millisecond above the last
 	// generation.
 	MaxGenerationLead = time.Hour
-
-	// desiredStateActive is the declaration's desired_state for a pool that
-	// serves.
-	desiredStateActive = "active"
 )
 
 // Feature names, pool-link's names.rs wire names, in its Feature::ALL order.
@@ -218,15 +216,16 @@ type Model struct {
 	Name string `json:"name"`
 }
 
-// Declaration is pool.json, field for field pool-link's DeclarationFile. The
-// operator never writes drain_started_unix_ms or drain_deadline_unix_ms: the
-// desired state is always active.
+// Declaration is pool.json, field for field pool-link's DeclarationFile, less
+// the deprecated keys desired_state, drain_started_unix_ms and
+// drain_deadline_unix_ms, which the operator never writes (SDD D-SG-23:
+// drains are managed top-down by Stargate, so the declaration carries no
+// desired state).
 type Declaration struct {
-	BackendKind  string   `json:"backend_kind"`
-	Features     []string `json:"features"`
-	RoutingKey   string   `json:"routing_key"`
-	Models       []Model  `json:"models"`
-	DesiredState string   `json:"desired_state"`
+	BackendKind string   `json:"backend_kind"`
+	Features    []string `json:"features"`
+	RoutingKey  string   `json:"routing_key"`
+	Models      []Model  `json:"models"`
 	// Weight is omitted when the owner sets none; Stargate then reads 100.
 	Weight     *int32 `json:"weight,omitempty"`
 	Generation int64  `json:"generation"`
@@ -247,14 +246,6 @@ type Rendered struct {
 type Refusal struct {
 	Reason  pylonv1alpha1.L2AcceptedReason
 	Message string
-}
-
-// desiredState is the one source of the declaration's desired state. The
-// platform drain (L2Drain) is not implemented in this slice; when it is, it
-// is added here (draining with a deadline). Until then every declaration is
-// active, with no drain deadline.
-func desiredState() string {
-	return desiredStateActive
 }
 
 // D-DEP-03 (SRD MDL-01, SVC-06), D-PRL-02 (SRD PRL-02, DSC-07): the
@@ -404,13 +395,12 @@ func RenderAt(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]st
 	}
 	enabled, dropped := Features(requested, allowed)
 	d := Declaration{
-		BackendKind:  BackendKind,
-		Features:     enabled,
-		RoutingKey:   routingKey,
-		Models:       []Model{{Name: ep.Spec.ModelName}},
-		DesiredState: desiredState(),
-		Weight:       weight,
-		Generation:   generation,
+		BackendKind: BackendKind,
+		Features:    enabled,
+		RoutingKey:  routingKey,
+		Models:      []Model{{Name: ep.Spec.ModelName}},
+		Weight:      weight,
+		Generation:  generation,
 	}
 	text, err := Marshal(d)
 	if err != nil {

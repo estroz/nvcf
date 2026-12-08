@@ -601,7 +601,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assert.Equal(t, "pylon-operator", obj.GetLabels()["app.kubernetes.io/managed-by"], "%T", obj)
 	}
 	assert.Equal(t, fmt.Sprintf(`{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
-		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","generation":%d}`+"\n", generation),
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"generation":%d}`+"\n", generation),
 		decl.Data[l2.DeclarationKey])
 	assert.Equal(t, "pylon-llama", deploy.Spec.Template.Spec.ServiceAccountName)
 	templateHash := deploy.Spec.Template.Annotations[transport.SpecHashAnnotation]

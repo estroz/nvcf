@@ -24,18 +24,20 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// RedeclarationGrace bounds how long after a re-declaration L2Routable and
-// L2Coverage stay Unknown with reason Pending while no read shows a transport
-// pod a member again. Past it the conditions report what the pods show,
-// with Warning events.
+// RedeclarationGrace bounds how long after a first declaration or a
+// re-declaration L2Routable and L2Coverage stay Unknown with reason Pending
+// while no read shows a transport pod a member. Past it the conditions
+// report what the pods show, with Warning events.
 const RedeclarationGrace = time.Minute
 
-// redeclared is one endpoint's latest re-declaration.
+// redeclared is one endpoint's latest first declaration or re-declaration.
 type redeclared struct {
-	// at is when the operator declared the pool again.
+	// at is when the operator declared the pool.
 	at time.Time
-	// generation is the raised generation it declared.
+	// generation is the generation it declared.
 	generation int64
+	// first is true for the pool's first declaration.
+	first bool
 }
 
 // D-DEP-12 (SRD MDL-15, MDL-02, OBS-11): status does not report a pool as
@@ -43,10 +45,12 @@ type redeclared struct {
 // again.
 //
 // redeclarations remembers, per endpoint UID, when this process last
-// declared a pool again after an in-place withdrawal, for
-// RedeclarationGrace. The transport step opens a window when it declares a
-// raised generation, and invalidates the endpoint's readings; it closes the
-// window when it renders no declaration. The membership step reports
+// declared a pool for the first time, or again after an in-place
+// withdrawal, for RedeclarationGrace. The transport step opens a window
+// when it declares a first generation (openFirst), so a new endpoint's
+// first pods start without Warnings, or a raised one (open), and then
+// invalidates the endpoint's readings; it closes the window when it renders
+// no declaration. The membership step reports
 // L2Routable and L2Coverage as Unknown with reason Pending, which emits no
 // event, until a read shows a transport pod a member or a configuration
 // refusal (membership.Snapshot.ConfigurationRefused), Stargate refuses the
@@ -65,17 +69,27 @@ func newRedeclarations() *redeclarations {
 	return &redeclarations{windows: map[types.UID]redeclared{}}
 }
 
-// open starts key's window at now for generation, and drops windows that
-// have passed.
+// open starts key's window at now for a re-declaration at generation, and
+// drops windows that have passed.
 func (r *redeclarations) open(key types.UID, now time.Time, generation int64) {
+	r.start(key, redeclared{at: now, generation: generation})
+}
+
+// openFirst starts key's window at now for the pool's first declaration at
+// generation.
+func (r *redeclarations) openFirst(key types.UID, now time.Time, generation int64) {
+	r.start(key, redeclared{at: now, generation: generation, first: true})
+}
+
+func (r *redeclarations) start(key types.UID, w redeclared) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for k, w := range r.windows {
-		if !now.Before(w.at.Add(RedeclarationGrace)) {
+	for k, old := range r.windows {
+		if !w.at.Before(old.at.Add(RedeclarationGrace)) {
 			delete(r.windows, k)
 		}
 	}
-	r.windows[key] = redeclared{at: now, generation: generation}
+	r.windows[key] = w
 }
 
 // get returns key's window while it lasts at now.

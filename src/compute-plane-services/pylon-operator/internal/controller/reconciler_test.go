@@ -454,8 +454,6 @@ func TestReconcileReadyReasons(t *testing.T) {
 			wantEvents: []string{
 				`Warning ServiceNotFound Ready is False: Service "llama-nim" not found in namespace "models"`,
 				"Normal Accepted L2Accepted is True: Pool spark-berlin/models/pylon-llama",
-				`Warning TransportPodsNotRunning L2Routable is False: Transport Deployment "pylon-llama" has no running pods`,
-				"Warning NotRoutable L2Coverage is False: L2Routable is False with reason TransportPodsNotRunning",
 			},
 		},
 		{
@@ -475,8 +473,6 @@ func TestReconcileReadyReasons(t *testing.T) {
 			wantEvents: []string{
 				`Warning NoReadyEndpoints Ready is False: Service "llama-nim" has no ready endpoints for port 8000`,
 				"Normal Accepted L2Accepted is True",
-				"Warning TransportPodsNotRunning L2Routable is False",
-				"Warning NotRoutable L2Coverage is False",
 				`Normal GPUProductChanged Effective GPU product changed from "" to "NVIDIA-GB10" (source NodeLabels)`,
 			},
 		},
@@ -509,8 +505,6 @@ func TestReconcileReadyReasons(t *testing.T) {
 			wantEvents: []string{
 				"Normal HealthProbeSucceeded Ready is True: GET ",
 				"Normal Accepted L2Accepted is True",
-				"Warning TransportPodsNotRunning L2Routable is False",
-				"Warning NotRoutable L2Coverage is False",
 				`Normal GPUProductChanged Effective GPU product changed from "" to "NVIDIA-GB10" (source NodeLabels)`,
 			},
 		},
@@ -543,17 +537,18 @@ func TestReconcileReadyReasons(t *testing.T) {
 			assert.Equal(t, tt.wantGPU, *ep.Status.GPU)
 			assert.Equal(t, metav1.ConditionTrue, f.condition(pylonv1alpha1.ConditionL2Accepted).Status)
 
-			// No transport pod exists, so the observer sees none running.
-			wantRoutable := "TransportPodsNotRunning"
+			// No transport pod exists yet: right after the first declaration
+			// both read Pending, without a Warning (D-DEP-12).
+			wantRoutable, wantCoverage, wantL2Status := "Pending", "Pending", metav1.ConditionUnknown
 			if tt.wantScaledToZero {
-				wantRoutable = "ScaledToZero"
+				wantRoutable, wantCoverage, wantL2Status = "ScaledToZero", "NotRoutable", metav1.ConditionFalse
 			}
 			routable := f.condition(pylonv1alpha1.ConditionL2Routable)
-			assert.Equal(t, metav1.ConditionFalse, routable.Status)
+			assert.Equal(t, wantL2Status, routable.Status)
 			assert.Equal(t, wantRoutable, routable.Reason)
 			coverage := f.condition(pylonv1alpha1.ConditionL2Coverage)
-			assert.Equal(t, metav1.ConditionFalse, coverage.Status)
-			assert.Equal(t, "NotRoutable", coverage.Reason)
+			assert.Equal(t, wantL2Status, coverage.Status)
+			assert.Equal(t, wantCoverage, coverage.Reason)
 			require.NotNil(t, ep.Status.L2)
 			assert.Zero(t, ep.Status.L2.Stargates)
 			assert.Empty(t, ep.Status.L2.Replicas)
@@ -570,7 +565,7 @@ func TestReconcileReadyReasons(t *testing.T) {
 			}
 
 			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, tt.wantStatus))
-			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse))
+			assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionL2Routable, wantL2Status))
 		})
 	}
 }
@@ -586,17 +581,24 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	f.backend.health.Store(http.StatusServiceUnavailable)
 	f.mustReconcile()
 	events := f.events()
-	require.Len(t, events, 5)
+	require.Len(t, events, 3, "no Warning for L2Routable right after the first declaration")
 	assert.True(t, strings.HasPrefix(events[0], "Warning HealthProbeFailed Ready is False"), events[0])
 	assert.True(t, strings.HasPrefix(events[1], "Normal Accepted L2Accepted is True"), events[1])
-	assert.True(t, strings.HasPrefix(events[2], "Warning TransportPodsNotRunning L2Routable is False"), events[2])
-	assert.True(t, strings.HasPrefix(events[3], "Warning NotRoutable L2Coverage is False"), events[3])
 	assert.Equal(t, int32(1), patches.Load())
+
+	// The first declaration's window passes with no transport pod running.
+	f.now = f.now.Add(RedeclarationGrace)
+	f.mustReconcile()
+	events = f.events()
+	require.Len(t, events, 2)
+	assert.True(t, strings.HasPrefix(events[0], "Warning TransportPodsNotRunning L2Routable is False"), events[0])
+	assert.True(t, strings.HasPrefix(events[1], "Warning NotRoutable L2Coverage is False"), events[1])
+	assert.Equal(t, int32(2), patches.Load())
 
 	// Nothing changed: no patch and no Events.
 	f.mustReconcile()
 	assert.Empty(t, f.events())
-	assert.Equal(t, int32(1), patches.Load())
+	assert.Equal(t, int32(2), patches.Load())
 
 	// Backend recovers: one Normal Event.
 	f.backend.health.Store(http.StatusOK)
@@ -604,7 +606,7 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	events = f.events()
 	require.Len(t, events, 1)
 	assert.True(t, strings.HasPrefix(events[0], "Normal HealthProbeSucceeded Ready is True"), events[0])
-	assert.Equal(t, int32(2), patches.Load())
+	assert.Equal(t, int32(3), patches.Load())
 	assert.Equal(t, 1.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionTrue))
 	assert.Equal(t, 0.0, f.endpointsGauge(pylonv1alpha1.ConditionReady, metav1.ConditionFalse))
 

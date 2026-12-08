@@ -353,6 +353,30 @@ func (s Snapshot) RefusalMessage() string {
 	return msg
 }
 
+// AllJoining reports whether the running pods whose proxy runs track at
+// least one Stargate replica and every one is still joining: per pod,
+// Pylon's pylon_l2_stargate_replicas counts as many joining replicas as the
+// pod lists, and none is a member, refused or unresponsive. False from a
+// Pylon without that series.
+func (s Snapshot) AllJoining() bool {
+	tracked := false
+	for _, p := range s.Pods {
+		if !p.Running || !p.Known() || !p.Sample.Proxy || len(p.Sample.Stargates) == 0 {
+			continue
+		}
+		if p.Sample.Joining != int64(len(p.Sample.Stargates)) || p.Sample.Unresponsive > 0 || len(p.Sample.Refusals) > 0 || p.Sample.SeedRefusal != "" {
+			return false
+		}
+		for _, member := range p.Sample.Stargates {
+			if member {
+				return false
+			}
+		}
+		tracked = true
+	}
+	return tracked
+}
+
 // Replicas is status.l2.replicas: one entry per pod, sorted by pod name.
 func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 	if len(s.Pods) == 0 {
@@ -648,12 +672,14 @@ func pylonStarted(pod *corev1.Pod) time.Time {
 //     (Snapshot.ConfigurationRefused): it ranks above every Pending;
 //   - Unknown with Pending while a pod's withdrawal gauges show it has not
 //     applied the declared generation (Snapshot.NotApplied), until
-//     NotAppliedGrace after it was declared (st.DeclaredAt; now when
-//     unknown), then False with DeclarationNotApplied;
-//   - while no pod reports a Stargate replica: WaitingForUpstream or
-//     Unknown with Pending while no pod has started its pool proxy, else
-//     Unknown with Pending for NotAppliedGrace, then False with NotMember
-//     (unlisted);
+//     NotAppliedGrace after it was declared (st.DeclaredAt; without a bound
+//     while that is unknown), then False with DeclarationNotApplied;
+//   - while no pod reports a Stargate replica: WaitingForUpstream while no
+//     pod has started its pool proxy and Ready is not True; else Unknown
+//     with Pending for NotAppliedGrace, then False with ProxyNotStarted
+//     (no proxy) or NotMember (unlisted);
+//   - Unknown with Pending while every Stargate replica the proxies track
+//     is still joining, for NotAppliedGrace (joining);
 //   - WaitingForUpstream while Ready is not True, since Pylon waits for the
 //     backend before it joins;
 //   - NotMember otherwise.
@@ -717,7 +743,10 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	if pods := s.NotApplied(st.Generation); len(pods) > 0 {
 		written := st.DeclaredAt
 		if written.IsZero() {
-			written = now
+			// No declaration time in this reconcile (see graceStart): no
+			// bound applies yet.
+			return pendingVerdict(fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
+				"or started without a declaration", names(pods), st.Generation))
 		}
 		until := written.Add(NotAppliedGrace)
 		if now.Before(until) {
@@ -740,6 +769,12 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	if len(listed) == 0 {
 		return unlisted(s, ready, st, now)
 	}
+	allJoining := s.AllJoining()
+	if allJoining {
+		if v, ok := joining(s, ready, st, now); ok {
+			return v
+		}
+	}
 	if !ready {
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionFalse,
@@ -750,6 +785,16 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	if refusals != "" {
 		return notMemberRefused(listed, refusals)
 	}
+	if allJoining {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+			Message: fmt.Sprintf("Every Stargate replica the transport pods report (%s) is still joining %s after the pool could start: "+
+				"Stargate has not answered the announcement. Stargate's reason, if any, is in the transport pods' logs; "+
+				"check the namespace's routing key, model and service account in Stargate's issuer registry",
+				describe(listed), NotAppliedGrace),
+		}
+	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
@@ -759,30 +804,68 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	}
 }
 
+// D-DEP-12 (SRD MDL-15, OBS-11): the grace of a starting pool counts from
+// when it could last have started.
+//
+// graceStart is when the Pending grace for pods began: the latest of the
+// generation's declaration (st.DeclaredAt), the earliest Pylon container
+// start among pods (Pod.Started), so a routine restart is a fresh start
+// while an older pod still counts, and, while Ready is True, when it last
+// became True (st.ReadySince), since Pylon starts its pool proxy only once
+// the backend answers. what names it for a message. Unknown values are left
+// out: DeclaredAt is zero when the transport step did not declare the pool
+// in this reconcile (a namespace being deleted, or a Problem before the first
+// declaration), and Started when a container is not running. ok is false
+// when none is known; no bound applies then.
+func graceStart(pods []Pod, st transport.State) (since time.Time, what string, ok bool) {
+	if !st.DeclaredAt.IsZero() {
+		since, what = st.DeclaredAt, fmt.Sprintf("generation %d was declared", st.Generation)
+	}
+	var started time.Time
+	for _, p := range pods {
+		if !p.Started.IsZero() && (started.IsZero() || p.Started.Before(started)) {
+			started = p.Started
+		}
+	}
+	if started.After(since) {
+		since, what = started, "the earliest running transport pod started"
+	}
+	if st.ReadySince.After(since) {
+		since, what = st.ReadySince, "Ready became True"
+	}
+	return since, what, !since.IsZero()
+}
+
 // D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never False, so
 // a pool that is starting emits no Warning; a pod whose pool proxy has not
 // started is reported from readiness, never as a connectivity failure; and
-// pods whose proxies run but reach no Stargate replica are bounded, so a
-// pool that never reaches Stargate is not silent.
+// both a proxy that never starts and proxies that reach no Stargate replica
+// are bounded, so a pool that never reaches Stargate is not silent.
 //
 // unlisted is L2Routable while no transport pod reports a Stargate replica
 // (every running pod's reading is known):
 //   - no pod exports Pylon's L2 series: Pylon has not started its pool
 //     proxy, which it does once the backend answers its own health check
 //     (it may wait up to --upstream-health-wait-ms). WaitingForUpstream
-//     while Ready is not True, else Unknown with Pending, without a bound;
-//   - otherwise Unknown with Pending until NotAppliedGrace after the later
-//     of the generation's declaration (st.DeclaredAt; now when unknown) and
-//     the earliest start of a running pod whose proxy runs, so a routine
-//     restart is a fresh start while a pod that has listed nothing for
-//     longer still counts; then False with NotMember, naming the seed and
-//     Stargate's ingress to check.
+//     while Ready is not True, without a bound; else Unknown with Pending
+//     until NotAppliedGrace after graceStart of the running pods, then False
+//     with ProxyNotStarted: the backend answers the operator, but Pylon does
+//     not reach it from the transport pod;
+//   - otherwise Unknown with Pending until NotAppliedGrace after graceStart
+//     of the running pods whose proxy runs, then False with NotMember,
+//     naming the seed and Stargate's ingress to check.
 func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
-	var proxies []Pod
+	var running, proxies []Pod
 	for _, p := range s.Pods {
-		if p.Running && p.Known() && p.Sample.Proxy {
-			proxies = append(proxies, p)
+		if p.Running && p.Known() {
+			running = append(running, p)
+			if p.Sample.Proxy {
+				proxies = append(proxies, p)
+			}
 		}
+	}
+	if !ready {
+		st.ReadySince = time.Time{}
 	}
 	if len(proxies) == 0 {
 		if !ready {
@@ -793,35 +876,34 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 					"Pylon starts it, and joins L2, once the backend answers its health check",
 			}
 		}
+		const waiting = "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check"
+		since, what, ok := graceStart(running, st)
+		if !ok {
+			return pendingVerdict(waiting)
+		}
+		until := since.Add(NotAppliedGrace)
+		if now.Before(until) {
+			return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if none has by %s",
+				waiting, pylonv1alpha1.L2RoutableReasonProxyNotStarted, until.UTC().Format(time.RFC3339)))
+		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionUnknown,
-			Reason: pylonv1alpha1.L2RoutableReasonPending,
-			Message: "No transport pod has started its pool proxy yet (they export no L2 metrics): " +
-				"Pylon starts it once the backend answers Pylon's own health check. If this lasts while Ready is True, check the transport pods' logs",
+			Status: metav1.ConditionFalse,
+			Reason: pylonv1alpha1.L2RoutableReasonProxyNotStarted,
+			Message: fmt.Sprintf("Ready is True, but no transport pod has started its pool proxy (they export no L2 metrics) %s after %s (%s). "+
+				"Pylon starts it once the backend answers Pylon's own health check from the transport pod, so Pylon does not reach the backend although the operator does: "+
+				"check the transport pods' logs, and that a NetworkPolicy lets the transport pods reach the backend",
+				NotAppliedGrace, what, since.UTC().Format(time.RFC3339)),
 		}
 	}
-	since := st.DeclaredAt
-	what := fmt.Sprintf("generation %d was declared", st.Generation)
-	if since.IsZero() {
-		since, what = now, "the operator first saw no Stargate replica"
-	}
-	var started time.Time
-	for _, p := range proxies {
-		if !p.Started.IsZero() && (started.IsZero() || p.Started.Before(started)) {
-			started = p.Started
-		}
-	}
-	if started.After(since) {
-		since, what = started, "the earliest running transport pod started"
+	const dialing = "No transport pod reports a Stargate replica yet; Pylon is dialing"
+	since, what, ok := graceStart(proxies, st)
+	if !ok {
+		return pendingVerdict(dialing)
 	}
 	until := since.Add(NotAppliedGrace)
 	if now.Before(until) {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionUnknown,
-			Reason: pylonv1alpha1.L2RoutableReasonPending,
-			Message: fmt.Sprintf("No transport pod reports a Stargate replica yet; Pylon is dialing. "+
-				"L2Routable is False with reason %s if none does by %s", pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)),
-		}
+		return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if none does by %s",
+			dialing, pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)))
 	}
 	seed := st.Seed
 	if seed == "" {
@@ -835,6 +917,42 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 			"the transport pods' logs show the dial errors",
 			NotAppliedGrace, what, since.UTC().Format(time.RFC3339), seed),
 	}
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a pool whose proxies track Stargate
+// replicas that are all still joining is starting, bounded like one that
+// lists none.
+//
+// joining is L2Routable while every Stargate replica a running proxy
+// tracks is still joining (Snapshot.AllJoining): Unknown with Pending until
+// NotAppliedGrace after graceStart of the running pods whose proxy runs. ok
+// is false after it, or with no start known, and the usual reasons apply:
+// WaitingForUpstream while Ready is not True, else NotMember.
+func joining(s Snapshot, ready bool, st transport.State, now time.Time) (Verdict[pylonv1alpha1.L2RoutableReason], bool) {
+	var proxies []Pod
+	for _, p := range s.Pods {
+		if p.Running && p.Known() && p.Sample.Proxy {
+			proxies = append(proxies, p)
+		}
+	}
+	if !ready {
+		st.ReadySince = time.Time{}
+	}
+	since, _, ok := graceStart(proxies, st)
+	if !ok {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{}, false
+	}
+	until := since.Add(NotAppliedGrace)
+	if !now.Before(until) {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{}, false
+	}
+	return pendingVerdict(fmt.Sprintf("Every Stargate replica the transport pods report (%s) is still joining: Stargate has not answered the announcement yet. "+
+		"L2Routable is False if it has not by %s", describe(s.Listed()), until.UTC().Format(time.RFC3339))), true
+}
+
+// pendingVerdict is L2Routable Unknown with reason Pending.
+func pendingVerdict(message string) Verdict[pylonv1alpha1.L2RoutableReason] {
+	return Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionUnknown, Reason: pylonv1alpha1.L2RoutableReasonPending, Message: message}
 }
 
 // notMemberRefused is NotMember with the refusal codes the pods report.

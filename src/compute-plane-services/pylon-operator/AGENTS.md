@@ -299,7 +299,9 @@ Reasons, in order:
   whatever the pods still report: a fast negative of the transport step,
   with `L2Coverage` False `NotRoutable`. Neither condition is ever removed,
   so a refusal emits one Warning each, not one each time they would
-  reappear. Otherwise, from the pods' metrics: False
+  reappear. Its message is neutral: the pool is not declared, and the
+  transport keeps running while its pods leave the pool (L2Accepted tells
+  how far that is) or is scaled to zero. Otherwise, from the pods' metrics: False
   `PoolWithdrawnByStargate` when a running pod shows
   `pylon_l2_withdrawn{cause="refused"}` at the declared generation:
   Stargate holds a withdrawal of that generation.
@@ -317,22 +319,34 @@ Reasons, in order:
   undeclared), for `membership.NotAppliedGrace` (3 minutes) after
   `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
   Warning (a pod being deleted is not counted: it has a deletionTimestamp
-  and drains); while no pod reports a Stargate replica
-  (`membership.unlisted`): when no pod exports Pylon's L2 series, its pool
-  proxy has not started (Pylon starts it only once the backend answers its
-  own health check, waiting up to `--upstream-health-wait-ms`), so
-  `WaitingForUpstream` while `Ready` is not True, else Unknown `Pending`,
-  never bounded and never a connectivity failure; otherwise Unknown
-  `Pending` for the same 3 minutes counted from the later of
-  `status.l2.declaredAt` and the earliest Pylon container start among the
-  running pods whose proxy runs (`Pod.Started`, so a routine restart is a
-  fresh start while an old pod listing nothing still counts), then False
+  and drains). The remaining Pendings share one grace, 3 minutes from
+  `membership.graceStart`: the latest of `status.l2.declaredAt` (passed in
+  `transport.State.DeclaredAt` whenever the generation on record is the one
+  rendered, also with a Problem), the earliest Pylon container start among
+  the pods concerned (`Pod.Started`, so a routine restart is a fresh start
+  while an old pod still counts) and, while `Ready` is True, when it last
+  became True (`State.ReadySince`; Pylon starts its pool proxy only once the
+  backend answers, so a slow backend is a fresh start too). Unknown values
+  are left out, and with none known no bound applies (a namespace being
+  deleted, or a Problem before the first declaration, without pod starts).
+  While no pod reports a Stargate replica (`membership.unlisted`): when no
+  pod exports Pylon's L2 series, its pool proxy has not started (Pylon
+  starts it only once the backend answers its own health check, waiting up
+  to `--upstream-health-wait-ms`), so `WaitingForUpstream` while `Ready` is
+  not True, without a bound and never a connectivity failure; with `Ready`
+  True, Unknown `Pending` for the grace of the running pods, then False
+  `ProxyNotStarted` with a Warning, pointing at the pods' logs and at a
+  NetworkPolicy toward the backend, never at Stargate; otherwise Unknown
+  `Pending` for the grace of the running pods whose proxy runs, then False
   `NotMember` with a Warning, naming the seed the pods dial
-  (`transport.State.Seed`) and Stargate's QUIC ingress to check; else
-  `WaitingForUpstream` while `Ready` is not True; else `NotMember`.
-  `Pending` is always Unknown, never False, for both conditions, so a
-  starting pool emits no Warning, and the dialing case is bounded, so a
-  pool that never reaches Stargate is not silent. The pods' own L2 state
+  (`transport.State.Seed`) and Stargate's QUIC ingress to check. Else
+  Unknown `Pending` while every Stargate replica the proxies track is still
+  joining (`Snapshot.AllJoining`, from `pylon_l2_stargate_replicas`), for
+  the same grace; else `WaitingForUpstream` while `Ready` is not True; else
+  `NotMember`. `Pending` is always Unknown, never False, for both
+  conditions, so a starting pool emits no Warning, and every Pending is
+  bounded once a start is known, so a pool that never reaches Stargate is
+  not silent. The pods' own L2 state
   ranks above `WaitingForUpstream`, which is inferred from `Ready`; an older
   Pylon without the gauges never reads as not applied. `Member` and `NotMember` messages name the refusal codes the pods
   report, and so does an accepted `L2Accepted`; from an older Pylon
@@ -353,9 +367,11 @@ Reasons, in order:
   `GPUProductChanged` here); a Normal event when a condition becomes True, a
   Warning when it becomes False or changes reason while False, none for
   Unknown (`emitConditionEvents`).
-- Right after a re-declaration (the transport step declared a raised
-  generation after an in-place withdrawal), readings from before are
-  invalidated, and until a read shows a transport pod a member, at most
+- Right after a first declaration (no generation on record, so a new
+  endpoint's first pods are starting; `redeclarations.openFirst`) or a
+  re-declaration (the transport step declared a raised generation after an
+  in-place withdrawal, and readings from before are invalidated), until a
+  read shows a transport pod a member, at most
   `RedeclarationGrace` (1 minute), both conditions are Unknown with reason
   `Pending` instead of False, which emits no Warning event; a True
   `L2Routable` is left as it is until the first read. `Member`, a
@@ -363,6 +379,8 @@ Reasons, in order:
   `invalid_announcement` or `registration_conflict`, with its Warning) and
   `PoolWithdrawnByStargate` are reported at once; the first two end the
   window. Rendering no declaration (the label removed again) ends it too.
+  Condition transition times come from the reconcile's clock, in whole
+  seconds.
   The window is in memory (`redeclarations`, shared by the two steps, keyed
   by the endpoint's UID, so a same-named endpoint recreated within the
   minute starts without one), and an operator restart inside it reports

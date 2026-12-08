@@ -123,8 +123,8 @@ func withdrawnInPlace(t *testing.T, m *fakeMembership) (*fixture, time.Time) {
 
 // withdrawingNotAccepted is the L2Routable message while a refused pool is
 // withdrawn in place.
-const withdrawingNotAccepted = "L2Accepted is False, so the pool is withdrawn: pool.json is removed, and the transport is scaled to zero " +
-	"once every pod has left the pool or the removal bound has passed"
+const withdrawingNotAccepted = "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
+	"as L2Accepted describes, then it is scaled to zero"
 
 // D-DEP-03 (SRD MDL-01), D-DEP-13 (SRD MDL-16, PRL-02), D-PRL-02 (SRD PRL-02,
 // DSC-07): removing the routing key label withdraws the pool in place
@@ -485,8 +485,10 @@ func TestRefusedDeclarationStaysNotAccepted(t *testing.T) {
 		f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "NoRoutingKey", "")
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", message)
 		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotAccepted")
+		// Neutral: it does not claim a withdrawal finished.
+		assert.NotContains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "withdrawn")
 	}
-	const scaledToZero = "L2Accepted is False, so no pool runs and the transport is scaled to zero"
+	const scaledToZero = "L2Accepted is False, so the pool is not declared and the transport is scaled to zero"
 
 	t.Run("withdrawn in place", func(t *testing.T) {
 		m := &fakeMembership{}
@@ -903,6 +905,9 @@ func TestRedeclarationIsPending(t *testing.T) {
 		f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
 		m.set(withdrawn("", 0))
 		f.mustReconcile()
+		f.now = f.now.Add(RedeclarationGrace)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 		ep := f.endpoint()
 		ep.Spec.L2 = &pylonv1alpha1.L2Spec{Weight: ptr.To[int32](5)}
 		ep.Generation = 2

@@ -419,14 +419,13 @@ func TestRoutable(t *testing.T) {
 			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check. " +
-				"If this lasts while Ready is True, check the transport pods' logs",
+			msg: "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check",
 		},
 		{
 			name:   "nothing reported yet: Unknown, above waiting for the backend",
 			snap:   snapshot(Pod{Name: "a", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is dialing",
 		},
 		{
 			name:   "listed, member of none",

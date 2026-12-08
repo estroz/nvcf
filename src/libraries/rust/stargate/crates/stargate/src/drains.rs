@@ -21,30 +21,34 @@
 //! break-glass set (`l2-drains-breakglass`, written with `kubectl` in one region). Each data
 //! key `<name>.yaml` is one drain entry ([`entry`]). The effective set ([`set`]) is the union
 //! of every entry in force; a pool drains while any entry selects it, with the earliest
-//! deadline, whatever the pool reports. Every control session computes its member's drain from
-//! it (`tunnel::reverse::control`), and the pool view feeds the existing per-pool drain path, so
-//! placement (`first_turn_rendezvous`) takes no new conversations to a draining pool and keeps
-//! continuing turns until the deadline.
+//! deadline, whatever the pool reports. The pool view evaluates each pool's drain from the set
+//! and the pool's last known attributes (`routing_state::pool_view`): one pass over the pools
+//! when the set changes ([`run_drain_evaluator`]), one pool when its members announce. It feeds
+//! the existing per-pool drain path, so placement takes no new conversations to a draining pool
+//! and keeps continuing turns until the deadline, and each control session sends the pool's
+//! drain to its proxy in a `drain` frame (D-API-05).
 //!
-//! - Source ([`watch`]): one `kube` watcher per ConfigMap name; a missing ConfigMap is an
-//!   empty set; a watch error keeps the last set (RES-12). SDD 4.3, D-PERF-03 (SRD PER-07): a
-//!   drain stops new conversations as soon as the replica's watch sees the change.
+//! - Source ([`watch`]): one list-watch loop per ConfigMap name, the list a most-recent
+//!   (quorum) read; a missing ConfigMap is an empty set; a watch error keeps the last set
+//!   (RES-12). SDD 4.3, D-PERF-03 (SRD PER-07): a drain stops new conversations as soon as the
+//!   replica's watch sees the change.
 //! - Readiness (RES-12): a replica with the feature on is not ready until it has read both
 //!   ConfigMaps once ([`Drains::synced`]); after `--drain-sync-alert-ms` it logs at error and
 //!   sets `l2_drain_sync_overdue`, and stays not ready, so a restart never undrains a pool.
 //! - A timer ([`run_expiry_timer`]) re-evaluates the set at the next `endsAt`.
 //! - Observability (SLO-07, MDL-20; SDD 3.8 D-API-06, SRD OBS-05): `/debug/state` `drains`
 //!   ([`debug`]) and the `l2_drain_*`, `l2_pools_draining` and `l2_models_without_capacity`
-//!   metrics. Each entry is logged when it applies, changes and ends, with its name and
-//!   reason (the SDD's audit line).
+//!   metrics. `l2_drain_last_sync_timestamp_seconds` moves on every successful list, watch
+//!   event or bookmark, and when a watch call ends cleanly, so it backs a staleness alert even
+//!   while the ConfigMaps do not change. Each entry is logged when it applies, changes and
+//!   ends, with its name and reason (the SDD's audit line).
 //!
 //! With `--drain-configmaps` unset the feature is off: no Kubernetes client starts, readiness
 //! is unchanged and no pool drains ([`Drains::disabled`]). In both cases the pool's own
 //! `poolHello.desiredState` and `drainDeadlineUnixMs` are ignored.
 //!
-//! Deviation (D-SG-23): the `drain` control message to proxies is not sent yet; it needs
-//! pool-link's protocol version 3 (a later slice). Completion is reported in `/debug/state`
-//! only (per pool), not as a metric.
+//! Deviation (D-SG-23): completion is reported in `/debug/state` only (per pool), not as a
+//! metric.
 
 pub(crate) mod debug;
 mod entry;
@@ -66,12 +70,13 @@ use tracing::{error, info, warn};
 
 use crate::metrics::StargateMetrics;
 
-pub(crate) use entry::PoolAttributes;
-pub(crate) use set::{DrainSnapshot, EntryState, MemberDrain};
+pub(crate) use entry::{PoolAttributes, rfc3339};
+pub(crate) use set::{DrainSnapshot, EffectiveDrain, EntryKey, EntryState, FirstMatched};
 pub use watch::DrainFeed;
 
-use entry::rfc3339;
-use set::{AppliedEntry, DrainTable};
+use crate::routing_state::StargateState;
+use entry::DrainEntry;
+use set::DrainTable;
 
 /// Default `--drain-breakglass-max-ms`: a break-glass entry ends at most 4 h after this replica
 /// first sees it (SDD D-SG-23).
@@ -190,13 +195,15 @@ pub(crate) struct SourceStatusView {
 }
 
 /// Per entry, the value that was in force when last logged (`None`: none was).
-type LoggedEntries = BTreeMap<(DrainSourceKind, String), Option<AppliedEntry>>;
+type LoggedEntries = BTreeMap<EntryKey, Option<Arc<DrainEntry>>>;
 
 struct Inner {
     enabled: bool,
     configmaps: [String; 2],
     table: Mutex<DrainTable>,
     published: channel::Sender<Arc<DrainSnapshot>>,
+    /// The version of the last published set.
+    versions: AtomicU64,
     /// Cancelled once both sources were read (at once when the feature is off).
     synced: CancellationToken,
     sources: [SourceStatus; 2],
@@ -259,7 +266,7 @@ impl Drains {
                     .inc_by(0);
             }
         }
-        drains.publish_entry_metrics(unix_now_ms());
+        drains.publish_entry_metrics(&DrainSnapshot::default(), unix_now_ms());
         drains
     }
 
@@ -276,7 +283,13 @@ impl Drains {
                     settings.default_deadline,
                     settings.breakglass_max,
                 )),
-                published: channel::Sender::new(Arc::new(DrainSnapshot::default())),
+                published: channel::Sender::new(Arc::new(DrainSnapshot {
+                    entries: Vec::new(),
+                    default_deadline_ms: u64::try_from(settings.default_deadline.as_millis())
+                        .unwrap_or(u64::MAX),
+                    version: 0,
+                })),
+                versions: AtomicU64::new(0),
                 synced: CancellationToken::new(),
                 sources: Default::default(),
                 metrics,
@@ -301,7 +314,7 @@ impl Drains {
     }
 
     /// A receiver of the effective set. It is notified when the set changes and when an
-    /// `endsAt` passes, so a holder re-evaluates its pool without a frame.
+    /// `endsAt` passes, so the pool view re-evaluates every pool without a frame.
     pub(crate) fn subscribe(&self) -> channel::Receiver<Arc<DrainSnapshot>> {
         self.inner.published.subscribe()
     }
@@ -326,7 +339,7 @@ impl Drains {
     // D-SG-23 (SRD MDL-07, DSC-11, RES-12): a complete read replaces the source's entries,
     // invalid entries are logged and counted, and the first read marks the source synced.
     /// Applies a complete read of `source`'s ConfigMap (`None`: it does not exist), publishes
-    /// the effective set when it changed, and marks the source synced.
+    /// the effective set when it changed, and marks the source synced and current.
     pub(crate) fn apply_read(
         &self,
         source: DrainSourceKind,
@@ -336,36 +349,34 @@ impl Drains {
             return;
         }
         let now = unix_now_ms();
-        let outcome = {
+        {
             let mut table = self.inner.table.lock();
             let outcome = table.read(source, read, now);
-            if outcome.changed {
-                self.inner
-                    .published
-                    .send_replace(Arc::new(table.snapshot()));
+            for (name, error) in &outcome.invalid {
+                warn!(
+                    source = source.label(),
+                    drain = %name,
+                    error = %error,
+                    "drain entry is invalid; ignoring it (its last valid value, if any, stays in \
+                     force)"
+                );
             }
-            outcome
-        };
-        for (name, error) in &outcome.invalid {
-            warn!(
-                source = source.label(),
-                drain = %name,
-                error = %error,
-                "drain entry is invalid; ignoring it (its last valid value, if any, stays in force)"
-            );
+            for name in &outcome.removed {
+                info!(source = source.label(), drain = %name, "drain entry removed");
+            }
+            if outcome.changed {
+                let mut snapshot = table.snapshot();
+                // Under the table lock: versions rise in publish order.
+                snapshot.version = self.inner.versions.fetch_add(1, Ordering::Relaxed) + 1;
+                let snapshot = Arc::new(snapshot);
+                self.inner.published.send_replace(snapshot.clone());
+                // Under the table lock, so two sources' reads never leave older counts behind.
+                self.log_transitions(&snapshot, now);
+                self.publish_entry_metrics(&snapshot, now);
+            }
         }
-        for name in &outcome.removed {
-            info!(source = source.label(), drain = %name, "drain entry removed");
-        }
-        if outcome.changed {
-            self.log_transitions(now);
-            self.publish_entry_metrics(now);
-        }
+        self.record_current(source);
         let status = &self.inner.sources[source.index()];
-        status.last_read_unix_ms.store(now, Ordering::Release);
-        if let Some(metrics) = &self.inner.metrics {
-            metrics.set_l2_drain_last_sync_timestamp_seconds(source.label(), now / 1000);
-        }
         if !status.synced.swap(true, Ordering::AcqRel) {
             info!(
                 source = source.label(),
@@ -389,6 +400,22 @@ impl Drains {
         }
     }
 
+    // D-SG-23 (SRD RES-12): the source's view is current (a list, a watch event, a bookmark,
+    // or a watch call that ended cleanly), for the staleness alert.
+    /// Records that `source`'s view is current now: `l2_drain_last_sync_timestamp_seconds`.
+    pub(crate) fn record_current(&self, source: DrainSourceKind) {
+        if !self.inner.enabled {
+            return;
+        }
+        let now = unix_now_ms();
+        self.inner.sources[source.index()]
+            .last_read_unix_ms
+            .store(now, Ordering::Release);
+        if let Some(metrics) = &self.inner.metrics {
+            metrics.set_l2_drain_last_sync_timestamp_seconds(source.label(), now / 1000);
+        }
+    }
+
     // D-SG-23 (SRD RES-12): without the control plane, the last set stays.
     /// Counts a watch error of `source`; the last set stays in force.
     pub(crate) fn record_watch_error(&self, source: DrainSourceKind, error: &dyn fmt::Display) {
@@ -409,17 +436,19 @@ impl Drains {
     /// Re-evaluates the set at the current time: notifies every subscriber (an `endsAt`
     /// passed), and refreshes the logs and metrics.
     pub(crate) fn reevaluate(&self) {
+        let _table = self.inner.table.lock();
         self.inner.published.send_modify(|_| {});
+        let snapshot = self.snapshot();
         let now = unix_now_ms();
-        self.log_transitions(now);
-        self.publish_entry_metrics(now);
+        self.log_transitions(&snapshot, now);
+        self.publish_entry_metrics(&snapshot, now);
     }
 
-    fn publish_entry_metrics(&self, now_unix_ms: u64) {
+    fn publish_entry_metrics(&self, snapshot: &DrainSnapshot, now_unix_ms: u64) {
         let Some(metrics) = &self.inner.metrics else {
             return;
         };
-        let counts = self.snapshot().counts(now_unix_ms);
+        let counts = snapshot.counts(now_unix_ms);
         for source in DrainSourceKind::ALL {
             for (column, state) in EntryState::ALL.iter().enumerate() {
                 metrics.set_l2_drain_entries(
@@ -433,8 +462,7 @@ impl Drains {
 
     // D-SG-23 (SRD MDL-07, UC-3): the audit line for each entry applying, changing and ending,
     // with its name and reason (the ticket).
-    fn log_transitions(&self, now_unix_ms: u64) {
-        let snapshot = self.snapshot();
+    fn log_transitions(&self, snapshot: &DrainSnapshot, now_unix_ms: u64) {
         let mut logged = self.inner.logged.lock();
         let mut current = BTreeMap::new();
         for entry in &snapshot.entries {
@@ -448,23 +476,23 @@ impl Drains {
                 (None, Some(applied)) => info!(
                     source = entry.source.label(),
                     drain = %entry.name,
-                    reason = %applied.entry.reason,
-                    deadline = %rfc3339(applied.deadline_unix_ms),
-                    ends_at = applied.entry.ends_at_unix_ms.map(rfc3339),
+                    reason = %applied.reason,
+                    deadline = applied.deadline_unix_ms.map(rfc3339),
+                    ends_at = applied.ends_at_unix_ms.map(rfc3339),
                     "drain entry in force"
                 ),
                 (Some(before), Some(applied)) if before != applied => info!(
                     source = entry.source.label(),
                     drain = %entry.name,
-                    reason = %applied.entry.reason,
-                    deadline = %rfc3339(applied.deadline_unix_ms),
-                    ends_at = applied.entry.ends_at_unix_ms.map(rfc3339),
+                    reason = %applied.reason,
+                    deadline = applied.deadline_unix_ms.map(rfc3339),
+                    ends_at = applied.ends_at_unix_ms.map(rfc3339),
                     "drain entry changed"
                 ),
                 (Some(before), None) if entry.applied.is_some() => info!(
                     source = entry.source.label(),
                     drain = %entry.name,
-                    reason = %before.entry.reason,
+                    reason = %before.reason,
                     "drain entry ended at its endsAt"
                 ),
                 _ => {}
@@ -493,6 +521,29 @@ pub(crate) fn instant_at_unix_ms(unix_ms: u64) -> Instant {
     } else {
         now.checked_sub(Duration::from_millis(now_unix_ms - unix_ms))
             .unwrap_or(now)
+    }
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PERF-03 (SRD PER-07): one evaluation pass over the
+// pool view per drain-set change (coalesced by the watch channel), with no frame from the pools.
+/// Re-evaluates every pool's drain in `state`'s pool view whenever its drain set changes or an
+/// `endsAt` passes, until `shutdown`. Does nothing when drains are off.
+pub(crate) async fn run_drain_evaluator(state: Arc<StargateState>, shutdown: CancellationToken) {
+    if !state.drains().is_enabled() {
+        return;
+    }
+    let mut snapshots = state.drains().subscribe();
+    loop {
+        snapshots.borrow_and_update();
+        state.pools().reevaluate_drains();
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            changed = snapshots.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -825,13 +876,18 @@ pub(crate) mod tests {
             routing_key: None,
             models: &models,
         };
-        assert!(drains.snapshot().drain_for(&pool, unix_now_ms()).is_some());
+        let evaluate = || {
+            drains
+                .snapshot()
+                .evaluate(&pool, &mut FirstMatched::new(), unix_now_ms())
+        };
+        assert!(evaluate().is_some());
         tokio::time::timeout(Duration::from_secs(3), changes.changed())
             .await
             .expect("re-evaluated at endsAt")
             .unwrap();
         assert!(unix_now_ms() >= ends_at);
-        assert_eq!(drains.snapshot().drain_for(&pool, unix_now_ms()), None);
+        assert_eq!(evaluate(), None);
         assert_eq!(
             gauge(
                 &metrics,

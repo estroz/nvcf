@@ -491,6 +491,22 @@ impl Fixture {
         chat_with(&self.client, http_addr, request_id).await
     }
 
+    /// A chat request that continues a conversation (D-SG-23: the only kind a draining pool
+    /// takes, when the turn is read).
+    async fn chat_continuing(&self, request_id: &str) -> ChatResult {
+        send_chat(
+            &self.client,
+            self.http_addr,
+            request_id,
+            json!([
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi"},
+                {"role": "user", "content": "go on"},
+            ]),
+        )
+        .await
+    }
+
     /// The sum of Stargate's metric `stargate_<name>` over series with all `labels`.
     fn metric(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
         metric_at(&self.handle, name, labels)
@@ -552,6 +568,22 @@ async fn chat_with(
     http_addr: SocketAddr,
     request_id: &str,
 ) -> ChatResult {
+    send_chat(
+        client,
+        http_addr,
+        request_id,
+        json!([{"role": "user", "content": "hello"}]),
+    )
+    .await
+}
+
+/// A chat request with `messages` through the Stargate whose HTTP listener is `http_addr`.
+async fn send_chat(
+    client: &reqwest::Client,
+    http_addr: SocketAddr,
+    request_id: &str,
+    messages: serde_json::Value,
+) -> ChatResult {
     let response = client
         .post(format!("http://{http_addr}/v1/chat/completions"))
         .header("x-model", MODEL)
@@ -562,7 +594,7 @@ async fn chat_with(
             "model": MODEL,
             "stream": true,
             "stream_options": {"include_usage": true},
-            "messages": [{"role": "user", "content": "hello"}],
+            "messages": messages,
         }))
         .send()
         .await
@@ -806,8 +838,12 @@ async fn pylon_joins_over_handshake_v2_and_serves_streams() {
     let ReplicaStatus::Connected(session) = &statuses[0].1 else {
         panic!("tunnel not connected: {statuses:?}");
     };
-    // D-DSC-06 (SRD DSC-13, SVC-04): both sides speak protocol 2; the ack names the replica.
-    assert_eq!(session.protocol_version, 2);
+    // D-DSC-06 (SRD DSC-13, SVC-04): both sides speak the current protocol (3, with the drain
+    // frame); the ack names the replica.
+    assert_eq!(
+        session.protocol_version,
+        dynamo_pool_link::wire::PROTOCOL_VERSION
+    );
     assert_eq!(
         session.stargate_id.as_deref(),
         Some(fixture.stargate_id.as_str())
@@ -1259,20 +1295,25 @@ async fn replica_shutdown_finishes_in_flight_requests_and_the_sibling_takes_new_
 
 // D-PXY-06 (SRD PXY-09, MDL-09), D-SG-04 (SRD ING-08, SEL-08), D-TST-02 (SRD PRC-01, BKD-02),
 // D-SG-23 (SRD MDL-07, UC-3): Pylon's own drain window. While its pool drains (a drain entry
-// from Stargate's drain set; the declaration says nothing about drains), Stargate keeps offering
-// a replica that reports its own drain, so requests still reach that replica after its tunnels
-// stopped taking new streams: each gets pool-link's `draining` refusal before any response byte,
-// and Stargate retries it on the sibling replica of the same pool. The request already running
-// on the draining replica finishes.
+// from Stargate's drain set; the declaration says nothing about drains), only continuing turns
+// reach the pool (placement is first-turn-rendezvous, which reads the turn), and Stargate keeps
+// offering a replica that reports its own drain, so continuing turns still reach that replica
+// after its tunnels stopped taking new streams: each gets pool-link's `draining` refusal before
+// any response byte, and Stargate retries it on the sibling replica of the same pool. The request
+// already running on the draining replica finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_them() {
     let drains = DrainFeed::new();
+    let lb_dir = tempfile::tempdir().unwrap();
+    let lb_config = lb_dir.path().join("lb.json");
+    std::fs::write(&lb_config, r#"{"default": "first-turn-rendezvous"}"#).unwrap();
     let fixture = Arc::new(
         Fixture::start_with("sg-pool-drain-window", &[""], |config| {
             config.drains = DrainConfig {
                 source: Some(DrainSourceConfig::Feed(drains.clone())),
                 ..DrainConfig::default()
             };
+            config.lb_config_path = Some(lb_config.display().to_string());
         })
         .await,
     );
@@ -1324,7 +1365,9 @@ async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_th
     for index in 0..10 {
         let fixture = fixture.clone();
         background.push(tokio::spawn(async move {
-            fixture.chat(&format!("before-drain-{index}")).await
+            fixture
+                .chat_continuing(&format!("before-drain-{index}"))
+                .await
         }));
         if a.engine.in_flight() > 0 {
             break;
@@ -1371,7 +1414,9 @@ async fn pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_th
     };
     let before = draining_retries();
     for index in 0..20 {
-        let result = fixture.chat(&format!("drain-window-{index}")).await;
+        let result = fixture
+            .chat_continuing(&format!("drain-window-{index}"))
+            .await;
         result.assert_complete();
         assert_eq!(result.served_by.as_deref(), Some("replica-b"), "{result:?}");
         if draining_retries() > before {

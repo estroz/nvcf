@@ -53,7 +53,7 @@
 //! the counters, because no policy has a fallback for an unknown in-flight count. Wiring
 //! per-field presence into the load balancers would let such a share stay routable.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dynamo_pool_link::state::{ModelStatus, PoolShare};
@@ -218,16 +218,40 @@ impl ReplicaShares {
     /// The replica's running requests at `now`: `num_running_queries` summed over `announced`,
     /// or `None` when some announced model has no current count.
     pub(crate) fn in_flight(&self, announced: &BTreeSet<String>, now: Instant) -> Option<u64> {
+        // Saturating: the counts are the proxy's, untrusted.
+        announced.iter().try_fold(0u64, |sum, model| {
+            let state = self.models.get(model)?;
+            if now >= state.stats_fresh_until {
+                return None;
+            }
+            Some(sum.saturating_add(state.share.stats.num_running_queries?))
+        })
+    }
+
+    // D-SG-23 (SRD MDL-20): the capacity a drain of this replica's pool removes.
+    /// The replica's input capacity per announced model at `now`, tokens per second: the fresh
+    /// `max_input_tps`, else `last_mean_input_tps` (the weight placement ranks pools by). Models
+    /// without a fresh finite value are left out.
+    pub(crate) fn capacity(
+        &self,
+        announced: &BTreeSet<String>,
+        now: Instant,
+    ) -> BTreeMap<String, f64> {
         announced
             .iter()
-            .map(|model| {
+            .filter_map(|model| {
                 let state = self.models.get(model)?;
                 if now >= state.stats_fresh_until {
                     return None;
                 }
-                state.share.stats.num_running_queries
+                let stats = &state.share.stats;
+                let tps = stats
+                    .max_input_tps
+                    .or(stats.last_mean_input_tps)
+                    .filter(|tps| tps.is_finite() && *tps >= 0.0)?;
+                Some((model.clone(), tps))
             })
-            .sum()
+            .collect()
     }
 
     /// The registration update for this replica at `now`: every announced model, active with

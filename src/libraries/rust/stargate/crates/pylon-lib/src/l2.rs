@@ -63,7 +63,7 @@
 //! - SDD 3.6, D-PRL-01 (PRL-01, DSC-04, MDL-10), D-PRL-03 (PRL-03, PRL-06, PRL-10), D-PRL-04
 //!   (PRL-04): pool-link's relay role, one per replica, each reporting only its own share;
 //!   changes are published as Pylon's runtime state signals them.
-//! - SDD 3.6, D-PRL-06 (DSC-11), D-DEP-01 (PRC-03): the declaration file is read with
+//! - SDD 3.6, D-PRL-01 (PRL-01, DSC-04), D-DEP-01 (PRC-03): the declaration file is read with
 //!   pool-link's shared reader (`control::read_declaration`, also the Dynamo frontend's), so both
 //!   pool proxies parse it identically: bounded by the control-frame cap, strictly UTF-8,
 //!   `backend_kind` `openai_http` ([`PYLON_BACKEND_KIND`]), and checked to fit one `poolHello`

@@ -1056,48 +1056,59 @@ impl PoolView {
     // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05): every known pool with its attributes,
     // drain, members, in-flight count and capacity, for the operator view and the impact check.
     /// Every pool in the view (members or lease), then the remembered ones that left it, by pool
-    /// ID. A remembered pool's drain is evaluated now from its last known attributes.
+    /// ID. A remembered pool's drain is evaluated now from its last known attributes, after the
+    /// table lock is released: the lock is held only to copy what the reports need, so a
+    /// `/debug/state` call never holds admissions and hellos for up to
+    /// [`MAX_REMEMBERED_POOLS`] evaluations.
     pub(crate) fn pool_reports(&self) -> Vec<PoolReport> {
-        let table = self.table.lock();
-        let mut reports: Vec<PoolReport> = table
-            .pools
-            .iter()
-            .map(|(pool_id, pool)| {
-                let mut capacity: BTreeMap<String, f64> = BTreeMap::new();
-                for record in pool.members.values() {
-                    for (model, tps) in record.member.capacity() {
-                        *capacity.entry(model).or_default() += tps;
+        let (mut reports, remembered) = {
+            let table = self.table.lock();
+            let reports: Vec<PoolReport> = table
+                .pools
+                .iter()
+                .map(|(pool_id, pool)| {
+                    let mut capacity: BTreeMap<String, f64> = BTreeMap::new();
+                    for record in pool.members.values() {
+                        for (model, tps) in record.member.capacity() {
+                            *capacity.entry(model).or_default() += tps;
+                        }
                     }
-                }
-                PoolReport {
-                    pool_id: pool_id.clone(),
-                    in_view: true,
-                    known: KnownPoolAttributes::from(&pool.known),
-                    members: pool.members.len(),
-                    drain: pool.drain.borrow().clone(),
-                    // D-SG-23 (SRD SLO-07): saturating, and unknown when any member's count is.
-                    in_flight: pool.members.values().try_fold(0u64, |sum, record| {
-                        record
-                            .member
-                            .in_flight()
-                            .map(|in_flight| sum.saturating_add(in_flight))
-                    }),
-                    capacity_input_tps: capacity,
-                }
-            })
-            .collect();
+                    PoolReport {
+                        pool_id: pool_id.clone(),
+                        in_view: true,
+                        known: KnownPoolAttributes::from(&pool.known),
+                        members: pool.members.len(),
+                        drain: pool.drain.borrow().clone(),
+                        // D-SG-23 (SRD SLO-07): saturating, and unknown when any member's
+                        // count is.
+                        in_flight: pool.members.values().try_fold(0u64, |sum, record| {
+                            record
+                                .member
+                                .in_flight()
+                                .map(|in_flight| sum.saturating_add(in_flight))
+                        }),
+                        capacity_input_tps: capacity,
+                    }
+                })
+                .collect();
+            let remembered: Vec<(String, KnownPool)> = table
+                .remembered
+                .iter()
+                .map(|(pool_id, (known, _))| (pool_id.clone(), known.clone()))
+                .collect();
+            (reports, remembered)
+        };
         let snapshot = self.drains.is_enabled().then(|| self.drains.snapshot());
         let now = unix_now_ms();
-        for (pool_id, (known, _)) in &table.remembered {
-            let mut evaluated = known.clone();
+        for (pool_id, mut known) in remembered {
             let drain = snapshot
                 .as_ref()
-                .and_then(|snapshot| evaluated.evaluate(pool_id, snapshot, now))
+                .and_then(|snapshot| known.evaluate(&pool_id, snapshot, now))
                 .map(PoolDrain::from_effective);
             reports.push(PoolReport {
-                pool_id: pool_id.clone(),
+                known: KnownPoolAttributes::from(&known),
+                pool_id,
                 in_view: false,
-                known: KnownPoolAttributes::from(known),
                 members: 0,
                 drain,
                 in_flight: Some(0),

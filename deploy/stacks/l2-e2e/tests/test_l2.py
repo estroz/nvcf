@@ -1788,6 +1788,39 @@ class OperatorModeTest(unittest.TestCase):
         self.assertEqual([e["reason"] for e in ev], ["PoolWithdrawing", "PoolWithdrawn"])
         self.assertAlmostEqual(ev[1]["time"] - ev[0]["time"], 9.0, delta=0.01)
 
+    def test_flicker_events_pick_warnings_of_a_returning_pool_in_the_window(self):
+        ev = [{"type": "Warning", "reason": "NotRoutable", "time": 100.0, "message": ""},      # during the withdrawal
+              {"type": "Warning", "reason": "Pending", "time": 111.0, "message": ""},         # flicker
+              {"type": "Normal", "reason": "Pending", "time": 111.0, "message": ""},          # not a Warning
+              {"type": "Warning", "reason": "DeclarationNotApplied", "time": 112.0, "message": ""},  # another failure
+              {"type": "Warning", "reason": "TransportPodsNotRunning", "time": 130.0, "message": ""}]  # after
+        got = l2.flicker_events(ev, 110.0, 115.0)
+        self.assertEqual([e["reason"] for e in got], ["Pending"])
+        self.assertEqual(set(l2.FLICKER_REASONS), {"NotMember", "Pending", "TransportPodsNotRunning", "NoReplicas", "NotRoutable"})
+
+    def test_pylon_operator_image_uses_bazel_and_falls_back_to_the_dockerfile(self):
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(list(map(str, cmd)))
+            return mock.Mock(returncode=1 if cmd[0] == "bazel" else 0, stdout="", stderr="boom\nanalysis failed")
+        with mock.patch.object(l2, "run", fake_run), mock.patch.object(l2.shutil, "which", lambda n: "/usr/bin/bazel"):
+            self.assertEqual(l2.build_pylon_operator_image(), "l2e2e-pylon-operator:local")  # Bazel failed: Dockerfile
+        self.assertEqual(calls[0][:2], ["bazel", "run"])
+        self.assertEqual(calls[1][:2], ["docker", "build"])
+        calls.clear()
+
+        def ok_run(cmd, **kw):
+            calls.append(list(map(str, cmd)))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(l2, "run", ok_run), mock.patch.object(l2.shutil, "which", lambda n: "/usr/bin/bazel"):
+            self.assertEqual(l2.build_pylon_operator_image(), l2.PYLON_OPERATOR_BAZEL_IMAGE)
+        self.assertEqual(len(calls), 1)
+        calls.clear()
+        with mock.patch.dict(os.environ, {"L2_PYLON_OPERATOR_BUILD": "docker"}), mock.patch.object(l2, "run", ok_run):
+            self.assertEqual(l2.build_pylon_operator_image(), "l2e2e-pylon-operator:local")
+        self.assertEqual(calls[0][:2], ["docker", "build"])
+
     def test_up_operators_refuses_the_chart_paths(self):
         for kw in ({"auth": "legacy"}, {"pool_path": "grpc"}, {"dyn_pool": "pylon"}):
             args = mock.Mock(auth=None, pool_path=None, dyn_pool=None, skip_images=True, prune_build_cache=False,

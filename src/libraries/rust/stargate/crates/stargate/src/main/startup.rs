@@ -29,6 +29,7 @@ use stargate::auth::{
 use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
+use stargate::drains::{DrainConfig, DrainSourceConfig};
 use stargate::proxy::{
     PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
     ReverseTunnelLiveness,
@@ -296,7 +297,53 @@ pub(super) fn runtime_config_from_args(
         },
         pool_control: pool_control_config_from_args(args)?,
         watch_stargates: watch_stargates_config_from_args(args)?,
+        drains: drain_config_from_args(args)?,
     })
+}
+
+/// Reads the top-down drain settings (SDD 3.4, D-SG-23): off without `--drain-configmaps`;
+/// otherwise the managed and break-glass ConfigMap names, in `--drains-namespace` or the pod's
+/// namespace.
+// D-SG-23 (SRD MDL-07, RES-12): the drain source flags.
+pub(super) fn drain_config_from_args(args: &Args) -> Result<DrainConfig> {
+    let names: Vec<&str> = args
+        .drain_configmaps
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let source = match names.as_slice() {
+        [] => None,
+        [managed, breakglass] => {
+            ensure!(
+                managed != breakglass,
+                "--drain-configmaps: the managed and break-glass ConfigMaps must differ"
+            );
+            let namespace = args
+                .drains_namespace
+                .as_deref()
+                .or(args.pod_namespace.as_deref())
+                .map(str::trim)
+                .filter(|namespace| !namespace.is_empty())
+                .context("--drain-configmaps needs --drains-namespace or --pod-namespace")?;
+            Some(DrainSourceConfig::ConfigMaps {
+                namespace: namespace.to_owned(),
+                managed: (*managed).to_owned(),
+                breakglass: (*breakglass).to_owned(),
+            })
+        }
+        _ => bail!(
+            "--drain-configmaps takes two names: the managed set, then the break-glass set \
+             (for example l2-drains,l2-drains-breakglass)"
+        ),
+    };
+    let config = DrainConfig {
+        source,
+        breakglass_max: Duration::from_millis(args.drain_breakglass_max_ms),
+        sync_alert: Duration::from_millis(args.drain_sync_alert_ms),
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    Ok(config)
 }
 
 /// Reads the WatchStargates v2 settings (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05; SDD 3.4,

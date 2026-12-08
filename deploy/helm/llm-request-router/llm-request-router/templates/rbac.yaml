@@ -25,6 +25,17 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list", "watch"]
+  {{- if dig "drains" "enabled" false .Values.llmRequestRouter }}
+  {{- /* SDD D-SG-23: read-only access to the two drain ConfigMaps only. Stargate lists and
+         watches each with a metadata.name field selector, which resourceNames allows. */}}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames:
+      {{- range (splitList "," (include "llm-request-router.drainConfigMaps" .)) }}
+      - {{ . | quote }}
+      {{- end }}
+    verbs: ["get", "list", "watch"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

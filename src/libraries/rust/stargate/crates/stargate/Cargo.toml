@@ -78,6 +78,10 @@ xxhash-rust = { workspace = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 serde_yaml_ng = { workspace = true }
+# D-SG-23 (SRD MDL-07, RES-12): watching the drain ConfigMaps (the same pins and features as
+# stargate-k8s-router); `k8s-openapi` also re-exports jiff, which parses the RFC 3339 times.
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
 
 [dev-dependencies]
 aws-lc-rs = { workspace = true }

@@ -36,6 +36,7 @@ use crate::control_plane::{
     qualify_id,
 };
 use crate::discovery::Discovery;
+use crate::drains::DrainConfig;
 use crate::http_proxy::{
     DebugConfig, ProxyAppState, ProxyTrafficState, ProxyTransportConfig, make_router,
 };
@@ -104,6 +105,9 @@ pub struct StargateRuntimeConfig {
     /// regions and local peers, and pool coverage (SDD 3.7, D-DSC-01, D-DSC-04, D-DSC-05;
     /// SDD 3.4, D-SG-17).
     pub watch_stargates: WatchStargatesConfig,
+    /// Top-down drains: the drain ConfigMaps, or none (off), the break-glass maximum and the
+    /// sync alert (SDD 3.4, D-SG-23).
+    pub drains: DrainConfig,
 }
 
 /// Startup readiness warmup and stabilization configuration.
@@ -360,11 +364,6 @@ impl StargateRuntime {
         .context("failed to initialize quic proxy")?
         .with_pool_control(list_self_id.clone(), self.config.pool_control.clone());
         let quic_proxy = Arc::new(quic_proxy);
-        let shared_state = Arc::new(
-            StargateState::new_with_metrics(metrics.clone())
-                .with_deregistered_model_grace(self.config.deregistered_model_grace),
-        );
-
         let lb_config = match &self.config.lb_config_path {
             Some(path) => {
                 let bytes = std::fs::read(path)
@@ -385,6 +384,23 @@ impl StargateRuntime {
         );
 
         let (tasks, critical_failure_rx) = CriticalTaskGroup::new("stargate");
+        // D-SG-23 (SRD MDL-07, RES-12): the drain set every control session enforces; no
+        // Kubernetes client when `--drain-configmaps` is unset.
+        let drains = crate::drains::start(
+            &self.config.drains,
+            self.config.pool_control.default_drain_deadline,
+            &metrics,
+            &tasks,
+        )
+        .await
+        .inspect_err(|_| tasks.begin_shutdown())
+        .context("failed to start the drain set")?;
+        let shared_state = Arc::new(
+            StargateState::new_with_metrics(metrics.clone())
+                .with_deregistered_model_grace(self.config.deregistered_model_grace)
+                .with_drains(drains.clone()),
+        );
+
         // D-DSC-01 (SRD DSC-03): the reverse tunnel's SNI host and dial address are this
         // replica's default v2 fields.
         let reverse_tunnel_facts =
@@ -445,6 +461,8 @@ impl StargateRuntime {
             let token = tokio_util::sync::CancellationToken::new();
             (ReadinessState::warming_up(token.clone()), Some(token))
         };
+        // D-SG-23 (SRD RES-12): not ready until both drain ConfigMaps were read.
+        let readiness = readiness.with_drains_synced(drains.synced());
 
         let dynamic_config = Arc::new(
             crate::load_balancer::dynamic_config::DynamicConfigCache::new(
@@ -770,6 +788,7 @@ mod tests {
             warmup: WarmupConfig::default(),
             pool_control: PoolControlConfig::default(),
             watch_stargates: WatchStargatesConfig::default(),
+            drains: DrainConfig::default(),
         }
     }
 

@@ -290,6 +290,18 @@ llmRequestRouter:
   shutdown:
     drainTimeoutMs: 30000
 
+  # Top-down drains (L2 SDD D-SG-23): Stargate watches two ConfigMaps in its own
+  # namespace, the managed set (synced from git) and the break-glass set, and
+  # drains the pools their entries select. Enabling passes --drain-configmaps
+  # (needs a Stargate image that has it) and grants read access to exactly these
+  # ConfigMaps; /readyz is then 503 until both were read once.
+  drains:
+    enabled: false
+    # The managed set, then the break-glass set.
+    configMaps:
+      - l2-drains
+      - l2-drains-breakglass
+
   readiness:
     # Maximum warmup window in milliseconds; 0 disables warmup. Upper bound for stabilization.
     warmupMs: 60000

@@ -524,3 +524,24 @@ Generate all pod annotations
 
 {{- toYaml $annotations -}}
 {{- end }}
+
+{{/*
+The drain ConfigMaps (L2 SDD D-SG-23), comma-separated: the managed set, then the
+break-glass set. Fails unless there are exactly two distinct, non-empty names.
+*/}}
+{{- define "llm-request-router.drainConfigMaps" -}}
+{{- $names := list -}}
+{{- range (dig "drains" "configMaps" (list) .Values.llmRequestRouter) -}}
+{{- $name := . | toString | trim -}}
+{{- if $name -}}
+{{- $names = append $names $name -}}
+{{- end -}}
+{{- end -}}
+{{- if ne (len $names) 2 -}}
+{{- fail "llmRequestRouter.drains.configMaps needs two names: the managed set, then the break-glass set" -}}
+{{- end -}}
+{{- if eq (index $names 0) (index $names 1) -}}
+{{- fail "llmRequestRouter.drains.configMaps: the managed and break-glass ConfigMaps must differ" -}}
+{{- end -}}
+{{- join "," $names -}}
+{{- end }}

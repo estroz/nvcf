@@ -381,7 +381,7 @@ mod tests {
     // replica, and the pool's series goes when its last member leaves.
     #[tokio::test(start_paused = true)]
     async fn coverage_task_reports_gaps_from_the_pool_view() {
-        use crate::routing_state::{AnnouncedDrain, MemberAdmission};
+        use crate::routing_state::{MemberAdmission, MemberAnnouncement};
 
         let metrics = StargateMetrics::new().unwrap();
         let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
@@ -412,10 +412,10 @@ mod tests {
         let announce = |connected: &[&str]| {
             state.pools().announce(
                 &admitted.member,
-                AnnouncedDrain::Active,
-                Duration::from_secs(300),
-                set(connected),
-                None,
+                MemberAnnouncement {
+                    connected_stargates: set(connected),
+                    ..MemberAnnouncement::default()
+                },
             )
         };
         announce(&["sg-0"]);

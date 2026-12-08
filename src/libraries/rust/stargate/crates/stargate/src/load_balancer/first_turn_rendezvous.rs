@@ -114,8 +114,8 @@
 //! function when the field exists.
 //!
 //! Drain state and deadline (D-SG-23) come from the snapshot's
-//! `drain_deadline`, which the pool control stream fills from the pool's
-//! announced desired state (`pool_drain_state`). They change the hint step
+//! `drain_deadline`, which the pool control sessions fill from the replica's
+//! top-down drain set, never from the pool (`pool_drain_state`). They change the hint step
 //! and the keyed step as D-SG-23 requires (see above). Past its deadline a
 //! pool also loses its routes in the routing state, so every algorithm stops
 //! using it.
@@ -254,7 +254,7 @@ pub fn provisional_admission(candidate: &RoutedClusterSnapshot, priority: u32) -
 
 /// D-SG-23 (SRD MDL-07, UC-3): a pool's drain state for placement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DrainState {
+pub(crate) enum DrainState {
     /// Not draining.
     Serving,
     /// Draining, before its deadline: continuing turns only.
@@ -264,10 +264,11 @@ pub(super) enum DrainState {
     PastDeadline,
 }
 
-// D-SG-23 (SRD MDL-07, UC-3): drain state from the pool's announced desired state and deadline.
+// D-SG-23 (SRD MDL-07, UC-3): drain state from the pool's drain deadline, which the control
+// sessions fill from the replica's effective drain set.
 /// Drain state of `candidate` from its snapshot's `drain_deadline`: `Serving`
 /// without one, `Draining` before it, `PastDeadline` from it on.
-fn pool_drain_state(candidate: &RoutedClusterSnapshot) -> DrainState {
+pub(crate) fn pool_drain_state(candidate: &RoutedClusterSnapshot) -> DrainState {
     match candidate.drain_deadline {
         None => DrainState::Serving,
         Some(deadline) if std::time::Instant::now() >= deadline => DrainState::PastDeadline,

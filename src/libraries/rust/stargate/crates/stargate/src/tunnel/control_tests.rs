@@ -14,8 +14,8 @@
 // limitations under the License.
 
 //! Tests of the Stargate side of the pool control stream (SDD 3.8 D-API-04, D-API-05; SDD 3.3
-//! D-SG-07, D-SG-08, D-SG-21, D-SG-23; SDD 3.6 D-PRL-01..04; SDD 4.7 D-SEC-03, D-SEC-05,
-//! D-SEC-07; SDD 3.7 D-DSC-05).
+//! D-SG-07, D-SG-08, D-SG-21; SDD 3.4 D-SG-23 top-down drains, end to end from a drain entry to
+//! placement; SDD 3.6 D-PRL-01..04; SDD 4.7 D-SEC-03, D-SEC-05, D-SEC-07; SDD 3.7 D-DSC-05).
 //!
 //! The pool proxy here is an in-test v2 client built from pool-link's wire types: it dials the
 //! reverse listener over raw QUIC, sends a v2 handshake, opens the control stream and serves
@@ -59,6 +59,9 @@ use crate::control_plane::{
     RegistrationConnectionConfig, ReverseTunnelRegistrationConfig,
     process_registration_stream_for_test,
 };
+use crate::drains::tests::entry_yaml;
+use crate::drains::{DrainSourceKind, Drains};
+use crate::load_balancer::{DrainState, pool_drain_state};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
     RegistrationIdentity, RoutedClusterSnapshot, RoutingTargetKey, StargateState,
@@ -276,6 +279,8 @@ struct Server {
     tasks: CriticalTaskGroup,
     metrics: Arc<StargateMetrics>,
     tokens: Arc<PoolTokens>,
+    /// The replica's drain set: enabled, both ConfigMaps read and empty at the start.
+    drains: Drains,
 }
 
 impl Server {
@@ -286,7 +291,17 @@ impl Server {
     async fn start_with(pool_control: PoolControlConfig) -> Self {
         install_crypto_provider();
         let metrics = StargateMetrics::new().expect("metrics should initialize");
-        let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
+        // D-SG-23 (SRD MDL-07): every test server runs with drains on, so tests can publish
+        // drain entries; with both ConfigMaps empty, nothing drains.
+        let drains = crate::drains::tests::enabled(
+            pool_control.default_drain_deadline,
+            Some(metrics.clone()),
+        );
+        for source in DrainSourceKind::ALL {
+            drains.apply_read(source, None);
+        }
+        let state =
+            Arc::new(StargateState::new_with_metrics(metrics.clone()).with_drains(drains.clone()));
         let tokens = PoolTokens::new();
         let config = QuicTunnelConfig {
             connect_timeout: Duration::from_secs(1),
@@ -316,6 +331,10 @@ impl Server {
             )
             .await
             .expect("reverse listener should start");
+        tasks.task_tracker().spawn(crate::drains::run_expiry_timer(
+            drains.clone(),
+            tasks.shutdown_signal(),
+        ));
         Self {
             state,
             proxy,
@@ -323,6 +342,43 @@ impl Server {
             tasks,
             metrics,
             tokens,
+            drains,
+        }
+    }
+
+    /// Publishes a complete read of one drain ConfigMap: `(name, entry YAML)` pairs.
+    fn publish_drains(&self, source: DrainSourceKind, entries: &[(&str, String)]) {
+        self.drains
+            .apply_read(source, Some(&crate::drains::tests::configmap(entries)));
+    }
+
+    /// `model`'s cluster of `pool_id`, if routable.
+    async fn pool_cluster(&self, model: &str, pool_id: &str) -> Option<RoutedClusterSnapshot> {
+        self.clusters(model)
+            .await
+            .into_iter()
+            .find(|cluster| cluster.cluster_id == pool_id)
+    }
+
+    /// Waits until `model`'s cluster of `pool_id` satisfies `check`.
+    async fn wait_for_pool(
+        &self,
+        model: &str,
+        pool_id: &str,
+        what: &str,
+        check: impl Fn(Option<&RoutedClusterSnapshot>) -> bool,
+    ) {
+        let started = Instant::now();
+        loop {
+            let cluster = self.pool_cluster(model, pool_id).await;
+            if check(cluster.as_ref()) {
+                return;
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "timed out waiting for {what}: {cluster:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -1310,11 +1366,86 @@ async fn go_away_on_graceful_shutdown() {
         .expect("shutdown completes");
 }
 
-// D-SG-23 (SRD MDL-07, UC-3): an announced drain reaches the pool's snapshot (placement reads
-// it); a replica reporting `draining` keeps serving continuing turns while the pool drains; at
-// the deadline the pool takes nothing.
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PERF-03 (SRD PER-07): a drain entry drains a
+// connected pool at once, with no frame from it: placement takes no new conversations to it and
+// keeps continuing turns, the other pool is untouched; removing the entry restores the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn announced_drain_reaches_placement_and_ends_at_its_deadline() {
+async fn a_drain_entry_drains_a_connected_pool_until_it_is_removed() {
+    let server = Server::start().await;
+    let mut a = Replica::join(server.addr, POOL_A, "a1", 100).await;
+    let mut b = Replica::join(server.addr, POOL_B, "b1", 100).await;
+    a.update(vec![share(MODEL, 1, 2, 100.0)]).await;
+    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for_pool(MODEL, POOL_A, "pool A routable", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    server
+        .wait_for_pool(MODEL, POOL_B, "pool B routable", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+
+    let deadline = now_unix_ms() + 600_000;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "pool-a-upgrade",
+            entry_yaml(&format!("{{pools: [{POOL_A}]}}"), Some(deadline), None),
+        )],
+    );
+    server
+        .wait_for_pool(MODEL, POOL_A, "pool A draining", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        })
+        .await;
+    let drained = server.pool_cluster(MODEL, POOL_A).await.unwrap();
+    assert_eq!(
+        pool_drain_state(&drained),
+        DrainState::Draining,
+        "no new conversations; continuing turns until the deadline"
+    );
+    let left = drained
+        .drain_deadline
+        .unwrap()
+        .saturating_duration_since(Instant::now());
+    assert!(left > Duration::from_secs(590), "{left:?}");
+    let other = server.pool_cluster(MODEL, POOL_B).await.unwrap();
+    assert_eq!(pool_drain_state(&other), DrainState::Serving);
+    assert_eq!(server.metric("l2_pools_draining", &[]), 1.0);
+    assert_eq!(
+        server.metric("l2_models_without_capacity", &[]),
+        0.0,
+        "pool B still serves the model"
+    );
+    let debug = serde_json::to_value(crate::drains::debug::drains_debug(&server.state)).unwrap();
+    let pools = debug["pools"].as_array().unwrap();
+    let pool_a = pools
+        .iter()
+        .find(|pool| pool["pool_id"] == POOL_A)
+        .expect("pool A in /debug/state");
+    assert_eq!(pool_a["draining"], true);
+    assert_eq!(pool_a["names"], serde_json::json!(["pool-a-upgrade"]));
+    assert_eq!(pool_a["in_flight"], 2, "the replica's running requests");
+    assert_eq!(pool_a["complete"], false);
+
+    server.publish_drains(DrainSourceKind::Managed, &[]);
+    server
+        .wait_for_pool(MODEL, POOL_A, "pool A restored", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_none())
+        })
+        .await;
+    assert_eq!(server.metric("l2_pools_draining", &[]), 0.0);
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, MDL-20, UC-3): continuing turns keep a draining pool until the deadline;
+// a replica reporting its own `draining` is still offered while the pool drains; at the
+// deadline the pool takes nothing. The only pool of the model draining leaves it without
+// capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn continuing_turns_stay_until_the_deadline_then_the_pool_takes_nothing() {
     let server = Server::start().await;
     let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
     replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
@@ -1322,24 +1453,26 @@ async fn announced_drain_reaches_placement_and_ends_at_its_deadline() {
         .wait_for(MODEL, "routable", |cluster| cluster.is_some())
         .await;
 
-    let mut hello = replica.hello_frame(&[MODEL]);
-    hello.desired_state = Some(DesiredState::Draining);
-    hello.drain_deadline_unix_ms = Some(now_unix_ms() + 400);
-    assert_eq!(
-        replica
-            .send(ControlFrame::PoolHello(hello))
-            .await
-            .rejected_reason,
-        None
+    server.publish_drains(
+        DrainSourceKind::BreakGlass,
+        &[(
+            "eject-c1",
+            entry_yaml(
+                "{clusters: [c1]}",
+                Some(now_unix_ms() + 1_000),
+                Some(now_unix_ms() + 3_600_000),
+            ),
+        )],
     );
     let mut draining = share(MODEL, 2, 2, 100.0);
     draining.status = Some(ModelStatus::Draining);
     replica.update(vec![draining]).await;
     server
-        .wait_for(MODEL, "drain deadline in the snapshot", |cluster| {
-            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        .wait_for(MODEL, "draining, still offered", |cluster| {
+            cluster.is_some_and(|cluster| pool_drain_state(cluster) == DrainState::Draining)
         })
         .await;
+    assert_eq!(server.metric("l2_models_without_capacity", &[]), 1.0);
     server
         .wait_for(MODEL, "nothing after the deadline", |cluster| {
             cluster.is_none()
@@ -1348,11 +1481,216 @@ async fn announced_drain_reaches_placement_and_ends_at_its_deadline() {
     server.shutdown();
 }
 
-fn drain_hello(replica: &mut Replica, deadline_unix_ms: Option<u64>) -> ControlFrame {
+// D-SG-23 (SRD MDL-07, UC-3): a pool that joins while an entry selects it drains from its first
+// routable snapshot; a `models` selector drains the whole pool, every model it serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_that_joins_during_a_drain_is_drained() {
+    let server = Server::start().await;
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "model-m",
+            entry_yaml(
+                &format!("{{models: [{MODEL}]}}"),
+                Some(now_unix_ms() + 600_000),
+                None,
+            ),
+        )],
+    );
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .unwrap();
+    assert_eq!(replica.hello(&[MODEL, "n"]).await.rejected_reason, None);
+    replica
+        .update(vec![share(MODEL, 1, 1, 100.0), share("n", 1, 1, 100.0)])
+        .await;
+    for model in [MODEL, "n"] {
+        server
+            .wait_for(model, "routable", |cluster| cluster.is_some())
+            .await;
+        let cluster = server.cluster(model).await.unwrap();
+        assert_eq!(
+            pool_drain_state(&cluster),
+            DrainState::Draining,
+            "{model}: drained from the start"
+        );
+    }
+    server.shutdown();
+}
+
+// D-SG-23 (SRD DSC-11, MDL-07): an old proxy that still announces `draining` has no effect, and
+// one announcing `active` does not end a drain from the set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_announced_desired_state_has_no_effect() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
     let mut hello = replica.hello_frame(&[MODEL]);
     hello.desired_state = Some(DesiredState::Draining);
-    hello.drain_deadline_unix_ms = deadline_unix_ms;
-    ControlFrame::PoolHello(hello)
+    hello.drain_deadline_unix_ms = Some(now_unix_ms() + 100);
+    assert_eq!(
+        replica
+            .send(ControlFrame::PoolHello(hello))
+            .await
+            .rejected_reason,
+        None
+    );
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    replica.update(Vec::new()).await;
+    let cluster = server.cluster(MODEL).await.expect("still routable");
+    assert_eq!(
+        cluster.drain_deadline, None,
+        "the announced drain is ignored"
+    );
+
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "c1",
+            entry_yaml("{clusters: [c1]}", Some(now_unix_ms() + 600_000), None),
+        )],
+    );
+    server
+        .wait_for(MODEL, "draining", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        })
+        .await;
+    let mut hello = replica.hello_frame(&[MODEL]);
+    hello.desired_state = Some(DesiredState::Active);
+    replica.send(ControlFrame::PoolHello(hello)).await;
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    assert!(
+        server
+            .cluster(MODEL)
+            .await
+            .is_some_and(|cluster| cluster.drain_deadline.is_some()),
+        "an announced `active` does not end it"
+    );
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, UC-3): with entries in both ConfigMaps the earliest deadline wins; an
+// entry without a deadline gets the default after this replica first saw it, which a member's
+// reconnect does not restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
+    let server = Server::start().await;
+    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
+    r1.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    r2.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        })
+        .await;
+
+    let published = Instant::now();
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[(
+            "late",
+            entry_yaml("{clusters: [c1]}", Some(now_unix_ms() + 3_600_000), None),
+        )],
+    );
+    server.publish_drains(
+        DrainSourceKind::BreakGlass,
+        &[(
+            "early",
+            entry_yaml(
+                &format!("{{pools: [{POOL_A}]}}"),
+                Some(now_unix_ms() + 30_000),
+                Some(now_unix_ms() + 3_600_000),
+            ),
+        )],
+    );
+    let near = |deadline: Option<Instant>, expected: Instant| {
+        deadline.is_some_and(|deadline| {
+            deadline >= expected - Duration::from_millis(500)
+                && deadline <= expected + Duration::from_millis(500)
+        })
+    };
+    server
+        .wait_for(MODEL, "the earliest deadline", |cluster| {
+            cluster.is_some_and(|cluster| {
+                near(cluster.drain_deadline, published + Duration::from_secs(30))
+            })
+        })
+        .await;
+
+    let first_seen = Instant::now();
+    server.publish_drains(DrainSourceKind::BreakGlass, &[]);
+    server.publish_drains(
+        DrainSourceKind::Managed,
+        &[("defaulted", entry_yaml("{clusters: [c1]}", None, None))],
+    );
+    server
+        .wait_for(MODEL, "the default after first sight", |cluster| {
+            cluster.is_some_and(|cluster| {
+                near(cluster.drain_deadline, first_seen + Duration::from_secs(60))
+            })
+        })
+        .await;
+    let deadline = server.cluster(MODEL).await.unwrap().drain_deadline;
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut again = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .unwrap();
+    assert_eq!(again.hello(&[MODEL]).await.rejected_reason, None);
+    again.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    tokio::time::timeout(WAIT, r1.connection.closed())
+        .await
+        .expect("the older tunnel is superseded");
+    server
+        .wait_for(MODEL, "both members again", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        })
+        .await;
+    assert_eq!(
+        server.cluster(MODEL).await.unwrap().drain_deadline,
+        deadline,
+        "a reconnect does not restart the default"
+    );
+    drop(r2);
+    server.shutdown();
+}
+
+// D-SG-23 (SRD MDL-07, UC-3): an entry stops applying at its endsAt, with no read and no frame;
+// the pool serves new conversations again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drain_ends_at_its_ends_at() {
+    let server = Server::start().await;
+    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+    server.publish_drains(
+        DrainSourceKind::BreakGlass,
+        &[(
+            "short",
+            entry_yaml(
+                "{regions: [test]}",
+                Some(now_unix_ms() + 600_000),
+                Some(now_unix_ms() + 400),
+            ),
+        )],
+    );
+    server
+        .wait_for(MODEL, "draining", |cluster| {
+            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
+        })
+        .await;
+    server
+        .wait_for(MODEL, "serving after endsAt", |cluster| {
+            cluster.is_some_and(|cluster| pool_drain_state(cluster) == DrainState::Serving)
+        })
+        .await;
+    server.shutdown();
 }
 
 async fn backends(
@@ -1616,58 +1954,6 @@ async fn replace_per_model_and_a_hello_that_drops_a_model() {
     server.shutdown();
 }
 
-// D-SG-23 (SRD MDL-07, UC-3): with two members draining, the pool's deadline is the earliest;
-// a drain announced without a deadline ends the default after the pool's first drain
-// announcement, the same for every member and every re-announcement.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pool_drain_takes_the_earliest_deadline_and_a_pool_wide_default() {
-    let server = Server::start().await;
-    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    r1.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    r2.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
-        })
-        .await;
-
-    let first_drain = Instant::now();
-    let frame = drain_hello(&mut r1, Some(now_unix_ms() + 60_000));
-    assert_eq!(r1.send(frame).await.rejected_reason, None);
-    let frame = drain_hello(&mut r2, Some(now_unix_ms() + 30_000));
-    assert_eq!(r2.send(frame).await.rejected_reason, None);
-    let drain = server.cluster(MODEL).await.unwrap().drain_deadline.unwrap();
-    let earliest = first_drain + Duration::from_secs(30);
-    assert!(
-        drain >= earliest - Duration::from_millis(500)
-            && drain <= earliest + Duration::from_millis(500),
-        "the earliest deadline wins"
-    );
-
-    // Without deadlines: test_config's default (60 s) from the pool's first drain.
-    for replica in [&mut r2, &mut r1] {
-        let frame = drain_hello(replica, None);
-        assert_eq!(replica.send(frame).await.rejected_reason, None);
-    }
-    let defaulted = server.cluster(MODEL).await.unwrap().drain_deadline.unwrap();
-    let expected = first_drain + Duration::from_secs(60);
-    assert!(
-        defaulted >= expected - Duration::from_millis(500)
-            && defaulted <= expected + Duration::from_millis(500),
-        "the default counts from the pool's first drain announcement"
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let frame = drain_hello(&mut r1, None);
-    r1.send(frame).await;
-    assert_eq!(
-        server.cluster(MODEL).await.unwrap().drain_deadline,
-        Some(defaulted),
-        "re-announcing does not restart the default"
-    );
-    server.shutdown();
-}
-
 // D-SG-21 (SRD RES-08, SVC-03): with a request in flight at shutdown, the tunnel closes with
 // StreamStopCode::GoAway at the goAway drain deadline, inside the process shutdown budget.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1919,47 +2205,6 @@ async fn a_stale_transition_during_a_revalidation_tick_is_applied() {
     assert!(
         server.tokens.stall_next_revalidation.lock().is_none(),
         "the stalled tick ran"
-    );
-    server.shutdown();
-}
-
-// D-SG-23 (SRD MDL-07): the pool-wide default drain deadline does not restart when the only
-// draining member reconnects.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn default_drain_deadline_survives_a_reconnect_of_the_draining_member() {
-    let server = Server::start().await;
-    let mut first = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    first.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    let frame = drain_hello(&mut first, None);
-    assert_eq!(first.send(frame).await.rejected_reason, None);
-    server
-        .wait_for(MODEL, "draining with the default deadline", |cluster| {
-            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
-        })
-        .await;
-    let deadline = server.cluster(MODEL).await.unwrap().drain_deadline;
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut again = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
-        .await
-        .unwrap();
-    let frame = drain_hello(&mut again, None);
-    assert_eq!(again.send(frame).await.rejected_reason, None);
-    let mut draining = share(MODEL, 1, 1, 100.0);
-    draining.status = Some(ModelStatus::Draining);
-    again.update(vec![draining]).await;
-    tokio::time::timeout(WAIT, first.connection.closed())
-        .await
-        .expect("the older tunnel is superseded");
-    server
-        .wait_for(MODEL, "the reconnected member's share", |cluster| {
-            cluster.is_some()
-        })
-        .await;
-    assert_eq!(
-        server.cluster(MODEL).await.unwrap().drain_deadline,
-        deadline,
-        "the default deadline counts from the pool's first drain announcement"
     );
     server.shutdown();
 }

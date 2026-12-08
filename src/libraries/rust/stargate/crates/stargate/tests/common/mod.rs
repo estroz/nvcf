@@ -609,6 +609,7 @@ pub fn base_config(
         warmup: WarmupConfig::default(),
         pool_control: stargate::proxy::PoolControlConfig::default(),
         watch_stargates: Default::default(),
+        drains: Default::default(),
     }
 }
 

@@ -8,7 +8,7 @@ withdraw, and what differs from the legacy path. The Stargate side is in [pool c
 and [pool authentication](pool-authentication.md).
 
 Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
-to D-PRL-06 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
+to D-PRL-05 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
 D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2); D-DEP-01 (SDD 2.1). Requirements: SRD
 PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-07, DSC-09, RES-03, RES-07,
 SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
@@ -129,7 +129,7 @@ open TLS installs aws-lc-rs first (`stargate_tls::install_default_crypto_provide
 
 JSON, the Dynamo frontend's format, with `backend_kind` `openai_http`. Pylon
 reads it with pool-link's shared reader (`control::read_declaration`), the one
-the Dynamo frontend uses, so both pool proxies parse it identically (D-PRL-06,
+the Dynamo frontend uses, so both pool proxies parse it identically (D-PRL-01,
 D-DEP-01):
 
 ```json
@@ -148,7 +148,9 @@ D-DEP-01):
 - `routing_key` must be the namespace's single declared routing key in
   Stargate's issuer registry; omit it for an unscoped namespace (`""`).
 - `desired_state: draining` needs `drain_deadline_unix_ms`, or
-  `drain_started_unix_ms` (deadline = start plus 5 minutes).
+  `drain_started_unix_ms` (deadline = start plus 5 minutes). Stargate ignores
+  the announced desired state and drain deadline: pool drains come from its
+  drain set (D-SG-23, [Pool control stream](pool-control-stream.md)).
 - `weight` is 0 to 100.
 - `generation`: optional, at least 1, set by the automation that renders the
   file (the owning resource's creation time in Unix milliseconds), never by
@@ -262,13 +264,13 @@ signal:
 4. requests still running at the deadline are cut off.
 
 The `pylon drain finished` line reports the drain as on the legacy path. A
-replica's shutdown never sends `withdraw` and never changes the pool's desired
-state: the pool's other replicas keep serving. Stargate retries a `draining`
+replica's shutdown never sends `withdraw`: the pool's other replicas keep
+serving. Stargate retries a `draining`
 refusal on another replica of the same pool first, and on another pool only
 when none is left (D-SG-04, [API gateway contract](api-gateway-contract.md#retry-rules)).
 Refusals are rare while the pool is active, because Stargate stops offering
 the replica once it acknowledged the report. While the pool itself drains
-(its declaration's `desired_state`), Stargate keeps offering a replica that
+(a drain entry in Stargate's drain set selects it), Stargate keeps offering a replica that
 drains on its own, so its new streams reach the drain window and are retried
 on a sibling (`pylon_refuses_new_streams_in_its_drain_window_and_the_sibling_serves_them`).
 

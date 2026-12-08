@@ -18,8 +18,18 @@
 //! Implements SDD 3.3, D-SG-08 (membership, leases, incarnations; SRD DSC-06, DSC-07, PRL-02,
 //! DSC-14), the Stargate side of SDD 3.6, D-PRL-02 (lease lifecycle; SRD PRL-02, DSC-07),
 //! D-SG-19 (pools join and leave by connecting and withdrawing; SRD SEL-13), the pool
-//! level of D-SG-23 (drains from desired state; SRD MDL-07, UC-3), D-DSC-05 (coverage; SRD
-//! DSC-05, OBS-11) and D-SG-30 (one membership path per pool; SRD PSA-13, MDL-06).
+//! level of SDD 3.4, D-SG-23 (top-down drains; SRD MDL-07, MDL-20, SLO-07, UC-3), D-DSC-05
+//! (coverage; SRD DSC-05, OBS-11) and D-SG-30 (one membership path per pool; SRD PSA-13,
+//! MDL-06).
+//!
+//! Drains (D-SG-23): each member's session computes the member's drain from the replica's
+//! effective drain set (`crate::drains`), never from the pool's own announcement, and records
+//! it here with the member's models. The pool drains while any member's drain is set, with the
+//! earliest deadline ([`PoolDrain`]); every member of a pool shares the pool's attributes, so
+//! only a `models` selector can match some members and not others, and then the whole pool
+//! drains, as the SDD asks. The pool view also keeps the drain gauges (`l2_pools_draining`,
+//! `l2_models_without_capacity`) and each member's reported in-flight count for drain
+//! completion.
 //!
 //! A pool is identified by the pool ID of its authenticated principal (D-SEC-05). It is a member
 //! of this replica's view while at least one of its proxy replicas holds an accepted control
@@ -93,8 +103,10 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
 use super::RunningRegistration;
+use crate::drains::{MemberDrain, instant_at_unix_ms};
 use crate::metrics::StargateMetrics;
 
 /// Most incarnations remembered per pool for replicas that are not members. Pod UIDs (replica
@@ -142,7 +154,13 @@ pub(crate) struct PoolMember {
     slot: tokio::sync::Mutex<MemberSlot>,
     ended: CancellationToken,
     end_reason: Mutex<Option<MemberEnd>>,
+    /// The replica's reported running requests, summed over its models; [`UNKNOWN_IN_FLIGHT`]
+    /// when not known (D-SG-23 completion).
+    in_flight: AtomicU64,
 }
+
+/// [`PoolMember::in_flight`] when the replica has no current report for every model.
+const UNKNOWN_IN_FLIGHT: u64 = u64::MAX;
 
 impl PoolMember {
     fn new(admission: &MemberAdmission<'_>, session: u64) -> Self {
@@ -154,6 +172,25 @@ impl PoolMember {
             slot: tokio::sync::Mutex::new(MemberSlot::Pending),
             ended: CancellationToken::new(),
             end_reason: Mutex::new(None),
+            in_flight: AtomicU64::new(UNKNOWN_IN_FLIGHT),
+        }
+    }
+
+    // D-SG-23 (SRD SLO-07): drain completion reads the replicas' in-flight counts.
+    /// Records the replica's running requests (`num_running_queries` summed over its models),
+    /// `None` when some model has no current report.
+    pub(crate) fn set_in_flight(&self, in_flight: Option<u64>) {
+        self.in_flight.store(
+            in_flight.map_or(UNKNOWN_IN_FLIGHT, |count| count.min(UNKNOWN_IN_FLIGHT - 1)),
+            Ordering::Relaxed,
+        );
+    }
+
+    /// The replica's last recorded running requests; `None` when not known.
+    pub(crate) fn in_flight(&self) -> Option<u64> {
+        match self.in_flight.load(Ordering::Relaxed) {
+            UNKNOWN_IN_FLIGHT => None,
+            count => Some(count),
         }
     }
 
@@ -211,16 +248,40 @@ pub(crate) struct MemberAdmission<'a> {
     pub(crate) declaration_generation: Option<u64>,
 }
 
-/// A member's announced desired state (D-SG-23, from `poolHello`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AnnouncedDrain {
-    /// Desired state `active`.
-    #[default]
-    Active,
-    /// Desired state `draining`, with the announced deadline; `None` when the announcement had
-    /// none, and the pool's default deadline applies, counted from the pool's first drain
-    /// announcement.
-    Draining(Option<Instant>),
+/// A pool's effective drain (D-SG-23), published to its members' sessions, which pass the
+/// deadline to placement (`PoolDrainDeadline`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolDrain {
+    /// When continuing turns stop, on the monotonic clock: fixed when the drain is published.
+    pub(crate) deadline: Instant,
+    /// The same deadline as the drain entries state it, Unix milliseconds.
+    pub(crate) deadline_unix_ms: u64,
+    /// Names of the entries that select the pool, sorted.
+    pub(crate) names: Vec<String>,
+}
+
+/// What a member announced in its latest accepted `poolHello`, with the drain its session
+/// computed for it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MemberAnnouncement {
+    /// The member's drain from the effective drain set; `None`: not draining (D-SG-23).
+    pub(crate) drain: Option<MemberDrain>,
+    /// The announced models the namespace declares (D-SEC-07).
+    pub(crate) models: BTreeSet<String>,
+    /// Stargate replica IDs the member reports reaching (D-DSC-05).
+    pub(crate) connected_stargates: BTreeSet<String>,
+    /// Generation of the announced declaration (D-PRL-02); `None` when it has none.
+    pub(crate) declaration_generation: Option<u64>,
+}
+
+/// One pool's drain as `/debug/state` reports it (D-SG-23, D-API-06).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolDrainReport {
+    pub(crate) pool_id: String,
+    pub(crate) drain: Option<PoolDrain>,
+    pub(crate) members: usize,
+    /// The members' running requests, summed; `None` when a member's count is not known.
+    pub(crate) in_flight: Option<u64>,
 }
 
 /// An accepted admission.
@@ -230,8 +291,8 @@ pub(crate) struct AdmittedMember {
     /// The member this one replaced (same replica ID, same or lower incarnation). The caller
     /// ends it before creating the new registration, so the replica is never counted twice.
     pub(crate) superseded: Option<Arc<PoolMember>>,
-    /// The pool's drain deadline, updated whenever any member's announcement changes it.
-    pub(crate) drain: watch::Receiver<Option<Instant>>,
+    /// The pool's drain, updated whenever any member's drain changes it.
+    pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
     /// Members of the pool after this admission.
     pub(crate) members: usize,
     /// Whether the pool entered the view with this admission (it was neither a member nor
@@ -362,9 +423,12 @@ pub(crate) struct LeaseTicket(u64);
 
 struct MemberRecord {
     member: Arc<PoolMember>,
-    /// This member's announced desired state; `None` until it announces. A member that
-    /// supersedes another of the same replica starts with that member's announcement.
-    drain: Option<AnnouncedDrain>,
+    /// This member's drain, as its session computed it from the effective drain set; `None`:
+    /// not draining. A member that supersedes another of the same replica starts with that
+    /// member's drain and models, so a reconnect does not flap the pool's drain.
+    drain: Option<MemberDrain>,
+    /// The member's announced and declared models.
+    models: BTreeSet<String>,
     /// Stargate replica IDs this member reported (D-DSC-05).
     connected_stargates: BTreeSet<String>,
     /// Generation of the declaration this member announces, from its latest `poolHello`
@@ -378,13 +442,7 @@ struct PoolEntry {
     /// Highest incarnation seen per replica ID while the pool is in the view.
     incarnations: HashMap<String, u64>,
     lease: Option<(LeaseTicket, Instant)>,
-    drain: watch::Sender<Option<Instant>>,
-    /// When a member of the pool first announced the current drain. Cleared only when no member
-    /// announces a drain and at least one member has announced `active`: it survives a member
-    /// leaving, the lease, and the re-admission of a draining member.
-    drain_started_at: Option<Instant>,
-    /// Deadline after `drain_started_at` for drains announced without one.
-    default_drain_deadline: Duration,
+    drain: watch::Sender<Option<PoolDrain>>,
 }
 
 impl PoolEntry {
@@ -395,46 +453,66 @@ impl PoolEntry {
             incarnations,
             lease: None,
             drain: watch::Sender::new(None),
-            drain_started_at: None,
-            default_drain_deadline: Duration::ZERO,
         }
     }
 
-    // D-SG-23 (SRD MDL-07): the pool drains while any member announces a drain; the earliest
-    // deadline wins, so a drain stops new conversations as soon as the first replica reads the
-    // new declaration (D-PERF-03). A drain without a deadline ends the pool's default deadline
-    // after the pool's first drain announcement, the same for every member, and it does not
-    // restart when a draining member reconnects.
-    fn publish_drain(&mut self, now: Instant) {
-        let announced = |wanted: fn(&AnnouncedDrain) -> bool| {
-            self.members
-                .values()
-                .any(|record| record.drain.as_ref().is_some_and(wanted))
-        };
-        let draining = announced(|drain| matches!(drain, AnnouncedDrain::Draining(_)));
-        let declared_active = announced(|drain| matches!(drain, AnnouncedDrain::Active));
-        if draining {
-            self.drain_started_at.get_or_insert(now);
-        } else if declared_active {
-            self.drain_started_at = None;
-        }
-        let default_deadline = self
-            .drain_started_at
-            .map(|started| started + self.default_drain_deadline);
-        let drain = self
+    // D-SG-23 (SRD MDL-07, UC-3): the pool drains while any member's drain is set, with the
+    // earliest deadline and every matching entry's name. Only the members' drains from the
+    // effective set enter; the deadline instant is fixed when the drain changes, so every
+    // session of the pool publishes the same value to placement. Logged once per pool change.
+    fn publish_drain(&mut self, pool_id: &str) {
+        let mut deadline_unix_ms: Option<u64> = None;
+        let mut names = BTreeSet::new();
+        for drain in self
             .members
             .values()
-            .filter_map(|record| match record.drain? {
-                AnnouncedDrain::Active => None,
-                AnnouncedDrain::Draining(Some(deadline)) => Some(deadline),
-                AnnouncedDrain::Draining(None) => default_deadline,
-            })
-            .min();
-        self.drain.send_if_modified(|current| {
-            let changed = *current != drain;
-            *current = drain;
-            changed
+            .filter_map(|record| record.drain.as_ref())
+        {
+            deadline_unix_ms = Some(deadline_unix_ms.map_or(drain.deadline_unix_ms, |current| {
+                current.min(drain.deadline_unix_ms)
+            }));
+            names.extend(drain.names.iter());
+        }
+        let wanted = deadline_unix_ms.map(|deadline_unix_ms| {
+            (
+                deadline_unix_ms,
+                names.into_iter().cloned().collect::<Vec<_>>(),
+            )
         });
+        self.drain.send_if_modified(|current| {
+            let unchanged = match (current.as_ref(), wanted.as_ref()) {
+                (None, None) => true,
+                (Some(current), Some((deadline_unix_ms, names))) => {
+                    current.deadline_unix_ms == *deadline_unix_ms && current.names == *names
+                }
+                _ => false,
+            };
+            if unchanged {
+                return false;
+            }
+            *current = wanted.map(|(deadline_unix_ms, names)| PoolDrain {
+                deadline: instant_at_unix_ms(deadline_unix_ms),
+                deadline_unix_ms,
+                names,
+            });
+            match current {
+                Some(drain) => info!(
+                    pool_id = %pool_id,
+                    drains = ?drain.names,
+                    deadline_unix_ms = drain.deadline_unix_ms,
+                    "pool draining: no new conversations; continuing turns until the deadline"
+                ),
+                None => info!(
+                    pool_id = %pool_id,
+                    "pool drain cleared: no connected member is selected by a drain entry"
+                ),
+            }
+            true
+        });
+    }
+
+    fn is_draining(&self) -> bool {
+        self.drain.borrow().is_some()
     }
 
     fn coverage(&self) -> usize {
@@ -561,6 +639,9 @@ pub(crate) struct PoolView {
     admissions: Mutex<HashMap<ReplicaKey, AdmissionLock>>,
     next_id: AtomicU64,
     metrics: Option<Arc<StargateMetrics>>,
+    /// Models every pool of which drains, as last published (D-SG-23, MDL-20). Locked only
+    /// with `table` held, after it.
+    without_capacity: Mutex<BTreeSet<String>>,
 }
 
 impl fmt::Debug for PoolView {
@@ -616,6 +697,47 @@ impl PoolView {
             }
             None => metrics.remove_pool_series(pool_id),
         }
+    }
+
+    // D-SG-23 (SRD MDL-20, SLO-07): draining pools, and models left without capacity (every
+    // pool serving them drains), after any change of members, models or drains.
+    fn publish_drains(&self, table: &PoolTable) {
+        let mut served: HashMap<&str, bool> = HashMap::new();
+        let mut draining = 0;
+        for pool in table.pools.values() {
+            let pool_draining = pool.is_draining();
+            draining += usize::from(pool_draining);
+            for model in pool
+                .members
+                .values()
+                .flat_map(|record| record.models.iter())
+            {
+                served
+                    .entry(model.as_str())
+                    .and_modify(|all_draining| *all_draining &= pool_draining)
+                    .or_insert(pool_draining);
+            }
+        }
+        let without: BTreeSet<String> = served
+            .into_iter()
+            .filter(|(_, all_draining)| *all_draining)
+            .map(|(model, _)| model.to_owned())
+            .collect();
+        let mut previous = self.without_capacity.lock();
+        for model in without.difference(&previous) {
+            warn!(
+                model_id = %model,
+                "every pool serving this model drains: no capacity for new conversations"
+            );
+        }
+        for model in previous.difference(&without) {
+            info!(model_id = %model, "a pool serving this model no longer drains");
+        }
+        if let Some(metrics) = &self.metrics {
+            metrics.set_l2_pools_draining(draining);
+            metrics.set_l2_models_without_capacity(without.len());
+        }
+        *previous = without;
     }
 
     // D-SG-08 (SRD DSC-07): the newest hello of a replica wins, in arrival order.
@@ -723,25 +845,33 @@ impl PoolView {
         pool.routing_key = admission.routing_key.map(ToOwned::to_owned);
         pool.lease = None;
         let member = Arc::new(PoolMember::new(&admission, session));
-        // D-SG-23 (SRD MDL-07): the replica's last announcement carries over to the member that
-        // replaces it, so a reconnect neither flaps the pool's drain nor restarts its default.
+        // D-SG-23 (SRD MDL-07): the replica's last drain and models carry over to the member
+        // that replaces it, so a reconnect does not flap the pool's drain before the new
+        // member's hello.
         let previous = pool.members.remove(admission.replica_id);
-        let (drain, connected_stargates) = previous
+        let (drain, models, connected_stargates) = previous
             .as_ref()
-            .map(|record| (record.drain, record.connected_stargates.clone()))
+            .map(|record| {
+                (
+                    record.drain.clone(),
+                    record.models.clone(),
+                    record.connected_stargates.clone(),
+                )
+            })
             .unwrap_or_default();
         pool.members.insert(
             admission.replica_id.to_owned(),
             MemberRecord {
                 member: member.clone(),
                 drain,
+                models,
                 connected_stargates,
                 generation: admission.declaration_generation,
             },
         );
         let superseded = previous.map(|record| record.member);
         pool.remember_incarnation(admission.replica_id, admission.incarnation);
-        pool.publish_drain(now);
+        pool.publish_drain(admission.pool_id);
         let admitted = AdmittedMember {
             member,
             superseded,
@@ -750,36 +880,95 @@ impl PoolView {
             joined,
         };
         self.publish_members(admission.pool_id, Some(pool));
+        self.publish_drains(&table);
         Ok(admitted)
     }
 
     // D-SG-23 (SRD MDL-07, UC-3); D-DSC-05 (SRD DSC-05, OBS-11); D-PRL-02 (SRD PRL-02, DSC-07).
-    /// Records a member's latest announcement: its desired state, the Stargate replicas it
+    /// Records a member's latest announcement: its drain, models, the Stargate replicas it
     /// reports, and the generation of the declaration it announces (which decides whether a
-    /// later withdrawal ends it). `default_drain_deadline` applies to drains announced without a
-    /// deadline. Returns the pool's drain deadline, or `None` when `member` is no longer current.
+    /// later withdrawal ends it). Returns the pool's drain, or `None` when `member` is no
+    /// longer current.
     pub(crate) fn announce(
         &self,
         member: &PoolMember,
-        drain: AnnouncedDrain,
-        default_drain_deadline: Duration,
-        connected_stargates: BTreeSet<String>,
-        declaration_generation: Option<u64>,
-    ) -> Option<Option<Instant>> {
+        announcement: MemberAnnouncement,
+    ) -> Option<Option<PoolDrain>> {
         let mut table = self.table.lock();
         let pool = table.pools.get_mut(&member.pool_id)?;
         let record = pool
             .members
             .get_mut(&member.replica_id)
             .filter(|record| record.member.session == member.session)?;
-        record.drain = Some(drain);
-        record.connected_stargates = connected_stargates;
-        record.generation = declaration_generation;
-        pool.default_drain_deadline = default_drain_deadline;
-        pool.publish_drain(Instant::now());
-        let drain = *pool.drain.borrow();
+        record.drain = announcement.drain;
+        record.models = announcement.models;
+        record.connected_stargates = announcement.connected_stargates;
+        record.generation = announcement.declaration_generation;
+        pool.publish_drain(&member.pool_id);
+        let drain = pool.drain.borrow().clone();
         self.publish_members(&member.pool_id, Some(pool));
+        self.publish_drains(&table);
         Some(drain)
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): a re-evaluated drain (the drain set changed, or the member's
+    // models or attributes did) reaches the pool without a hello.
+    /// Records `member`'s drain and models as its session re-evaluated them. Returns whether
+    /// anything changed; `false` also when `member` is no longer current.
+    pub(crate) fn set_member_drain(
+        &self,
+        member: &PoolMember,
+        drain: Option<MemberDrain>,
+        models: &BTreeSet<String>,
+    ) -> bool {
+        let mut table = self.table.lock();
+        let Some(pool) = table.pools.get_mut(&member.pool_id) else {
+            return false;
+        };
+        let Some(record) = pool
+            .members
+            .get_mut(&member.replica_id)
+            .filter(|record| record.member.session == member.session)
+        else {
+            return false;
+        };
+        if record.drain == drain && record.models == *models {
+            return false;
+        }
+        record.drain = drain;
+        record.models.clone_from(models);
+        pool.publish_drain(&member.pool_id);
+        self.publish_drains(&table);
+        true
+    }
+
+    // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05): drain state and completion inputs per
+    // pool, for the operator view.
+    /// Every pool in the view (members or lease) with its drain, members and summed in-flight
+    /// count, by pool ID.
+    pub(crate) fn drain_report(&self) -> Vec<PoolDrainReport> {
+        let table = self.table.lock();
+        let mut reports: Vec<PoolDrainReport> = table
+            .pools
+            .iter()
+            .map(|(pool_id, pool)| PoolDrainReport {
+                pool_id: pool_id.clone(),
+                drain: pool.drain.borrow().clone(),
+                members: pool.members.len(),
+                in_flight: pool
+                    .members
+                    .values()
+                    .map(|record| record.member.in_flight())
+                    .sum(),
+            })
+            .collect();
+        reports.sort_by(|left, right| left.pool_id.cmp(&right.pool_id));
+        reports
+    }
+
+    /// Models every pool of which drains (MDL-20), sorted.
+    pub(crate) fn models_without_capacity(&self) -> Vec<String> {
+        self.without_capacity.lock().iter().cloned().collect()
     }
 
     // D-DSC-05 (SRD DSC-05, OBS-11): the Stargate replicas each pool reports reaching.
@@ -826,7 +1015,7 @@ impl PoolView {
         }
         let now = Instant::now();
         pool.members.remove(&member.replica_id);
-        pool.publish_drain(now);
+        pool.publish_drain(&member.pool_id);
         let lease = pool.members.is_empty().then(|| {
             let ticket = LeaseTicket(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
             pool.lease = Some((ticket, now + lease));
@@ -837,6 +1026,7 @@ impl PoolView {
             members: pool.members.len(),
         };
         self.publish_members(&member.pool_id, Some(pool));
+        self.publish_drains(&table);
         released
     }
 
@@ -857,6 +1047,7 @@ impl PoolView {
         if expired {
             table.remove(pool_id, remember_for, Instant::now());
             self.publish_members(pool_id, None);
+            self.publish_drains(&table);
             if let Some(metrics) = &self.metrics {
                 metrics.pool_lease_expiries_total(pool_id).inc();
             }
@@ -911,9 +1102,10 @@ impl PoolView {
                 self.publish_members(pool_id, None);
             }
         } else if let Some(pool) = table.pools.get_mut(pool_id) {
-            pool.publish_drain(now);
+            pool.publish_drain(pool_id);
             self.publish_members(pool_id, Some(pool));
         }
+        self.publish_drains(&table);
         let ticket = TombstoneTicket(self.next_id());
         table.tombstones.insert(
             pool_id.to_owned(),
@@ -1182,10 +1374,10 @@ mod tests {
         // A reads the recreated declaration first and re-announces on its live stream.
         view.announce(
             &a.member,
-            AnnouncedDrain::Active,
-            Duration::from_secs(300),
-            BTreeSet::new(),
-            Some(8),
+            MemberAnnouncement {
+                declaration_generation: Some(8),
+                ..MemberAnnouncement::default()
+            },
         )
         .expect("current member");
 
@@ -1479,93 +1671,122 @@ mod tests {
         );
     }
 
-    // D-SG-23 (SRD MDL-07): the earliest drain deadline is the pool's; a drain without one
-    // counts the default from the pool's first drain announcement, for every member.
+    fn drain(deadline_unix_ms: u64, names: &[&str]) -> Option<MemberDrain> {
+        Some(MemberDrain {
+            deadline_unix_ms,
+            names: names.iter().map(|name| (*name).to_owned()).collect(),
+        })
+    }
+
+    fn models(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    // D-SG-23 (SRD MDL-07, UC-3): the pool drains while any member's drain is set, with the
+    // earliest deadline and every matching entry's name; it ends when no member's is.
     #[test]
     fn pool_drain_is_the_earliest_member_drain() {
         let view = PoolView::default();
         let a = view.admit(admission("p", "a", 1), |_| false).unwrap();
         let b = view.admit(admission("p", "b", 1), |_| false).unwrap();
-        let default = Duration::from_secs(300);
-        let now = Instant::now();
-        let late = now + Duration::from_secs(600);
-        let early = now + Duration::from_secs(30);
-        let announce = |member: &PoolMember, drain| {
-            view.announce(member, drain, default, BTreeSet::new(), None)
-                .expect("current member")
-        };
-        assert_eq!(
-            announce(&a.member, AnnouncedDrain::Draining(Some(late))),
-            Some(late)
+        let now = crate::drains::unix_now_ms();
+        let served = models(&["m"]);
+        assert!(view.set_member_drain(&a.member, drain(now + 600_000, &["late"]), &served));
+        assert!(view.set_member_drain(&b.member, drain(now + 30_000, &["early"]), &served));
+        let pool = a.drain.borrow().clone().expect("draining");
+        assert_eq!(pool.deadline_unix_ms, now + 30_000);
+        assert_eq!(pool.names, ["early", "late"]);
+        let left = pool.deadline.saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(29) && left <= Duration::from_secs(30),
+            "{left:?}"
         );
-        assert_eq!(
-            announce(&b.member, AnnouncedDrain::Draining(Some(early))),
-            Some(early)
+        assert!(
+            !view.set_member_drain(&b.member, drain(now + 30_000, &["early"]), &served),
+            "an unchanged drain changes nothing"
         );
-        assert_eq!(*a.drain.borrow(), Some(early));
-        let defaulted = announce(&b.member, AnnouncedDrain::Draining(None))
-            .expect("draining with the default deadline");
-        assert!(defaulted < late && defaulted >= now + default);
-        // A later member without a deadline gets the same default: it counts from the pool's
-        // first drain announcement.
-        let c = view.admit(admission("p", "c", 1), |_| false).unwrap();
-        std::thread::sleep(Duration::from_millis(5));
-        announce(&c.member, AnnouncedDrain::Draining(None));
-        assert_eq!(*c.drain.borrow(), Some(defaulted));
-        for member in [&a.member, &b.member, &c.member] {
-            announce(member, AnnouncedDrain::Active);
-        }
+        view.set_member_drain(&a.member, None, &served);
+        view.set_member_drain(&b.member, None, &served);
         assert_eq!(*a.drain.borrow(), None);
     }
 
-    // D-SG-23 (SRD MDL-07): the pool-wide default deadline does not restart when the only
-    // draining member reconnects (while still registered, or within the lease); an explicit
-    // `active` declaration ends the drain, and so does the last draining member leaving while
-    // another member declares `active`.
+    // D-SG-23 (SRD MDL-07): a reconnect of the only draining member keeps the pool's drain
+    // (and its deadline instant) until the new member's own drain replaces it.
     #[test]
-    fn drain_start_survives_reconnects_of_the_draining_member() {
+    fn a_reconnect_does_not_flap_the_pool_drain() {
         let view = PoolView::default();
-        let default = Duration::from_secs(300);
-        let announce = |member: &PoolMember, drain| {
-            view.announce(member, drain, default, BTreeSet::new(), None)
-                .expect("current member")
-        };
+        let served = models(&["m"]);
         let a = view.admit(admission("p", "r1", 1), |_| false).unwrap();
-        let b = view.admit(admission("p", "r2", 1), |_| false).unwrap();
-        announce(&b.member, AnnouncedDrain::Active);
-        let first = announce(&a.member, AnnouncedDrain::Draining(None)).expect("draining");
-
-        // Reconnect while the old member is still registered: no flap, same deadline.
-        let a2 = view.admit(admission("p", "r1", 1), |_| false).unwrap();
-        assert_eq!(*a2.drain.borrow(), Some(first), "inherited announcement");
-        std::thread::sleep(Duration::from_millis(5));
+        let now = crate::drains::unix_now_ms();
+        view.set_member_drain(&a.member, drain(now + 60_000, &["d"]), &served);
+        let before = a.drain.borrow().clone();
+        let again = view.admit(admission("p", "r1", 1), |_| false).unwrap();
+        assert_eq!(*again.drain.borrow(), before, "inherited, same instant");
+        view.announce(
+            &again.member,
+            MemberAnnouncement {
+                drain: drain(now + 60_000, &["d"]),
+                models: served.clone(),
+                ..MemberAnnouncement::default()
+            },
+        )
+        .expect("current member");
         assert_eq!(
-            announce(&a2.member, AnnouncedDrain::Draining(None)),
-            Some(first)
+            *again.drain.borrow(),
+            before,
+            "the same drain is not republished"
+        );
+    }
+
+    // D-SG-23 (SRD MDL-20, SLO-07): the drain gauges, and a model whose every pool drains has
+    // no capacity; completion inputs per pool.
+    #[test]
+    fn drain_gauges_and_report() {
+        let metrics = StargateMetrics::new().unwrap();
+        let view = PoolView::new(Some(metrics.clone()));
+        let gauge = |name: &str| {
+            metrics
+                .registry()
+                .gather()
+                .iter()
+                .find(|family| family.name() == format!("stargate_{name}"))
+                .map(|family| family.get_metric()[0].get_gauge().value())
+        };
+        let p = view.admit(admission("p", "a", 1), |_| false).unwrap();
+        let q = view.admit(admission("q", "a", 1), |_| false).unwrap();
+        let now = crate::drains::unix_now_ms();
+        view.set_member_drain(&p.member, None, &models(&["m", "n"]));
+        view.set_member_drain(&q.member, None, &models(&["m"]));
+        assert_eq!(gauge("l2_pools_draining"), Some(0.0));
+        view.set_member_drain(&p.member, drain(now + 60_000, &["d"]), &models(&["m", "n"]));
+        assert_eq!(gauge("l2_pools_draining"), Some(1.0));
+        assert_eq!(gauge("l2_models_without_capacity"), Some(1.0));
+        assert_eq!(view.models_without_capacity(), ["n"]);
+        view.set_member_drain(&q.member, drain(now, &["d"]), &models(&["m"]));
+        assert_eq!(view.models_without_capacity(), ["m", "n"]);
+        assert_eq!(gauge("l2_pools_draining"), Some(2.0));
+
+        p.member.set_in_flight(Some(3));
+        let report = view.drain_report();
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].pool_id, "p");
+        assert_eq!(report[0].in_flight, Some(3));
+        assert_eq!(report[1].in_flight, None, "q never reported");
+        assert_eq!(
+            report[1].drain.as_ref().map(|drain| drain.names.clone()),
+            Some(vec!["d".to_owned()])
         );
 
-        // Every member gone (lease), then the draining replica returns.
-        view.release(&b.member, LEASE);
-        assert!(view.release(&a2.member, LEASE).lease.is_some());
-        let a3 = view.admit(admission("p", "r1", 2), |_| false).unwrap();
+        view.release(&q.member, LEASE);
+        assert_eq!(view.models_without_capacity(), ["m", "n"], "p still drains");
         assert_eq!(
-            announce(&a3.member, AnnouncedDrain::Draining(None)),
-            Some(first)
+            gauge("l2_pools_draining"),
+            Some(1.0),
+            "a leased pool has no drain"
         );
-
-        // An explicit active declaration ends the drain; a new drain starts afresh.
-        assert_eq!(announce(&a3.member, AnnouncedDrain::Active), None);
-        std::thread::sleep(Duration::from_millis(5));
-        let restarted = announce(&a3.member, AnnouncedDrain::Draining(None)).unwrap();
-        assert!(restarted > first);
-
-        // The last draining member leaving while another declares active ends it too.
-        let b2 = view.admit(admission("p", "r2", 2), |_| false).unwrap();
-        announce(&b2.member, AnnouncedDrain::Active);
-        view.release(&a3.member, LEASE);
-        std::thread::sleep(Duration::from_millis(5));
-        let fresh = announce(&b2.member, AnnouncedDrain::Draining(None)).unwrap();
-        assert!(fresh > restarted);
+        let report = view.drain_report();
+        assert_eq!(report[1].members, 0);
+        assert_eq!(report[1].in_flight, Some(0), "no member, nothing in flight");
     }
 
     // D-SG-08 (SRD DSC-07): admissions of one replica are serialized.

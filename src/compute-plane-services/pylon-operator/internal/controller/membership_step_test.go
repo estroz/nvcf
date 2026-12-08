@@ -270,7 +270,7 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	require.NotNil(t, declaredAt)
 	until := declaredAt.Add(membership.NotAppliedGrace)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		"No transport pod reports a Stargate replica yet; Pylon is starting or dialing. L2Routable is False with reason NotMember if none does by "+
+		"No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by "+
 			until.UTC().Format(time.RFC3339))
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
 
@@ -289,7 +289,7 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	// reconciled.
 	f.now = until
 	f.mustReconcile()
-	msg := fmt.Sprintf("No transport pod reports a Stargate replica 3m0s after generation %d was declared at %s, so Pylon reaches no Stargate replica. "+
+	msg := fmt.Sprintf("No transport pod reports a Stargate replica 3m0s after generation %d was declared (%s), so Pylon reaches no Stargate replica. "+
 		"Check the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed) and that Stargate's QUIC ingress is reachable from the transport pods "+
 		"(for example a NetworkPolicy or firewall); the transport pods' logs show the dial errors", testGeneration, declaredAt.UTC().Format(time.RFC3339))
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", msg)
@@ -322,6 +322,83 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	m.set(members(map[string]bool{"sg-0": false}))
 	g.mustReconcile()
 	g.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a Pylon waiting for its backend's health
+// check exports no L2 metrics: its pool proxy has not started. That is
+// reported from readiness, WaitingForUpstream or Pending, never as a
+// connectivity failure, however long after the declaration. Read through
+// the real scrape.
+func TestPoolProxyNotStartedIsNeverNotMember(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	f.pylon.set("# TYPE pylon_http_requests_total counter\npylon_http_requests_total 0\n")
+	f.backend.health.Store(503)
+	f.mustReconcile()
+	declaredAt := f.endpoint().Status.L2.DeclaredAt
+	require.NotNil(t, declaredAt)
+
+	f.now = declaredAt.Add(time.Hour)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream",
+		"Ready is False and no transport pod has started its pool proxy: Pylon starts it, and joins L2, once the backend answers its health check")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
+
+	// Ready while Pylon's own health check has not passed yet: Pending,
+	// without a bound.
+	f.backend.health.Store(200)
+	for range 2 {
+		f.now = f.now.Add(time.Hour)
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
+	}
+	assert.Empty(t, conditionEvents(f.events(), "NotMember"), "never a connectivity failure")
+
+	// The proxy starts and joins.
+	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n")
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): the no-replica grace counts from the later
+// of the declaration and the earliest start of a running pod whose proxy
+// runs, so a routine restart long after the declaration is a fresh start,
+// while a set with an old pod listing nothing still fires.
+func TestNoStargateReplicaAfterARestart(t *testing.T) {
+	m := &fakeMembership{}
+	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
+	m.set(members(map[string]bool{"sg-0": true}))
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.events()
+
+	dialing := func(name string, started time.Time) membership.Pod {
+		return membership.Pod{Name: name, Running: true, Scraped: true, Started: started,
+			Sample: membership.Sample{Proxy: true, Stargates: map[string]bool{}}}
+	}
+	// A day later the pod restarts.
+	f.now = f.now.Add(24 * time.Hour)
+	restarted := f.now
+	m.set(membership.Snapshot{Pods: []membership.Pod{dialing("pylon-llama-a", restarted)}})
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	f.now = restarted.Add(membership.NotAppliedGrace - time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	assert.Empty(t, conditionEvents(f.events(), "NotMember", "Pending", "NotRoutable"), "a restart is no Warning")
+	f.now = restarted.Add(membership.NotAppliedGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "3m0s after the earliest running transport pod started")
+	assert.Len(t, conditionEvents(f.events(), "NotMember"), 1)
+
+	// A second pod, new, beside the old one listing nothing: still fired.
+	m.set(membership.Snapshot{Pods: []membership.Pod{dialing("pylon-llama-a", restarted), dialing("pylon-llama-b", f.now)}})
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	assert.Empty(t, conditionEvents(f.events(), "NotMember"))
 }
 
 func TestMembershipStepWithAFakeSource(t *testing.T) {

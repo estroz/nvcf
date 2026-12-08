@@ -144,17 +144,11 @@ type FastNegative struct {
 // they emit no new Warning while the refusal lasts.
 //
 // FastNegative returns the L2Routable verdict that precedes any scrape:
-// ScaledToZero, then NotAccepted, also while a refused pool is withdrawn in
-// place and its pods may still be members. ok is false otherwise, and the
+// NotAccepted, also while a refused pool is withdrawn in place and its pods
+// may still be members, then ScaledToZero. ok is false otherwise, and the
 // membership observer decides from the pods' metrics.
 func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	switch {
-	case s.ScaledToZero:
-		return FastNegative{
-			Reason: pylonv1alpha1.L2RoutableReasonScaledToZero,
-			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
-				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
-		}, true
 	case s.NotAccepted && s.Withdrawing:
 		return FastNegative{
 			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
@@ -165,6 +159,12 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 		return FastNegative{
 			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
 			Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero",
+		}, true
+	case s.ScaledToZero:
+		return FastNegative{
+			Reason: pylonv1alpha1.L2RoutableReasonScaledToZero,
+			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
+				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
 		}, true
 	}
 	return FastNegative{}, false

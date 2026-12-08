@@ -133,9 +133,9 @@ directives here.
   not given the GPU type, so a GPU type change does not roll the transport.
 - The transport step renders the declaration, sets `L2Accepted`, records
   `ReconcileContext.Transport` and sets the fast negatives of `L2Routable`
-  and `L2Coverage` (`ScaledToZero`, then `NotAccepted`, also while a refused
-  pool is withdrawn in place: status.l2 then shows what the latest read
-  after the removal found). When `rc.TransportFastNegative()` reports one,
+  and `L2Coverage` (`NotAccepted`, also while a refused pool is withdrawn in
+  place: status.l2 then shows what the latest read after the removal found;
+  then `ScaledToZero`). When `rc.TransportFastNegative()` reports one,
   later steps leave both alone; otherwise the membership step owns them. In
   a namespace being deleted the transport step writes nothing.
 - No reconcile waits on a transport pod's network: membership reads run in
@@ -317,14 +317,22 @@ Reasons, in order:
   undeclared), for `membership.NotAppliedGrace` (3 minutes) after
   `status.l2.declaredAt`, then False `DeclarationNotApplied` with a
   Warning (a pod being deleted is not counted: it has a deletionTimestamp
-  and drains); else Unknown `Pending` while no pod reports a Stargate
-  replica yet, for the same 3 minutes after `status.l2.declaredAt`, then
-  False `NotMember` with a Warning, naming the seed the pods dial
+  and drains); while no pod reports a Stargate replica
+  (`membership.unlisted`): when no pod exports Pylon's L2 series, its pool
+  proxy has not started (Pylon starts it only once the backend answers its
+  own health check, waiting up to `--upstream-health-wait-ms`), so
+  `WaitingForUpstream` while `Ready` is not True, else Unknown `Pending`,
+  never bounded and never a connectivity failure; otherwise Unknown
+  `Pending` for the same 3 minutes counted from the later of
+  `status.l2.declaredAt` and the earliest Pylon container start among the
+  running pods whose proxy runs (`Pod.Started`, so a routine restart is a
+  fresh start while an old pod listing nothing still counts), then False
+  `NotMember` with a Warning, naming the seed the pods dial
   (`transport.State.Seed`) and Stargate's QUIC ingress to check; else
   `WaitingForUpstream` while `Ready` is not True; else `NotMember`.
   `Pending` is always Unknown, never False, for both conditions, so a
-  starting pool emits no Warning, and it is bounded, so a pool that never
-  reaches Stargate is not silent. The pods' own L2 state
+  starting pool emits no Warning, and the dialing case is bounded, so a
+  pool that never reaches Stargate is not silent. The pods' own L2 state
   ranks above `WaitingForUpstream`, which is inferred from `Ready`; an older
   Pylon without the gauges never reads as not applied. `Member` and `NotMember` messages name the refusal codes the pods
   report, and so does an accepted `L2Accepted`; from an older Pylon

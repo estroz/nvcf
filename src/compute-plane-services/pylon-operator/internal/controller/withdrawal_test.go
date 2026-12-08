@@ -252,8 +252,11 @@ func TestRoutingKeyRemovalWithdrawsInPlace(t *testing.T) {
 		f.backend.setModels("other")
 		f.mustReconcile()
 		assert.Equal(t, int32(0), f.replicas(), "a wrong model is never served")
-		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ScaledToZero", "")
-		assert.NotContains(t, fmt.Sprint(f.events()), "PoolWithdraw")
+		// NotAccepted ranks above ScaledToZero: no reason change, no event.
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotAccepted", "")
+		events := fmt.Sprint(f.events())
+		assert.NotContains(t, events, "PoolWithdraw")
+		assert.NotContains(t, events, "ScaledToZero")
 	})
 }
 

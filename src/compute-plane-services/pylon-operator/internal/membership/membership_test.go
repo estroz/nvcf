@@ -409,17 +409,24 @@ func TestRoutable(t *testing.T) {
 			msg: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
 		},
 		{
-			name:   "nothing reported yet: Unknown, never False",
+			name:   "no pool proxy yet, backend not ready",
+			snap:   snapshot(running("a", map[string]bool{})),
+			status: metav1.ConditionFalse, reason: pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
+			msg: "Ready is False and no transport pod has started its pool proxy: Pylon starts it, and joins L2, once the backend answers its health check",
+		},
+		{
+			name:   "no pool proxy yet: Unknown, never False",
 			snap:   snapshot(running("a", map[string]bool{}), Pod{Name: "b", Running: true, Reused: true, Sample: Sample{Stargates: map[string]bool{}}}),
 			ready:  true,
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
+			msg: "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check. " +
+				"If this lasts while Ready is True, check the transport pods' logs",
 		},
 		{
-			name:   "nothing reported yet ranks above waiting for the backend",
-			snap:   snapshot(running("a", map[string]bool{})),
+			name:   "nothing reported yet: Unknown, above waiting for the backend",
+			snap:   snapshot(Pod{Name: "a", Running: true, Scraped: true, Sample: Sample{Proxy: true, Stargates: map[string]bool{}}}),
 			status: metav1.ConditionUnknown, reason: pylonv1alpha1.L2RoutableReasonPending,
-			msg: "No transport pod reports a Stargate replica yet; Pylon is starting or dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
+			msg: "No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by 2026-12-07T12:03:00Z",
 		},
 		{
 			name:   "listed, member of none",
@@ -666,4 +673,27 @@ func TestReadMarksTerminatingPods(t *testing.T) {
 	assert.True(t, snap.Pods[1].Terminating)
 	assert.True(t, snap.Pods[1].Scraped, "a pod being deleted is still read")
 	assert.Equal(t, 2, snap.MemberPods())
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): a pod's start is its Pylon container's
+// current start, which restarts the no-replica grace.
+func TestReadPylonStart(t *testing.T) {
+	p := newFakePylons(t)
+	p.expose("pylon-llama-a", map[string]bool{})
+	p.expose("pylon-llama-b", map[string]bool{})
+	started := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	a := pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1")
+	a.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started.Add(time.Hour))}}},
+		{Name: transport.ContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(started)}}},
+	}
+	b := pod("pylon-llama-b", corev1.PodRunning, "10.0.0.2")
+	b.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: transport.ContainerName, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}},
+	}
+	snap, err := newObserver(t, p, nil, transportObjects(a, b)...).Read(context.Background(), target)
+	require.NoError(t, err)
+	require.Len(t, snap.Pods, 2)
+	assert.True(t, snap.Pods[0].Started.Equal(started), "the Pylon container, not the sidecar")
+	assert.True(t, snap.Pods[1].Started.IsZero(), "not running")
 }

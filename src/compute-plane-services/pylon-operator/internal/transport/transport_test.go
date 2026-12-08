@@ -1343,12 +1343,17 @@ func TestFastNegative(t *testing.T) {
 			},
 		},
 		{
-			name:  "scaled to zero comes first",
-			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
+			name:  "scaled to zero",
+			state: State{DeploymentName: "d", ScaledToZero: true},
 			want: &FastNegative{
 				Reason:  pylonv1alpha1.L2RoutableReasonScaledToZero,
 				Message: `Transport Deployment "d" is scaled to zero while Ready is False with reason ModelNameMismatch`,
 			},
+		},
+		{
+			name:  "not accepted comes first",
+			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so no pool runs and the transport is scaled to zero"},
 		},
 	}
 	for _, tt := range tests {

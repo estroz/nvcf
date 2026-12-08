@@ -136,6 +136,10 @@ type Pod struct {
 	// Terminating is true when the pod is being deleted (it has a
 	// deletionTimestamp), still running through its shutdown drain.
 	Terminating bool
+	// Started is when the pod's Pylon container last started
+	// (status.containerStatuses[].state.running.startedAt); zero when it is
+	// not running or unknown.
+	Started time.Time
 	// Scraped is true when the pod's metrics were read in this observation.
 	Scraped bool
 	// Reused is true when this scrape failed and Sample is the pod's last
@@ -539,7 +543,7 @@ func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 	var wg sync.WaitGroup
 	for i := range items {
 		pod := &items[i]
-		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning, Terminating: pod.DeletionTimestamp != nil}
+		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning, Terminating: pod.DeletionTimestamp != nil, Started: pylonStarted(pod)}
 		if !pods[i].Running || pod.Status.PodIP == "" {
 			continue
 		}
@@ -617,6 +621,17 @@ type Verdict[R ~string] struct {
 // which it is False with reason NotMember.
 const NotAppliedGrace = 3 * time.Minute
 
+// pylonStarted is when pod's Pylon container last started; zero when it is
+// not running.
+func pylonStarted(pod *corev1.Pod) time.Time {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == transport.ContainerName && c.State.Running != nil {
+			return c.State.Running.StartedAt.Time
+		}
+	}
+	return time.Time{}
+}
+
 // D-DEP-12 (SRD MDL-15, MDL-02): routable means at least one replica is a
 // member of at least one Stargate replica.
 //
@@ -635,9 +650,10 @@ const NotAppliedGrace = 3 * time.Minute
 //     applied the declared generation (Snapshot.NotApplied), until
 //     NotAppliedGrace after it was declared (st.DeclaredAt; now when
 //     unknown), then False with DeclarationNotApplied;
-//   - Unknown with Pending while no pod reports a Stargate replica yet,
-//     until NotAppliedGrace after the generation was declared, then False
-//     with NotMember, naming the seed and Stargate's ingress to check;
+//   - while no pod reports a Stargate replica: WaitingForUpstream or
+//     Unknown with Pending while no pod has started its pool proxy, else
+//     Unknown with Pending for NotAppliedGrace, then False with NotMember
+//     (unlisted);
 //   - WaitingForUpstream while Ready is not True, since Pylon waits for the
 //     backend before it joins;
 //   - NotMember otherwise.
@@ -722,34 +738,7 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		}
 	}
 	if len(listed) == 0 {
-		// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never
-		// False, so a pool that is starting emits no Warning; bounded, so a
-		// pool that never reaches Stargate is not silent.
-		declared := st.DeclaredAt
-		if declared.IsZero() {
-			declared = now
-		}
-		seed := st.Seed
-		if seed == "" {
-			seed = "the L2 seed"
-		}
-		until := declared.Add(NotAppliedGrace)
-		if now.Before(until) {
-			return Verdict[pylonv1alpha1.L2RoutableReason]{
-				Status: metav1.ConditionUnknown,
-				Reason: pylonv1alpha1.L2RoutableReasonPending,
-				Message: fmt.Sprintf("No transport pod reports a Stargate replica yet; Pylon is starting or dialing. "+
-					"L2Routable is False with reason %s if none does by %s", pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)),
-			}
-		}
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-			Message: fmt.Sprintf("No transport pod reports a Stargate replica %s after generation %d was declared at %s, so Pylon reaches no Stargate replica. "+
-				"Check %s and that Stargate's QUIC ingress is reachable from the transport pods (for example a NetworkPolicy or firewall); "+
-				"the transport pods' logs show the dial errors",
-				NotAppliedGrace, st.Generation, declared.UTC().Format(time.RFC3339), seed),
-		}
+		return unlisted(s, ready, st, now)
 	}
 	if !ready {
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
@@ -767,6 +756,84 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member: the announcement is pending or Stargate refused it. "+
 			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry",
 			describe(listed)),
+	}
+}
+
+// D-DEP-12 (SRD MDL-15, OBS-11): Pending is always Unknown, never False, so
+// a pool that is starting emits no Warning; a pod whose pool proxy has not
+// started is reported from readiness, never as a connectivity failure; and
+// pods whose proxies run but reach no Stargate replica are bounded, so a
+// pool that never reaches Stargate is not silent.
+//
+// unlisted is L2Routable while no transport pod reports a Stargate replica
+// (every running pod's reading is known):
+//   - no pod exports Pylon's L2 series: Pylon has not started its pool
+//     proxy, which it does once the backend answers its own health check
+//     (it may wait up to --upstream-health-wait-ms). WaitingForUpstream
+//     while Ready is not True, else Unknown with Pending, without a bound;
+//   - otherwise Unknown with Pending until NotAppliedGrace after the later
+//     of the generation's declaration (st.DeclaredAt; now when unknown) and
+//     the earliest start of a running pod whose proxy runs, so a routine
+//     restart is a fresh start while a pod that has listed nothing for
+//     longer still counts; then False with NotMember, naming the seed and
+//     Stargate's ingress to check.
+func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
+	var proxies []Pod
+	for _, p := range s.Pods {
+		if p.Running && p.Known() && p.Sample.Proxy {
+			proxies = append(proxies, p)
+		}
+	}
+	if len(proxies) == 0 {
+		if !ready {
+			return Verdict[pylonv1alpha1.L2RoutableReason]{
+				Status: metav1.ConditionFalse,
+				Reason: pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
+				Message: "Ready is False and no transport pod has started its pool proxy: " +
+					"Pylon starts it, and joins L2, once the backend answers its health check",
+			}
+		}
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionUnknown,
+			Reason: pylonv1alpha1.L2RoutableReasonPending,
+			Message: "No transport pod has started its pool proxy yet (they export no L2 metrics): " +
+				"Pylon starts it once the backend answers Pylon's own health check. If this lasts while Ready is True, check the transport pods' logs",
+		}
+	}
+	since := st.DeclaredAt
+	what := fmt.Sprintf("generation %d was declared", st.Generation)
+	if since.IsZero() {
+		since, what = now, "the operator first saw no Stargate replica"
+	}
+	var started time.Time
+	for _, p := range proxies {
+		if !p.Started.IsZero() && (started.IsZero() || p.Started.Before(started)) {
+			started = p.Started
+		}
+	}
+	if started.After(since) {
+		since, what = started, "the earliest running transport pod started"
+	}
+	until := since.Add(NotAppliedGrace)
+	if now.Before(until) {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{
+			Status: metav1.ConditionUnknown,
+			Reason: pylonv1alpha1.L2RoutableReasonPending,
+			Message: fmt.Sprintf("No transport pod reports a Stargate replica yet; Pylon is dialing. "+
+				"L2Routable is False with reason %s if none does by %s", pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)),
+		}
+	}
+	seed := st.Seed
+	if seed == "" {
+		seed = "the L2 seed"
+	}
+	return Verdict[pylonv1alpha1.L2RoutableReason]{
+		Status: metav1.ConditionFalse,
+		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
+		Message: fmt.Sprintf("No transport pod reports a Stargate replica %s after %s (%s), so Pylon reaches no Stargate replica. "+
+			"Check %s and that Stargate's QUIC ingress is reachable from the transport pods (for example a NetworkPolicy or firewall); "+
+			"the transport pods' logs show the dial errors",
+			NotAppliedGrace, what, since.UTC().Format(time.RFC3339), seed),
 	}
 }
 

@@ -246,12 +246,16 @@ member, `L2Routable` stays True and its message names the pods that have
 not applied the declaration. When the discovery seed refuses the pool's
 credential, no Stargate replica is listed and `L2Routable` is `NotMember`
 with `not_authorized`; the seed is not counted as a Stargate replica.
-`Pending` is always `Unknown`, never `False`: while no transport pod reports
-a Stargate replica yet, both `L2Routable` and `L2Coverage` read `Unknown`
-with reason `Pending`, without a Warning, for three minutes after the
-generation was declared. After that `L2Routable` is `False` with reason
-`NotMember` and a Warning; the message names the seed the pods dial
-(`l2.discoverySeed` or `l2.seeds`) and Stargate's QUIC ingress to check. While the declaration is
+`Pending` is always `Unknown`, never `False`. Pylon starts its pool proxy, and
+exports its L2 metrics, only once the backend answers its health check; until
+then `L2Routable` is `WaitingForUpstream` while `Ready` is `False`, else
+`Pending`, however long the backend takes to start. While the pods' proxies
+run but report no Stargate replica, both `L2Routable` and `L2Coverage` read
+`Unknown` with reason `Pending`, without a Warning, for three minutes from the
+later of the generation's declaration and the earliest start of a running
+transport pod. After that `L2Routable` is `False` with reason `NotMember` and
+a Warning; the message names the seed the pods dial (`l2.discoverySeed` or
+`l2.seeds`) and Stargate's QUIC ingress to check. While the declaration is
 refused (`L2Accepted` `False`, for example without the routing key label),
 during the withdrawal and after it, `L2Routable` reads `False`
 (`NotAccepted`) and `L2Coverage` `False` (`NotRoutable`), whatever the pods

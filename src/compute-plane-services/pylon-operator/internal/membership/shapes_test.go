@@ -405,3 +405,63 @@ func TestNotAppliedTerminatingAndNamed(t *testing.T) {
 	undeclared.Generation = 0
 	assert.NotContains(t, Routable(snapshot(older, member), true, undeclared, written).Message, "have not applied", "no declared generation")
 }
+
+// D-DEP-12 (SRD MDL-15, OBS-11): while no pod reports a Stargate replica, a
+// pod whose pool proxy has not started (no L2 series: Pylon waits for its
+// backend's health check) is reported from readiness and never bounded;
+// pods whose proxies run are Pending for NotAppliedGrace from the later of
+// the declaration and the earliest start of a running proxy pod, then
+// NotMember.
+func TestUnlisted(t *testing.T) {
+	declaredAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := transport.State{DeploymentName: "pylon-llama", DesiredReplicas: 2, Generation: declared, DeclaredAt: declaredAt,
+		Seed: "the L2 discovery seed https://seed.example (--l2-discovery-seed)"}
+	later := declaredAt.Add(24 * time.Hour)
+	noProxy := Pod{Name: "pylon-llama-a", Running: true, Scraped: true, Started: declaredAt, Sample: Sample{Stargates: map[string]bool{}}}
+	dialing := func(name string, started time.Time) Pod {
+		return Pod{Name: name, Running: true, Scraped: true, Started: started, Sample: Sample{Proxy: true, Stargates: map[string]bool{}, Withdrawal: &Withdrawal{}}}
+	}
+
+	// The pool proxy has not started: never NotMember, never bounded.
+	v := Routable(snapshot(noProxy), false, st, later)
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonWaitingForUpstream, v.Reason)
+	v = Routable(snapshot(noProxy), true, st, later)
+	assert.Equal(t, metav1.ConditionUnknown, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, v.Reason)
+	assert.Contains(t, v.Message, "No transport pod has started its pool proxy yet")
+
+	// Dialing from the declaration on: Pending for the grace, then NotMember.
+	pod := dialing("pylon-llama-a", declaredAt.Add(-time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod), false, st, declaredAt.Add(NotAppliedGrace-time.Second)).Reason)
+	v = Routable(snapshot(pod), false, st, declaredAt.Add(NotAppliedGrace))
+	assert.Equal(t, metav1.ConditionFalse, v.Status)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Equal(t, "No transport pod reports a Stargate replica 3m0s after generation 1796083200000 was declared (2026-12-07T12:00:00Z), "+
+		"so Pylon reaches no Stargate replica. Check the L2 discovery seed https://seed.example (--l2-discovery-seed) and that Stargate's QUIC ingress "+
+		"is reachable from the transport pods (for example a NetworkPolicy or firewall); the transport pods' logs show the dial errors", v.Message)
+
+	// A routine restart long after the declaration is a fresh start.
+	restarted := later.Add(-time.Minute)
+	pod = dialing("pylon-llama-a", restarted)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod), true, st, later).Reason)
+	v = Routable(snapshot(pod), true, st, restarted.Add(NotAppliedGrace))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, v.Reason)
+	assert.Contains(t, v.Message, "3m0s after the earliest running transport pod started (2026-12-08T11:59:00Z)")
+
+	// A set that includes an old pod listing nothing is not starting.
+	old := dialing("pylon-llama-b", declaredAt.Add(time.Hour))
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(pod, old), true, st, later).Reason)
+	// A pod whose proxy has not started does not anchor the clock, however
+	// long it has run.
+	waiting := noProxy
+	waiting.Name = "pylon-llama-c"
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(pod, waiting), true, st, later).Reason)
+	// An unknown start leaves the declaration.
+	unknown := dialing("pylon-llama-a", time.Time{})
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonNotMember, Routable(snapshot(unknown), true, st, later).Reason)
+	// An unknown declaration counts from now: never early.
+	noDeclaredAt := st
+	noDeclaredAt.DeclaredAt = time.Time{}
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonPending, Routable(snapshot(unknown), true, noDeclaredAt, later).Reason)
+}

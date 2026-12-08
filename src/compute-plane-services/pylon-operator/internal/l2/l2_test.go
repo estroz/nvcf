@@ -245,24 +245,23 @@ func TestRenderGolden(t *testing.T) {
 	got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection, FeatureStatefulResponses})
 	require.Nil(t, refusal)
 	want := `{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",` +
-		`"models":[{"name":"meta/llama-3.1-8b-instruct<&>"}],"desired_state":"active","weight":40,"generation":1796342400000}` + "\n"
+		`"models":[{"name":"meta/llama-3.1-8b-instruct<&>"}],"weight":40,"generation":1796342400000}` + "\n"
 	assert.Equal(t, want, got.JSON)
 	assert.Equal(t, []DroppedFeature{{FeatureStatefulResponses, DropUnsupported}, {FeatureTokenInput, DropUnsupported}}, got.Dropped)
 	assert.Equal(t, Declaration{
-		BackendKind:  "openai_http",
-		Features:     []string{FeatureKVAwareSelection},
-		RoutingKey:   "tenant-a",
-		Models:       []Model{{Name: "meta/llama-3.1-8b-instruct<&>"}},
-		DesiredState: "active",
-		Weight:       ptr.To[int32](40),
-		Generation:   1796342400000,
+		BackendKind: "openai_http",
+		Features:    []string{FeatureKVAwareSelection},
+		RoutingKey:  "tenant-a",
+		Models:      []Model{{Name: "meta/llama-3.1-8b-instruct<&>"}},
+		Weight:      ptr.To[int32](40),
+		Generation:  1796342400000,
 	}, got.Declaration)
 
 	// Without spec.l2: no features, and no weight, which Stargate reads as 100.
 	minimal, refusal := Render(endpoint(), teamA, nil)
 	require.Nil(t, refusal)
 	assert.Equal(t, `{"backend_kind":"openai_http","features":[],"routing_key":"tenant-a",`+
-		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"desired_state":"active","generation":1796342400000}`+"\n", minimal.JSON)
+		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"generation":1796342400000}`+"\n", minimal.JSON)
 	assert.Empty(t, minimal.Dropped)
 
 	// Weight 0 is a weight, not an absent one.
@@ -273,10 +272,24 @@ func TestRenderGolden(t *testing.T) {
 	assert.Contains(t, z.JSON, `"weight":0,`)
 }
 
-// The desired state has one source, which a platform drain (not implemented
-// here) will extend.
-func TestDesiredStateIsActive(t *testing.T) {
-	assert.Equal(t, "active", desiredState())
+// D-SG-23 (SRD MDL-07, DSC-11): drains are managed top-down by Stargate, so
+// the declaration carries no desired state and no drain keys.
+func TestRenderedDeclarationHasNoDesiredState(t *testing.T) {
+	for name, ep := range map[string]*pylonv1alpha1.InferenceEndpoint{
+		"no spec.l2": endpoint(),
+		"tuned": func() *pylonv1alpha1.InferenceEndpoint {
+			e := endpoint()
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{FeatureKVAwareSelection}, Weight: ptr.To[int32](40)}
+			return e
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection})
+			require.Nil(t, refusal)
+			assert.NotContains(t, got.JSON, "desired_state")
+			assert.NotContains(t, got.JSON, "drain_")
+		})
+	}
 }
 
 // D-DEP-08 (SRD MDL-13): without the namespace's routing key label no pool is
@@ -360,7 +373,8 @@ func TestOwnerCannotSetOperatorOwnedFields(t *testing.T) {
 			require.Nil(t, refusal)
 			assert.Equal(t, "tenant-a", got.Declaration.RoutingKey)
 			assert.Equal(t, created.UnixMilli(), got.Declaration.Generation)
-			assert.Equal(t, "active", got.Declaration.DesiredState)
+			assert.NotContains(t, got.JSON, "desired_state", "the declaration carries no desired state")
+			assert.NotContains(t, got.JSON, "draining")
 			assert.Equal(t, "openai_http", got.Declaration.BackendKind)
 			assert.Equal(t, []Model{{Name: "m"}}, got.Declaration.Models)
 		})

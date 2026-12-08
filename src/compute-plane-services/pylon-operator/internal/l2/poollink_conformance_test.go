@@ -45,6 +45,12 @@ import (
 // The copy is proven against those fixtures first, then every declaration the
 // operator renders is parsed with it.
 //
+// D-SG-23 (SRD MDL-07, DSC-11): drains are managed top-down by Stargate, so
+// pool-link accepts the keys desired_state, drain_started_unix_ms and
+// drain_deadline_unix_ms only as deprecated input and ignores them. The copy
+// checks their JSON types, as serde does, and applies no rule to their values.
+// pool-link's own fixtures with "draining" stay valid input.
+//
 // Not copied: serde's refusal of a duplicate key (encoding/json keeps the last
 // one; the operator never writes one) and the poolHello size check, which
 // MaxDeclarationBytes bounds well below.
@@ -57,15 +63,16 @@ const (
 )
 
 type poolLinkFile struct {
-	BackendKind         *string              `json:"backend_kind"`
-	Features            []string             `json:"features"`
-	RoutingKey          *string              `json:"routing_key"`
-	Models              *[]poolLinkFileModel `json:"models"`
-	DesiredState        *string              `json:"desired_state"`
-	DrainStartedUnixMs  *uint64              `json:"drain_started_unix_ms"`
-	DrainDeadlineUnixMs *uint64              `json:"drain_deadline_unix_ms"`
-	Weight              *uint8               `json:"weight"`
-	Generation          *uint64              `json:"generation"`
+	BackendKind *string              `json:"backend_kind"`
+	Features    []string             `json:"features"`
+	RoutingKey  *string              `json:"routing_key"`
+	Models      *[]poolLinkFileModel `json:"models"`
+	// Deprecated and ignored: already-rendered files carry desired_state.
+	DesiredState        *string `json:"desired_state"`
+	DrainStartedUnixMs  *uint64 `json:"drain_started_unix_ms"`
+	DrainDeadlineUnixMs *uint64 `json:"drain_deadline_unix_ms"`
+	Weight              *uint8  `json:"weight"`
+	Generation          *uint64 `json:"generation"`
 }
 
 type poolLinkFileModel struct {
@@ -80,8 +87,6 @@ type poolLinkParsed struct {
 	UnknownFeatures []string
 	RoutingKey      *string
 	Models          []string
-	Draining        bool
-	DrainDeadline   *uint64
 	Weight          *uint8
 	Generation      *uint64
 }
@@ -141,28 +146,6 @@ func poolLinkParse(text, backendKind string) (poolLinkParsed, error) {
 			return poolLinkParsed{}, fmt.Errorf("model %q has more than %d metadata entries", *m.Name, poolLinkMaxMetadataPerModel)
 		}
 		p.Models = append(p.Models, *m.Name)
-	}
-	state := "active"
-	if f.DesiredState != nil {
-		state = *f.DesiredState
-	}
-	switch state {
-	case "active":
-		if f.DrainStartedUnixMs != nil || f.DrainDeadlineUnixMs != nil {
-			return poolLinkParsed{}, errors.New("drain_started_unix_ms and drain_deadline_unix_ms need desired_state draining")
-		}
-	case "draining":
-		p.Draining = true
-		switch {
-		case f.DrainDeadlineUnixMs != nil:
-			p.DrainDeadline = f.DrainDeadlineUnixMs
-		case f.DrainStartedUnixMs != nil:
-			p.DrainDeadline = ptr.To(*f.DrainStartedUnixMs + 300_000)
-		default:
-			return poolLinkParsed{}, errors.New("a draining pool needs drain_deadline_unix_ms or drain_started_unix_ms")
-		}
-	default:
-		return poolLinkParsed{}, fmt.Errorf("unknown variant %q, expected `active` or `draining`", state)
 	}
 	for _, name := range f.Features {
 		if KnownFeature(name) {
@@ -228,8 +211,6 @@ func TestPoolLinkCopyAcceptsTheFixtures(t *testing.T) {
 		UnknownFeatures: []string{"from_the_future"},
 		RoutingKey:      ptr.To("team-a"),
 		Models:          []string{"model-a", "model-b"},
-		Draining:        true,
-		DrainDeadline:   ptr.To[uint64](1000 + 300_000),
 		Weight:          ptr.To[uint8](40),
 		Generation:      ptr.To[uint64](1_796_083_200_000),
 	}, every)
@@ -259,6 +240,21 @@ func TestPoolLinkCopyAcceptsTheFixtures(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{FeatureKVAwareSelection, FeatureStatefulResponses}, pylon.Features)
 	assert.Nil(t, pylon.Generation)
+
+	// The deprecated drain keys are accepted and ignored, alone or together:
+	// the result is the same as without them.
+	plain, err := poolLinkParse(`{"models": [{"name": "a"}]}`, "dynamo")
+	require.NoError(t, err)
+	for _, text := range []string{
+		`{"desired_state": "draining", "models": [{"name": "a"}]}`,
+		`{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}`,
+		`{"desired_state": "active", "drain_started_unix_ms": 1, "models": [{"name": "a"}]}`,
+		`{"desired_state": "draining", "drain_started_unix_ms": 1000, "drain_deadline_unix_ms": 2000, "models": [{"name": "a"}]}`,
+	} {
+		got, err := poolLinkParse(text, "dynamo")
+		require.NoError(t, err, text)
+		assert.Equal(t, plain, got, text)
+	}
 }
 
 // The copy refuses what pool-link and Pylon refuse, for the same reason.
@@ -272,8 +268,6 @@ func TestPoolLinkCopyRefusesTheFixtures(t *testing.T) {
 		{`{"backend_kind": "openai_http", "models": [{"name": "a"}]}`, "expected dynamo"},
 		{`{"backend_kind": "triton", "models": [{"name": "a"}]}`, "unknown backend kind"},
 		{`{"routing_key": "", "models": [{"name": "a"}]}`, "routing_key"},
-		{`{"desired_state": "draining", "models": [{"name": "a"}]}`, "draining pool needs"},
-		{`{"drain_deadline_unix_ms": 5, "models": [{"name": "a"}]}`, "need desired_state draining"},
 		{`{"weight": 101, "models": [{"name": "a"}]}`, "weight"},
 		{`{"generation": 0, "models": [{"name": "a"}]}`, "generation must be at least 1"},
 		{`{"generation": -1, "models": [{"name": "a"}]}`, "invalid value"},
@@ -328,7 +322,7 @@ func TestRenderedDeclarationsParseWithPoolLinkRules(t *testing.T) {
 			assert.Empty(t, parsed.UnknownFeatures, "the operator announces only known features")
 			assert.Equal(t, ptr.To("tenant-a"), parsed.RoutingKey)
 			assert.Equal(t, []string{ep.Spec.ModelName}, parsed.Models)
-			assert.False(t, parsed.Draining)
+			assert.NotContains(t, got.JSON, "desired_state")
 			if assert.NotNil(t, parsed.Generation) {
 				assert.Equal(t, uint64(ep.CreationTimestamp.UnixMilli()), *parsed.Generation)
 			}

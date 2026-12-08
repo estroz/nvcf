@@ -197,8 +197,10 @@ directives here.
   the status replaces it, once per bad write. The arithmetic saturates at
   `math.MaxInt64`. With both lost, the next declaration is a
   first declaration again and takes the current time, above any tombstone
-  of the old pool. `desired_state` is always `active` (see
-  `l2.desiredState`); the platform drain (L2Drain) is not implemented.
+  of the old pool. The declaration carries no
+  `desired_state`: drains are managed top-down by Stargate (SDD D-SG-23).
+  pool-link still accepts `desired_state`, `drain_started_unix_ms` and
+  `drain_deadline_unix_ms` as deprecated, ignored input.
 - `status.l2.declaredAt` is when the current generation was declared: it
   moves when the generation changes (a first declaration, or one after a
   withdrawal), and when it is missing or `withdrawnAt` is set (a lost status

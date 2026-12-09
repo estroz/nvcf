@@ -12,6 +12,7 @@ Run from the repository root:
     python3 -m unittest discover -s deploy/stacks/l2-e2e/tests
 """
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -1870,7 +1871,7 @@ class PoolChartTest(unittest.TestCase):
 
 
 class DrainHarnessTest(unittest.TestCase):
-    """D-SG-23 (SRD MDL-07, DSC-11, RES-12, PER-07, UC-3): the drain entry builders, the readers of
+    """D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3): the drain entry builders, the readers of
     /debug/state and metrics, and the analysis the drain scenarios run on their samples."""
 
     PYL, DYN = "pool-pylon/l2-e2e/pool-proxy", "pool-dyn/l2-e2e/pool-proxy"
@@ -1984,7 +1985,8 @@ class DrainHarnessTest(unittest.TestCase):
         self.assertFalse(l2.pool_is_draining(st, "not/a/pool"))
         self.assertIsNone(l2.drain_pool(st, "not/a/pool"))
         self.assertEqual(l2.drain_entry(st, "e2e-a")["state"], "in_force")
-        self.assertEqual(l2.drain_entry(st, "bad")["name"], "e2e-bad")   # a key without the suffix is found by part of its name
+        self.assertIsNone(l2.drain_entry(st, "bad"))                      # exact names only ...
+        self.assertEqual(l2.drain_entry(st, "bad", partial=True)["name"], "e2e-bad")   # ... unless asked (a key without the suffix)
         self.assertIsNone(l2.drain_entry(st, "e2e-missing"))
         self.assertEqual(l2.draining_pools({}), set())
         self.assertEqual(l2.drains_of(None), {})
@@ -2168,7 +2170,7 @@ class DrainHarnessTest(unittest.TestCase):
 
 
 class DrainOperatorViewTest(unittest.TestCase):
-    """D-SG-23 (SRD MDL-20, UC-3, OBS-05): the pool attributes, model impact and drain frame as
+    """D-SG-23 (SRD MDL-20, UC-3) and D-API-06 (SRD OBS-05): the pool attributes, model impact and drain frame as
     the final /debug/state and metrics show them."""
 
     PYL = "pool-pylon/l2-e2e/pool-proxy"
@@ -2217,6 +2219,161 @@ class DrainOperatorViewTest(unittest.TestCase):
         st = {"drains": {"pools": [self.row(in_view=False)]}}
         self.assertTrue(l2.pool_is_draining(st, self.PYL))
         self.assertFalse(l2.drain_pool(st, self.PYL)["in_view"])
+
+
+class DrainReviewFixesTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-07, MDL-20, DSC-11, RES-12, UC-3): the clock skew, the Role rule that is held back, the
+    ConfigMap errors that must not be swallowed, and the stale-state cleanup the scenario runner does."""
+
+    def test_skew_is_the_cluster_stamp_minus_the_middle_of_the_write(self):
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T10:00:00.500Z", 1796810400.0, 1796810401.0), 0.0)
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T10:00:03.000Z", 1796810400.0, 1796810401.0), 2.5)
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T09:59:57.000Z", 1796810400.0, 1796810401.0), -3.5)
+
+    def test_deadlines_and_checks_use_the_cluster_clock(self):
+        with mock.patch.object(l2, "CLOCK_SKEW_S", 7.0):
+            self.assertAlmostEqual(l2.cluster_time(100.0), 107.0)
+            self.assertAlmostEqual(l2.cluster_time() - time.time(), 7.0, places=1)
+            # an instant 30 s ahead on the cluster's clock is 23 s ahead on the host's
+            self.assertAlmostEqual(l2.wall_to_mono(l2.cluster_time() + 30) - time.monotonic(), 30.0, places=1)
+            t = time.monotonic() - 5
+            self.assertAlmostEqual(l2.mono_to_wall(t), l2.cluster_time() - 5, places=1)
+        with mock.patch.object(l2, "CLOCK_SKEW_S", 0.0):
+            self.assertAlmostEqual(l2.wall_to_mono(time.time() + 12) - time.monotonic(), 12.0, places=1)
+
+    def test_the_drain_rule_is_the_only_one_removed_from_the_role(self):
+        pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}
+        drains = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["l2-drains", "l2-drains-breakglass"],
+                  "verbs": ["get", "list", "watch"]}
+        other_cm = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["something-else"], "verbs": ["get"]}
+        self.assertEqual(l2.rules_without_drains([pods, drains, other_cm]), [pods, other_cm])
+        self.assertEqual(l2.rules_without_drains([pods]), [pods])
+
+    def test_revoke_keeps_the_original_rules_and_restore_puts_them_back(self):
+        a = l2.BY_NAME["l2-a"]
+        pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}
+        drains = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["l2-drains"], "verbs": ["get"]}
+        role = {"metadata": {"name": "llm-request-router-pod-reader"}, "rules": [pods, drains]}
+        patches = []
+
+        def kubectl(ctx, *args, **kw):
+            if args[:3] == ("-n", l2.NAMESPACE, "get"):
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": [role]}), "")
+            patches.append(json.loads(args[args.index("-p") + 1]))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(l2, "STATE_DIR", Path(tmp.name)), mock.patch.object(l2, "kubectl", kubectl):
+            self.assertFalse(l2.drain_rbac_restore(a))                       # nothing revoked: nothing to do
+            self.assertEqual(l2.drain_rbac_revoke(a), "llm-request-router-pod-reader")
+            self.assertEqual(patches[-1], {"rules": [pods]})
+            self.assertTrue(l2.drain_rbac_file(a).exists())
+            self.assertTrue(l2.drain_rbac_restore(a))
+            self.assertEqual(patches[-1], {"rules": [pods, drains]})
+            self.assertFalse(l2.drain_rbac_file(a).exists())
+
+    def test_revoke_without_the_rule_is_an_error(self):
+        a = l2.BY_NAME["l2-a"]
+        role = {"metadata": {"name": "r"}, "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}]}
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, json.dumps({"items": [role]}), "")):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_rbac_revoke(a)
+
+    def test_a_kubectl_error_other_than_not_found_is_not_an_empty_configmap(self):
+        a = l2.BY_NAME["l2-a"]
+        def fake(stderr, code=1):
+            return lambda *a_, **k: subprocess.CompletedProcess(a_, code, "{}", stderr)
+        with mock.patch.object(l2, "kubectl", fake('Error from server (NotFound): configmaps "l2-drains" not found')):
+            self.assertEqual(l2.drain_get(a, "managed"), {})
+        with mock.patch.object(l2, "kubectl", fake("Unable to connect to the server: net/http: request canceled")):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_get(a, "managed")
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, json.dumps({"data": {"k": "v"}}), "")):
+            self.assertEqual(l2.drain_get(a, "managed"), {"k": "v"})
+        self.assertTrue(l2.is_not_found('Error from server (NotFound): x'))
+        self.assertFalse(l2.is_not_found("Error from server (Forbidden): configmaps is forbidden"))
+
+    def test_cleanup_never_raises_over_the_real_failure(self):
+        with mock.patch.object(l2, "drain_clear", side_effect=RuntimeError("boom")):
+            l2.drain_clear_all()   # no exception
+
+    def test_the_runner_clears_stale_drain_state_before_every_scenario_but_the_operator_ones(self):
+        calls = []
+        ran = []
+        args = mock.Mock(name_="x")
+        for name, expect in (("conversation", True), ("drain-eject", True), ("op-status", False)):
+            calls.clear()
+            args.name = name
+            with mock.patch.object(l2, "clear_stale_drain_state", lambda: calls.append(1)), \
+                    mock.patch.dict(l2.SCENARIOS, {name: (lambda a_: ran.append(name), "x")}):
+                l2.cmd_scenario(args)
+            self.assertEqual(bool(calls), expect, name)
+
+    def test_stale_state_cleanup_restores_the_role_then_clears_entries_on_the_l2_path_only(self):
+        order = []
+        with mock.patch.object(l2, "drain_rbac_restore_all", lambda: order.append("rbac")), \
+                mock.patch.object(l2, "drain_clear_all", lambda: order.append("entries")):
+            with mock.patch.object(l2, "l2_path", return_value=True):
+                l2.clear_stale_drain_state()
+            self.assertEqual(order, ["rbac", "entries"])
+            order.clear()
+            with mock.patch.object(l2, "l2_path", return_value=False):
+                l2.clear_stale_drain_state()
+            self.assertEqual(order, [])
+
+    def test_withdraw_checks_read_the_proxy_container_of_the_mode(self):
+        pool = l2.BY_NAME["pool-dyn"]
+        seen = []
+
+        def kubectl(ctx, *args, **kw):
+            seen.append(args[args.index("-c") + 1])
+            return subprocess.CompletedProcess(args, 0, "L2 pool declaration deleted", "")
+        with mock.patch.object(l2, "pool_kind", return_value="dynamo"), mock.patch.object(l2, "kubectl", kubectl):
+            with mock.patch.object(l2, "operators_mode", return_value=True):
+                self.assertTrue(l2.proxy_withdrew(pool, "pod", 10))
+            with mock.patch.object(l2, "operators_mode", return_value=False):
+                self.assertTrue(l2.proxy_withdrew(pool, "pod", 10))
+        self.assertEqual(seen, ["main", "frontend"])
+
+    def test_the_watch_outage_scenario_is_registered_and_tagged(self):
+        self.assertIn("drain-watch-outage", l2.SCENARIOS)
+        doc = l2.scenario_drain_watch_outage.__doc__
+        self.assertIn("D-TST-03 (SRD RES-05)", doc)
+        self.assertIn("D-SG-23 (SRD", doc)
+        self.assertGreater(l2.WATCH_OUTAGE_WAIT_S, 290)   # the apiserver ends an open watch after 290 s at most
+
+    def test_no_drain_tag_cites_an_srd_id_the_design_item_does_not_cover(self):
+        text = (STACK / "scripts/l2.py").read_text() + (STACK / "tests/test_l2.py").read_text()
+        for line in text.splitlines():
+            if "D-SG-23 (SRD" in line:
+                ids = line.split("D-SG-23 (SRD", 1)[1].split(")", 1)[0]
+                for srd in re.findall(r"[A-Z]+-\d+", ids):
+                    self.assertIn(srd, {"MDL-07", "MDL-20", "DSC-11", "RES-12", "SLO-07", "MDL-08", "UC-3"}, line)
+            self.assertNotRegex(line, r"D-TST-03 \(SRD RES-05, RES-12")
+
+    def test_the_replacement_prober_records_what_it_reads(self):
+        class Fwd:
+            ports = {8000: 1, 9090: 2}
+
+            def close(self):
+                pass
+        pool = "p/n/s"
+        state = {"drains": {"synced": True, "pools": [{"pool_id": pool, "in_view": True, "draining": True}]}}
+        body = "stargate_l2_drain_synced 1\nstargate_l2_drain_watch_errors_total{source=\"managed\"} 3\n"
+        with contextlib.ExitStack() as stack:
+            rep = l2.Replacement(l2.BY_NAME["l2-a"], ("old",), pool, stack)
+            with mock.patch.object(l2, "stargate_pods", return_value=["old", "new"]), \
+                    mock.patch.object(l2, "Forward", lambda *a_, **k: Fwd()), \
+                    mock.patch.object(l2, "http_status", return_value=200), \
+                    mock.patch.object(l2, "replica_state", return_value=state), \
+                    mock.patch.object(l2, "http_get", return_value=body), \
+                    mock.patch.object(l2, "chat", return_value={"headers": {"x-stargate-cluster-id": "other"}, "status": 200}), \
+                    mock.patch.object(l2.time, "sleep"):
+                self.assertTrue(rep.poll())
+        self.assertEqual(rep.pod, "new")
+        p = rep.probes[0]
+        self.assertEqual((p["ready"], p["synced"], p["synced_metric"], p["watch_errors"], p["pool"]), (200, True, 1.0, 3.0, "other"))
+        self.assertTrue(rep.t_first and rep.t_synced and rep.t_in_view and rep.t_ready)
 
 
 if __name__ == "__main__":

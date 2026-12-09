@@ -9,7 +9,7 @@ and [pool authentication](pool-authentication.md).
 
 Design items (L2 SDD): D-PXY-01 to D-PXY-08 and D-PXY-12 (SDD 3.5); D-PRL-01
 to D-PRL-05 (SDD 3.6); D-DSC-02 to D-DSC-04 (SDD 3.7); D-SEC-02, D-SEC-03,
-D-SEC-08 (SDD 4.7); D-SG-04 (SDD 3.2); D-DEP-01 (SDD 2.1). Requirements: SRD
+D-SEC-08 (SDD 4.7); D-SG-04, D-SG-23 (SDD 3.2, 3.4); D-DEP-01 (SDD 2.1). Requirements: SRD
 PXY-01 to PXY-09, PXY-14, PRL-01 to PRL-07, DSC-02, DSC-07, DSC-09, RES-03, RES-07,
 SEC-L2-02, PSA-01, PSA-02, PSA-06, PSA-13, ING-08, SEL-08.
 
@@ -149,7 +149,8 @@ D-DEP-01):
 - `desired_state`, `drain_started_unix_ms` and `drain_deadline_unix_ms` are
   deprecated: accepted, so files rendered by older operators still read, and
   ignored. Pool drains come from Stargate's drain set, which tells the pool in a
-  `drain` control frame (D-SG-23, [Pool control stream](pool-control-stream.md)).
+  `drain` control frame (D-SG-23, [L2 top-down drains](l2-drains.md),
+  [Pool control stream](pool-control-stream.md)).
 - `weight` is 0 to 100.
 - `generation`: optional, at least 1, set by the automation that renders the
   file (the owning resource's creation time in Unix milliseconds), never by
@@ -247,6 +248,23 @@ replicas; every other label takes a fixed set of values.
 A withdrawn Pylon closes its tunnels and has no other ingress on this path,
 so it turns unready until it rejoins ([Withdraw](#withdraw)); the SDD keeps a
 withdrawn Dynamo frontend ready only because it still serves direct clients.
+
+## Pool Drain
+
+A pool drain is decided by Stargate, from its drain ConfigMaps
+([L2 top-down drains](l2-drains.md)); Pylon neither starts nor refuses one.
+Stargate tells the pool in a `drain` control frame (protocol 3, sent to a proxy
+that negotiated version 3). Each control stream keeps the latest `drain` frame
+of its Stargate replica. While that frame says `draining`, Pylon reports every
+announced model that is `active` as `draining` on that stream, and only on that
+stream: a break-glass drain written in one region does not take the pool out of
+rotation in the others, and a Stargate that sent no `drain` sees no change.
+Pylon's admission does not change: it still serves whatever Stargate sends and
+refuses nothing for the pool drain, because it cannot tell a new conversation
+from a continuing turn; Stargate keeps new conversations away until the
+deadline and moves continuing turns after it. The stored drain goes with its
+stream. A Pylon on protocol 2 gets no `drain` frame; the pool drains in
+Stargate all the same.
 
 ## Shutdown
 

@@ -12,6 +12,7 @@ Run from the repository root:
     python3 -m unittest discover -s deploy/stacks/l2-e2e/tests
 """
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -1867,6 +1868,627 @@ class PoolChartTest(unittest.TestCase):
         out = self.render(1)
         self.assertIn("kind: StatefulSet", out)
         self.assertNotIn("kind: Deployment", out)
+
+
+class DrainHarnessTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3): the drain entry builders, the readers of
+    /debug/state and metrics, and the analysis the drain scenarios run on their samples."""
+
+    PYL, DYN = "pool-pylon/l2-e2e/pool-proxy", "pool-dyn/l2-e2e/pool-proxy"
+
+    def test_times_are_rfc3339_utc_with_milliseconds_and_round_trip(self):
+        self.assertEqual(l2.rfc3339_utc(0), "1970-01-01T00:00:00.000Z")
+        self.assertEqual(l2.rfc3339_utc(1796810400.25), "2026-12-09T10:00:00.250Z")
+        for t in (0.0, 1796810400.25, 1796810400.999):
+            self.assertAlmostEqual(l2.parse_rfc3339(l2.rfc3339_utc(t)), t, places=3)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T10:00:00Z"), 1796810400.0)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T12:00:00+02:00"), 1796810400.0)
+        self.assertEqual(l2.parse_rfc3339("2026-12-09T08:30:00-01:30"), 1796810400.0)
+        for bad in ("", "2026-12-09", "2026-12-09T10:00:00", "soon"):
+            with self.assertRaises(ValueError):
+                l2.parse_rfc3339(bad)
+
+    def test_entry_yaml_has_the_documented_fields(self):
+        text = l2.drain_entry_yaml("driver upgrade, INC-1", {"pools": [self.PYL], "regions": ["b", "c"]},
+                                   deadline=1796810400.0, ends_at="2026-12-09T18:00:00Z")
+        self.assertEqual(text, 'reason: "driver upgrade, INC-1"\nselect:\n'
+                               f'  pools: ["{self.PYL}"]\n  regions: ["b", "c"]\n'
+                               'deadline: "2026-12-09T10:00:00.000Z"\nendsAt: "2026-12-09T18:00:00Z"\n')
+        bare = l2.drain_entry_yaml("r", {"clusters": ["c"]})
+        self.assertNotIn("deadline", bare)
+        self.assertNotIn("endsAt", bare)
+
+    def test_entry_yaml_parses_as_yaml_when_pyyaml_is_there(self):
+        yaml = None
+        try:
+            import yaml  # noqa: F811
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        text = l2.drain_entry_yaml('quote " and \\ and: colon', {"models": ["a/b"], "routingKeys": [""]},
+                                   deadline=100.5, ends_at=200.0, extra={"unknown": ["x"]})
+        doc = yaml.safe_load(text)
+        self.assertEqual(doc["reason"], 'quote " and \\ and: colon')
+        self.assertEqual(doc["select"], {"models": ["a/b"], "routingKeys": [""]})
+        self.assertEqual(doc["deadline"], "1970-01-01T00:01:40.500Z")
+        self.assertEqual(doc["endsAt"], "1970-01-01T00:03:20.000Z")
+        self.assertEqual(doc["unknown"], ["x"])
+        self.assertEqual(yaml.safe_load(l2.drain_entry_yaml("r", {}))["select"], {})
+        self.assertNotIn("reason", yaml.safe_load(l2.drain_entry_yaml(None, {"pools": ["p"]})))
+
+    def test_malformed_times_and_unknown_fields_can_be_written_for_the_invalid_cases(self):
+        text = l2.drain_entry_yaml("r", {"pools": ["p"]}, deadline="tomorrow", extra={"deadlin": "x"})
+        self.assertIn('deadline: "tomorrow"', text)
+        self.assertIn('deadlin: "x"', text)
+
+    def test_keys_manifests_and_patches(self):
+        self.assertEqual(l2.drain_key("e2e-a"), "e2e-a.yaml")
+        self.assertEqual(l2.drain_key("e2e-a.yaml"), "e2e-a.yaml")
+        m = l2.drain_configmap_manifest("breakglass", {"e2e-a.yaml": "x: 1\n"})
+        self.assertEqual((m["kind"], m["metadata"]["name"], m["metadata"]["namespace"]),
+                         ("ConfigMap", "l2-drains-breakglass", l2.NAMESPACE))
+        self.assertEqual(m["data"], {"e2e-a.yaml": "x: 1\n"})
+        self.assertEqual(l2.drain_configmap_manifest("managed")["metadata"]["name"], "l2-drains")
+        self.assertNotIn("data", l2.drain_configmap_manifest("managed"))
+        self.assertEqual(l2.drain_merge_patch({"e2e-a.yaml": None, "e2e-b.yaml": "t"}),
+                         {"data": {"e2e-a.yaml": None, "e2e-b.yaml": "t"}})
+
+    def test_the_configmap_names_are_the_charts_defaults(self):
+        values = (l2.REPO_ROOT / "deploy/helm/llm-request-router/llm-request-router/values.yaml").read_text()
+        for name in l2.DRAIN_CONFIGMAPS.values():
+            self.assertIn(name, values)
+
+    def test_patch_creates_the_configmap_when_it_is_missing_and_never_otherwise(self):
+        a = l2.BY_NAME["l2-a"]
+        calls = []
+
+        def kubectl(ctx, *args, **kw):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 1, "", 'Error from server (NotFound): configmaps "l2-drains" not found')
+        with mock.patch.object(l2, "kubectl", kubectl), mock.patch.object(l2, "apply_json") as apply_json:
+            l2.drain_set(a, "managed", "e2e-x", "reason: r\n")
+            created = apply_json.call_args[0][1]
+        self.assertEqual(created["data"], {"e2e-x.yaml": "reason: r\n"})
+        self.assertEqual(calls[0][:5], ("-n", l2.NAMESPACE, "patch", "configmap", "l2-drains"))
+        self.assertEqual(json.loads(calls[0][calls[0].index("-p") + 1]), {"data": {"e2e-x.yaml": "reason: r\n"}})
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, "", "")), \
+                mock.patch.object(l2, "apply_json") as apply_json:
+            l2.drain_remove(a, "managed", "e2e-x")
+        apply_json.assert_not_called()
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 1, "", "Forbidden")), \
+                mock.patch.object(l2, "apply_json"):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_set(a, "managed", "e2e-x", "t")
+
+    def test_clear_removes_only_the_harness_keys(self):
+        a = l2.BY_NAME["l2-a"]
+        data = {"managed": {"e2e-a.yaml": "x", "argo.yaml": "y"}, "breakglass": {"e2e-nosuffix": "z"}}
+        patches = []
+        with mock.patch.object(l2, "drain_get", lambda c, source: data[source]), \
+                mock.patch.object(l2, "drain_patch", lambda c, source, ch: patches.append((source, ch))):
+            removed = l2.drain_clear(a)
+        self.assertEqual(removed, ["e2e-a.yaml", "e2e-nosuffix"])
+        self.assertEqual(patches, [("managed", {"e2e-a.yaml": None}), ("breakglass", {"e2e-nosuffix": None})])
+
+    STATE = {"drains": {"enabled": True, "synced": True, "models_without_capacity": [],
+                        "entries": [{"name": "e2e-a", "source": "managed", "state": "in_force", "reason": "r"},
+                                    {"name": "e2e-bad", "source": "managed", "state": "invalid", "error": "unknown field"}],
+                        "pools": [{"pool_id": PYL, "draining": True, "deadline": "2026-12-09T10:00:00Z", "names": ["e2e-a"],
+                                   "members": 2, "in_flight": 0, "complete": True},
+                                  {"pool_id": DYN, "draining": False, "deadline": None, "names": [], "members": 1,
+                                   "in_flight": 0, "complete": False}]}}
+
+    def test_state_readers(self):
+        st = self.STATE
+        self.assertEqual(l2.draining_pools(st), {self.PYL})
+        self.assertTrue(l2.pool_is_draining(st, self.PYL))
+        self.assertFalse(l2.pool_is_draining(st, self.DYN))
+        self.assertFalse(l2.pool_is_draining(st, "not/a/pool"))
+        self.assertIsNone(l2.drain_pool(st, "not/a/pool"))
+        self.assertEqual(l2.drain_entry(st, "e2e-a")["state"], "in_force")
+        self.assertIsNone(l2.drain_entry(st, "bad"))                      # exact names only ...
+        self.assertEqual(l2.drain_entry(st, "bad", partial=True)["name"], "e2e-bad")   # ... unless asked (a key without the suffix)
+        self.assertIsNone(l2.drain_entry(st, "e2e-missing"))
+        self.assertEqual(l2.draining_pools({}), set())
+        self.assertEqual(l2.drains_of(None), {})
+
+    def test_the_complete_flag_follows_its_rule(self):
+        deadline = "2026-12-09T10:00:00Z"
+        t = l2.parse_rfc3339(deadline)
+
+        def row(**kw):
+            return {"draining": True, "deadline": deadline, "in_flight": 3, "complete": False, **kw}
+        check = l2.drain_complete_consistent
+        self.assertTrue(check(row(), t - 30))                              # running requests, before the deadline
+        self.assertFalse(check(row(complete=True), t - 30))                # complete with work in flight
+        self.assertTrue(check(row(in_flight=0, complete=True), t - 30))    # nothing in flight
+        self.assertFalse(check(row(in_flight=0), t - 30))                  # nothing in flight but not complete
+        self.assertTrue(check(row(complete=True), t + 5))                  # the deadline passed
+        self.assertFalse(check(row(), t + 5))
+        self.assertTrue(check(row(in_flight=None), t - 30))                # unknown count: only the deadline counts
+        self.assertTrue(check(row(in_flight=None, complete=True), t - 30))
+        self.assertTrue(check(row(complete=True), t - 0.5))                # inside the 1 s clock margin either way
+        self.assertTrue(check(row(), t - 0.5))
+        self.assertTrue(check({"draining": False, "complete": False}, t))
+        self.assertTrue(check(None, t))
+
+    BODY = (
+        "# HELP stargate_l2_drain_entries x\n"
+        'stargate_l2_drain_entries{source="managed",state="in_force"} 1\n'
+        'stargate_l2_drain_entries{source="managed",state="invalid"} 3\n'
+        'stargate_l2_drain_entries{source="breakglass",state="expired"} 1\n'
+        "stargate_l2_pools_draining 2\n"
+        "stargate_l2_drain_synced 1\n"
+        'stargate_l2_drain_watch_errors_total{source="managed"} 0\n'
+        'stargate_pool_members{pool_id="a/b/c"} 2\n')
+
+    def test_metric_readers(self):
+        self.assertEqual(l2.drain_entry_gauges(self.BODY),
+                         {("managed", "in_force"): 1, ("managed", "invalid"): 3, ("breakglass", "expired"): 1})
+        self.assertEqual(l2.metric_value(self.BODY, "l2_pools_draining"), 2)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_entries", source="managed"), 4)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_entries", source="managed", state="invalid"), 3)
+        self.assertEqual(l2.metric_value(self.BODY, "l2_models_without_capacity"), 0)    # never set: no series
+        self.assertEqual(l2.metric_value(self.BODY, "l2_drain_synced"), 1)
+        self.assertEqual(l2.drain_entry_gauges("llm_request_router_l2_drain_entries{source=\"managed\",state=\"in_force\"} 2\n"),
+                         {("managed", "in_force"): 2})
+        self.assertEqual(l2.metric_value(self.BODY, "pool_members", pool_id="a/b/c"), 2)
+
+    def result(self, t, pool, ok=True):
+        return (t, ok, 200 if ok else 503, "srv", None, pool)
+
+    def test_landing_lag_is_measured_from_the_apply_and_ignores_what_came_before_or_after(self):
+        rows = [self.result(1, self.PYL), self.result(10.5, self.PYL), self.result(12, self.DYN),
+                self.result(11.2, self.PYL), self.result(40, self.PYL)]
+        self.assertAlmostEqual(l2.last_landing_lag(rows, self.PYL, 10.0, until=30), 1.2)
+        self.assertAlmostEqual(l2.last_landing_lag(rows, self.PYL, 10.0), 30.0)
+        self.assertIsNone(l2.last_landing_lag(rows, self.PYL, 41.0))
+        self.assertEqual(len(l2.landings(rows, self.PYL, 10.0, 11.2)), 1)
+        self.assertEqual(len(l2.landings([self.result(5, self.PYL, ok=False)], self.PYL)), 1)   # a refused request still shows where it went
+
+    def test_late_landings_use_each_replicas_own_time_and_a_replica_that_never_showed_it_counts_from_zero(self):
+        a_rows = [self.result(5.5, self.PYL), self.result(6.5, self.PYL)]
+        b_rows = [self.result(5.5, self.PYL)]
+        late = l2.landings_late([a_rows, b_rows], self.PYL, {"l2-a/x": 5.0, "l2-b/y": None}, ["l2-a/x", "l2-b/y"])
+        self.assertEqual([(k, r[0]) for k, r in late], [("l2-a/x", 6.5), ("l2-b/y", 5.5)])
+        self.assertEqual(l2.landings_late([a_rows], self.PYL, {"l2-a/x": 5.0}, ["l2-a/x"], until=6.0), [])
+
+    def test_percentile(self):
+        self.assertIsNone(l2.percentile([], 0.99))
+        self.assertEqual(l2.percentile([3.0], 0.99), 3.0)
+        self.assertEqual(l2.percentile([1, 2, 3, 4, 5], 0.5), 3)
+        self.assertEqual(l2.percentile([5, 1], 1.0), 5)
+        self.assertAlmostEqual(l2.percentile([0, 10], 0.99), 9.9)
+
+    def turn(self, t, pool, ok=True):
+        return {"t": t, "pool": pool, "ok": ok, "status": 200 if ok else 503}
+
+    def test_turns_stay_on_the_pool_until_the_deadline_and_move_after_it(self):
+        good = [self.turn(t, self.PYL) for t in (0, 20, 55)] + [self.turn(t, self.DYN) for t in (64, 70)]
+        problems, summary = l2.turn_problems(good, self.PYL, 60.0)
+        self.assertEqual(problems, [])
+        self.assertEqual((summary["last_on"], summary["first_off"], summary["turns"]), (-5.0, 4.0, 5))
+        # the margins: 3 s before the deadline and 5 s after are not asserted
+        edge = [self.turn(58, self.DYN), self.turn(64, self.PYL)]
+        self.assertEqual(l2.turn_problems(edge, self.PYL, 60.0)[0], [])
+        early = l2.turn_problems([self.turn(20, self.DYN)], self.PYL, 60.0)[0]
+        self.assertEqual(len(early), 1)
+        self.assertIn("before the deadline went to", early[0])
+        late = l2.turn_problems([self.turn(70, self.PYL)], self.PYL, 60.0)[0]
+        self.assertEqual(len(late), 1)
+        self.assertIn("after the deadline still went to", late[0])
+        failed = l2.turn_problems([self.turn(10, None, ok=False)], self.PYL, 60.0)[0]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("failed", failed[0])
+
+    def test_an_eject_has_no_turns_allowed_after_the_bound(self):
+        before = [self.turn(1, self.PYL), self.turn(9.9, self.PYL)]
+        after = [self.turn(10.5, self.DYN), self.turn(11, self.DYN)]
+        self.assertEqual(l2.turn_problems(before + after, self.PYL, 10.0, before=0.0, after=5.0)[0], [])
+        self.assertEqual(len(l2.turn_problems(before + [self.turn(16, self.PYL)], self.PYL, 10.0, before=0.0, after=5.0)[0]), 1)
+        self.assertEqual(len(l2.turn_problems([self.turn(9.0, self.DYN)], self.PYL, 10.0, before=0.0, after=5.0)[0]), 1)
+
+    @staticmethod
+    def selects(select, pool):
+        """A mirror of the documented selector semantics (D-SG-23): values ORed within a field, set
+        fields ANDed, `models` matches a pool serving any listed model."""
+        def field(key, value):
+            return not select.get(key) or value in select[key]
+        return (field("pools", pool["pool_id"]) and field("clusters", pool["cluster"]) and field("regions", pool["region"])
+                and field("routingKeys", pool["routing_key"])
+                and (not select.get("models") or any(m in select["models"] for m in pool["models"])))
+
+    def test_selector_cases_expect_what_the_documented_semantics_select(self):
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        pools = [{"pool_id": self.PYL, "cluster": pylon.name, "region": pylon.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]},
+                 {"pool_id": self.DYN, "cluster": dyn.name, "region": dyn.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]}]
+        cases = l2.selector_cases(pylon, dyn, self.PYL, self.DYN)
+        self.assertGreaterEqual(len(cases), 8)
+        for label, select, expected in cases:
+            got = {p["pool_id"] for p in pools if self.selects(select, p)}
+            self.assertEqual(got, expected, label)
+        fields = {f for _, select, _ in cases for f in select}
+        self.assertEqual(fields, {"pools", "clusters", "regions", "models", "routingKeys"})
+        self.assertTrue(any(not e for _, _, e in cases) and any(len(e) == 2 for _, _, e in cases))
+        self.assertNotEqual(pylon.region, dyn.region)
+
+    def test_every_selector_case_is_a_valid_entry(self):
+        yaml = None
+        try:
+            import yaml  # noqa: F811
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        for label, select, _ in l2.selector_cases(pylon, dyn, self.PYL, self.DYN):
+            doc = yaml.safe_load(l2.drain_entry_yaml("r", select))
+            self.assertEqual(doc["select"], select, label)
+
+    def test_the_drain_scenarios_are_registered_and_the_deadline_stub_is_replaced(self):
+        for name in ("drain-topdown", "drain-eject", "drain-breakglass", "drain-selector", "drain-restart", "drain-deadline"):
+            self.assertIn(name, l2.SCENARIOS)
+            self.assertNotIn("skeleton", (l2.SCENARIOS[name][0].__doc__ or ""))
+        self.assertIs(l2.SCENARIOS["drain"][0], l2.scenario_drain)   # the SIGTERM drain is unchanged
+        for name in ("drain-topdown", "drain-eject", "drain-breakglass", "drain-selector", "drain-restart", "drain-deadline"):
+            doc = l2.SCENARIOS[name][0].__doc__
+            self.assertIn("D-TST-03 (SRD", doc)
+            self.assertIn("D-SG-23 (SRD", doc)
+
+    def test_the_bounds_match_the_contract(self):
+        self.assertEqual(l2.DRAIN_NEW_BOUND_S, 10.0)
+        self.assertEqual(l2.DRAIN_BREAKGLASS_MAX_S, 4 * 3600)
+        self.assertLess(l2.DRAIN_BREAKGLASS_S, l2.DRAIN_BREAKGLASS_MAX_S)
+
+    def test_the_l2_path_turns_drains_on_in_both_clusters_and_the_grpc_path_does_not(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        written = {}
+
+        def fake_write(name, values):
+            written[name] = values
+            return Path(tmp.name) / "v.json"
+        imgs = {"stargate": "r/stargate@sha256:a", "stargate-dev-auth": "r/auth@sha256:b", "otel-collector": "r/o@sha256:c"}
+        a, b = l2.BY_NAME["l2-a"], l2.BY_NAME["l2-b"]
+        for path in (True, False):
+            for c, peer in ((a, b), (b, a)):
+                written.clear()
+                with mock.patch.object(l2, "l2_path", return_value=path), \
+                        mock.patch.object(l2, "write_values", fake_write), \
+                        mock.patch.object(l2, "node_ip", lambda c_: "172.21.0.4"), \
+                        mock.patch.object(l2, "credentials", lambda: {"serviceToken": "s", "workerToken": "w"}), \
+                        mock.patch.object(l2, "helm"), mock.patch.object(l2, "deploy_collector"), \
+                        mock.patch.object(l2, "strip_registry_patch"):
+                    l2.deploy_l2(c, imgs, peer, None)
+                values = written[f"{c.name}-router"]["llmRequestRouter"]
+                self.assertEqual(values.get("drains"), {"enabled": True} if path else None, (c.name, path))
+
+    def test_the_declaration_no_longer_carries_a_desired_state(self):
+        for c in l2.POOL_CLUSTERS:
+            decl = l2.declaration_for(c, 123)
+            self.assertNotIn("desired_state", decl)
+            self.assertNotIn("desired_state", l2.declaration_text(c, 123))
+        self.assertNotIn("desired_state", (STACK / "charts/l2-pool/values.yaml").read_text())
+        self.assertNotIn("desired_state", (STACK / "charts/l2-pool/templates/declaration.yaml").read_text())
+
+
+class DrainOperatorViewTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-20, UC-3) and D-API-06 (SRD OBS-05): the pool attributes, model impact and drain frame as
+    the final /debug/state and metrics show them."""
+
+    PYL = "pool-pylon/l2-e2e/pool-proxy"
+
+    def row(self, **kw):
+        return {"pool_id": self.PYL, "cluster": "pool-pylon", "region": "b", "routing_key": l2.ROUTING_KEY,
+                "models": [l2.MODEL], "members": 2, "in_view": True, "draining": True, **kw}
+
+    def test_pool_attributes_are_compared_with_what_the_harness_deployed(self):
+        pylon = l2.BY_NAME["pool-pylon"]
+        self.assertEqual(l2.pool_attribute_problems(self.row(), pylon, [l2.MODEL], l2.ROUTING_KEY), [])
+        bad = l2.pool_attribute_problems(self.row(region="a", in_view=False, models=["x"]), pylon, [l2.MODEL], l2.ROUTING_KEY)
+        self.assertEqual(len(bad), 3)
+        self.assertEqual(l2.pool_attribute_problems(None, pylon, [l2.MODEL], None), ["the pool has no row in drains.pools"])
+
+    def test_model_rows(self):
+        st = {"drains": {"models": [{"model": "m", "pools": 2, "pools_draining": 1, "drained_pool_share": 0.5}]}}
+        self.assertEqual(l2.drain_model(st, "m")["pools_draining"], 1)
+        self.assertIsNone(l2.drain_model(st, "other"))
+        self.assertIsNone(l2.drain_model({}, "m"))
+
+    def test_drain_frames_are_read_by_frame_and_result(self):
+        body = ('stargate_pool_control_frames_total{frame="drain",result="sent"} 4\n'
+                'stargate_pool_control_frames_total{frame="drain",result="error"} 1\n'
+                'stargate_pool_control_frames_total{frame="go_away",result="sent"} 9\n')
+        self.assertEqual(l2.drain_frames_sent(body), 4)
+        self.assertEqual(l2.drain_frames_sent(""), 0)
+
+    def test_proxy_drain_log_lines(self):
+        text = ("\x1b[2m2026\x1b[0m INFO L2 pool drain started: Stargate places no new conversations\n"
+                "INFO unrelated\nINFO L2 pool drain ended: no live control stream says this pool drains\n")
+        lines = l2.drain_log_lines(text)
+        self.assertEqual(len(lines), 2)
+        self.assertNotIn("\x1b", lines[0])
+        self.assertEqual(l2.drain_log_lines(""), [])
+
+    def test_the_proxy_container_follows_the_deployment_mode(self):
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        with mock.patch.object(l2, "pool_kind", lambda c: "dynamo" if c is dyn else "pylon"):
+            with mock.patch.object(l2, "operators_mode", return_value=False):
+                self.assertEqual((l2.proxy_container(pylon), l2.proxy_container(dyn)), ("pylon", "frontend"))
+            with mock.patch.object(l2, "operators_mode", return_value=True):
+                self.assertEqual((l2.proxy_container(pylon), l2.proxy_container(dyn)), ("pylon", "main"))
+
+    def test_pool_in_view_is_not_the_same_as_known(self):
+        st = {"drains": {"pools": [self.row(in_view=False)]}}
+        self.assertTrue(l2.pool_is_draining(st, self.PYL))
+        self.assertFalse(l2.drain_pool(st, self.PYL)["in_view"])
+
+
+class DrainReviewFixesTest(unittest.TestCase):
+    """D-SG-23 (SRD MDL-07, MDL-20, DSC-11, RES-12, UC-3): the clock skew, the Role rule that is held back, the
+    ConfigMap errors that must not be swallowed, and the stale-state cleanup the scenario runner does."""
+
+    def test_skew_is_the_cluster_stamp_minus_the_middle_of_the_write(self):
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T10:00:00.500Z", 1796810400.0, 1796810401.0), 0.0)
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T10:00:03.000Z", 1796810400.0, 1796810401.0), 2.5)
+        self.assertAlmostEqual(l2.skew_from_sync("2026-12-09T09:59:57.000Z", 1796810400.0, 1796810401.0), -3.5)
+
+    def test_deadlines_and_checks_use_the_cluster_clock(self):
+        with mock.patch.object(l2, "CLOCK_SKEW_S", 7.0):
+            self.assertAlmostEqual(l2.cluster_time(100.0), 107.0)
+            self.assertAlmostEqual(l2.cluster_time() - time.time(), 7.0, places=1)
+            # an instant 30 s ahead on the cluster's clock is 23 s ahead on the host's
+            self.assertAlmostEqual(l2.wall_to_mono(l2.cluster_time() + 30) - time.monotonic(), 30.0, places=1)
+            t = time.monotonic() - 5
+            self.assertAlmostEqual(l2.mono_to_wall(t), l2.cluster_time() - 5, places=1)
+        with mock.patch.object(l2, "CLOCK_SKEW_S", 0.0):
+            self.assertAlmostEqual(l2.wall_to_mono(time.time() + 12) - time.monotonic(), 12.0, places=1)
+
+    def test_the_drain_rule_is_the_only_one_removed_from_the_role(self):
+        pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}
+        drains = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["l2-drains", "l2-drains-breakglass"],
+                  "verbs": ["get", "list", "watch"]}
+        other_cm = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["something-else"], "verbs": ["get"]}
+        self.assertEqual(l2.rules_without_drains([pods, drains, other_cm]), [pods, other_cm])
+        self.assertEqual(l2.rules_without_drains([pods]), [pods])
+
+    def test_revoke_keeps_the_original_rules_and_restore_puts_them_back(self):
+        a = l2.BY_NAME["l2-a"]
+        pods = {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]}
+        drains = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["l2-drains"], "verbs": ["get"]}
+        role = {"metadata": {"name": "llm-request-router-pod-reader"}, "rules": [pods, drains]}
+        patches = []
+
+        def kubectl(ctx, *args, **kw):
+            if args[:3] == ("-n", l2.NAMESPACE, "get"):
+                return subprocess.CompletedProcess(args, 0, json.dumps({"items": [role]}), "")
+            patches.append(json.loads(args[args.index("-p") + 1]))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with mock.patch.object(l2, "STATE_DIR", Path(tmp.name)), mock.patch.object(l2, "kubectl", kubectl):
+            self.assertFalse(l2.drain_rbac_restore(a))                       # nothing revoked: nothing to do
+            self.assertEqual(l2.drain_rbac_revoke(a), "llm-request-router-pod-reader")
+            self.assertEqual(patches[-1], {"rules": [pods]})
+            self.assertTrue(l2.drain_rbac_file(a).exists())
+            self.assertTrue(l2.drain_rbac_restore(a))
+            self.assertEqual(patches[-1], {"rules": [pods, drains]})
+            self.assertFalse(l2.drain_rbac_file(a).exists())
+
+    def test_revoke_without_the_rule_is_an_error(self):
+        a = l2.BY_NAME["l2-a"]
+        role = {"metadata": {"name": "r"}, "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}]}
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, json.dumps({"items": [role]}), "")):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_rbac_revoke(a)
+
+    def test_a_kubectl_error_other_than_not_found_is_not_an_empty_configmap(self):
+        a = l2.BY_NAME["l2-a"]
+        def fake(stderr, code=1):
+            return lambda *a_, **k: subprocess.CompletedProcess(a_, code, "{}", stderr)
+        with mock.patch.object(l2, "kubectl", fake('Error from server (NotFound): configmaps "l2-drains" not found')):
+            self.assertEqual(l2.drain_get(a, "managed"), {})
+        with mock.patch.object(l2, "kubectl", fake("Unable to connect to the server: net/http: request canceled")):
+            with self.assertRaises(l2.L2Error):
+                l2.drain_get(a, "managed")
+        with mock.patch.object(l2, "kubectl", lambda *a_, **k: subprocess.CompletedProcess(a_, 0, json.dumps({"data": {"k": "v"}}), "")):
+            self.assertEqual(l2.drain_get(a, "managed"), {"k": "v"})
+        self.assertTrue(l2.is_not_found('Error from server (NotFound): x'))
+        self.assertFalse(l2.is_not_found("Error from server (Forbidden): configmaps is forbidden"))
+
+    def test_cleanup_never_raises_over_the_real_failure(self):
+        with mock.patch.object(l2, "drain_clear", side_effect=RuntimeError("boom")):
+            l2.drain_clear_all()   # no exception
+
+    def test_the_runner_clears_stale_drain_state_before_every_scenario_but_the_operator_ones(self):
+        calls = []
+        ran = []
+        args = mock.Mock(name_="x")
+        for name, expect in (("conversation", True), ("drain-eject", True), ("op-status", False)):
+            calls.clear()
+            args.name = name
+            with mock.patch.object(l2, "clear_stale_drain_state", lambda: calls.append(1)), \
+                    mock.patch.dict(l2.SCENARIOS, {name: (lambda a_: ran.append(name), "x")}):
+                l2.cmd_scenario(args)
+            self.assertEqual(bool(calls), expect, name)
+
+    def test_stale_state_cleanup_restores_the_role_then_clears_entries_on_the_l2_path_only(self):
+        order = []
+        with mock.patch.object(l2, "drain_rbac_restore_all", lambda: order.append("rbac")), \
+                mock.patch.object(l2, "drain_clear_all", lambda: order.append("entries")):
+            with mock.patch.object(l2, "l2_path", return_value=True):
+                l2.clear_stale_drain_state()
+            self.assertEqual(order, ["rbac", "entries"])
+            order.clear()
+            with mock.patch.object(l2, "l2_path", return_value=False):
+                l2.clear_stale_drain_state()
+            self.assertEqual(order, [])
+
+    def test_withdraw_checks_read_the_proxy_container_of_the_mode(self):
+        pool = l2.BY_NAME["pool-dyn"]
+        seen = []
+
+        def kubectl(ctx, *args, **kw):
+            seen.append(args[args.index("-c") + 1])
+            return subprocess.CompletedProcess(args, 0, "L2 pool declaration deleted", "")
+        with mock.patch.object(l2, "pool_kind", return_value="dynamo"), mock.patch.object(l2, "kubectl", kubectl):
+            with mock.patch.object(l2, "operators_mode", return_value=True):
+                self.assertTrue(l2.proxy_withdrew(pool, "pod", 10))
+            with mock.patch.object(l2, "operators_mode", return_value=False):
+                self.assertTrue(l2.proxy_withdrew(pool, "pod", 10))
+        self.assertEqual(seen, ["main", "frontend"])
+
+    def test_the_watch_outage_scenario_is_registered_and_tagged(self):
+        self.assertIn("drain-watch-outage", l2.SCENARIOS)
+        doc = l2.scenario_drain_watch_outage.__doc__
+        self.assertIn("D-TST-03 (SRD RES-05)", doc)
+        self.assertIn("D-SG-23 (SRD", doc)
+        self.assertGreater(l2.WATCH_OUTAGE_WAIT_S, 290)   # the apiserver ends an open watch after 290 s at most
+
+    def test_no_drain_tag_cites_an_srd_id_the_design_item_does_not_cover(self):
+        text = (STACK / "scripts/l2.py").read_text() + (STACK / "tests/test_l2.py").read_text()
+        for line in text.splitlines():
+            if "D-SG-23 (SRD" in line:
+                ids = line.split("D-SG-23 (SRD", 1)[1].split(")", 1)[0]
+                for srd in re.findall(r"[A-Z]+-\d+", ids):
+                    self.assertIn(srd, {"MDL-07", "MDL-20", "DSC-11", "RES-12", "SLO-07", "MDL-08", "UC-3"}, line)
+            self.assertNotRegex(line, r"D-TST-03 \(SRD RES-05, RES-12")
+
+    def test_the_replacement_prober_records_what_it_reads(self):
+        class Fwd:
+            ports = {8000: 1, 9090: 2}
+
+            def close(self):
+                pass
+        pool = "p/n/s"
+        state = {"drains": {"synced": True, "pools": [{"pool_id": pool, "in_view": True, "draining": True}]}}
+        body = "stargate_l2_drain_synced 1\nstargate_l2_drain_watch_errors_total{source=\"managed\"} 3\n"
+        with contextlib.ExitStack() as stack:
+            rep = l2.Replacement(l2.BY_NAME["l2-a"], ("old",), pool, stack)
+            with mock.patch.object(l2, "stargate_pods", return_value=["old", "new"]), \
+                    mock.patch.object(l2, "Forward", lambda *a_, **k: Fwd()), \
+                    mock.patch.object(l2, "http_status", return_value=200), \
+                    mock.patch.object(l2, "replica_state", return_value=state), \
+                    mock.patch.object(l2, "http_get", return_value=body), \
+                    mock.patch.object(l2, "chat", return_value={"headers": {"x-stargate-cluster-id": "other", "x-stargate-error-code": "c"},
+                                                               "status": 503, "error": "body"}), \
+                    mock.patch.object(l2.time, "sleep"):
+                self.assertTrue(rep.poll())
+        self.assertEqual(rep.pod, "new")
+        p = rep.probes[0]
+        self.assertEqual((p["ready"], p["synced"], p["synced_metric"], p["watch_errors"], p["pool"]), (200, True, 1.0, 3.0, "other"))
+        self.assertEqual((p["healthz"], p["synced_after"], p["status"], p["code"], p["body"]), (200, True, 503, "c", "body"))
+        self.assertEqual((p["enforced"], p["enforced_after"], p["refusals"]), (False, False, 0.0))
+        self.assertTrue(rep.t_first and rep.t_synced and rep.t_in_view and rep.t_ready)
+
+
+class SyncGateTest(unittest.TestCase):
+    """D-SG-23 (SRD RES-12, UC-3): a Stargate replica that has not read the drain ConfigMaps refuses every
+    inference request with 503 drains_not_synced, names no pool, and still answers /healthz, /debug/state and /metrics."""
+
+    POOL = "pool-pylon/l2-e2e/pool-proxy"
+
+    def probe(self, **kw):
+        base = {"t": 0.0, "ready": 503, "healthz": 200, "state": True, "synced": False, "synced_after": False,
+                "enforced": False, "enforced_after": False, "refusals": 3.0,
+                "row": None, "synced_metric": 0.0, "watch_errors": 5.0, "pool": None, "server": None, "status": 503,
+                "code": "drains_not_synced", "retry_after": "5", "body": '{"error":{"code":"drains_not_synced"}}'}
+        base.update(kw)
+        return base
+
+    def synced(self, **kw):
+        return self.probe(ready=200, synced=True, synced_after=True, enforced=True, enforced_after=True, synced_metric=1.0, status=200, code=None,
+                          retry_after=None, body=None, pool="pool-dyn/l2-e2e/pool-proxy", server="pool-dyn-0", **kw)
+
+    def test_a_refusal_needs_503_the_code_and_retry_after_5(self):
+        self.assertTrue(l2.refused_not_synced(self.probe()))
+        self.assertTrue(l2.refused_not_synced(self.probe(code=None)))                      # the code in the body is enough
+        self.assertTrue(l2.refused_not_synced(self.probe(body=None)))                      # so is the header
+        self.assertFalse(l2.refused_not_synced(self.probe(code=None, body='{"error":"x"}')))
+        self.assertFalse(l2.refused_not_synced(self.probe(status=200)))
+        self.assertFalse(l2.refused_not_synced(self.probe(status=502)))
+        self.assertFalse(l2.refused_not_synced(self.probe(retry_after=None)))
+        self.assertFalse(l2.refused_not_synced(self.probe(retry_after="30")))
+
+    def test_a_clean_run_has_no_problems_and_counts_the_probes(self):
+        probes = [self.probe() for _ in range(25)] + [self.synced() for _ in range(5)]
+        problems, counts = l2.sync_gate_problems(probes, self.POOL, min_unsynced=20)
+        self.assertEqual(problems, [])
+        self.assertEqual(counts, {"probes": 30, "unsynced": 25, "synced": 5, "refused": 25})
+
+    def test_an_unsynced_replica_that_serves_or_names_a_pool_fails(self):
+        served = self.probe(status=200, code=None, retry_after=None, body=None, pool=self.POOL, server="pool-pylon-0")
+        problems, _ = l2.sync_gate_problems([self.probe(), served], self.POOL)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("1 of 2 inference request(s) to an unsynced replica were not refused", problems[0])
+        self.assertIn("served-by", problems[1])
+        refused_with_pool = self.probe(pool="pool-dyn/l2-e2e/pool-proxy")
+        self.assertTrue(any("served-by" in p for p in l2.sync_gate_problems([refused_with_pool], self.POOL)[0]))
+
+    def test_readyz_must_be_503_while_unsynced(self):
+        problems, _ = l2.sync_gate_problems([self.probe(ready=200)], self.POOL)
+        self.assertEqual(problems, ["/readyz was 200 on 1 probe(s) of an unsynced replica, want 503"])
+
+    def test_synced_but_not_yet_enforced_is_still_gated(self):
+        read_not_applied = self.probe(synced=True, synced_after=True)     # the set is read, not yet applied to every pool
+        self.assertFalse(l2.gate_open(read_not_applied))
+        self.assertTrue(l2.gate_open(self.synced()))
+        self.assertEqual(l2.sync_gate_problems([read_not_applied], self.POOL)[1]["unsynced"], 1)
+        served = dict(read_not_applied, status=200, code=None, retry_after=None, body=None, pool=self.POOL)
+        self.assertTrue(l2.sync_gate_problems([served], self.POOL)[0])    # serving before enforcement fails
+        enforced_not_synced = self.probe(enforced=True, enforced_after=True)
+        self.assertFalse(l2.gate_open(enforced_not_synced))
+
+    def test_an_enforcement_between_the_two_state_reads_decides_nothing(self):
+        mixed = self.probe(synced=True, synced_after=True, enforced=False, enforced_after=True, status=200, code=None,
+                           retry_after=None, body=None, pool=self.POOL)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL)[1]["unsynced"], 0)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL)[0], [])
+
+    def test_a_sync_between_the_two_state_reads_decides_nothing(self):
+        mixed = self.probe(synced_after=True, enforced_after=True, status=200, code=None, retry_after=None, body=None,
+                           pool=self.POOL)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL), ([], {"probes": 1, "unsynced": 0, "synced": 0, "refused": 0}))
+
+    def test_a_synced_replica_never_refuses_with_the_code_and_never_reaches_the_drained_pool(self):
+        wrongly = self.synced()
+        wrongly.update(status=503, code="drains_not_synced")
+        on_pool = self.synced()
+        on_pool["pool"] = self.POOL
+        problems, _ = l2.sync_gate_problems([wrongly, on_pool], self.POOL)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("refused with drains_not_synced", problems[0])
+        self.assertIn("reached the drained pool", problems[1])
+        self.assertEqual(l2.sync_gate_problems([self.synced()], self.POOL)[0], [])
+
+    def test_healthz_state_and_metrics_must_answer_once_the_replica_has_answered(self):
+        starting = self.probe(state=False, healthz=None, synced_metric=None, status=0, code=None, retry_after=None, body=None)
+        self.assertEqual(l2.sync_gate_problems([starting, self.probe()], self.POOL)[0], [])   # before it answered: fine
+        down = [self.probe(), self.probe(healthz=500, state=False, synced_metric=None)]
+        problems, _ = l2.sync_gate_problems(down, self.POOL)
+        self.assertEqual(len(problems), 3)
+        self.assertTrue(any("/healthz" in p for p in problems) and any("/debug/state" in p for p in problems)
+                        and any("/metrics" in p for p in problems))
+
+    def test_too_few_unsynced_probes_means_the_gate_was_not_exercised(self):
+        problems, _ = l2.sync_gate_problems([self.probe() for _ in range(5)], self.POOL, min_unsynced=20)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("only 5 probe(s) of an unsynced replica (want at least 20)", problems[0])
+        self.assertEqual(l2.sync_gate_problems([self.synced()], self.POOL, min_unsynced=0)[0], [])
+
+    def test_the_endpoint_sampler_records_when_the_pod_was_listed(self):
+        a = l2.BY_NAME["l2-a"]
+        answers = iter([set(), {"p"}, {"p", "q"}, set()])
+        with mock.patch.object(l2, "endpoint_pods", lambda c, ready=True: next(answers, set())):
+            sampler = l2.EndpointSampler(a, lambda: "p", interval=0.01)
+            with sampler:
+                time.sleep(0.2)
+        self.assertGreaterEqual(sampler.samples, 4)
+        self.assertEqual(len(sampler.listed), 2)
+
+    def test_the_endpoint_sampler_skips_while_no_pod_is_known(self):
+        sampler = l2.EndpointSampler(l2.BY_NAME["l2-a"], lambda: None, interval=0.01)
+        with mock.patch.object(l2, "endpoint_pods", side_effect=AssertionError("must not be called")):
+            with sampler:
+                time.sleep(0.05)
+        self.assertEqual((sampler.samples, sampler.listed), (0, []))
 
 
 if __name__ == "__main__":

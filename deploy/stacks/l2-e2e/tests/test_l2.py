@@ -2205,6 +2205,14 @@ class DrainOperatorViewTest(unittest.TestCase):
         self.assertNotIn("\x1b", lines[0])
         self.assertEqual(l2.drain_log_lines(""), [])
 
+    def test_the_proxy_container_follows_the_deployment_mode(self):
+        pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+        with mock.patch.object(l2, "pool_kind", lambda c: "dynamo" if c is dyn else "pylon"):
+            with mock.patch.object(l2, "operators_mode", return_value=False):
+                self.assertEqual((l2.proxy_container(pylon), l2.proxy_container(dyn)), ("pylon", "frontend"))
+            with mock.patch.object(l2, "operators_mode", return_value=True):
+                self.assertEqual((l2.proxy_container(pylon), l2.proxy_container(dyn)), ("pylon", "main"))
+
     def test_pool_in_view_is_not_the_same_as_known(self):
         st = {"drains": {"pools": [self.row(in_view=False)]}}
         self.assertTrue(l2.pool_is_draining(st, self.PYL))

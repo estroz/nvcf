@@ -5711,9 +5711,17 @@ def drain_log_lines(text: str) -> list:
             if any(marker in line for marker in DRAIN_LOG_MARKERS)]
 
 
+def proxy_container(pool: Cluster) -> str:
+    """The container of a pool Pod that runs the L2 proxy and logs it: Pylon's `pylon`; the Dynamo
+    frontend's `frontend` in the l2-pool chart and `main` in the Pod the Dynamo operator renders."""
+    if pool_kind(pool) != "dynamo":
+        return "pylon"
+    return "main" if operators_mode() else "frontend"
+
+
 def proxy_drain_events(pool: Cluster, since_s: float) -> dict:
     """{pod: drain log lines} of every proxy Pod of `pool` over the last `since_s` seconds."""
-    container = "frontend" if pool_kind(pool) == "dynamo" else "pylon"
+    container = proxy_container(pool)
     out = {}
     for pod in pool_pods(pool):
         r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "-c", container, f"--since={max(1, int(since_s))}s",
@@ -6004,6 +6012,14 @@ def drain_scenario_setup(name: str) -> tuple:
     return BY_NAME["pool-pylon"], BY_NAME["pool-dyn"]
 
 
+def drain_targets(args, name: str) -> tuple:
+    """(the pool the scenario drains, the other pool): pool-pylon and pool-dyn, or the other way round
+    with `--drain-pool pool-dyn` (a Dynamo frontend in operator mode and with `--dyn-pool dynamo`,
+    so the frontend's own pool-link follows the drain, as Pylon does by default)."""
+    pylon, dyn = drain_scenario_setup(name)
+    return (dyn, pylon) if getattr(args, "drain_pool", None) == "pool-dyn" else (pylon, dyn)
+
+
 def require_drains(entries: list) -> None:
     """Every replica has drains enabled and has read both ConfigMaps, and no pool drains (the
     harness's entries were removed)."""
@@ -6069,7 +6085,7 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
     The `drain-deadline` scenario is this one with a deadline of 5 s, shorter than the long streams.
     """
     deadline_s = deadline_s if deadline_s is not None else (getattr(args, "deadline", None) or DRAIN_DEADLINE_S)
-    pylon, dyn = drain_scenario_setup(name)
+    pylon, dyn = drain_targets(args, name)   # `pylon` is the pool that drains, whichever it is
     pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
     entry_name = DRAIN_ENTRY_PREFIX + "topdown"
     impact, frames0, frames1, frames2, proxy_logs = {}, {}, {}, {}, {}
@@ -6292,7 +6308,7 @@ def scenario_drain_eject(args) -> None:
     apply (the last turn on the pool is no later than DRAIN_NEW_BOUND_S after it). Then the entry is
     deleted: the drain ends on every replica and new conversations land on the pool again within
     DRAIN_RETURN_BOUND_S."""
-    pylon, dyn = drain_scenario_setup("drain-eject")
+    pylon, dyn = drain_targets(args, "drain-eject")   # `pylon` is the pool that drains
     pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
     entry_name = DRAIN_ENTRY_PREFIX + "eject"
     problems = []
@@ -6848,6 +6864,9 @@ def main(argv=None) -> int:
     sc.add_argument("--conversations", type=int, default=24, help="conversation scenario: number of conversations")
     sc.add_argument("--deadline", type=float, default=None,
                     help="drain-topdown scenario: the entry's deadline in seconds from the apply (default 60)")
+    sc.add_argument("--drain-pool", choices=("pool-pylon", "pool-dyn"), default="pool-pylon",
+                    help="drain-topdown, drain-deadline and drain-eject scenarios: which pool drains (default "
+                         "pool-pylon; pool-dyn is the Dynamo frontend with --dyn-pool dynamo or in operator mode)")
     sc.add_argument("--replicas", type=int, default=None,
                     help="pool-withdraw scenario: run the pool with this many replicas (helm scales it first and back "
                          "afterwards), for example --pool pool-dyn --replicas 2 with --dyn-pool dynamo")

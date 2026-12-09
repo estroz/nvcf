@@ -595,11 +595,17 @@ use the same clock.
   Phase 2 holds the read back: Stargate's Role loses its rule for the drain ConfigMaps in l2-a (restored in a
   finally, and by the next scenario if the run is killed) and another Pod is deleted. The replacement must stay
   not Ready for 25 s, well past the warmup, with `drains.synced` false, `l2_drain_synced` 0 and
-  `l2_drain_watch_errors_total` above 0, and the router Service must not list it as a ready endpoint (so it
-  gets no client traffic). Probes of it continue and the number that reached the drained pool is reported, not
-  asserted (see the findings below). After the rule is back it must read the ConfigMaps, turn Ready within 120 s,
-  show the entry in force and the pool draining, and no new conversation through it may reach the pool once it
-  has synced.
+  `l2_drain_watch_errors_total` above 0, and the router Service must not list it as a ready endpoint in any of
+  the samples taken every 0.3 s (so it gets no client traffic). Every probe of it while `drains.synced` is
+  false (read before and after the chat, so a sync in between decides nothing) must be refused as an unsynced
+  Stargate refuses inference: 503 with `x-stargate-error-code: drains_not_synced` (or that code in the OpenAI
+  error body), `Retry-After: 5`, and no `x-stargate-cluster-id` or `x-inference-server-id`, while `/readyz` is
+  503 and `/healthz`, `/debug/state` and `/metrics` answer; at least 20 such probes, so the check cannot pass
+  without exercising the gate (`sync_gate_problems`, a pure function with unit tests). A probe of a synced
+  replica, in phase 1 and after the restore, is never refused with that code and never reaches the drained
+  pool; phase 1's "pool in view and not draining" counts only probes of a synced replica. After the rule is back
+  the replacement must read the ConfigMaps, turn Ready within 120 s, and show the entry in force and the pool
+  draining.
 - `drain-watch-outage` (about 5 minutes): on l2-a, (1) an entry edited to an invalid one is reported `invalid`
   with an error, still applies with its last valid reason, the pool stays drained on both replicas and takes no
   new conversations, `l2_drain_entries{state="invalid"}` is 1; editing it back makes it `in_force` with the new
@@ -957,12 +963,12 @@ pool-dyn and `--pool pool-pylon` (2304 requests, 0 failed). Operator mode, all P
 
 Findings and notes from the runs:
 
-- Stargate in `drain-restart` phase 2: a replica that could not read the drain ConfigMaps still accepted the
-  pool (the pool was in its view during the hold) and placed new conversations on it (21 to 29 of 46 to 52 direct
-  probes). Such a replica is not Ready and is not a Service endpoint, so no client reaches it through the
-  Service, and the scenario does not fail on this; a request that bypassed the Service (the harness's
-  port-forward does) would not be drained. A replica that never syncs stays out of service until the Role rule
-  is back.
+- Closed by the Stargate fix (commit 1fdc13ac3 on `l2/drain-stargate`; the harness asserts it, and the results
+  above predate it): with drains on and the first sync not done, a replica used to accept the pool and place new
+  conversations on it (21 to 29 of 46 to 52 direct probes in `drain-restart` phase 2). Not Ready and not a
+  Service endpoint, so no client reached it through the Service, but a request that bypassed the Service (the
+  harness's port-forward does) was not drained. It now answers every inference route with 503
+  `drains_not_synced`; the scenario fails against an image without the fix.
 - `drained capacity share` adds up the members' reported capacity: pool-pylon has two replicas of 1000 input
   tokens per second each and pool-dyn one, so draining pool-pylon is 2/3 of the model's capacity.
 - A drain reaches every Stargate replica within a fraction of a second of the `kubectl` call, so the 10 s bound

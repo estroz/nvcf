@@ -2367,13 +2367,109 @@ class DrainReviewFixesTest(unittest.TestCase):
                     mock.patch.object(l2, "http_status", return_value=200), \
                     mock.patch.object(l2, "replica_state", return_value=state), \
                     mock.patch.object(l2, "http_get", return_value=body), \
-                    mock.patch.object(l2, "chat", return_value={"headers": {"x-stargate-cluster-id": "other"}, "status": 200}), \
+                    mock.patch.object(l2, "chat", return_value={"headers": {"x-stargate-cluster-id": "other", "x-stargate-error-code": "c"},
+                                                               "status": 503, "error": "body"}), \
                     mock.patch.object(l2.time, "sleep"):
                 self.assertTrue(rep.poll())
         self.assertEqual(rep.pod, "new")
         p = rep.probes[0]
         self.assertEqual((p["ready"], p["synced"], p["synced_metric"], p["watch_errors"], p["pool"]), (200, True, 1.0, 3.0, "other"))
+        self.assertEqual((p["healthz"], p["synced_after"], p["status"], p["code"], p["body"]), (200, True, 503, "c", "body"))
         self.assertTrue(rep.t_first and rep.t_synced and rep.t_in_view and rep.t_ready)
+
+
+class SyncGateTest(unittest.TestCase):
+    """D-SG-23 (SRD RES-12, UC-3): a Stargate replica that has not read the drain ConfigMaps refuses every
+    inference request with 503 drains_not_synced, names no pool, and still answers /healthz, /debug/state and /metrics."""
+
+    POOL = "pool-pylon/l2-e2e/pool-proxy"
+
+    def probe(self, **kw):
+        base = {"t": 0.0, "ready": 503, "healthz": 200, "state": True, "synced": False, "synced_after": False,
+                "row": None, "synced_metric": 0.0, "watch_errors": 5.0, "pool": None, "server": None, "status": 503,
+                "code": "drains_not_synced", "retry_after": "5", "body": '{"error":{"code":"drains_not_synced"}}'}
+        base.update(kw)
+        return base
+
+    def synced(self, **kw):
+        return self.probe(ready=200, synced=True, synced_after=True, synced_metric=1.0, status=200, code=None,
+                          retry_after=None, body=None, pool="pool-dyn/l2-e2e/pool-proxy", server="pool-dyn-0", **kw)
+
+    def test_a_refusal_needs_503_the_code_and_retry_after_5(self):
+        self.assertTrue(l2.refused_not_synced(self.probe()))
+        self.assertTrue(l2.refused_not_synced(self.probe(code=None)))                      # the code in the body is enough
+        self.assertTrue(l2.refused_not_synced(self.probe(body=None)))                      # so is the header
+        self.assertFalse(l2.refused_not_synced(self.probe(code=None, body='{"error":"x"}')))
+        self.assertFalse(l2.refused_not_synced(self.probe(status=200)))
+        self.assertFalse(l2.refused_not_synced(self.probe(status=502)))
+        self.assertFalse(l2.refused_not_synced(self.probe(retry_after=None)))
+        self.assertFalse(l2.refused_not_synced(self.probe(retry_after="30")))
+
+    def test_a_clean_run_has_no_problems_and_counts_the_probes(self):
+        probes = [self.probe() for _ in range(25)] + [self.synced() for _ in range(5)]
+        problems, counts = l2.sync_gate_problems(probes, self.POOL, min_unsynced=20)
+        self.assertEqual(problems, [])
+        self.assertEqual(counts, {"probes": 30, "unsynced": 25, "synced": 5, "refused": 25})
+
+    def test_an_unsynced_replica_that_serves_or_names_a_pool_fails(self):
+        served = self.probe(status=200, code=None, retry_after=None, body=None, pool=self.POOL, server="pool-pylon-0")
+        problems, _ = l2.sync_gate_problems([self.probe(), served], self.POOL)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("1 of 2 inference request(s) to an unsynced replica were not refused", problems[0])
+        self.assertIn("served-by", problems[1])
+        refused_with_pool = self.probe(pool="pool-dyn/l2-e2e/pool-proxy")
+        self.assertTrue(any("served-by" in p for p in l2.sync_gate_problems([refused_with_pool], self.POOL)[0]))
+
+    def test_readyz_must_be_503_while_unsynced(self):
+        problems, _ = l2.sync_gate_problems([self.probe(ready=200)], self.POOL)
+        self.assertEqual(problems, ["/readyz was 200 on 1 probe(s) of an unsynced replica, want 503"])
+
+    def test_a_sync_between_the_two_state_reads_decides_nothing(self):
+        mixed = self.probe(synced_after=True, status=200, code=None, retry_after=None, body=None, pool=self.POOL)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL), ([], {"probes": 1, "unsynced": 0, "synced": 0, "refused": 0}))
+
+    def test_a_synced_replica_never_refuses_with_the_code_and_never_reaches_the_drained_pool(self):
+        wrongly = self.synced()
+        wrongly.update(status=503, code="drains_not_synced")
+        on_pool = self.synced()
+        on_pool["pool"] = self.POOL
+        problems, _ = l2.sync_gate_problems([wrongly, on_pool], self.POOL)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("refused with drains_not_synced", problems[0])
+        self.assertIn("reached the drained pool", problems[1])
+        self.assertEqual(l2.sync_gate_problems([self.synced()], self.POOL)[0], [])
+
+    def test_healthz_state_and_metrics_must_answer_once_the_replica_has_answered(self):
+        starting = self.probe(state=False, healthz=None, synced_metric=None, status=0, code=None, retry_after=None, body=None)
+        self.assertEqual(l2.sync_gate_problems([starting, self.probe()], self.POOL)[0], [])   # before it answered: fine
+        down = [self.probe(), self.probe(healthz=500, state=False, synced_metric=None)]
+        problems, _ = l2.sync_gate_problems(down, self.POOL)
+        self.assertEqual(len(problems), 3)
+        self.assertTrue(any("/healthz" in p for p in problems) and any("/debug/state" in p for p in problems)
+                        and any("/metrics" in p for p in problems))
+
+    def test_too_few_unsynced_probes_means_the_gate_was_not_exercised(self):
+        problems, _ = l2.sync_gate_problems([self.probe() for _ in range(5)], self.POOL, min_unsynced=20)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("only 5 probe(s) of an unsynced replica (want at least 20)", problems[0])
+        self.assertEqual(l2.sync_gate_problems([self.synced()], self.POOL, min_unsynced=0)[0], [])
+
+    def test_the_endpoint_sampler_records_when_the_pod_was_listed(self):
+        a = l2.BY_NAME["l2-a"]
+        answers = iter([set(), {"p"}, {"p", "q"}, set()])
+        with mock.patch.object(l2, "endpoint_pods", lambda c, ready=True: next(answers, set())):
+            sampler = l2.EndpointSampler(a, lambda: "p", interval=0.01)
+            with sampler:
+                time.sleep(0.2)
+        self.assertGreaterEqual(sampler.samples, 4)
+        self.assertEqual(len(sampler.listed), 2)
+
+    def test_the_endpoint_sampler_skips_while_no_pod_is_known(self):
+        sampler = l2.EndpointSampler(l2.BY_NAME["l2-a"], lambda: None, interval=0.01)
+        with mock.patch.object(l2, "endpoint_pods", side_effect=AssertionError("must not be called")):
+            with sampler:
+                time.sleep(0.05)
+        self.assertEqual((sampler.samples, sampler.listed), (0, []))
 
 
 if __name__ == "__main__":

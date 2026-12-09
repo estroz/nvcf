@@ -38,7 +38,9 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
   `drain_config_from_args`
 - `crates/stargate/src/metrics.rs`: the `l2_drain_*` metrics
 - `crates/stargate/src/http_proxy.rs`: `ReadinessState` (`drains_synced`),
-  `readyz`; `http_proxy/diagnostics.rs`: `/debug/state`
+  `readyz`, and the request gate (`drains_pending`,
+  `routing::drains_not_synced_response`); `http_proxy/diagnostics.rs`:
+  `/debug/state`
 - `crates/stargate/src/tunnel/reverse/control.rs`: `sync_drain_frame`;
   `routing_state/pool_view.rs`: per-pool evaluation, remembered pools,
   `pool_reports`
@@ -346,6 +348,17 @@ as an empty set). It combines with the warmup rule: the replica is ready only
 when both hold. After the first read it never drops back: later watch errors
 do not make the replica unready (`ReadinessState::drains_synced` is a token that
 is only cancelled once).
+
+Readiness keeps the Service's traffic away, but a client can still reach a pod
+directly (a pod IP, the headless Service, a misrouted probe). So, while the
+drains are on and the first read is not complete, every inference route
+(`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`,
+`/v1/messages` and the others) answers before any routing with `503`, header
+`x-stargate-error-code: drains_not_synced`, `Retry-After: 5`, and an OpenAI
+error object with the same code. Pools may connect and announce meanwhile, so
+membership builds up and routing is ready the moment the drains sync.
+`/healthz`, `/readyz`, `/v1/models` and `/debug/state` answer as usual. With the
+feature off there is no gate.
 
 This is what stops a restart from undraining a pool: a replica that has not read
 the drains routes nothing. If the first read is not complete after

@@ -54,7 +54,7 @@ use stargate_protocol::{RecvStream, SendStream, TunnelTransportProtocol};
 use super::body_inspection::{PREFETCH_BYTES, inspect_request_body, placement_key};
 use super::retry::{PrefetchOutcome, ReplayableRequestBody};
 use super::stateful::{PoolFeatures, StatefulScan, scan_stateful_members};
-use super::test_support::test_proxy_app_state_with_lb_config;
+use super::test_support::test_proxy_app_state_with_state;
 use super::{OpenAiProxyEndpoint, ProxyAppState, make_router, proxy_openai_request};
 use crate::auth::OpenAuthenticator;
 use crate::load_balancer::LoadBalancerConfig;
@@ -302,7 +302,23 @@ impl Fleet {
         reply: Reply,
         request_timeout: Duration,
     ) -> Self {
-        let mut app = test_proxy_app_state_with_lb_config(lb_config());
+        Self::start_with_state(
+            pools,
+            reply,
+            request_timeout,
+            Arc::new(crate::routing_state::StargateState::new()),
+        )
+        .await
+    }
+
+    /// [`Self::start_with_request_timeout`] on `state` (for example one with a drain set).
+    async fn start_with_state(
+        pools: usize,
+        reply: Reply,
+        request_timeout: Duration,
+        state: Arc<crate::routing_state::StargateState>,
+    ) -> Self {
+        let mut app = test_proxy_app_state_with_state(lb_config(), state);
         // The shared fixture uses 10 ms tunnel timeouts because it never
         // dials a backend; these tests complete real QUIC requests.
         app.quic_proxy = Arc::new(
@@ -1715,5 +1731,40 @@ async fn a_draining_pool_takes_only_continuing_turns_from_any_path() {
         pool, "pool-0",
         "continuing turns keep their pool until the deadline"
     );
+    fleet.shutdown().await;
+}
+
+// D-SG-23 (SRD RES-12): until the drain set's first read, a replica places no request, also when
+// probed directly past the Service and its `/readyz`: every inference route answers 503
+// `drains_not_synced` with Retry-After before any routing, while pools are already registered.
+// Once both ConfigMaps were read, the same request is routed.
+#[tokio::test]
+async fn requests_wait_for_the_first_drain_sync() {
+    use crate::drains::DrainSourceKind;
+
+    let drains = crate::drains::tests::enabled(Duration::from_secs(300), None);
+    let state = Arc::new(crate::routing_state::StargateState::new().with_drains(drains.clone()));
+    let fleet = Fleet::start_with_state(2, Reply::AfterBody, Duration::from_secs(5), state).await;
+    for endpoint in [CHAT, RESPONSES] {
+        let refused = fleet.send(endpoint, KEYED, &[], first_turn(1)).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            refused.headers.get("x-stargate-error-code").unwrap(),
+            "drains_not_synced"
+        );
+        assert_eq!(refused.headers.get("retry-after").unwrap(), "5");
+    }
+    drains.apply_read(DrainSourceKind::Managed, None);
+    let refused = fleet.send(CHAT, PLAIN, &[], first_turn(2)).await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "one source read"
+    );
+    assert_eq!(fleet.total_received(), 0, "nothing reached a pool");
+
+    drains.apply_read(DrainSourceKind::BreakGlass, None);
+    let (pool, _) = fleet.chat(KEYED, &[], &first_turn(1)).await;
+    assert!(pool.starts_with("pool-"), "routed once synced");
     fleet.shutdown().await;
 }

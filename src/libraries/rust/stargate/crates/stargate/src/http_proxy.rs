@@ -281,6 +281,18 @@ async fn proxy_openai_request(
     let (body, unread_body) = track_unread_body(body);
     let span = proxy_openai_request_span(&parts.headers);
     async move {
+        // D-SG-23 (SRD RES-12): a replica that has not read the drain set places nothing, also
+        // when probed directly past the Service (which `/readyz` keeps away). Pools may still
+        // join meanwhile, so routing is ready the moment the drains sync.
+        if drains_pending(&app) {
+            tracing::debug!(
+                endpoint = endpoint.name,
+                "refusing a request: the drain set has not been read yet"
+            );
+            let mut response = routing::drains_not_synced_response();
+            unread_body.close_if_unread(&mut response);
+            return response;
+        }
         let result = match prepare_proxy_request(&app, parts, body, endpoint, request_start) {
             // D-SG-06, D-SG-11 (SRD ING-12, SEL-15): inspect the body before placement.
             Ok(mut request) => match inspect_request_body(&app, &mut request, endpoint).await {
@@ -298,6 +310,12 @@ async fn proxy_openai_request(
     }
     .instrument(span)
     .await
+}
+
+/// Whether drains are on and the drain set has not completed its first read (D-SG-23).
+fn drains_pending(app: &ProxyAppState) -> bool {
+    let drains = app.state.drains();
+    drains.is_enabled() && !drains.is_synced()
 }
 
 fn prepare_proxy_request(
@@ -436,9 +454,15 @@ mod test_support {
     pub(super) fn test_proxy_app_state_with_lb_config(
         lb_config: LoadBalancerConfig,
     ) -> ProxyAppState {
+        test_proxy_app_state_with_state(lb_config, Arc::new(StargateState::new()))
+    }
+
+    pub(super) fn test_proxy_app_state_with_state(
+        lb_config: LoadBalancerConfig,
+        state: Arc<StargateState>,
+    ) -> ProxyAppState {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let metrics = StargateMetrics::new().expect("metrics should initialize");
-        let state = Arc::new(StargateState::new());
         ProxyAppState {
             dynamic_config: Arc::new(super::DynamicConfigCache::new(
                 state.clone(),

@@ -181,7 +181,9 @@ account>` (D-SEC-05); it never comes from a frame.
   `draining` is offered only while its pool drains; on its own (for example on
   SIGTERM) it leaves the work to the pool's other replicas. Each control session
   sends the pool's drain to its proxy in a `drain` frame. With drains on,
-  `/readyz` is `503` until both ConfigMaps were read once; `/debug/state` lists
+  `/readyz` is `503` until both ConfigMaps were read once, and inference
+  requests sent to the replica directly meanwhile get `503`
+  `drains_not_synced` before any routing; `/debug/state` lists
   the entries, every known pool with its attributes, drain, completion and
   capacity, and per model the share drained, under `drains`. With drains off,
   the pool view does no drain work. The entry schema, selector and deadline

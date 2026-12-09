@@ -7051,7 +7051,7 @@ def scenario_drain_restart(args) -> None:
     between decides nothing) must be refused: 503 with `x-stargate-error-code: drains_not_synced` (or that
     code in the OpenAI error body), Retry-After 5, and no served-by pool or server header, with /readyz 503
     and /healthz, /debug/state and /metrics answering; at least 20 such probes (`sync_gate_problems`), and
-    `l2_drain_gate_refusals_total` at the end of the hold at least the refusals the probes saw. A
+    `l2_drain_gate_refusals_total` at the end of the hold at least the refusals the probes saw during it. A
     probe of a synced replica (phase 1, and after the restore) is never refused with that code and never
     reaches the pool. Then the rule is restored: it must read the ConfigMaps (the watch backs off at most
     30 s), turn Ready, show the entry in force and the pool draining."""
@@ -7185,6 +7185,7 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
     synced_during = [p for p in rep.probes[:n_held] if p["synced"] or p["synced_metric"] == 1]
     gate, counts = sync_gate_problems(rep.probes, pylon_id, min_unsynced=RESTART_MIN_UNSYNCED)
     refusals = next((p["refusals"] for p in reversed(rep.probes[:n_held]) if p["refusals"] is not None), None)
+    hold_refused = sync_gate_problems(rep.probes[:n_held], pylon_id)[1]["refused"]   # the counter is read before each chat
     listed_ready = [t for t in endpoints.listed if t < t_restore]
 
     def rel(t):
@@ -7196,7 +7197,7 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
     print(f"  phase 2: inference on the replica while it could not read the drains (over the hold and until it synced): "
           f"{counts['unsynced']} probes of an unsynced replica, {counts['refused']} refused with 503 drains_not_synced "
           f"and no served-by header; {counts['synced']} probes of a synced one; l2_drain_gate_refusals_total {refusals} "
-          f"at the end of the hold")
+          f"at the end of the hold (the probes saw {hold_refused} refusals during it)")
     print(f"  phase 2: rule restored; replacement synced {rel(rep.t_synced)}, /readyz 200 {rel(rep.t_ready)}, pool in its "
           f"view {rel(rep.t_in_view)} (negative: before it), all counted from the restore; entry {e and e.get('state')}, "
           f"pool draining {row and row.get('draining')}")
@@ -7217,9 +7218,9 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
     if endpoints.samples < 20:
         problems.append(f"phase 2: only {endpoints.samples} Service endpoint samples were taken: the check is not dense enough")
     problems += [f"phase 2: {g}" for g in gate]
-    if not refusals or refusals < counts["refused"]:
+    if not refusals or refusals + 1 < hold_refused:
         problems.append(f"phase 2: l2_drain_gate_refusals_total is {refusals} at the end of the hold, want at least the "
-                        f"{counts['refused']} refusals the probes saw")
+                        f"{hold_refused - 1} refusals the probes saw during it")
     if rep.t_ready is None or rep.t_ready - t_restore > RESTART_READY_BOUND_S:
         problems.append(f"phase 2: the replacement did not become Ready within {RESTART_READY_BOUND_S:.0f} s of the rule coming back")
     if not e or e.get("state") != "in_force" or not row or not row.get("draining"):

@@ -933,7 +933,7 @@ Findings of stage 3 (closed by the fence in stage 4; kept for the record):
 
 Images built from the merged `l2-sdd-poc` (Stargate and Pylon with B2: pool-level drain evaluation, the `drain`
 frame and the full operator view) and `dynamo-l2` `3c6107005e` (pool-link protocol 3; the Dynamo frontend and
-operator in operator mode), with a warm Docker cache. Two runs: the first before and the second after the
+operator in operator mode), with a warm Docker cache. Three runs: the first before and the second after the
 harness review (held-back sync, watch outage, clock skew, stricter checks). Chart mode: `up --auth projected`
 (images 90 s, deploy 46 s). Operator mode: `down`, `up --operators --skip-images` (deploy 84 s). Cluster clock
 minus host clock, measured by the second run: +0.06 to +0.11 s. A replica's time is that of the poll that saw it
@@ -952,6 +952,15 @@ calls and polls take longer than Stargate does.
 | `drain-restart` | PASSED. Phase 1: replacement answered 0.8 to 2.3 s after the delete, drains synced 1.1 to 2.8 s, pool in its view 2.3 to 3.9 s, `/readyz` 200 at 6.7 s (the 5 s warmup); 23 probes: 0 on the drained pool, 0 with the pool in view and not draining; survivor 57 requests on the other pool, 0 failed; continuing turns reached the pool, 8 of 8 new conversations succeeded on the other pool; the replacement sent 3 drain frames. Phase 2 (Role rule revoked): replacement answered 1.1 s after the delete and was probed 46 times over 25 s: `/readyz` 200 on 0, drains synced on 0, `l2_drain_watch_errors_total` 12, not a ready Service endpoint; after the rule came back it synced and turned Ready 25.0 s later (the watch's backoff), showing the entry in force and the pool draining; 0 new conversations reached the pool after it had synced | PASSED, same shape (phase 1: pool in view at 2.6 s, `/readyz` 5.9 s; phase 2: 52 probes, errors 12, not an endpoint, Ready 24.8 s after the rule came back) |
 | `drain-watch-outage` | PASSED (312 s). (1) Invalid edit: state `invalid`, `applies` true with the last valid reason on both replicas, pool still drained, no new conversation on it, gauge `invalid` 1; fixed again: `in_force`. (2) ConfigMap deleted: entry and drain gone after 0.04 to 0.05 s, source still synced, the pool took new conversations. (3) Role rule revoked: `l2_drain_watch_errors_total` rose on both replicas 262 s later (the open watch outlived the revoke until the apiserver ended it); 102 checks during the wait of draining, synced and `/readyz` 200, none bad; the edit made during the outage was not applied 10 s later (pool-pylon still drained, old reason, `l2_drain_synced` 1, `/readyz` 200); after the rule came back the edit landed after 10.4 and 27.9 s | not run |
 
+Third run, against Stargate with the unsynced gate (`l2-sdd-poc` `f6ee33805`: inference 503 `drains_not_synced`
+until the drain set is read and applied, `drains.enforced`, `stargate_l2_drain_gate_refusals_total`), images
+rebuilt, `smoke` PASSED in 15 s (chart) and 20 s (operators):
+
+| Scenario | Chart mode | Operator mode |
+|---|---|---|
+| `drain-restart` | PASSED. Phase 1: 26 probes, 3 before the replica opened its gate, all 3 refused; 0 on the drained pool; 58 survivor requests on the other pool, 0 failed. Phase 2 (Role rule revoked): replacement probed 111 times over 25 s, `/readyz` 200 on 0, `l2_drain_watch_errors_total` 12, listed as a ready endpoint in 0 of 177 samples; 219 probes of an unsynced replica (over the hold and until it synced), all 219 refused with 503 `drains_not_synced` and no served-by header; `l2_drain_gate_refusals_total` 110 at the end of the hold against 111 refusals the probes saw during it (the counter is read before each chat); the pool was in the replica's view during the hold (since 20 s before the rule came back) and took nothing; after the rule came back it synced and turned Ready 25 s later with the entry in force and the pool draining; the pool took no new conversation through it afterwards | PASSED. Phase 2: 109 probes, 0 ready, 0 of 181 endpoint samples, 215 unsynced probes all refused, counter 108 against 109; Ready 24.7 s after the rule came back |
+| `drain-topdown` | PASSED (sanity): visible 0.11 to 0.14 s, none landed on the pool after the apply, 617 load requests 0 failed, last turn on the pool 0.1 s before the deadline, 2 drain frames per replica on the apply and on the delete | not run |
+
 Existing scenarios as regression (first run, chart mode, all PASSED): `conversation` (24 conversations, 13 and 11
 per pool, 16 crossing regions), `stateful`, `replica-shutdown` (2 to 1 at 12.8 s, back to 2 at 15.4 s, 121
 requests, 0 failed), `pool-join`, `drain` (Pod gone at 14.6 s, 137 requests, 0 failed), `coverage` (gauge 1 at
@@ -963,12 +972,12 @@ pool-dyn and `--pool pool-pylon` (2304 requests, 0 failed). Operator mode, all P
 
 Findings and notes from the runs:
 
-- Closed by the Stargate fix (commit 1fdc13ac3 on `l2/drain-stargate`; the harness asserts it, and the results
-  above predate it): with drains on and the first sync not done, a replica used to accept the pool and place new
-  conversations on it (21 to 29 of 46 to 52 direct probes in `drain-restart` phase 2). Not Ready and not a
-  Service endpoint, so no client reached it through the Service, but a request that bypassed the Service (the
-  harness's port-forward does) was not drained. It now answers every inference route with 503
-  `drains_not_synced`; the scenario fails against an image without the fix.
+- Closed by the Stargate fix (B3, `1fdc13ac3` and `81357539d` on `l2-sdd-poc`): with drains on and the drain set
+  not yet read and applied to every pool (`drains.synced` and `drains.enforced`), a replica used to accept the
+  pool and place new conversations on it (21 to 29 of 46 to 52 direct probes in `drain-restart` phase 2, before
+  the fix). Not Ready and not a Service endpoint, so no client reached it through the Service, but a request
+  that bypassed the Service (the harness's port-forward does) was not drained. It now answers every inference
+  route with 503 `drains_not_synced`, and the scenario asserts it (see the third run below).
 - `drained capacity share` adds up the members' reported capacity: pool-pylon has two replicas of 1000 input
   tokens per second each and pool-dyn one, so draining pool-pylon is 2/3 of the model's capacity.
 - A drain reaches every Stargate replica within a fraction of a second of the `kubectl` call, so the 10 s bound

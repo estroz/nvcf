@@ -293,8 +293,11 @@ The chart does not create the ConfigMaps. A missing ConfigMap is an empty drain
 set. An invalid entry is ignored and counted
 (`stargate_l2_drain_entries{state="invalid"}`); the others still apply. Each
 router replica reports not ready on `/readyz` until it has read both
-ConfigMaps once, so a restarted replica never routes before it knows the
-drains; afterwards it keeps its last drain set through watch errors. Enable this
+ConfigMaps once and applied them to its pools, and answers inference requests
+that reach it directly meanwhile with `503` `drains_not_synced`, so a restarted
+replica never routes
+before it knows the drains; afterwards it keeps its last drain set through
+watch errors. Enable this
 only with a Stargate image that has `--drain-configmaps`; older images refuse
 the unknown flag and do not start, so roll the image out first.
 

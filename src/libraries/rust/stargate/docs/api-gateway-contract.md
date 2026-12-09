@@ -267,6 +267,7 @@ Common errors:
 | `502` | `upstream_unreachable` | Tunnel or transport failure, or the request body failed to read (for example the client aborted the upload). A body that fails while Stargate reads it before placement is answered without reaching a backend. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
+| `503` | `drains_not_synced` | Top-down drains are on and this replica has not yet read the drain ConfigMaps and applied them to its pools (it is also not ready), so it places no request. Carries `Retry-After: 5`. | Retryable, on another replica or later. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
 | `503` | `local_connect_failure` | Pylon could not connect to its model server. | Treat as serving failure. |
 | `503` | `model_generation_unavailable` | Pylon has not admitted the model generation. | Treat as serving failure. |

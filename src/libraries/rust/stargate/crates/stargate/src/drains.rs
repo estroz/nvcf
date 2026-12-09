@@ -206,6 +206,9 @@ struct Inner {
     versions: AtomicU64,
     /// Cancelled once both sources were read (at once when the feature is off).
     synced: CancellationToken,
+    /// Cancelled once the synced set has been applied to every pool in the view (at once when
+    /// the feature is off): the readiness and request gate (D-SG-23, RES-12).
+    enforced: CancellationToken,
     sources: [SourceStatus; 2],
     metrics: Option<Arc<StargateMetrics>>,
     /// Each entry's value in force as last logged, for the apply, change and end log lines.
@@ -251,6 +254,7 @@ impl Drains {
             None,
         );
         drains.inner.synced.cancel();
+        drains.inner.enforced.cancel();
         drains
     }
 
@@ -291,6 +295,7 @@ impl Drains {
                 })),
                 versions: AtomicU64::new(0),
                 synced: CancellationToken::new(),
+                enforced: CancellationToken::new(),
                 sources: Default::default(),
                 metrics,
                 logged: Mutex::new(BTreeMap::new()),
@@ -308,9 +313,30 @@ impl Drains {
         self.inner.synced.is_cancelled()
     }
 
-    /// Cancelled once both sources were read at least once; the readiness gate.
+    /// Cancelled once both sources were read at least once.
     pub(crate) fn synced(&self) -> CancellationToken {
         self.inner.synced.clone()
+    }
+
+    // D-SG-23 (SRD RES-12): readiness and the request gate wait until the synced set drains
+    // every pool it selects, not only until it is read.
+    /// Cancelled once a drain evaluation that started after both sources were read has applied
+    /// the set to every pool in the view (at once when the feature is off): the readiness and
+    /// request gate. Pools that join later are evaluated under the current set as they join.
+    pub(crate) fn enforced(&self) -> CancellationToken {
+        self.inner.enforced.clone()
+    }
+
+    /// Whether [`Self::enforced`] is cancelled.
+    pub(crate) fn is_enforced(&self) -> bool {
+        self.inner.enforced.is_cancelled()
+    }
+
+    fn mark_enforced(&self) {
+        if !self.inner.enforced.is_cancelled() {
+            self.inner.enforced.cancel();
+            info!("drain set enforced: the synced set applies to every pool in the view");
+        }
     }
 
     /// A receiver of the effective set. It is notified when the set changes and when an
@@ -528,14 +554,25 @@ pub(crate) fn instant_at_unix_ms(unix_ms: u64) -> Instant {
 // pool view per drain-set change (coalesced by the watch channel), with no frame from the pools.
 /// Re-evaluates every pool's drain in `state`'s pool view whenever its drain set changes or an
 /// `endsAt` passes, until `shutdown`. Does nothing when drains are off.
+///
+/// D-SG-23 (SRD RES-12): after the first pass that started once both sources were read (that
+/// pass reads the set under the pool view's lock, so it applies the synced set or a newer one
+/// to every pool), it cancels [`Drains::enforced`]. The sync itself wakes it too, since the
+/// last read may not change the set.
 pub(crate) async fn run_drain_evaluator(state: Arc<StargateState>, shutdown: CancellationToken) {
-    if !state.drains().is_enabled() {
+    let drains = state.drains().clone();
+    if !drains.is_enabled() {
         return;
     }
-    let mut snapshots = state.drains().subscribe();
+    let synced = drains.synced();
+    let mut snapshots = drains.subscribe();
     loop {
         snapshots.borrow_and_update();
+        let synced_before_pass = drains.is_synced();
         state.pools().reevaluate_drains();
+        if synced_before_pass {
+            drains.mark_enforced();
+        }
         tokio::select! {
             _ = shutdown.cancelled() => return,
             changed = snapshots.changed() => {
@@ -543,6 +580,7 @@ pub(crate) async fn run_drain_evaluator(state: Arc<StargateState>, shutdown: Can
                     return;
                 }
             }
+            _ = synced.cancelled(), if !synced_before_pass => {}
         }
     }
 }
@@ -920,6 +958,63 @@ pub(crate) mod tests {
         drains.apply_read(DrainSourceKind::BreakGlass, None);
         alert.await.unwrap();
         assert_eq!(gauge(&metrics, "l2_drain_sync_overdue", &[]), Some(0.0));
+    }
+
+    // D-SG-23 (SRD RES-12): the readiness and request gate opens only after an evaluation that
+    // started once both sources were read: by then a pool that connected before the sync is
+    // already drained. One source read is not enough, and with drains off the gate is open.
+    #[tokio::test]
+    async fn enforced_only_once_the_synced_set_drains_every_pool() {
+        use crate::routing_state::{MemberAdmission, MemberAnnouncement, StargateState};
+
+        assert!(Drains::disabled().is_enforced());
+        let drains = enabled(Duration::from_secs(300), None);
+        let state = Arc::new(StargateState::new().with_drains(drains.clone()));
+        let admitted = state
+            .pools()
+            .admit(
+                MemberAdmission {
+                    pool_id: "c1/ns/pool",
+                    replica_id: "r1",
+                    incarnation: 1,
+                    routing_key: None,
+                    declaration_generation: None,
+                },
+                |_| false,
+            )
+            .unwrap();
+        state.pools().announce(
+            &admitted.member,
+            MemberAnnouncement {
+                models: ["m".to_owned()].into(),
+                cluster_id: "c1".to_owned(),
+                region: "r".to_owned(),
+                ..MemberAnnouncement::default()
+            },
+        );
+        assert_eq!(*admitted.drain.borrow(), None, "connected while unsynced");
+        let shutdown = CancellationToken::new();
+        let evaluator = tokio::spawn(run_drain_evaluator(state.clone(), shutdown.clone()));
+        drains.apply_read(
+            DrainSourceKind::Managed,
+            Some(&configmap(&[(
+                "c1",
+                entry_yaml("{clusters: [c1]}", Some(unix_now_ms() + 60_000), None),
+            )])),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!drains.is_enforced(), "one source read");
+        // The last read does not change the set: the sync alone wakes the evaluator.
+        drains.apply_read(DrainSourceKind::BreakGlass, None);
+        tokio::time::timeout(Duration::from_secs(3), drains.enforced().cancelled())
+            .await
+            .expect("enforced");
+        assert!(
+            admitted.drain.borrow().is_some(),
+            "the pool that connected before the sync drains before the gate opens"
+        );
+        shutdown.cancel();
+        evaluator.await.unwrap();
     }
 
     // D-SG-23 (SRD RES-12): a feed read stands for a complete ConfigMap read.

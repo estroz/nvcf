@@ -469,8 +469,9 @@ impl StargateRuntime {
             let token = tokio_util::sync::CancellationToken::new();
             (ReadinessState::warming_up(token.clone()), Some(token))
         };
-        // D-SG-23 (SRD RES-12): not ready until both drain ConfigMaps were read.
-        let readiness = readiness.with_drains_synced(drains.synced());
+        // D-SG-23 (SRD RES-12): not ready until both drain ConfigMaps were read and applied to
+        // every pool in the view.
+        let readiness = readiness.with_drains_synced(drains.enforced());
 
         let dynamic_config = Arc::new(
             crate::load_balancer::dynamic_config::DynamicConfigCache::new(

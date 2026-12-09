@@ -31,6 +31,9 @@ use crate::routing_state::{RoutedClusterSnapshot, RoutingTargetKey};
 use super::HEADER_STARGATE_ERROR_CODE;
 
 const ERROR_OVERLOADED: &str = "overloaded_error";
+/// D-SG-23 (SRD RES-12): the replica has not read the drain set yet, so it places nothing.
+pub(super) const ERROR_DRAINS_NOT_SYNCED: &str = "drains_not_synced";
+const DRAINS_NOT_SYNCED_RETRY_AFTER_SECS: &str = "5";
 const ERROR_NO_ELIGIBLE_CANDIDATES: &str = "no_eligible_candidates";
 const ERROR_NO_ELIGIBLE_CANDIDATES_BODY: &str =
     r#"{"error":"no eligible candidates","code":"no_eligible_candidates"}"#;
@@ -252,6 +255,31 @@ pub(super) fn routing_wait_delay(
         delay.min(deadline.saturating_duration_since(now))
     });
     (!delay.is_zero()).then_some(delay)
+}
+
+// D-SG-23 (SRD RES-12): a replica that has not learned the drain state takes no traffic.
+/// The answer to every inference request while drains are on and the drain set has not
+/// completed its first read: `503`, `x-stargate-error-code: drains_not_synced`, an OpenAI error
+/// object, and `Retry-After: 5`. Another replica, or this one once synced, can serve it.
+pub(super) fn drains_not_synced_response() -> Response<Body> {
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(HEADER_STARGATE_ERROR_CODE, ERROR_DRAINS_NOT_SYNCED)],
+        axum::Json(serde_json::json!({
+            "error": {
+                "code": ERROR_DRAINS_NOT_SYNCED,
+                "message": "This router has not read the current drain state yet; retry later.",
+                "param": "",
+                "type": ERROR_DRAINS_NOT_SYNCED,
+            }
+        })),
+    )
+        .into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_static(DRAINS_NOT_SYNCED_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 pub(super) async fn sleep_before_routing_retry(deadline: Option<Instant>) {

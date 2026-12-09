@@ -6856,6 +6856,13 @@ def scenario_drain_selector(args) -> None:
     report_problems("drain-selector", problems)
 
 
+def gate_open(p: dict, after: bool = False) -> bool:
+    """Whether the probe's replica had read the drain set AND applied it to every pool
+    (`drains.synced` and `drains.enforced`), as read before its chat (or after it). Only then does it
+    take inference requests and turn Ready."""
+    return bool(p["synced_after" if after else "synced"] and p["enforced_after" if after else "enforced"])
+
+
 def refused_not_synced(p: dict) -> bool:
     """Whether the probe's inference request was refused the way an unsynced Stargate refuses it: 503,
     `x-stargate-error-code: drains_not_synced` (or that code in the OpenAI error body), Retry-After 5."""
@@ -6866,18 +6873,20 @@ def refused_not_synced(p: dict) -> bool:
 def sync_gate_problems(probes: list, pool_id: str, min_unsynced: int = 0) -> tuple:
     """Check probes of a Stargate replica that may not have read the drain ConfigMaps yet (records of
     `Replacement.poll`) against the gate on inference routes: with drains on and the first sync not
-    done, every inference route answers 503 `drains_not_synced` (see `refused_not_synced`), which
-    names no pool, while /readyz is 503 and /healthz, /debug/state and /metrics answer.
+    done and applied to every pool, every inference route answers 503 `drains_not_synced` (see
+    `refused_not_synced`), which names no pool, while /readyz is 503 and /healthz, /debug/state and
+    /metrics answer.
 
-    A probe is `unsynced` when `/debug/state` said `drains.synced` false both before and after its
-    chat (so a sync in between cannot decide it) and `synced` when it said true before. Unsynced
+    A probe is `unsynced` when `/debug/state` showed the gate closed (`drains.synced` or
+    `drains.enforced` false) both before and after its chat (so a change in between cannot decide it)
+    and `synced` when it showed it open before (see `gate_open`). Unsynced
     probes must be refused, carry no pool or server header and see /readyz 503; synced probes must
     not be refused with that code and must not reach `pool_id`; once the Pod has answered, every
     probe must get 200 from /healthz and answers from /debug/state and /metrics; at least
     `min_unsynced` probes must be unsynced, so a gate that was never exercised does not pass. Returns
     (problems, counts)."""
-    unsynced = [p for p in probes if p["state"] and not p["synced"] and not p["synced_after"]]
-    synced = [p for p in probes if p["synced"]]
+    unsynced = [p for p in probes if p["state"] and not gate_open(p) and not gate_open(p, after=True)]
+    synced = [p for p in probes if gate_open(p)]
     problems = []
 
     def first(ps, what):
@@ -6950,8 +6959,9 @@ class Replacement:
     poll() reads its /readyz and /healthz, its /debug/state, sends a new conversation straight to
     the Pod (a port-forward reaches a Pod that is not Ready, which no client does), reads
     /debug/state again, and the metrics l2_drain_synced and l2_drain_watch_errors_total, and
-    records them. `synced` is `drains.synced` read before the chat and `synced_after` read after it,
-    so a sync that happens in between never decides a probe (see `sync_gate_problems`)."""
+    records them. `synced` and `enforced` are `drains.synced` and `drains.enforced` read before the
+    chat, `synced_after` and `enforced_after` read after it, so a change in between never decides a
+    probe (see `gate_open` and `sync_gate_problems`)."""
 
     def __init__(self, cluster: Cluster, exclude: tuple, pool_id: str, stack: contextlib.ExitStack):
         self.cluster, self.exclude, self.pool_id, self.stack = cluster, exclude, pool_id, stack
@@ -6988,17 +6998,20 @@ class Replacement:
         try:
             body = http_get(f"http://127.0.0.1:{mport}/metrics", timeout=3)
             synced_metric, watch_errors = metric_value(body, "l2_drain_synced"), metric_value(body, "l2_drain_watch_errors_total")
+            refusals = metric_value(body, "l2_drain_gate_refusals_total")
         except Exception:  # noqa: BLE001
-            synced_metric = watch_errors = None
+            synced_metric = watch_errors = refusals = None
         probe = chat(port, f"restart-{uuid.uuid4().hex[:8]}", messages=first_turn(f"restart probe {uuid.uuid4().hex}"),
                      timeout=5)
         after = read_state()
         synced = bool(st and drains_of(st).get("synced"))
         row = drain_pool(st, self.pool_id) if st else None
         hdr = probe["headers"]
+        enforced = bool(st and drains_of(st).get("enforced"))
         self.probes.append({"t": t, "ready": ready, "healthz": healthz, "state": st is not None, "synced": synced,
-                            "synced_after": bool(after and drains_of(after).get("synced")), "row": row,
-                            "synced_metric": synced_metric, "watch_errors": watch_errors,
+                            "enforced": enforced, "synced_after": bool(after and drains_of(after).get("synced")),
+                            "enforced_after": bool(after and drains_of(after).get("enforced")), "row": row,
+                            "synced_metric": synced_metric, "watch_errors": watch_errors, "refusals": refusals,
                             "pool": hdr.get("x-stargate-cluster-id") or None, "server": hdr.get("x-inference-server-id") or None,
                             "status": probe["status"], "code": hdr.get("x-stargate-error-code"),
                             "retry_after": hdr.get("retry-after"), "body": probe.get("error")})
@@ -7034,10 +7047,11 @@ def scenario_drain_restart(args) -> None:
     replacement cannot list them. It must stay not Ready for 25 s, well past the warmup, with
     `drains.synced` false and `l2_drain_synced` 0, `l2_drain_watch_errors_total` above 0 (the read was
     refused), and the router Service must not list it as a ready endpoint in any of the samples taken every
-    0.3 s. Every probe of it while `drains.synced` is false (read before and after the chat, so a sync in
+    0.3 s. Every probe of it while `drains.synced` or `drains.enforced` is false (read before and after the chat, so a change in
     between decides nothing) must be refused: 503 with `x-stargate-error-code: drains_not_synced` (or that
     code in the OpenAI error body), Retry-After 5, and no served-by pool or server header, with /readyz 503
-    and /healthz, /debug/state and /metrics answering; at least 20 such probes (`sync_gate_problems`). A
+    and /healthz, /debug/state and /metrics answering; at least 20 such probes (`sync_gate_problems`), and
+    `l2_drain_gate_refusals_total` at the end of the hold at least the refusals the probes saw. A
     probe of a synced replica (phase 1, and after the restore) is never refused with that code and never
     reaches the pool. Then the rule is restored: it must read the ConfigMaps (the watch backs off at most
     30 s), turn Ready, show the entry in force and the pool draining."""
@@ -7088,7 +7102,7 @@ def scenario_drain_restart(args) -> None:
     # ---- evaluation, phase 1 ----
     probes = rep1.probes
     on_pool = [p for p in probes if p["pool"] == pylon_id]
-    undrained = [p for p in probes if p["row"] and not p["row"].get("draining") and p["synced"]]
+    undrained = [p for p in probes if p["row"] and not p["row"].get("draining") and gate_open(p)]
     gate1, counts1 = sync_gate_problems(probes, pylon_id)
     ok_probes = [p for p in probes if p["status"] == 200]
     late = landings(survivor_results, pylon_id)   # the load started after both replicas showed the drain
@@ -7170,6 +7184,7 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
     ready_during = [p for p in rep.probes[:n_held] if p["ready"] == 200]
     synced_during = [p for p in rep.probes[:n_held] if p["synced"] or p["synced_metric"] == 1]
     gate, counts = sync_gate_problems(rep.probes, pylon_id, min_unsynced=RESTART_MIN_UNSYNCED)
+    refusals = next((p["refusals"] for p in reversed(rep.probes[:n_held]) if p["refusals"] is not None), None)
     listed_ready = [t for t in endpoints.listed if t < t_restore]
 
     def rel(t):
@@ -7180,7 +7195,8 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
           f"endpoint in {len(listed_ready)} of {endpoints.samples} samples (every 0.3 s)")
     print(f"  phase 2: inference on the replica while it could not read the drains (over the hold and until it synced): "
           f"{counts['unsynced']} probes of an unsynced replica, {counts['refused']} refused with 503 drains_not_synced "
-          f"and no served-by header; {counts['synced']} probes of a synced one")
+          f"and no served-by header; {counts['synced']} probes of a synced one; l2_drain_gate_refusals_total {refusals} "
+          f"at the end of the hold")
     print(f"  phase 2: rule restored; replacement synced {rel(rep.t_synced)}, /readyz 200 {rel(rep.t_ready)}, pool in its "
           f"view {rel(rep.t_in_view)} (negative: before it), all counted from the restore; entry {e and e.get('state')}, "
           f"pool draining {row and row.get('draining')}")
@@ -7201,6 +7217,9 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
     if endpoints.samples < 20:
         problems.append(f"phase 2: only {endpoints.samples} Service endpoint samples were taken: the check is not dense enough")
     problems += [f"phase 2: {g}" for g in gate]
+    if not refusals or refusals < counts["refused"]:
+        problems.append(f"phase 2: l2_drain_gate_refusals_total is {refusals} at the end of the hold, want at least the "
+                        f"{counts['refused']} refusals the probes saw")
     if rep.t_ready is None or rep.t_ready - t_restore > RESTART_READY_BOUND_S:
         problems.append(f"phase 2: the replacement did not become Ready within {RESTART_READY_BOUND_S:.0f} s of the rule coming back")
     if not e or e.get("state") != "in_force" or not row or not row.get("draining"):

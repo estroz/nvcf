@@ -2375,6 +2375,7 @@ class DrainReviewFixesTest(unittest.TestCase):
         p = rep.probes[0]
         self.assertEqual((p["ready"], p["synced"], p["synced_metric"], p["watch_errors"], p["pool"]), (200, True, 1.0, 3.0, "other"))
         self.assertEqual((p["healthz"], p["synced_after"], p["status"], p["code"], p["body"]), (200, True, 503, "c", "body"))
+        self.assertEqual((p["enforced"], p["enforced_after"], p["refusals"]), (False, False, 0.0))
         self.assertTrue(rep.t_first and rep.t_synced and rep.t_in_view and rep.t_ready)
 
 
@@ -2386,13 +2387,14 @@ class SyncGateTest(unittest.TestCase):
 
     def probe(self, **kw):
         base = {"t": 0.0, "ready": 503, "healthz": 200, "state": True, "synced": False, "synced_after": False,
+                "enforced": False, "enforced_after": False, "refusals": 3.0,
                 "row": None, "synced_metric": 0.0, "watch_errors": 5.0, "pool": None, "server": None, "status": 503,
                 "code": "drains_not_synced", "retry_after": "5", "body": '{"error":{"code":"drains_not_synced"}}'}
         base.update(kw)
         return base
 
     def synced(self, **kw):
-        return self.probe(ready=200, synced=True, synced_after=True, synced_metric=1.0, status=200, code=None,
+        return self.probe(ready=200, synced=True, synced_after=True, enforced=True, enforced_after=True, synced_metric=1.0, status=200, code=None,
                           retry_after=None, body=None, pool="pool-dyn/l2-e2e/pool-proxy", server="pool-dyn-0", **kw)
 
     def test_a_refusal_needs_503_the_code_and_retry_after_5(self):
@@ -2424,8 +2426,25 @@ class SyncGateTest(unittest.TestCase):
         problems, _ = l2.sync_gate_problems([self.probe(ready=200)], self.POOL)
         self.assertEqual(problems, ["/readyz was 200 on 1 probe(s) of an unsynced replica, want 503"])
 
+    def test_synced_but_not_yet_enforced_is_still_gated(self):
+        read_not_applied = self.probe(synced=True, synced_after=True)     # the set is read, not yet applied to every pool
+        self.assertFalse(l2.gate_open(read_not_applied))
+        self.assertTrue(l2.gate_open(self.synced()))
+        self.assertEqual(l2.sync_gate_problems([read_not_applied], self.POOL)[1]["unsynced"], 1)
+        served = dict(read_not_applied, status=200, code=None, retry_after=None, body=None, pool=self.POOL)
+        self.assertTrue(l2.sync_gate_problems([served], self.POOL)[0])    # serving before enforcement fails
+        enforced_not_synced = self.probe(enforced=True, enforced_after=True)
+        self.assertFalse(l2.gate_open(enforced_not_synced))
+
+    def test_an_enforcement_between_the_two_state_reads_decides_nothing(self):
+        mixed = self.probe(synced=True, synced_after=True, enforced=False, enforced_after=True, status=200, code=None,
+                           retry_after=None, body=None, pool=self.POOL)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL)[1]["unsynced"], 0)
+        self.assertEqual(l2.sync_gate_problems([mixed], self.POOL)[0], [])
+
     def test_a_sync_between_the_two_state_reads_decides_nothing(self):
-        mixed = self.probe(synced_after=True, status=200, code=None, retry_after=None, body=None, pool=self.POOL)
+        mixed = self.probe(synced_after=True, enforced_after=True, status=200, code=None, retry_after=None, body=None,
+                           pool=self.POOL)
         self.assertEqual(l2.sync_gate_problems([mixed], self.POOL), ([], {"probes": 1, "unsynced": 0, "synced": 0, "refused": 0}))
 
     def test_a_synced_replica_never_refuses_with_the_code_and_never_reaches_the_drained_pool(self):

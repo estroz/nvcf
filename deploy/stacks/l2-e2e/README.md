@@ -208,7 +208,7 @@ kubectl --kubeconfig deploy/stacks/l2-e2e/.state/kubeconfig --context k3d-l2-a -
 
 The scenarios do the same through `drain_set`, `drain_remove` and `drain_clear` (they write the
 ConfigMaps with `kubectl patch`, creating them when missing, and only ever touch keys that start with
-`e2e-`; every drain scenario removes its entries in a `finally`). `wait_drain` polls each Stargate
+`e2e-`; every drain scenario removes its entries in a `finally`, and the scenario runner clears leftovers before every scenario). `wait_drain` polls each Stargate
 replica's `/debug/state` (`drains.pools`, `drains.entries`, `drains.synced`) and the metrics
 `stargate_l2_drain_entries{source,state}`, `stargate_l2_pools_draining`,
 `stargate_l2_models_without_capacity` give the same view. A scenario fails with a clear message when
@@ -522,59 +522,101 @@ distinct first messages on the L2 path, since placement is by conversation key).
   `backendRouter.pylonReverseTunnelDialAddress`) when `discovery.region` is set, and
   Stargate defaults each replica's SNI to the advertised-hostname template.
 
-Top-down drain scenarios (D-SG-23; need the L2 path, see "Drains"). Each starts from no entries and
-removes its own in a `finally`. They use first turns as "new conversations" (the load of every
-Stargate replica, a fresh first message each) and the next turns of running conversations (same first
-message) as "continuing turns", read the pool from `x-stargate-cluster-id`, and time everything on the
-harness's monotonic clock from just before the `kubectl` call that wrote the entry:
+Top-down drain scenarios (D-SG-23; need the L2 path, see "Drains"). Before each scenario the runner puts
+back a Role rule a killed run left revoked and deletes leftover `e2e-` entries (`clear_stale_drain_state`),
+and every drain scenario removes its own entries on exit. "New conversations" are first turns (the load of
+every Stargate replica, a fresh first message each); "continuing turns" are the next turns of running
+conversations (same first message); the pool a request reached is read from `x-stargate-cluster-id`.
+Times are measured on the harness's monotonic clock from just before the `kubectl` call that wrote the
+entry. Deadlines and endsAt are written on the cluster's clock: `require_drains` measures the Docker VM's
+clock against the host's once per run (it writes an entry that selects nothing and compares the time Stargate
+stamps as `last_sync` with the host's, accurate to a fraction of a second) and prints the skew; the checks
+use the same clock.
 
-- `drain-topdown` (`--deadline SECONDS`, default 60; `--drain-pool pool-dyn` drains the Dynamo frontend's pool instead, also for `drain-deadline` and `drain-eject`): under load and 10 running conversations, a
+- `drain-topdown` (`--deadline SECONDS`, default 60; `--drain-pool pool-dyn` drains the Dynamo frontend's
+  pool instead, also for `drain-deadline` and `drain-eject`): under load and 10 running conversations, a
   managed entry selecting pool-pylon's pool ID is written to `l2-drains` in BOTH L2 clusters with a
-  deadline 60 s ahead, while two long streams are in flight on the pool. Asserts: every replica shows
-  the pool draining within 10 s (entry in force, deadline and name as written); no new conversation
-  lands on the pool later than 10 s after the apply (target; the last landing per replica, max and p99
-  are printed) and none later than 1 s after a replica showed the drain; continuing turns of the
-  conversations on the pool keep reaching it until the deadline (3 s margin) and all moved to the other
-  pool 5 s after it, conversations on the other pool never move, no turn fails; the long streams
-  complete; `drains.pools[].complete` follows its rule (in flight 0, or the deadline passed) and is true
-  after the deadline; `stargate_l2_drain_entries{source="managed",state="in_force"}` is 1 and
-  `stargate_l2_pools_draining` 1; deleting the entry ends the drain on every replica and new
+  deadline 60 s ahead, while two long streams are in flight on the pool. Asserts: every replica shows the
+  pool draining within 10 s (entry in force, deadline and name as written), with the pool's cluster, region,
+  routing key and model and `drains.models` showing 2 pools, 1 draining; no new conversation lands on the
+  pool later than 10 s after the apply (a bound, not a measurement: the scenario prints the last landing
+  after the apply per replica, or "none" when there was none, and the maximum with the number of replicas)
+  and none later than 1 s after a replica showed the drain; continuing turns of the conversations on the
+  pool keep reaching it until the deadline (3 s margin) and are all on the other pool 5 s after it,
+  conversations on the other pool never move, no turn fails; the long streams complete; the pool's
+  `complete` flag follows its rule (in flight 0, or the deadline passed) and is true after the deadline; the
+  metrics show the entry in force and one pool draining; every replica sent at least as many `drain` frames
+  as the pool has members after the apply and again after the delete (polled until the counter gets there);
+  every proxy logged the drain start and end; deleting the entry ends the drain on every replica and new
   conversations land on the pool again within 15 s.
-- `drain-deadline`: `drain-topdown` with a deadline of 5 s, shorter than the long streams (about 12 s):
-  `complete` turns true at the deadline while a stream still runs, turns move at the deadline, and every
-  stream still completes.
+- `drain-deadline`: `drain-topdown` with a deadline of 5 s, shorter than the long streams (about 12 s). It also
+  requires, from the streams' own timestamps, that a long stream on the pool was still running more than
+  1.5 s after the deadline, and that a replica showed the pool `complete` with `in_flight` above 0 then, so
+  `complete` follows the deadline and not only an empty pool; every stream still completes.
 - `drain-eject`: a deadline 60 s in the past. Under new conversations, a pool-hint load
   (`x-stargate-last-cluster-id` names the pool) through a replica of each region and continuing turns:
-  every replica shows the pool draining, `complete` and past its deadline; from 1 s after a replica
-  showed it no request of any kind reaches the pool; Pylon's own request counters on the pool stand
-  still over a 20 s window; continuing turns move at once (the last turn on the pool is at most 10 s
-  after the apply). Deleting the entry returns the pool within 15 s.
-- `drain-breakglass`: an entry in `l2-drains-breakglass` in l2-a only, endsAt 90 s ahead. The pool
-  drains on both l2-a replicas (source `breakglass`, in force) and on no l2-b replica; no new
-  conversation through l2-a lands on it until endsAt, and l2-b (the other region's entry point) keeps
-  routing at least 10 to it; after endsAt the entry is `expired`, `l2_drain_entries{source="breakglass"}`
-  is `expired` 1 and `in_force` 0, and l2-a takes new conversations on the pool again within 10 s (the
-  delay is printed). Then two invalid break-glass entries are written to l2-a, endsAt 5 h ahead (over the
-  4 h limit) and no endsAt: both are reported `invalid` with an error, the metric shows `invalid` 2, the
-  pool does not drain and keeps taking new conversations.
-- `drain-selector`: on l2-a only, one managed entry is rewritten through ten selector cases (pool ID;
-  clusters ORed with an unknown one; region b; region a; region a AND cluster pool-pylon, which selects
-  nothing; models AND cluster pool-dyn, which drains the whole pool; a model nobody serves; routing key
-  AND cluster; a routing key nobody has; the model alone, which drains both pools). For each: both l2-a
-  replicas show exactly the expected pools draining, `l2_pools_draining` agrees, new conversations land
-  only on pools that do not drain (none succeeds when both drain), and `models_without_capacity` and
-  `l2_models_without_capacity` name the model exactly when both drain. Then a valid entry next to an entry
-  with an unknown field, one with an empty selector and one whose key lacks `.yaml`: the valid one
-  applies, the others are reported `invalid` with an error (`l2_drain_entries{source="managed",
-  state="invalid"}` 3) and have no effect. The topology has one routing key and one model, so the
-  routing-key and model selectors are tested with ANDed `clusters` and with values nobody has.
-- `drain-restart`: with a managed drain in force on l2-a (deadline 15 min ahead), one l2-a Stargate Pod is
-  deleted. The replacement is probed every 0.2 s from the moment its HTTP port answers (a port-forward
-  reaches a Pod that is not Ready): a new conversation straight to the Pod, its `/readyz` and its
-  `/debug/state`. Asserts: no new conversation reaches the pool through the replacement or through the
-  surviving replica under load at any time; `/readyz` is never 200 before `drains.synced`; the pool is
-  never in the replacement's view without draining; the replacement becomes Ready; once the pool is in its
-  view, continuing turns still reach it and new conversations still do not.
+  every replica shows the pool draining, `complete` and past its deadline; from 1 s after a replica showed it
+  no request of any kind reaches the pool; Pylon's own request counters on the pool stand still over a 20 s
+  window; continuing turns move at once (the last turn on the pool is at most 10 s after the apply). It also
+  fails on a broken fleet: the other pool's own counters must move over the window, every replica's load must
+  have reached it at least 10 times, no load or hinted request may fail from 1 s after the apply, and every
+  hinted request must get 200 (placed elsewhere, not refused). Deleting the entry returns the pool within 15 s.
+- `drain-breakglass`: an entry in `l2-drains-breakglass` in l2-a only, endsAt 90 s ahead, no deadline (the
+  entry shows `deadline` null and `default_deadline_ms` 300000). The pool drains on both l2-a replicas (source
+  `breakglass`, in force) and on no l2-b replica; from 1 s after a replica showed the drain until 1 s before
+  endsAt no new conversation through l2-a lands on it; l2-b (the other region's entry point) keeps routing at
+  least 10 to it over the window, the l2-b replicas are re-read 2 s before endsAt and still show no drain, and
+  each takes at least one in the last 10 s; after endsAt the entry is `expired`,
+  `l2_drain_entries{source="breakglass"}` is `expired` 1 and `in_force` 0, and each l2-a replica takes new
+  conversations on the pool again within 10 s (the delay is printed). Then two invalid break-glass entries are
+  written to l2-a, endsAt 5 h ahead (over the 4 h limit) and no endsAt: both are reported `invalid` with an
+  error that names endsAt, the metric shows `invalid` 2, the pool does not drain and keeps taking new
+  conversations.
+- `drain-selector`: on l2-a only, one managed entry is rewritten through ten selector cases (pool ID; clusters
+  ORed with an unknown one; region b; region a; region a AND cluster pool-pylon, which selects nothing; models
+  AND cluster pool-dyn, which drains the whole pool; a model nobody serves; routing key AND cluster; a routing
+  key nobody has; the model alone, which drains both pools). For each: both l2-a replicas show exactly the
+  expected pools draining, `l2_pools_draining` and `drains.models` agree, new conversations land only on pools
+  that do not drain (all get 503 when both drain), and `models_without_capacity` and
+  `l2_models_without_capacity` name the model exactly when both drain. Then a valid entry next to an entry with
+  an unknown field, one with an empty selector and one whose key lacks `.yaml`: the valid one applies, the
+  others are reported `invalid` with an error (`l2_drain_entries{source="managed",state="invalid"}` 3) and
+  have no effect. The topology has one routing key and one model, so the routing-key and model selectors are
+  tested with ANDed `clusters` and with values nobody has.
+- `drain-restart`, in two phases on l2-a. Phase 1: with a managed drain in force (deadline 15 min ahead), one
+  l2-a Stargate Pod is deleted and the replacement is probed (about every 0.3 s) from the moment its container
+  runs: a new conversation straight to the Pod (a port-forward reaches a Pod that is not Ready; no client
+  does), its `/readyz`, `/debug/state` and metrics. Asserts: no new conversation reaches the pool through the
+  replacement or through the surviving replica (whose load must have reached the other pool at least 10 times
+  with no failure); the pool is never in the replacement's view without draining; the replacement becomes
+  Ready; once the pool is in its view, continuing turns still reach it and 8 new conversations all succeed on
+  the other pool. This phase shows that a pool joining a replica after it read the drains is drained; it cannot
+  show that Ready waits for the read, because the 5 s warmup also holds Ready back and the read ends sooner.
+  Phase 2 holds the read back: Stargate's Role loses its rule for the drain ConfigMaps in l2-a (restored in a
+  finally, and by the next scenario if the run is killed) and another Pod is deleted. The replacement must stay
+  not Ready for 25 s, well past the warmup, with `drains.synced` false, `l2_drain_synced` 0 and
+  `l2_drain_watch_errors_total` above 0, and the router Service must not list it as a ready endpoint (so it
+  gets no client traffic). Probes of it continue and the number that reached the drained pool is reported, not
+  asserted (see the findings below). After the rule is back it must read the ConfigMaps, turn Ready within 120 s,
+  show the entry in force and the pool draining, and no new conversation through it may reach the pool once it
+  has synced.
+- `drain-watch-outage` (about 5 minutes): on l2-a, (1) an entry edited to an invalid one is reported `invalid`
+  with an error, still applies with its last valid reason, the pool stays drained on both replicas and takes no
+  new conversations, `l2_drain_entries{state="invalid"}` is 1; editing it back makes it `in_force` with the new
+  reason. (2) Deleting the whole `l2-drains` ConfigMap is an empty set: the entry and the drain are gone within
+  10 s, the source stays synced and the pool takes new conversations. (3) With the entry written again and the
+  Role rule revoked, the scenario waits until `l2_drain_watch_errors_total` rises on both replicas (a watch that
+  is already open survives the revoke until the apiserver ends it, at most 290 s), checking every 5 s that the
+  pool keeps draining, `drains.synced` and `l2_drain_synced` hold and `/readyz` stays 200. Then the entry is
+  edited to select pool-dyn instead; 10 s later the edit must not be applied (pool-pylon still drains, the
+  entry still shows the old reason). The rule is restored and the edit must land on both replicas within 120 s
+  (the watch backs off at most 30 s); the time is printed.
+
+Not covered by any scenario: the caps (1000 entries per ConfigMap, 16 KiB per value, 256 values per selector
+field), an endsAt just under the 4 h limit, a pool joining while an entry is in force other than through a
+Stargate restart, and `models` or `routingKeys` selectors on a topology with more than one model or key.
+`drain-deadline` in operator mode, `drain-topdown --drain-pool pool-dyn` in chart mode, and
+`drain-breakglass`, `drain-selector` and `drain-watch-outage` in operator mode are not run.
 
 Skeletons that print the intended assertion and exit 1: `proxy-kill`, `region-down`. Not listed: seed unreachable,
 issuer JWKS unreachable, capacity refusal, EC scope with no EC pool, hot key,
@@ -883,47 +925,55 @@ Findings of stage 3 (closed by the fence in stage 4; kept for the record):
 
 ## Measured with top-down drains (2026-12-09, MacBook, Colima 8 CPU, arm64)
 
-Images built from the merged `l2-sdd-poc` `2e18d4cb8` (Stargate and Pylon, with B2: pool-level drain
-evaluation, the `drain` frame and the full operator view) and `dynamo-l2` `3c6107005e` (pool-link
-protocol 3; the Dynamo frontend and operator in operator mode), with a warm Docker cache. Chart mode:
-`up --auth projected` (images 90 s, deploy 46 s), then the scenarios; then `down` and
-`up --operators --skip-images` (deploy 84 s). Times are measured on the harness's clock from just
-before the `kubectl` call that wrote the entry; a replica's time is that of the poll that saw it
-(resolution 0.25 s).
+Images built from the merged `l2-sdd-poc` (Stargate and Pylon with B2: pool-level drain evaluation, the `drain`
+frame and the full operator view) and `dynamo-l2` `3c6107005e` (pool-link protocol 3; the Dynamo frontend and
+operator in operator mode), with a warm Docker cache. Two runs: the first before and the second after the
+harness review (held-back sync, watch outage, clock skew, stricter checks). Chart mode: `up --auth projected`
+(images 90 s, deploy 46 s). Operator mode: `down`, `up --operators --skip-images` (deploy 84 s). Cluster clock
+minus host clock, measured by the second run: +0.06 to +0.11 s. A replica's time is that of the poll that saw it
+(resolution 0.25 s); every figure below is a ceiling on propagation, because the scenarios' own `kubectl`
+calls and polls take longer than Stargate does.
 
 | Scenario | Chart mode | Operator mode |
 |---|---|---|
-| `smoke` | PASSED in 14 s | PASSED in 19 s |
-| `drain-topdown` (pool-pylon, deadline 60 s) | PASSED. Drain shown in `/debug/state` 0.12 to 0.22 s after the apply on all 3 replicas; no new conversation landed on the pool after the apply (last landing lag 0.0 s, max and p99 over the 3 replicas, target 10 s; 636 load requests, 0 failed); 258 continuing turns reached it before the deadline, the last 0.1 s before it and the first on the other pool 0.0 s after it; 4 long streams, 2 on the pool, all completed; `in_flight` up to 6, `complete` from 47 s before the deadline (when the streams ended); 2 drain frames sent per replica on the apply and 2 on the delete (the pool has 2 replicas); both proxies logged drain started and ended; drain gone 0.05 to 0.11 s after the delete, new conversations back on the pool after 0.08 to 3.2 s; `drains.models` for `l2-model`: 2 pools, 1 draining, drained capacity share 0.67 | PASSED, same shape (visible 0.12 to 0.22 s, last landing lag 0.0 s, back after 0.4 to 0.5 s) |
-| `drain-topdown --drain-pool pool-dyn` (the Dynamo frontend) | not run | PASSED. visible 0.05 to 0.08 s, last landing lag 0.0 s, 1 drain frame per replica on the apply and on the delete, the frontend logged `L2 pool drain started` and `ended`, drained capacity share 0.33, back after 0.06 to 0.15 s |
-| `drain-deadline` (5 s, streams about 12 s) | PASSED. `complete` at the deadline with a stream still running, the last turn on the pool 0.4 s before the deadline and the first off it 0.4 s after, all 5 long streams completed | not run |
-| `drain-eject` | PASSED. visible 0.05 to 0.10 s; 0 new conversations, 0 hinted requests and 0 continuing turns reached the pool after 1 s; the pool's own counters over 20 s: pool-pylon 0 (pool-dyn 400); hinted requests were re-placed (status 200) | PASSED (pool-pylon counters 0 of 312 on pool-dyn; with `--drain-pool pool-dyn`: pool-dyn 0, pool-pylon 404) |
-| `drain-breakglass` | PASSED. 0 landings through l2-a until endsAt, 134 on l2-b in the same window; after endsAt 0.7 s until the first landing on each l2-a replica; entry `expired`, metrics `expired` 1; invalid entries: `invalid` 2 (`break-glass endsAt is more than 14400000 ms after this replica first saw the entry`, `break-glass entries need endsAt`), no effect | PASSED (199 on l2-b; back after 0.2 and 2.0 s) |
-| `drain-selector` | PASSED. 10 cases, each shown within 0.06 s by both l2-a replicas; metrics and `drains.models` agree; the model alone drains both pools and new conversations get 503; valid entry applies next to 3 invalid (`unknown field`, `select needs at least one non-empty field`, `key ... is not <name>.yaml`) | PASSED |
-| `drain-restart` | PASSED. Replacement answered 0.7 s after the delete, drains synced at 1.1 s, pool in its view at 2.3 s, `/readyz` 200 at 6.1 s (the 5 s warmup); 28 probes (23 served): 0 on the drained pool, 0 ready before synced, 0 with the pool in view and not draining; it sent 3 drain frames; continuing turns still reached the pool | PASSED (pool in view at 5.7 s, `/readyz` 6.3 s) |
+| `smoke` | PASSED in 14 s | PASSED in 18 s |
+| `drain-topdown` (pool-pylon, deadline 60 s) | PASSED twice. Drain shown in `/debug/state` 0.05 to 0.22 s after the apply on all 3 replicas; no new conversation landed on the pool after the apply on any replica (bound 10 s; 615 load requests, 0 failed); 258 continuing turns reached it before the deadline, the last 0.7 s before it and the first on the other pool 0.1 s after it; 2 long streams on the pool, completed; `in_flight` up to 5, `complete` from 47 s before the deadline (when the streams ended); 2 drain frames per replica (the pool has 2 members) after the apply and 2 after the delete; both proxies logged drain started and ended; drain gone 0.05 to 0.09 s after the delete, new conversations back on the pool after 0.76 to 1.12 s; `drains.models` for `l2-model`: 2 pools, 1 draining, drained capacity share 0.67 | first run: PASSED, same shape (visible 0.12 to 0.22 s, none after the apply, back after 0.4 to 0.5 s) |
+| `drain-topdown --drain-pool pool-dyn` (the Dynamo frontend) | not run | first run: PASSED. visible 0.05 to 0.08 s, none after the apply, 1 drain frame per replica on the apply and on the delete, the frontend logged `L2 pool drain started` and `ended`, drained capacity share 0.33, back after 0.06 to 0.15 s |
+| `drain-deadline` (5 s, streams about 12 s) | PASSED twice. Second run: 2 long streams on the pool still running 7.6 s after the deadline, every replica showed `complete` with `in_flight` above 0 for 22 samples after it, the last turn on the pool 0.4 s before the deadline and the first off it 0.5 s after; all long streams completed | not run |
+| `drain-eject` | PASSED twice. Second run: visible 0.12 to 0.16 s; 0 new conversations, 0 hinted requests and 0 continuing turns reached the pool after 1 s; the pool's own counters over 20 s: pool-pylon 0, pool-dyn 399; the other pool took 56 to 57 new conversations per replica, 0 failed, hinted requests all 200 (re-placed) | PASSED twice; `--drain-pool pool-dyn`: pool-dyn counters 0, pool-pylon 411, 59 per replica, 0 failed, hinted all 200 |
+| `drain-breakglass` | PASSED twice. Second run: 0 landings through l2-a until endsAt, 139 on l2-b in the window, the l2-b replica still showed no drain 2 s before endsAt and took 13 in the last 10 s; after endsAt the first landing on each l2-a replica came 0.05 and 0.44 s later; entry `expired`, metric `expired` 1; invalid entries: `invalid` 2 (`break-glass endsAt is more than 14400000 ms after this replica first saw the entry`, `break-glass entries need endsAt`), no effect | first run: PASSED (199 on l2-b; back after 0.2 and 2.0 s) |
+| `drain-selector` | PASSED twice. 10 cases, each shown within 0.07 s by both l2-a replicas; metrics and `drains.models` agree; the model alone drains both pools and new conversations get 503; the valid entry applies next to 3 invalid (`unknown field`, `select needs at least one non-empty field`, `key ... is not <name>.yaml`) | first run: PASSED |
+| `drain-restart` | PASSED. Phase 1: replacement answered 0.8 to 2.3 s after the delete, drains synced 1.1 to 2.8 s, pool in its view 2.3 to 3.9 s, `/readyz` 200 at 6.7 s (the 5 s warmup); 23 probes: 0 on the drained pool, 0 with the pool in view and not draining; survivor 57 requests on the other pool, 0 failed; continuing turns reached the pool, 8 of 8 new conversations succeeded on the other pool; the replacement sent 3 drain frames. Phase 2 (Role rule revoked): replacement answered 1.1 s after the delete and was probed 46 times over 25 s: `/readyz` 200 on 0, drains synced on 0, `l2_drain_watch_errors_total` 12, not a ready Service endpoint; after the rule came back it synced and turned Ready 25.0 s later (the watch's backoff), showing the entry in force and the pool draining; 0 new conversations reached the pool after it had synced | PASSED, same shape (phase 1: pool in view at 2.6 s, `/readyz` 5.9 s; phase 2: 52 probes, errors 12, not an endpoint, Ready 24.8 s after the rule came back) |
+| `drain-watch-outage` | PASSED (312 s). (1) Invalid edit: state `invalid`, `applies` true with the last valid reason on both replicas, pool still drained, no new conversation on it, gauge `invalid` 1; fixed again: `in_force`. (2) ConfigMap deleted: entry and drain gone after 0.04 to 0.05 s, source still synced, the pool took new conversations. (3) Role rule revoked: `l2_drain_watch_errors_total` rose on both replicas 262 s later (the open watch outlived the revoke until the apiserver ended it); 102 checks during the wait of draining, synced and `/readyz` 200, none bad; the edit made during the outage was not applied 10 s later (pool-pylon still drained, old reason, `l2_drain_synced` 1, `/readyz` 200); after the rule came back the edit landed after 10.4 and 27.9 s | not run |
 
-Existing scenarios as regression, chart mode, all PASSED: `conversation` (24 conversations, 13 and 11 per
-pool, 16 crossing regions), `stateful`, `replica-shutdown` (2 to 1 at 12.8 s, back to 2 at 15.4 s, 121
-requests, 0 failed), `pool-join`, `drain` (Pod gone at 14.6 s, 137 requests, 0 failed), `coverage`
-(gauge 1 at 28.9 s), `stargate-restart` (Ready at 8.9 s, members back at 3.2 s, 87 requests, 0 failed),
-`pool-withdraw` for pool-dyn and `--pool pool-pylon` (2304 requests, 0 failed). Operator mode, all
-PASSED: `op-status`, `op-tuning` (weight 50 logged by Stargate after 47.7 s), `op-delete`, `op-label`,
-`op-label-late`, `op-spec`, `op-frontend-start`, `op-partial`, `op-no-label`. The operators no longer write
-`desired_state` (the declaration in `pool.json` has no such key).
+Existing scenarios as regression (first run, chart mode, all PASSED): `conversation` (24 conversations, 13 and 11
+per pool, 16 crossing regions), `stateful`, `replica-shutdown` (2 to 1 at 12.8 s, back to 2 at 15.4 s, 121
+requests, 0 failed), `pool-join`, `drain` (Pod gone at 14.6 s, 137 requests, 0 failed), `coverage` (gauge 1 at
+28.9 s), `stargate-restart` (Ready at 8.9 s, members back at 3.2 s, 87 requests, 0 failed), `pool-withdraw` for
+pool-dyn and `--pool pool-pylon` (2304 requests, 0 failed). Operator mode, all PASSED: `op-status`, `op-tuning`
+(weight 50 logged by Stargate after 47.7 s), `op-delete`, `op-label`, `op-label-late`, `op-spec`,
+`op-frontend-start`, `op-partial`, `op-no-label`. The second run did not repeat them. The operators' declaration
+(`pool.json` shown by `op-status`) has no `desired_state` key; no scenario asserts that.
 
-Notes from the run:
+Findings and notes from the runs:
 
-- `drained capacity share` adds up the members' reported capacity: pool-pylon has two replicas of 1000
-  input tokens per second each, pool-dyn one, so draining pool-pylon is 2/3 of the model's capacity.
-- A drain takes a fraction of a second to reach every Stargate replica from the `kubectl` call, so the
-  10 s target is met with a margin of about 50 and the last-landing lag measures 0. The scenarios load
-  every replica with about 2 to 4 new conversations a second each, so the bound is a ceiling on what a
-  run can show, not a rate.
-- The Dynamo operator's frontend Pod calls its container `main` (the chart's is `frontend`);
-  `proxy_container` picks by mode.
-- `op-label-late` failed once with `the routing state was sampled with a 0.57s gap` (the sampling check
-  allows 0.5 s) on a busy host and passed on the rerun; it is the withdrawal check's own bound, not a drain
-  result.
+- Stargate in `drain-restart` phase 2: a replica that could not read the drain ConfigMaps still accepted the
+  pool (the pool was in its view during the hold) and placed new conversations on it (21 to 29 of 46 to 52 direct
+  probes). Such a replica is not Ready and is not a Service endpoint, so no client reaches it through the
+  Service, and the scenario does not fail on this; a request that bypassed the Service (the harness's
+  port-forward does) would not be drained. A replica that never syncs stays out of service until the Role rule
+  is back.
+- `drained capacity share` adds up the members' reported capacity: pool-pylon has two replicas of 1000 input
+  tokens per second each and pool-dyn one, so draining pool-pylon is 2/3 of the model's capacity.
+- A drain reaches every Stargate replica within a fraction of a second of the `kubectl` call, so the 10 s bound
+  is met with a margin of about 50 and the scenarios print "none landed after the apply", not a lag. They load
+  every replica with about 2 to 4 new conversations a second, so the bound is a ceiling on what a run can show,
+  not a rate.
+- The Dynamo operator's frontend Pod calls its container `main` (the chart's is `frontend`); `proxy_container`
+  picks by mode, and `proxy_withdrew` uses it too.
+- `op-label-late` failed once in the first run with `the routing state was sampled with a 0.57s gap` (the
+  sampling check allows 0.5 s) on a busy host and passed on the rerun; it is the withdrawal check's own bound,
+  not a drain result.
 
 ## Measured on the L2 pool path (2026-12-04, MacBook, Colima 8 CPU, arm64, cold build)
 

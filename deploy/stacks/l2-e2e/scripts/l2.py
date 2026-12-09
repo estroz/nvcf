@@ -7076,7 +7076,7 @@ def restart_with_held_read(stack, a: Cluster, pylon_id: str, entry_name: str, pr
           f"{bool(listed_ready)}; {len(on_pool_held)} of those probes reached the drained pool (probes are not client "
           f"traffic: a not-ready Pod gets none)")
     print(f"  phase 2: rule restored; replacement synced {rel(rep.t_synced)}, /readyz 200 {rel(rep.t_ready)}, pool in its "
-          f"view {rel(rep.t_in_view)} after it; entry {e and e.get('state')}, pool draining {row and row.get('draining')}; "
+          f"view {rel(rep.t_in_view)} (negative: before it), all counted from the restore; entry {e and e.get('state')}, pool draining {row and row.get('draining')}; "
           f"{len(on_pool_after)} new conversations reached the pool after it had synced")
     if rep.t_first is None:
         problems.append("phase 2: the replacement never answered")

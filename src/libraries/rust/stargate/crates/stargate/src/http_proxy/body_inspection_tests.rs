@@ -1734,37 +1734,71 @@ async fn a_draining_pool_takes_only_continuing_turns_from_any_path() {
     fleet.shutdown().await;
 }
 
-// D-SG-23 (SRD RES-12): until the drain set's first read, a replica places no request, also when
-// probed directly past the Service and its `/readyz`: every inference route answers 503
-// `drains_not_synced` with Retry-After before any routing, while pools are already registered.
-// Once both ConfigMaps were read, the same request is routed.
+// D-SG-23 (SRD RES-12): until the drain set is enforced (read, and applied to every pool), a
+// replica places no request, also when probed directly past the Service and its `/readyz`: every
+// inference route answers 503 `drains_not_synced` with Retry-After before any routing, while pools
+// are already registered, and each refusal is counted. Read but not yet applied (no evaluator
+// pass since the sync) still refuses; once the evaluator applied the set, requests are routed.
 #[tokio::test]
-async fn requests_wait_for_the_first_drain_sync() {
+async fn requests_wait_for_the_drain_set_to_be_enforced() {
     use crate::drains::DrainSourceKind;
 
     let drains = crate::drains::tests::enabled(Duration::from_secs(300), None);
     let state = Arc::new(crate::routing_state::StargateState::new().with_drains(drains.clone()));
     let fleet = Fleet::start_with_state(2, Reply::AfterBody, Duration::from_secs(5), state).await;
-    for endpoint in [CHAT, RESPONSES] {
-        let refused = fleet.send(endpoint, KEYED, &[], first_turn(1)).await;
-        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    let routes = [
+        OpenAiProxyEndpoint::CHAT_COMPLETIONS,
+        OpenAiProxyEndpoint::RESPONSES,
+        OpenAiProxyEndpoint::COMPLETIONS,
+        OpenAiProxyEndpoint::EMBEDDINGS,
+        OpenAiProxyEndpoint::MESSAGES,
+        OpenAiProxyEndpoint::DECISIONS,
+        OpenAiProxyEndpoint::SYSTEMONE,
+    ];
+    let refusals = || fleet.app.metrics.l2_drain_gate_refusals_total().get();
+    let assert_refused = |sent: &Sent, why: &str| {
+        assert_eq!(sent.status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
         assert_eq!(
-            refused.headers.get("x-stargate-error-code").unwrap(),
-            "drains_not_synced"
+            sent.headers.get("x-stargate-error-code").unwrap(),
+            "drains_not_synced",
+            "{why}"
         );
-        assert_eq!(refused.headers.get("retry-after").unwrap(), "5");
+        assert_eq!(sent.headers.get("retry-after").unwrap(), "5", "{why}");
+    };
+    for endpoint in routes {
+        let refused = fleet.send(endpoint, KEYED, &[], first_turn(1)).await;
+        assert_refused(&refused, endpoint.path);
     }
+    assert_eq!(refusals(), routes.len() as u64);
+
     drains.apply_read(DrainSourceKind::Managed, None);
-    let refused = fleet.send(CHAT, PLAIN, &[], first_turn(2)).await;
-    assert_eq!(
-        refused.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "one source read"
+    assert_refused(
+        &fleet.send(CHAT, PLAIN, &[], first_turn(2)).await,
+        "one source read",
+    );
+    drains.apply_read(DrainSourceKind::BreakGlass, None);
+    assert!(drains.is_synced());
+    assert_refused(
+        &fleet.send(CHAT, PLAIN, &[], first_turn(3)).await,
+        "read, but not yet applied to the pools",
     );
     assert_eq!(fleet.total_received(), 0, "nothing reached a pool");
 
-    drains.apply_read(DrainSourceKind::BreakGlass, None);
-    let (pool, _) = fleet.chat(KEYED, &[], &first_turn(1)).await;
-    assert!(pool.starts_with("pool-"), "routed once synced");
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let evaluator = tokio::spawn(crate::drains::run_drain_evaluator(
+        fleet.app.state.clone(),
+        shutdown.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), drains.enforced().cancelled())
+        .await
+        .expect("enforced after the evaluator's pass");
+    let before = refusals();
+    for endpoint in [CHAT, RESPONSES] {
+        let routed = fleet.send(endpoint, KEYED, &[], first_turn(4)).await;
+        assert_eq!(routed.status, StatusCode::OK, "{}", endpoint.path);
+    }
+    assert_eq!(refusals(), before, "routed requests are not refusals");
+    shutdown.cancel();
+    evaluator.await.unwrap();
     fleet.shutdown().await;
 }

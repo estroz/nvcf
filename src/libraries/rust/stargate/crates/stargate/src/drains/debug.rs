@@ -42,6 +42,7 @@
 //! {
 //!   "enabled": true,
 //!   "synced": true,
+//!   "enforced": true,
 //!   "sources": [{"source": "managed", "configmap": "l2-drains", "synced": true,
 //!                "last_sync": "...", "watch_errors": 0}],
 //!   "entries": [{"name": "cluster-a-upgrade", "source": "managed", "reason": "...",
@@ -71,8 +72,10 @@ use crate::routing_state::StargateState;
 pub(crate) struct DrainsDebug {
     /// Whether a drain source is configured (`--drain-configmaps`).
     pub(crate) enabled: bool,
-    /// Whether both sources were read at least once (the readiness gate).
+    /// Whether both sources were read at least once.
     pub(crate) synced: bool,
+    /// Whether the synced set has been applied to every pool (the readiness and request gate).
+    pub(crate) enforced: bool,
     pub(crate) sources: Vec<SourceDebug>,
     pub(crate) entries: Vec<EntryDebug>,
     pub(crate) pools: Vec<PoolDebug>,
@@ -271,6 +274,7 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
     DrainsDebug {
         enabled: drains.is_enabled(),
         synced: drains.is_synced(),
+        enforced: drains.is_enforced(),
         sources,
         entries,
         pools,
@@ -334,6 +338,7 @@ mod tests {
         let json = serde_json::to_value(&off).unwrap();
         assert_eq!(json["enabled"], false);
         assert_eq!(json["synced"], true);
+        assert_eq!(json["enforced"], true);
         assert_eq!(json["entries"], serde_json::json!([]));
         assert_eq!(json["pools"], serde_json::json!([]));
 

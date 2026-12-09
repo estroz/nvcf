@@ -142,6 +142,8 @@ define_stargate_metrics! {
         watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
         // D-SG-23 (SRD RES-12): watch errors on the drain ConfigMaps; the last set stays.
         l2_drain_watch_errors_total("l2_drain_watch_errors_total", "Watch errors on a drain ConfigMap, by source (managed, breakglass); the last drain set stays in force", ["source"]);
+        // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
+        l2_drain_gate_refusals_total("l2_drain_gate_refusals_total", "Inference requests answered 503 drains_not_synced because the drain set was not yet read and applied to every pool", []);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
@@ -251,6 +253,7 @@ impl StargateMetrics {
         // drain source; the drain set's own series start when it is enabled.
         metrics.set_l2_pools_draining(0);
         metrics.set_l2_models_without_capacity(0);
+        metrics.l2_drain_gate_refusals_total().inc_by(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
                 metrics
@@ -319,6 +322,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, watch_stargates_streams_total(view: &str, auth: &str) => [view, auth];
         GenericCounter<AtomicU64>, watch_stargates_refusals_total(reason: &str) => [reason];
         GenericCounter<AtomicU64>, l2_drain_watch_errors_total(source: &str) => [source];
+        GenericCounter<AtomicU64>, l2_drain_gate_refusals_total() => [];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];

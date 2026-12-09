@@ -342,21 +342,26 @@ the replica stays not ready.
 
 ## Readiness
 
-With the feature on, `/readyz` returns 503 until both ConfigMaps have been read
-once (the first successful list of each; a ConfigMap that does not exist counts,
-as an empty set). It combines with the warmup rule: the replica is ready only
-when both hold. After the first read it never drops back: later watch errors
-do not make the replica unready (`ReadinessState::drains_synced` is a token that
-is only cancelled once).
+With the feature on, `/readyz` returns 503 until the drain set is enforced: both
+ConfigMaps have been read once (the first successful list of each; a ConfigMap
+that does not exist counts, as an empty set), and then a drain evaluation that
+started after that read has applied the set to every pool in the view. A pool
+that connected while the replica was unsynced is therefore already drained when
+the replica becomes ready; pools that join later are evaluated as they join. It
+combines with the warmup rule: the replica is ready only when both hold. Once
+enforced it never drops back: later watch errors do not make the replica unready
+(`ReadinessState::drains_synced` holds `Drains::enforced`, a token that is only
+cancelled once).
 
 Readiness keeps the Service's traffic away, but a client can still reach a pod
 directly (a pod IP, the headless Service, a misrouted probe). So, while the
-drains are on and the first read is not complete, every inference route
+drains are on and the set is not enforced, every inference route
 (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/embeddings`,
 `/v1/messages` and the others) answers before any routing with `503`, header
 `x-stargate-error-code: drains_not_synced`, `Retry-After: 5`, and an OpenAI
-error object with the same code. Pools may connect and announce meanwhile, so
-membership builds up and routing is ready the moment the drains sync.
+error object with the same code, and counts it in
+`l2_drain_gate_refusals_total`. Pools may connect and announce meanwhile, so
+membership builds up and routing is ready the moment the drains are enforced.
 `/healthz`, `/readyz`, `/v1/models` and `/debug/state` answer as usual. With the
 feature off there is no gate.
 
@@ -408,7 +413,8 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_pools_draining` | Gauge | none | Pools in this replica's view that an entry in force selects; exists, at 0, also with the feature off |
 | `l2_drain_watch_errors_total` | Counter | `source` | List and watch errors on a drain ConfigMap (including a watch call that ended too soon); the last set stays in force |
 | `l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Unix time the source's view was last known current: a successful list, watch event or bookmark, or a watch call that ended cleanly. It ages when the source is unreachable, so it backs a staleness alert (above 290 s; 10 minutes is safe) |
-| `l2_drain_synced` | Gauge | none | 0 until both ConfigMaps were read, then 1 (the readiness gate) |
+| `l2_drain_synced` | Gauge | none | 0 until both ConfigMaps were read, then 1 (readiness and the request gate also wait for the set to be applied to every pool, `enforced` in `/debug/state`) |
+| `l2_drain_gate_refusals_total` | Counter | none | Inference requests answered `503 drains_not_synced` because the set was not yet enforced (direct traffic to an unsynced replica); exists, at 0, also with the feature off |
 | `l2_drain_sync_overdue` | Gauge | none | 1 while the first read is later than `--drain-sync-alert-ms` |
 | `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that has a connected member drains (the MDL-20 alert input) |
 | `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a proxy sent a `drain` frame, which is a protocol violation) |
@@ -435,6 +441,7 @@ its own first-seen and first-match times.
   "drains": {
     "enabled": true,
     "synced": true,
+    "enforced": true,
     "sources": [
       {"source": "managed", "configmap": "l2-drains", "synced": true,
        "last_sync": "2026-12-09T09:41:07.512Z", "watch_errors": 0},
@@ -480,7 +487,8 @@ the contract. Fields are only added, never renamed; lists are sorted, pools by
 ID and models by name.)
 
 - `enabled`: a drain source is configured. `synced`: both ConfigMaps were read
-  at least once.
+  at least once. `enforced`: the synced set has been applied to every pool in
+  the view; readiness and the request gate wait for it.
 - `sources`: per ConfigMap, its name, whether it was read, when its view was last
   known current (`last_sync`, null before the first; see
   [Without the Control Plane](#without-the-control-plane)) and its watch errors.
@@ -525,7 +533,8 @@ name, reason, deadline and `endsAt`; `drain entry is invalid; ignoring it` at
 warn; `drain ConfigMap watch error; keeping the last drain set` at warn;
 `every pool serving this model drains: no capacity for new conversations` at warn
 per model; `drain frame sent` at debug; `failed to write a drain frame` at warn;
-`drain set synced: both drain ConfigMaps read`; and
+`drain set synced: both drain ConfigMaps read`;
+`drain set enforced: the synced set applies to every pool in the view`; and
 `drain ConfigMaps not read in time` at error. The author of a managed entry is in
 git history; of a break-glass entry, in the Kubernetes audit log.
 

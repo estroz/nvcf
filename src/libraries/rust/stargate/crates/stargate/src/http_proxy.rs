@@ -166,8 +166,9 @@ pub struct ProxyTrafficState {
 #[derive(Clone)]
 pub struct ReadinessState {
     pub ready: CancellationToken,
-    /// D-SG-23 (SRD RES-12): not ready before the first read of the drain set, so a restart
-    /// never undrains a pool. Cancelled from the start when drains are off.
+    /// D-SG-23 (SRD RES-12): not ready before the drain set was read and applied to every pool
+    /// (`Drains::enforced`), so a restart never undrains a pool. Cancelled from the start when
+    /// drains are off.
     pub drains_synced: CancellationToken,
 }
 
@@ -281,6 +282,20 @@ async fn proxy_openai_request(
     let (body, unread_body) = track_unread_body(body);
     let span = proxy_openai_request_span(&parts.headers);
     async move {
+        // D-SG-23 (SRD RES-12): a replica that has not read the drain set and applied it to its
+        // pools places nothing, also when probed directly past the Service (which `/readyz`
+        // keeps away). Pools may still join meanwhile, so routing is ready the moment the drains
+        // are enforced.
+        if drains_pending(&app) {
+            app.metrics.l2_drain_gate_refusals_total().inc();
+            tracing::debug!(
+                endpoint = endpoint.name,
+                "refusing a request: the drain set is not enforced yet"
+            );
+            let mut response = routing::drains_not_synced_response();
+            unread_body.close_if_unread(&mut response);
+            return response;
+        }
         let result = match prepare_proxy_request(&app, parts, body, endpoint, request_start) {
             // D-SG-06, D-SG-11 (SRD ING-12, SEL-15): inspect the body before placement.
             Ok(mut request) => match inspect_request_body(&app, &mut request, endpoint).await {
@@ -298,6 +313,13 @@ async fn proxy_openai_request(
     }
     .instrument(span)
     .await
+}
+
+/// Whether drains are on and the drain set is not enforced yet: not read, or read but not yet
+/// applied to every pool in the view (D-SG-23).
+fn drains_pending(app: &ProxyAppState) -> bool {
+    let drains = app.state.drains();
+    drains.is_enabled() && !drains.is_enforced()
 }
 
 fn prepare_proxy_request(
@@ -436,9 +458,15 @@ mod test_support {
     pub(super) fn test_proxy_app_state_with_lb_config(
         lb_config: LoadBalancerConfig,
     ) -> ProxyAppState {
+        test_proxy_app_state_with_state(lb_config, Arc::new(StargateState::new()))
+    }
+
+    pub(super) fn test_proxy_app_state_with_state(
+        lb_config: LoadBalancerConfig,
+        state: Arc<StargateState>,
+    ) -> ProxyAppState {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let metrics = StargateMetrics::new().expect("metrics should initialize");
-        let state = Arc::new(StargateState::new());
         ProxyAppState {
             dynamic_config: Arc::new(super::DynamicConfigCache::new(
                 state.clone(),

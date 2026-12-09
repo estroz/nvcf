@@ -170,7 +170,8 @@ async fn readyz_promotes_to_ready_after_warmup_window_elapses() {
 }
 
 // D-SG-23 (SRD RES-12): with drains on, the runtime's `/readyz` stays 503 until both drain
-// ConfigMaps were read once, whatever the warmup; `/debug/state` shows the drain set.
+// ConfigMaps were read once, whatever the warmup, and inference requests sent to it directly get
+// 503 `drains_not_synced`; `/debug/state` shows the drain set.
 #[tokio::test]
 async fn readyz_waits_for_both_drain_configmaps() {
     use stargate::drains::{DrainConfig, DrainFeed, DrainSourceConfig, DrainSourceKind};
@@ -211,7 +212,32 @@ async fn readyz_waits_for_both_drain_configmaps() {
             .status()
     };
 
+    let chat = || async {
+        let response = client
+            .post(format!("http://{http_addr}/v1/chat/completions"))
+            .header("x-model", "m")
+            .header("x-request-id", "drain-sync")
+            .header("x-input-tokens", "1")
+            .body(r#"{"messages":[{"role":"user","content":"hi"}]}"#)
+            .send()
+            .await
+            .expect("chat request failed");
+        let code = response
+            .headers()
+            .get("x-stargate-error-code")
+            .map(|code| code.to_str().unwrap().to_owned());
+        (response.status(), code)
+    };
+
     assert_eq!(readyz().await, 503, "no drain ConfigMap read yet");
+    // D-SG-23 (SRD RES-12): probed directly, past the Service, it still places nothing.
+    assert_eq!(
+        chat().await,
+        (
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            Some("drains_not_synced".to_owned())
+        )
+    );
     feed.publish(DrainSourceKind::Managed, Some(Default::default()));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(readyz().await, 503, "only the managed set read");
@@ -224,6 +250,12 @@ async fn readyz_waits_for_both_drain_configmaps() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let (_, code) = chat().await;
+    assert_ne!(
+        code.as_deref(),
+        Some("drains_not_synced"),
+        "synced: the request is routed (no pool serves the model here)"
+    );
     let state: serde_json::Value = client
         .get(format!("http://{http_addr}/debug/state"))
         .send()

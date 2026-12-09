@@ -181,7 +181,10 @@ account>` (D-SEC-05); it never comes from a frame.
   `draining` is offered only while its pool drains; on its own (for example on
   SIGTERM) it leaves the work to the pool's other replicas. Each control session
   sends the pool's drain to its proxy in a `drain` frame. With drains on,
-  `/readyz` is `503` until both ConfigMaps were read once; `/debug/state` lists
+  `/readyz` is `503` until both ConfigMaps were read once and the set was
+  applied to every pool in the view, and inference requests sent to the
+  replica directly meanwhile get `503` `drains_not_synced` before any routing
+  (counted in `l2_drain_gate_refusals_total`); `/debug/state` lists
   the entries, every known pool with its attributes, drain, completion and
   capacity, and per model the share drained, under `drains`. With drains off,
   the pool view does no drain work. The entry schema, selector and deadline
@@ -367,6 +370,7 @@ an entry without a deadline) is a constant
 | `stargate_l2_models_without_capacity` | Gauge | none | Models whose every pool in the view drains |
 | `stargate_l2_drain_watch_errors_total` | Counter | `source` | Watch errors on a drain ConfigMap; the last set stays |
 | `stargate_l2_drain_last_sync_timestamp_seconds` | Gauge | `source` | Last successful list, watch event or bookmark of a drain ConfigMap, or a watch call that ended cleanly after delivering something or running at least 145 s (a call that ends sooner with nothing is an error and backs off); moves while the ConfigMap does not change, so it can back a staleness alert, with a threshold above the 290 s watch call (10 minutes is safe) |
+| `stargate_l2_drain_gate_refusals_total` | Counter | none | Inference requests answered `503 drains_not_synced` before the drain set was read and applied to every pool |
 | `stargate_l2_drain_synced`, `stargate_l2_drain_sync_overdue` | Gauge | none | Both ConfigMaps read (the readiness gate); first read later than `--drain-sync-alert-ms` |
 | `stargate_pool_withdraw_refusals_total` | Counter | `reason` | Announcements and registrations a tombstone refused: `generation` (at or below the withdrawn generation, or without one after a withdrawal with one), `incarnation` (no generation, process started before the withdrawal), `registration_stream` (gRPC registration of a withdrawn pool) |
 

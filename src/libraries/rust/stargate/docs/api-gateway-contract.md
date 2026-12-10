@@ -144,9 +144,14 @@ Required headers:
 
 | Header | Owner | Meaning |
 | --- | --- | --- |
-| `x-request-id` | Gateway | Global request id and pylon observation key. |
 | `x-model` | Gateway | Exact Stargate model id. |
 | `x-input-tokens` | Gateway | Unsigned input-token estimate. |
+
+Request ID:
+
+| Header | Owner | Meaning |
+| --- | --- | --- |
+| `x-request-id` | Gateway | Global request id and pylon observation key. Send it. Without a usable value (absent, blank or not visible ASCII), Stargate creates a UUIDv7, forwards it to the pool and engine, and counts it in `stargate_request_ids_created_total`. Every inference response, including Stargate's own errors and refusals and the upstream authentication refusals, carries `x-request-id`: the caller's value or the created one. It replaces any `x-request-id` the engine returned. |
 
 Optional trusted headers:
 
@@ -359,7 +364,8 @@ Gateway rules:
 2. Authenticate and authorize the caller.
 3. Derive trusted `routing_key`.
 4. Resolve and authorize the model, then set `x-model`.
-5. Set `x-request-id` and `x-input-tokens`.
+5. Set `x-request-id` (Stargate creates a UUIDv7 when it is missing) and
+   `x-input-tokens`.
 6. Enforce streaming body rules for chat and Responses.
 7. Treat `ListModels` as a short-lived hint.
 8. Keep backend response headers internal unless intentionally exposed.

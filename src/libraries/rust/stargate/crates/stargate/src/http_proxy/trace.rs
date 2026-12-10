@@ -34,6 +34,8 @@ macro_rules! record_fields {
 pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
     let span = tracing::info_span!(
         "proxy_openai_request",
+        // D-SG-02 (SRD ING-04): the request ID, given or created, on every request span.
+        request.id = field::Empty,
         request.endpoint = field::Empty,
         request.routing_key = field::Empty,
         request.model_id = field::Empty,

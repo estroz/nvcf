@@ -37,6 +37,7 @@ mod body_inspection;
 #[cfg(test)]
 mod body_inspection_tests;
 mod diagnostics;
+mod inputs;
 mod request;
 #[cfg(test)]
 mod reservation_tests;
@@ -53,6 +54,7 @@ pub(crate) use body_inspection::DEFAULT_PREFETCH_TIMEOUT;
 use body_inspection::inspect_request_body;
 pub(crate) use diagnostics::DebugConfig;
 use diagnostics::{debug_state, http_list_models};
+pub(crate) use inputs::{RequestInputMetrics, request_id_for_refusal};
 use request::{
     parse_proxy_request_inputs, reject_invalid_routing_algorithm,
     validate_load_balancer_request_requirements,
@@ -228,6 +230,9 @@ pub struct ProxyAppState {
     /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05); `None`
     /// in tests without a control plane.
     pub(crate) discovery_debug: Option<crate::control_plane::DiscoveryDebugSource>,
+    /// D-API-02, D-SG-02 (SRD ING-04, ING-11): counters of the inputs Stargate fills in for
+    /// callers that omit them (`inputs`).
+    pub(crate) input_metrics: Arc<RequestInputMetrics>,
 }
 
 pub fn make_router(app: ProxyAppState) -> Router {
@@ -278,10 +283,14 @@ async fn proxy_openai_request(
     endpoint: OpenAiProxyEndpoint,
 ) -> Response<Body> {
     let request_start = Instant::now();
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    // D-SG-02 (SRD ING-04): the caller's request ID, or a UUIDv7, before anything logs or
+    // forwards the request; echoed on whatever response this request gets.
+    let request_id = inputs::ensure_request_id(&mut parts.headers, &app.input_metrics);
     let (body, unread_body) = track_unread_body(body);
     let span = proxy_openai_request_span(&parts.headers);
-    async move {
+    span.record("request.id", request_id.to_str().unwrap_or_default());
+    let mut response = async move {
         // D-SG-23 (SRD RES-12): a replica that has not read the drain set and applied it to its
         // pools places nothing, also when probed directly past the Service (which `/readyz`
         // keeps away). Pools may still join meanwhile, so routing is ready the moment the drains
@@ -312,7 +321,9 @@ async fn proxy_openai_request(
         response
     }
     .instrument(span)
-    .await
+    .await;
+    inputs::echo_request_id(&mut response, &request_id);
+    response
 }
 
 /// Whether drains are on and the drain set is not enforced yet: not read, or read but not yet
@@ -500,7 +511,6 @@ pub(crate) mod test_support {
                 LoadBalancerRouter::from_config(&lb_config)
                     .expect("load balancer should initialize"),
             ),
-            metrics,
             pool_features: Default::default(),
             prefetch_timeout: super::body_inspection::DEFAULT_PREFETCH_TIMEOUT,
             routing_reservation_ttl_min: std::time::Duration::from_millis(1),
@@ -508,6 +518,9 @@ pub(crate) mod test_support {
             retry: ProxyRetryConfig::default(),
             debug_config: DebugConfig::default(),
             discovery_debug: None,
+            input_metrics: super::RequestInputMetrics::register(&metrics)
+                .expect("request input counters should register"),
+            metrics,
         }
     }
 

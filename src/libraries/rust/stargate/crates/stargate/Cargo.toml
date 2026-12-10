@@ -51,6 +51,9 @@ tokio-util = { workspace = true }
 # TLS for an https:// legacy worker-auth endpoint (D-SEC-08); the same
 # features pylon-lib already enables, so no new crates.
 tonic = { workspace = true, features = ["tls-aws-lc", "tls-native-roots"] }
+# D-SG-02: UUIDv7 request IDs. Already a workspace dependency (pylon-lib); the
+# `v7` feature needs no new crates.
+uuid = { workspace = true }
 opentelemetry = { workspace = true }
 prometheus = { workspace = true }
 tracing = { workspace = true }

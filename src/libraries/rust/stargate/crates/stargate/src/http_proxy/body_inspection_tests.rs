@@ -1864,4 +1864,5 @@ async fn requests_wait_for_the_drain_set_to_be_enforced() {
     fleet.shutdown().await;
 }
 
+mod request_contract_tests;
 mod selection_tests;

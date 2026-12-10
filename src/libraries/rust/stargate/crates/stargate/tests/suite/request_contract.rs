@@ -539,3 +539,71 @@ async fn caller_credentials_never_reach_the_engine() {
     }
     chain.shutdown().await;
 }
+
+// D-SG-02 (SRD ING-04): through Stargate and Pylon, a request without `x-request-id` is served:
+// the engine gets a UUIDv7 and the caller gets the same value back. A caller's ID reaches the
+// engine and is echoed even when the engine answers with its own `x-request-id`, and a response
+// Stargate generates (unknown model) carries the caller's ID too.
+#[tokio::test]
+async fn request_ids_are_created_when_absent_and_echoed_on_every_response() {
+    let seen: Arc<std::sync::Mutex<Vec<HeaderMap>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                seen.lock().unwrap().push(parts.headers);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "engine-generated-id")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-request-id", engine).await;
+    let url = format!("http://{}/v1/chat/completions", chain.http_addr);
+
+    let response = reqwest::Client::new()
+        .post(&url)
+        .header("x-model", MODEL)
+        .header("x-input-tokens", "1")
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let echoed = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = response.text().await;
+    assert_eq!(
+        uuid::Uuid::parse_str(&echoed).unwrap().get_version_num(),
+        7,
+        "{echoed}"
+    );
+    assert_eq!(seen.lock().unwrap()[0]["x-request-id"], echoed.as_str());
+
+    let response = chain.chat("caller-request-id").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-request-id"], "caller-request-id");
+    let _ = response.text().await;
+    assert_eq!(seen.lock().unwrap()[1]["x-request-id"], "caller-request-id");
+
+    let response = with_proxy_headers(
+        reqwest::Client::new().post(&url),
+        "no-such-model",
+        "unknown-model-id",
+    )
+    .json(&chat_body())
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["x-request-id"], "unknown-model-id");
+    chain.shutdown().await;
+}

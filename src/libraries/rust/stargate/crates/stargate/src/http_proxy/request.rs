@@ -57,8 +57,9 @@ pub(super) struct ProxyRequestInputs {
 // D-API-02 (SRD ING-11): reads the model, routing key, priority and wait budget from the caller's
 // headers (the gateway's trust is checked before this, by `with_upstream_auth`); routing scope
 // and `x-stargate-last-pool-id` are not read yet.
-// D-SG-02 (SRD ING-04): the caller's `x-request-id` is taken as given; today it is required (400
-// without it), Stargate does not create one.
+// D-SG-02 (SRD ING-04): `x-request-id` is used as given (trimmed, for logs and tracing). The
+// handler has already given a request without a usable one a UUIDv7 (`inputs::ensure_request_id`),
+// so it is never refused for a missing ID.
 // D-SG-03 (SRD ING-09): `x-max-wait-ms` is the wait budget; `x-request-timeout-ms` is not read.
 pub(super) fn parse_proxy_request_inputs(
     headers: &HeaderMap,
@@ -69,8 +70,13 @@ pub(super) fn parse_proxy_request_inputs(
             value.to_str().unwrap_or("<invalid-utf8>"),
         );
     }
-    let request_id =
-        get_optional_header(headers, HEADER_REQUEST_ID).ok_or(StatusCode::BAD_REQUEST)?;
+    // Direct callers that skipped `ensure_request_id` (unit tests) still get an ID to log.
+    let request_id = get_optional_header(headers, HEADER_REQUEST_ID).unwrap_or_else(|| {
+        super::inputs::new_request_id()
+            .to_str()
+            .expect("a UUID is ASCII")
+            .to_owned()
+    });
     let input_tokens = parse_optional_numeric_header(headers, HEADER_INPUT_TOKENS)?
         .ok_or(StatusCode::BAD_REQUEST)?;
     let target = RoutingTargetKey::new(
@@ -429,11 +435,10 @@ mod tests {
         );
     }
 
-    // D-API-02 (SRD ING-11): a missing model is refused (400) before routing. D-SG-02 (SRD ING-04):
-    // today the request ID is required too.
+    // D-API-02 (SRD ING-11): a missing model is refused (400) before routing.
     #[test]
     fn proxy_request_inputs_reject_missing_required_headers() {
-        for missing_header in [HEADER_MODEL, HEADER_REQUEST_ID, HEADER_INPUT_TOKENS] {
+        for missing_header in [HEADER_MODEL, HEADER_INPUT_TOKENS] {
             let mut headers = proxy_headers();
             headers.remove(missing_header);
 
@@ -443,6 +448,19 @@ mod tests {
                 "missing {missing_header} should be rejected"
             );
         }
+    }
+
+    // D-SG-02 (SRD ING-04): a request without `x-request-id` is not refused; it is logged under
+    // a UUIDv7 (the handler forwards the same value, see `inputs`).
+    #[test]
+    fn a_missing_request_id_is_not_refused() {
+        let mut headers = proxy_headers();
+        headers.remove(HEADER_REQUEST_ID);
+
+        let inputs = parse_proxy_request_inputs(&headers).expect("headers should parse");
+
+        let id = uuid::Uuid::parse_str(&inputs.request_id).expect("a UUID");
+        assert_eq!(id.get_version_num(), 7);
     }
 
     #[test]

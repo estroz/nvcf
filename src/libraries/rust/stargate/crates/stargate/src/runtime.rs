@@ -490,7 +490,10 @@ impl StargateRuntime {
                 tasks.shutdown_signal(),
             ));
 
+        let input_metrics = crate::http_proxy::RequestInputMetrics::register(&metrics)
+            .context("failed to register request input metrics")?;
         let proxy_router = make_router(ProxyAppState {
+            input_metrics,
             dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {

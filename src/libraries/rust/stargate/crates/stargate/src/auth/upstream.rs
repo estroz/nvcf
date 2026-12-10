@@ -33,6 +33,8 @@
 //! `auth_keys_unavailable`, so the gateway sees an outage rather than bad
 //! credentials. Refusals are counted as `surface="upstream"` and logged with
 //! the presented identity (truncated), never the token or the request path.
+//! Each refusal carries `x-request-id`: the caller's value, or a new UUIDv7
+//! (SDD 3.2, D-SG-02; SRD ING-04).
 //! The verified `Authorization` header is removed before the request is
 //! forwarded, so the gateway's credential never reaches a pool.
 //!
@@ -47,7 +49,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use stargate_protocol::tunnel_contract::HEADER_STARGATE_ERROR_CODE;
+use stargate_protocol::tunnel_contract::{HEADER_REQUEST_ID, HEADER_STARGATE_ERROR_CODE};
 use tracing::debug;
 
 use super::projected::TokenVerifier;
@@ -147,6 +149,8 @@ async fn require_upstream_auth(
         Err(refusal) => {
             auth.metrics
                 .record(AuthSurface::Upstream, &refusal, "ingress");
+            // D-SG-02 (SRD ING-04): a refusal carries the request ID too.
+            let request_id = crate::http_proxy::request_id_for_refusal(request.headers());
             let (status, code) = match refusal.reason {
                 AuthRefusalReason::MissingRight => (StatusCode::FORBIDDEN, "forbidden"),
                 AuthRefusalReason::KeysUnavailable => {
@@ -154,14 +158,16 @@ async fn require_upstream_auth(
                 }
                 _ => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             };
-            (
+            let mut response = (
                 status,
                 [
                     (HEADER_STARGATE_ERROR_CODE, code),
                     (header::WWW_AUTHENTICATE.as_str(), "Bearer"),
                 ],
             )
-                .into_response()
+                .into_response();
+            response.headers_mut().insert(HEADER_REQUEST_ID, request_id);
+            response
         }
     }
 }

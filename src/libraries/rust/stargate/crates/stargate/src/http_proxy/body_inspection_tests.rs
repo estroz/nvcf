@@ -1014,7 +1014,8 @@ async fn caller_conversation_key_is_stripped_and_replaced() {
 
 // D-API-02 (SRD ING-11, ING-17): every `x-stargate-*` header a caller sends is removed on entry
 // (the gateway's hints are consumed by Stargate, never forwarded), Stargate's own queue estimate
-// replaces a forged one, and the caller's session keys reach the pool unchanged.
+// and first-byte deadline (D-SG-03) replace forged ones, and the caller's session keys reach the
+// pool unchanged.
 #[tokio::test]
 async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
     let fleet = Fleet::start(1, Reply::AfterBody).await;
@@ -1037,10 +1038,25 @@ async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
     for name in received.headers.keys() {
         let name = name.as_str();
         assert!(
-            !name.starts_with("x-stargate-") || name == "x-stargate-expected-queue-ms",
+            !name.starts_with("x-stargate-")
+                || matches!(
+                    name,
+                    "x-stargate-expected-queue-ms" | "x-stargate-deadline-ms"
+                ),
             "a caller control header reached the pool: {name}"
         );
     }
+    let deadlines: Vec<_> = received
+        .headers
+        .get_all("x-stargate-deadline-ms")
+        .iter()
+        .collect();
+    assert_eq!(
+        deadlines.len(),
+        1,
+        "only Stargate's deadline: {deadlines:?}"
+    );
+    assert_ne!(deadlines[0], "1", "the caller's deadline was forwarded");
     if let Some(estimate) = received.headers.get("x-stargate-expected-queue-ms") {
         assert_ne!(
             estimate, "999999",

@@ -20,6 +20,8 @@ use stargate_protocol::tunnel_contract::{
 };
 use tracing::{Span, warn};
 
+use dynamo_pool_link::headers::HEADER_REQUEST_TIMEOUT_MS;
+
 use super::ProxyRequestError;
 use super::inputs::{InputTokensSource, estimate_input_tokens};
 use crate::load_balancer::expression::RejectionError;
@@ -42,7 +44,12 @@ pub(super) struct ProxyRequestInputs {
     /// D-API-02 (SRD ING-11): where `input_tokens` comes from.
     pub(super) input_tokens_source: InputTokensSource,
     pub(super) priority: u32,
+    /// The wait budget: `x-max-wait-ms` as parsed here; after `prepare_proxy_request`, the
+    /// request's one wait budget (`deadline::wait_budget_ms`: the legacy header folded in, else
+    /// the model default).
     pub(super) max_wait_ms: Option<u64>,
+    /// D-SG-03 (SRD ING-09): `x-request-timeout-ms`, the time allowed to the first byte.
+    pub(super) request_timeout_ms: Option<u64>,
     pub(super) request_slo_ms: Option<u64>,
     pub(super) cache_affinity_key: Option<String>,
     pub(super) routing_algorithm_override: Option<LoadBalancerAlgorithmOverride>,
@@ -65,7 +72,9 @@ pub(super) struct ProxyRequestInputs {
 // D-SG-02 (SRD ING-04): `x-request-id` is used as given (trimmed, for logs and tracing). The
 // handler has already given a request without a usable one a UUIDv7 (`inputs::ensure_request_id`),
 // so it is never refused for a missing ID.
-// D-SG-03 (SRD ING-09): `x-max-wait-ms` is the wait budget; `x-request-timeout-ms` is not read.
+// D-SG-03 (SRD ING-09): `x-max-wait-ms` is the wait budget and `x-request-timeout-ms` the time to
+// the first byte; an unparsable value of either is a 400. Defaults and caps are applied by
+// `prepare_proxy_request` (`deadline`).
 // D-API-02 (SRD ING-11): without `x-input-tokens` the input tokens are estimated from the body
 // length: the declared `content-length` here, else the body read before placement
 // (`InputTokensSource::Pending`, resolved by `body_inspection`). A present but unparsable value
@@ -109,6 +118,7 @@ pub(super) fn parse_proxy_request_inputs(
         input_tokens_source,
         priority: parse_optional_numeric_header(headers, HEADER_PRIORITY)?.unwrap_or(0),
         max_wait_ms: parse_optional_numeric_header(headers, HEADER_MAX_WAIT_MS)?,
+        request_timeout_ms: parse_optional_numeric_header(headers, HEADER_REQUEST_TIMEOUT_MS)?,
         request_slo_ms: parse_optional_numeric_header(headers, HEADER_REQUEST_SLO_MS)?,
         cache_affinity_key: get_optional_header(headers, HEADER_CACHE_AFFINITY_KEY),
         routing_algorithm_override,
@@ -302,6 +312,7 @@ mod tests {
         for header in [
             HEADER_INPUT_TOKENS,
             HEADER_MAX_WAIT_MS,
+            HEADER_REQUEST_TIMEOUT_MS,
             HEADER_REQUEST_SLO_MS,
         ] {
             let mut headers = HeaderMap::new();
@@ -353,6 +364,7 @@ mod tests {
             (HEADER_ROUTING_KEY, "tenant-a"),
             (HEADER_PRIORITY, "4"),
             (HEADER_MAX_WAIT_MS, "250"),
+            (HEADER_REQUEST_TIMEOUT_MS, "1500"),
             (HEADER_REQUEST_SLO_MS, "900"),
             (HEADER_CACHE_AFFINITY_KEY, "cache-key-a"),
             (HEADER_ROUTING_METHOD, "round_robin"),
@@ -367,6 +379,7 @@ mod tests {
         assert_eq!(inputs.input_tokens, 128);
         assert_eq!(inputs.priority, 4);
         assert_eq!(inputs.max_wait_ms, Some(250));
+        assert_eq!(inputs.request_timeout_ms, Some(1500));
         assert_eq!(inputs.request_slo_ms, Some(900));
         assert_eq!(inputs.cache_affinity_key.as_deref(), Some("cache-key-a"));
         assert!(inputs.routing_algorithm_override.is_some());

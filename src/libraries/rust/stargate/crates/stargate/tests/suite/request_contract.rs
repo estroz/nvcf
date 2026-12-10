@@ -662,3 +662,62 @@ async fn a_request_without_input_tokens_is_served_with_an_estimate() {
     }
     chain.shutdown().await;
 }
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): through Stargate and Pylon, `x-request-timeout-ms`
+// is the request's first-byte deadline: an engine that has not answered by then has its request
+// cancelled (Pylon cancels at `x-stargate-deadline-ms`, and Stargate drops the attempt) and the
+// caller gets 504 `upstream_timeout` at about the deadline, long before the 10 s
+// `--quic-request-timeout-ms` of this chain. The deadline header never reaches the engine.
+#[tokio::test]
+async fn the_request_deadline_ends_the_engine_request_through_the_pool_proxy() {
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+    let seen: Arc<std::sync::Mutex<Option<HeaderMap>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let dropped_tx = dropped_tx.clone();
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                *seen.lock().unwrap() = Some(parts.headers);
+                // Queued: no response head until the request is dropped.
+                let _guard = NotifyOnDrop(dropped_tx.lock().unwrap().take());
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-deadline", engine).await;
+
+    let started = Instant::now();
+    let response = chain
+        .chat("req-deadline")
+        .header("x-request-timeout-ms", "500")
+        .send()
+        .await
+        .unwrap();
+    let answered = started.elapsed();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        response.headers()["x-stargate-error-code"],
+        "upstream_timeout"
+    );
+    assert_eq!(response.headers()["x-request-id"], "req-deadline");
+    assert!(
+        answered >= Duration::from_millis(400) && answered < Duration::from_secs(3),
+        "answered after {answered:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+        .await
+        .expect("the engine request ends within 1 s of the deadline")
+        .unwrap();
+    let headers = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the engine got the request");
+    assert!(!headers.contains_key("x-stargate-deadline-ms"));
+    chain.shutdown().await;
+}

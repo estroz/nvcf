@@ -34,6 +34,7 @@ use crate::routing_state::{
 
 use super::ProxyAppState;
 use super::attempt::{ProxyAttemptCounters, ProxyAttemptOutcome};
+use super::deadline::FirstByteDeadline;
 use super::request::ProxyRequestInputs;
 use super::retry::ReplayableRequestBody;
 use super::routing::{
@@ -53,6 +54,8 @@ pub(super) struct PreparedProxyRequest {
     pub(super) method: Method,
     pub(super) path_and_query: String,
     pub(super) forwarded_headers: HeaderMap,
+    /// No retry of a refused or failed attempt starts after this instant: the first-byte
+    /// deadline, or earlier by the legacy retry budget (`retry::retry_budget_deadline`).
     pub(super) retry_deadline: Option<Instant>,
     pub(super) request_start: Instant,
     /// D-PERF-01 (SRD PER-01): when the `x-max-wait-ms` routing budget starts:
@@ -68,6 +71,9 @@ pub(super) struct PreparedProxyRequest {
     /// D-SG-10 (SRD SEL-02): the request's routing scope; filters candidates on every attempt
     /// when `ProxyAppState::routing_scopes` is set.
     pub(super) routing_scope: RequestScope,
+    /// D-SG-03 (SRD ING-09): the request's first-byte deadline; every wait and attempt ends by
+    /// it, and each attempt sends it to the pool proxy (`deadline`).
+    pub(super) first_byte_deadline: FirstByteDeadline,
 }
 
 pub(super) struct ProxyRequestRun<'a> {
@@ -92,14 +98,19 @@ pub(super) struct ProxyRequestRun<'a> {
 
 impl<'a> ProxyRequestRun<'a> {
     pub(super) fn new(app: &'a ProxyAppState, request: PreparedProxyRequest) -> Self {
+        // D-SG-03 (SRD ING-09): placement waits end at the wait budget, and never after the
+        // first-byte deadline.
+        let first_byte_deadline = request.first_byte_deadline.at;
         let routing_retry_deadline = routing_retry_deadline(
             request.wait_budget_start,
             request.request_inputs.max_wait_ms,
-        );
+        )
+        .map(|deadline| deadline.min(first_byte_deadline));
         let routing_wait_deadline = routing_wait_deadline(
             request.wait_budget_start,
             request.request_inputs.max_wait_ms,
-        );
+        )
+        .min(first_byte_deadline);
         Self {
             app,
             request,
@@ -539,6 +550,7 @@ mod tests {
             input_tokens_source: crate::http_proxy::inputs::InputTokensSource::Header,
             priority: 0,
             max_wait_ms: None,
+            request_timeout_ms: None,
             request_slo_ms: None,
             cache_affinity_key: None,
             routing_algorithm_override: None,
@@ -605,6 +617,7 @@ mod tests {
             wait_budget_start: Instant::now(),
             upstream_caller: None,
             routing_scope: Default::default(),
+            first_byte_deadline: crate::http_proxy::deadline::FirstByteDeadline::for_test(),
             replay_body: ReplayableRequestBody::new(
                 &headers,
                 Body::empty(),
@@ -776,6 +789,7 @@ mod tests {
             &HeaderMap::new(),
             &tracing::info_span!("reservation_queue_header_test"),
             Some(expected_queue_ms),
+            1,
         );
 
         assert_eq!(

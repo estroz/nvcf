@@ -47,6 +47,9 @@ pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
         request.routing_scope = field::Empty,
         request.priority = field::Empty,
         request.max_wait_ms = field::Empty,
+        // D-SG-03 (SRD ING-09): the first-byte timeout after defaults and caps, and its source.
+        request.timeout_ms = field::Empty,
+        request.timeout_source = field::Empty,
         request.slo_ms = field::Empty,
         request.cache_affinity_key_present = field::Empty,
         request.body_prefetch = field::Empty,

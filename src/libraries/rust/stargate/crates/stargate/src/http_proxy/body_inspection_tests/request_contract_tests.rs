@@ -410,3 +410,176 @@ async fn the_conversation_key_salt_defaults_to_the_upstream_identity() {
     );
     fleet.shutdown().await;
 }
+
+/// Replaces the fleet's load-balancer configuration: `PLAIN` (power-of-n) and `WAITING`
+/// (wait-and-widen) with the given model settings, as JSON members.
+fn set_model_settings(fleet: &mut Fleet, plain: &str, waiting: &str) {
+    let config: crate::load_balancer::LoadBalancerConfig = serde_json::from_str(&format!(
+        r#"{{"default": "power-of-n", "models": {{
+            "{PLAIN}": {{"algorithm": "power-of-n"{plain}}},
+            "{WAITING}": {{"algorithm": "wait-and-widen"{waiting}}}
+        }}}}"#
+    ))
+    .expect("test config parses");
+    fleet.app.lb_router = Arc::new(
+        crate::load_balancer::LoadBalancerRouter::from_config(&config).expect("test config builds"),
+    );
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// The `x-stargate-deadline-ms` the pool proxy got for a request with `headers`, and the
+/// window, in Unix ms, in which the request was sent.
+async fn deadline_sent(fleet: &Fleet, headers: &[(&str, &str)]) -> (u64, u64, u64) {
+    let before = unix_now_ms();
+    let sent = fleet.send(CHAT, PLAIN, headers, first_turn(1)).await;
+    let after = unix_now_ms();
+    assert_eq!(sent.status, StatusCode::OK, "{headers:?}");
+    let received = fleet.last_received(&sent.pool());
+    let values: Vec<_> = received
+        .headers
+        .get_all("x-stargate-deadline-ms")
+        .iter()
+        .collect();
+    assert_eq!(values.len(), 1, "one deadline, Stargate's: {values:?}");
+    (values[0].to_str().unwrap().parse().unwrap(), before, after)
+}
+
+// D-SG-03 (SRD ING-09), D-SG-14 (SRD SEL-09): every attempt tells the pool proxy the request's
+// first-byte deadline as `x-stargate-deadline-ms`, absolute Unix ms: arrival plus
+// `x-request-timeout-ms`, else plus the model's `default_request_timeout_ms`, else plus
+// `--quic-request-timeout-ms` (5 s in this fleet), never later than the last. A caller's own
+// `x-stargate-deadline-ms` is dropped.
+#[tokio::test]
+async fn each_attempt_carries_the_first_byte_deadline() {
+    let mut fleet = Fleet::start(1, Reply::AfterBody).await;
+    let within = |(deadline, before, after): (u64, u64, u64), timeout_ms: u64| {
+        assert!(
+            deadline >= before + timeout_ms && deadline <= after + timeout_ms,
+            "deadline {deadline} not within [{before}, {after}] + {timeout_ms}"
+        );
+    };
+    within(
+        deadline_sent(&fleet, &[("x-request-timeout-ms", "2000")]).await,
+        2_000,
+    );
+    within(deadline_sent(&fleet, &[]).await, 5_000);
+    within(
+        deadline_sent(&fleet, &[("x-request-timeout-ms", "600000")]).await,
+        5_000,
+    );
+    within(
+        deadline_sent(&fleet, &[("x-stargate-deadline-ms", "1")]).await,
+        5_000,
+    );
+
+    set_model_settings(&mut fleet, r#", "default_request_timeout_ms": 1500"#, "");
+    within(deadline_sent(&fleet, &[]).await, 1_500);
+    within(
+        deadline_sent(&fleet, &[("x-request-timeout-ms", "2500")]).await,
+        2_500,
+    );
+    fleet.shutdown().await;
+}
+
+// D-SG-03 (SRD ING-09): Stargate answers 504 `upstream_timeout` at the request's own first-byte
+// deadline (here far shorter than `--quic-request-timeout-ms`), from the header or the model
+// default; a deadline that has already passed when placement ends sends nothing to a pool; an
+// unparsable `x-request-timeout-ms` is a 400.
+#[tokio::test]
+async fn the_first_byte_deadline_is_enforced_per_request() {
+    let mut fleet = Fleet::start(1, Reply::AfterBody).await;
+    fleet.pools[0].1.hold.send_replace(true);
+
+    let started = Instant::now();
+    let sent = fleet
+        .send(
+            CHAT,
+            PLAIN,
+            &[("x-request-timeout-ms", "300")],
+            first_turn(1),
+        )
+        .await;
+    let waited = started.elapsed();
+    assert_eq!(sent.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(sent.headers["x-stargate-error-code"], "upstream_timeout");
+    assert!(
+        waited >= Duration::from_millis(250) && waited < Duration::from_secs(3),
+        "answered after {waited:?}"
+    );
+
+    set_model_settings(&mut fleet, r#", "default_request_timeout_ms": 300"#, "");
+    let started = Instant::now();
+    let sent = fleet.send(CHAT, PLAIN, &[], first_turn(2)).await;
+    assert_eq!(sent.status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    fleet.pools[0].1.hold.send_replace(false);
+
+    let before = fleet.total_received();
+    let sent = fleet
+        .send(CHAT, PLAIN, &[("x-request-timeout-ms", "0")], first_turn(3))
+        .await;
+    assert_eq!(sent.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        fleet.total_received(),
+        before,
+        "no attempt after the deadline"
+    );
+
+    let sent = fleet
+        .send(
+            CHAT,
+            PLAIN,
+            &[("x-request-timeout-ms", "soon")],
+            first_turn(4),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(fleet.total_received(), before);
+    fleet.shutdown().await;
+}
+
+// D-SG-03 (SRD ING-09, OVL-04): one wait budget. With the model's `default_max_wait_ms: 0` (the
+// SDD's proposed default) a request that no pool can take is refused at once instead of waiting
+// for the load policy (without the setting, wait-and-widen waits up to 60 s). The legacy
+// `x-stargate-max-wait-ms` is folded in: alone it is the budget, and with `x-max-wait-ms` the
+// smaller wins. No refused request reaches a pool.
+#[tokio::test]
+async fn one_wait_budget_with_a_model_default_and_the_legacy_header_folded_in() {
+    let mut fleet = Fleet::start(2, Reply::AfterBody).await;
+    set_model_settings(&mut fleet, "", r#", "default_max_wait_ms": 0"#);
+    for index in 0..2 {
+        fleet.report(index, new_full_stats()).await;
+    }
+    for (headers, min_ms, max_ms) in [
+        (&[][..], 0, 250),
+        (&[("x-stargate-max-wait-ms", "300")][..], 250, 3_000),
+        (
+            &[("x-max-wait-ms", "5000"), ("x-stargate-max-wait-ms", "300")][..],
+            250,
+            3_000,
+        ),
+        (&[("x-max-wait-ms", "300")][..], 250, 3_000),
+    ] {
+        let started = Instant::now();
+        let refused = fleet.send(CHAT, WAITING, headers, first_turn(1)).await;
+        let waited = started.elapsed();
+        assert_eq!(
+            refused.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{headers:?}"
+        );
+        assert_eq!(refused.headers["x-stargate-error-code"], "overloaded_error");
+        assert!(
+            waited >= Duration::from_millis(min_ms) && waited < Duration::from_millis(max_ms),
+            "{headers:?}: refused after {waited:?}"
+        );
+    }
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
+}

@@ -91,11 +91,11 @@
 //!   Then the request is placed without inspection (`body_unavailable`,
 //!   unkeyed; the stateful scan is undetermined) and the rest of the body
 //!   streams in the first attempt as without a prefetch.
-//! - It never waits past the request's first-byte deadline: arrival plus the
-//!   response-head timeout (`--quic-request-timeout-ms`), which today also
-//!   ends an upload that stalls during an attempt. Reaching it answers
-//!   `504 upstream_timeout`, as that stalled attempt does, without placing
-//!   the request.
+//! - It never waits past the request's first-byte deadline (SDD D-SG-03,
+//!   `deadline`: arrival plus `x-request-timeout-ms`, the model default or
+//!   `--quic-request-timeout-ms`), which also ends an upload that stalls
+//!   during an attempt. Reaching it answers `504 upstream_timeout`, as that
+//!   stalled attempt does, without placing the request.
 //! - A body that fails to read (the client aborts, the framing breaks) is
 //!   answered with `502 upstream_unreachable`, what Stargate answers today
 //!   when the body fails during the attempt, and is never placed: Stargate
@@ -586,7 +586,8 @@ pub(super) async fn inspect_request_body(
     let reads_body = scans_body || estimates_input_tokens;
     let span = Span::current();
     if reads_body {
-        let (deadline, request_deadline) = prefetch_deadline(app, request.request_start);
+        let (deadline, request_deadline) =
+            prefetch_deadline(app, request.request_start, request.first_byte_deadline.at);
         let outcome = request.replay_body.prefetch(PREFETCH_BYTES, deadline).await;
         // D-PERF-01 (SRD PER-01): the upload is not charged to the wait for capacity.
         request.wait_budget_start = Instant::now();
@@ -742,16 +743,21 @@ fn estimate_input_tokens_from_body(
 }
 
 // D-PERF-01 (SRD PER-01): the prefetch's own deadline, capped at the request's.
+// D-SG-03 (SRD ING-09): the request's deadline is its first-byte deadline.
 /// When the prefetch stops waiting for the body, and the request's
 /// first-byte deadline.
 ///
 /// The prefetch waits at most `ProxyAppState::prefetch_timeout` from the
-/// request's arrival, and never past `request_start` plus the response-head
-/// timeout (`--quic-request-timeout-ms`): today a request whose upload
+/// request's arrival, and never past `request_deadline`, the request's
+/// first-byte deadline (`deadline::FirstByteDeadline`: `x-request-timeout-ms`,
+/// the model default or `--quic-request-timeout-ms`): a request whose upload
 /// stalls during an attempt gets `504` at that point, and so does one whose
 /// upload stalls in the prefetch.
-pub(super) fn prefetch_deadline(app: &ProxyAppState, request_start: Instant) -> (Instant, Instant) {
-    let request_deadline = request_start + app.quic_proxy.request_timeout();
+pub(super) fn prefetch_deadline(
+    app: &ProxyAppState,
+    request_start: Instant,
+    request_deadline: Instant,
+) -> (Instant, Instant) {
     let own = request_start + app.prefetch_timeout;
     (own.min(request_deadline), request_deadline)
 }

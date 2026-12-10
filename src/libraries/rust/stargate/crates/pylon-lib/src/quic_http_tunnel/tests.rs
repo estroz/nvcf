@@ -3946,3 +3946,139 @@ async fn tunnel_drops_engine_request_when_router_abandons_stream() {
         "engine requests still running 3 s after the router abandoned the stream: {still_running:?}"
     );
 }
+
+/// Unix milliseconds `offset_ms` from now (negative: in the past).
+fn unix_ms_from_now(offset_ms: i64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    u64::try_from(now + offset_ms).unwrap()
+}
+
+fn deadline_request_headers(request_id: &str, deadline: &str) -> HeaderMap {
+    let mut headers = tunnel_request_headers("/v1/responses", "model-responses", request_id, "11");
+    headers.insert("x-stargate-deadline-ms", deadline.parse().unwrap());
+    headers
+}
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): an engine that has not answered by Stargate's
+// deadline (`x-stargate-deadline-ms`) has its request cancelled at the deadline, though the
+// router keeps the stream open, and the attempt is answered 504 `upstream_timeout`, not
+// retryable. The engine is not cancelled before the deadline.
+#[tokio::test]
+async fn the_engine_request_is_cancelled_at_stargates_deadline() {
+    let (engine_dropped_tx, mut engine_dropped_rx) = tokio::sync::oneshot::channel();
+    let config = test_tunnel_config_for(abandoned_engine(
+        AbandonedEngineState::QueuedNoHeaders,
+        engine_dropped_tx,
+    ))
+    .await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    let sent_at = std::time::Instant::now();
+    tunnel
+        .send(
+            deadline_request_headers("req-deadline", &unix_ms_from_now(400).to_string()),
+            br#"{"input":"hi","stream":true}"#,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        engine_dropped_rx.try_recv().is_err(),
+        "the engine request still runs before the deadline"
+    );
+    let head = tokio::time::timeout(
+        Duration::from_secs(3),
+        tunnel.response_head(StatusCode::GATEWAY_TIMEOUT),
+    )
+    .await
+    .expect("the attempt is answered at the deadline");
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "answered early: {elapsed:?}"
+    );
+    assert_eq!(head["x-stargate-error-code"], "upstream_timeout");
+    assert!(head.get("x-stargate-retryable").is_none());
+    tokio::time::timeout(Duration::from_secs(1), engine_dropped_rx)
+        .await
+        .expect("the engine request is dropped at the deadline")
+        .unwrap();
+    tunnel.drain().await;
+    tunnel.shutdown().await;
+}
+
+// D-SG-03 (SRD ING-09): a request whose deadline has passed when it arrives is answered 504 at
+// once and never reaches the engine; a malformed deadline is a 400; a future deadline does not
+// change a normal answer.
+#[tokio::test]
+async fn deadlines_that_passed_or_are_malformed_never_reach_the_engine() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let config = test_tunnel_config_for(engine).await;
+    for (deadline, status) in [
+        (
+            unix_ms_from_now(-1_000).to_string(),
+            StatusCode::GATEWAY_TIMEOUT,
+        ),
+        ("soon".to_owned(), StatusCode::BAD_REQUEST),
+        (unix_ms_from_now(60_000).to_string(), StatusCode::OK),
+    ] {
+        let mut tunnel = RawTunnelTest::start(config.clone()).await;
+        tunnel
+            .send(
+                deadline_request_headers("req-deadline-check", &deadline),
+                br#"{"input":"hi","stream":true}"#,
+            )
+            .await;
+        let response = tunnel.response(status).await;
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            assert_eq!(
+                response.headers["x-stargate-error-code"],
+                "upstream_timeout"
+            );
+        }
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the request within its deadline ran"
+    );
+}
+
+// D-SG-03 (SRD ING-09): the deadline is placed on the local clock from the wall clock.
+#[test]
+fn engine_deadlines_parse_against_the_wall_clock() {
+    let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(1_000_000);
+    let mut headers = HeaderMap::new();
+    assert_eq!(
+        super::core::EngineDeadline::from_headers(&headers, now),
+        Ok(None)
+    );
+    headers.insert("x-stargate-deadline-ms", "1000500".parse().unwrap());
+    let deadline = super::core::EngineDeadline::from_headers(&headers, now)
+        .unwrap()
+        .expect("a deadline");
+    assert!(!deadline.has_passed());
+    headers.insert("x-stargate-deadline-ms", "999999".parse().unwrap());
+    let passed = super::core::EngineDeadline::from_headers(&headers, now)
+        .unwrap()
+        .expect("a deadline");
+    assert!(passed.has_passed());
+    headers.insert("x-stargate-deadline-ms", "-1".parse().unwrap());
+    assert!(super::core::EngineDeadline::from_headers(&headers, now).is_err());
+}

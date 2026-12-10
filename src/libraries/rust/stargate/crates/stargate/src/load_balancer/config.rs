@@ -233,6 +233,27 @@ impl StatefulRequests {
     }
 }
 
+// D-SG-03 (SRD ING-09): the model's defaults for a request that sends no deadline or budget.
+/// A model's defaults for the time limits a request may set itself (SDD 3.2, D-SG-03), set on
+/// the model's configuration in `models` as `default_max_wait_ms` and
+/// `default_request_timeout_ms`. Like `stateful_requests`, they are model settings:
+/// `x-routing-method` overrides and routing expressions do not change them, and a
+/// `request_algorithms` entry may not set them.
+///
+/// `None` keeps Stargate's behaviour without a default: placement waits only as the load policy
+/// asks, up to the 60 s cap, and the first-byte deadline is `--quic-request-timeout-ms`. The SDD
+/// proposes 0 s and 300 s (OQ-7); a deployment sets them per model. Both are capped by
+/// Stargate's own limits when used (the 60 s wait cap and `--quic-request-timeout-ms`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTimeDefaults {
+    /// Wait budget, in milliseconds, for a request without `x-max-wait-ms` (and without the
+    /// legacy `x-stargate-max-wait-ms`).
+    pub max_wait_ms: Option<u64>,
+    /// First-byte deadline, in milliseconds after arrival, for a request without
+    /// `x-request-timeout-ms`.
+    pub request_timeout_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LoadBalancerRequestPolicy {
     pub require_cache_affinity_key: bool,
@@ -454,6 +475,9 @@ pub struct LoadBalancerAlgorithmConfig {
     /// Read only from the model's configured algorithm, never from a
     /// per-request override (`LoadBalancerRouter::stateful_requests`).
     pub stateful_requests: StatefulRequests,
+    /// D-SG-03 (SRD ING-09): the model's wait-budget and first-byte defaults, read only from the
+    /// model's configured algorithm (`LoadBalancerRouter::request_time_defaults`).
+    pub request_time_defaults: RequestTimeDefaults,
 }
 
 impl LoadBalancerAlgorithmConfig {
@@ -618,6 +642,8 @@ struct RawCommonAlgorithmConfig {
     require_input_tokens: Option<bool>,
     max_input_work_seconds: Option<f64>,
     stateful_requests: Option<StatefulRequests>,
+    default_max_wait_ms: Option<u64>,
+    default_request_timeout_ms: Option<u64>,
     #[serde(default)]
     request_algorithms: HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
     #[serde(flatten)]
@@ -654,6 +680,10 @@ impl RawCommonAlgorithmConfig {
             settings,
             rendezvous_weight,
             stateful_requests: self.stateful_requests.unwrap_or_default(),
+            request_time_defaults: RequestTimeDefaults {
+                max_wait_ms: self.default_max_wait_ms,
+                request_timeout_ms: self.default_request_timeout_ms,
+            },
         })
     }
 }

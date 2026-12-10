@@ -22,7 +22,7 @@ use super::{
     LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerAlgorithmOverride,
     LoadBalancerCandidateChoice, LoadBalancerConfig, LoadBalancerDecision, LoadBalancerModelConfig,
     LoadBalancerRequest, LoadBalancerRoutingAlgorithmError, LoadBalancerTargetState,
-    StatefulRequests,
+    RequestTimeDefaults, StatefulRequests,
 };
 
 #[cfg(test)]
@@ -116,6 +116,12 @@ impl LoadBalancerRouter {
             if algorithm_config.stateful_requests != StatefulRequests::Pass {
                 anyhow::bail!(
                     "request_algorithms entry {algorithm} sets stateful_requests; it is a model setting, set it on the model's configuration"
+                );
+            }
+            // D-SG-03 (SRD ING-09): model settings too.
+            if algorithm_config.request_time_defaults != RequestTimeDefaults::default() {
+                anyhow::bail!(
+                    "request_algorithms entry {algorithm} sets default_max_wait_ms or default_request_timeout_ms; they are model settings, set them on the model's configuration"
                 );
             }
             algorithm_config.request_algorithms.clear();
@@ -234,6 +240,14 @@ impl LoadBalancerRouter {
     /// overrides and routing expressions do not change it.
     pub fn stateful_requests(&self, model_id: &str) -> StatefulRequests {
         self.algorithm_config(model_id).stateful_requests
+    }
+
+    // D-SG-03 (SRD ING-09): the model's defaults, whatever the request's algorithm.
+    /// The model's wait-budget and first-byte defaults, from its configured algorithm (none for
+    /// models without a configuration). Per-request algorithm overrides and routing expressions
+    /// do not change them.
+    pub fn request_time_defaults(&self, model_id: &str) -> RequestTimeDefaults {
+        self.algorithm_config(model_id).request_time_defaults
     }
 
     pub fn resolve_algorithm_override(

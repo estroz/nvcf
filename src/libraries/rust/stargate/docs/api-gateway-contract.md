@@ -168,8 +168,9 @@ Optional trusted headers:
 | `x-cache-affinity-key` | Opaque cache/prefix identity. Required by some LB configs. |
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |
 | `x-request-slo-ms` | Per-request LB latency hint. |
-| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. For a request whose body Stargate reads before placement (see Body rules), the budget starts once that read ends, so upload time is not charged to it. |
-| `x-stargate-max-wait-ms` | Stargate internal retry budget. |
+| `x-max-wait-ms` | Wait budget for temporarily infeasible candidates, capped at 60000; without it the model's `default_max_wait_ms`. For a request whose body Stargate reads before placement (see Body rules), the budget starts once that read ends, so upload time is not charged to it. |
+| `x-request-timeout-ms` | Time allowed to the first byte, in milliseconds from arrival; else the model's `default_request_timeout_ms`, else `--quic-request-timeout-ms`, and never more than that. Every wait, retry and attempt ends by it, Stargate answers `504 upstream_timeout` at it, and each attempt sends it to the pool proxy as `x-stargate-deadline-ms` (absolute Unix milliseconds), where Pylon cancels the engine request. An unparsable value is `400`. |
+| `x-stargate-max-wait-ms` | Legacy retry budget, folded into the wait budget: without `x-max-wait-ms` it is the wait budget, and with it the smaller of the two wins. It also still stops retries of refused or failed attempts once it has passed, counted from arrival. Capped at 60000 like every wait. Prefer `x-max-wait-ms` and `x-request-timeout-ms`. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
 | `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by. When absent, the salt is the authenticated gateway identity, `<cluster>/<namespace>/<service account>` (with `--require-upstream-auth`), else empty; both cases are counted in `stargate_caller_account_defaulted_total{salt}`. Must be UTF-8. Forwarded unchanged; the default salt is never forwarded. |
 | `x-dynamo-session-id`, `x-claude-code-session-id` (with `x-claude-code-agent-id`), `thread-id`, `x-session-id` | Caller session key, in that order of precedence. `first-turn-rendezvous` places a request by it only when the request has no conversation key. Forwarded unchanged, so the pool keeps the session on one replica. |
@@ -326,9 +327,14 @@ response. If every answer that the request got was a `529`, the client gets
 gateway returns that response as `529`.
 
 Queued requests can wait a long time before their first output. Stargate waits
-up to `--quic-request-timeout-ms` (default 300000) for response headers from
-Pylon. When that wait ends, Stargate returns `504` and drops the tunnel stream.
-Pylon then cancels the engine request, as it does when the caller disconnects.
+for response headers from Pylon until the request's first-byte deadline: arrival
+plus `x-request-timeout-ms`, the model's `default_request_timeout_ms`, or
+`--quic-request-timeout-ms` (default 300000), whichever applies, never later
+than the last. When that wait ends, Stargate returns `504` and drops the tunnel
+stream. Pylon then cancels the engine request, as it does when the caller
+disconnects; it also cancels at the deadline Stargate sends in
+`x-stargate-deadline-ms` on its own, so the engine request ends even if the
+stream stop is lost.
 This works over raw QUIC tunnels, direct or through `stargate-k8s-router`, and
 over direct WebTransport tunnels. After the engine returns headers, Pylon waits
 up to `--pylon-first-output-timeout-ms` (default 300000) for the first streamed
@@ -354,7 +360,8 @@ running when the timeout expired, so the timeout is too short.
 
 Gateway rules:
 
-- Set `x-stargate-max-wait-ms` from the remaining request deadline.
+- Set `x-request-timeout-ms` from the remaining request deadline (older
+  gateways set `x-stargate-max-wait-ms`, which still bounds retries).
 - Size any gateway request deadline for the whole path: the header wait plus the
   first-output wait, for every attempt and retry delay allowed. A shorter
   deadline fails requests that are still queued. The LLM API gateway sets no

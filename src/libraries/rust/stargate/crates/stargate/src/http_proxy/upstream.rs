@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Instant;
+
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use dynamo_pool_link::headers::CALLER_CREDENTIAL_HEADERS;
@@ -35,18 +37,31 @@ pub(super) struct UpstreamStreamingResponse {
     pub(super) body: Body,
 }
 
+// D-SG-03 (SRD ING-09): an attempt waits for the pool proxy's response head only until the
+// request's first-byte deadline (`deadline`), and none starts after it: `504`.
 pub(super) async fn proxy_via_quic_streaming(
     app: &ProxyAppState,
     registration: &std::sync::Arc<RegistrationGeneration>,
     method: Method,
     path_and_query: &str,
     forwarded_headers: HeaderMap,
+    deadline: Instant,
     request_body: impl FnOnce() -> Result<Body, StatusCode> + Send,
 ) -> Result<UpstreamStreamingResponse, StatusCode> {
     let inference_server_id = registration.inference_server_id();
+    if Instant::now() >= deadline {
+        warn!(inference_server_id = %inference_server_id, "first-byte deadline passed before the attempt");
+        return Err(StatusCode::GATEWAY_TIMEOUT);
+    }
     let streaming_resp = app
         .quic_proxy
-        .open_streaming_request(registration, method, path_and_query, forwarded_headers)
+        .open_streaming_request_until(
+            registration,
+            method,
+            path_and_query,
+            forwarded_headers,
+            deadline,
+        )
         .await
         .map_err(|error| {
             warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
@@ -56,8 +71,8 @@ pub(super) async fn proxy_via_quic_streaming(
         .await
         .map_err(|error| {
             warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
-            // D-SG-03 (SRD ING-09): the first-byte deadline is the global `--quic-request-timeout-ms`
-            // (default 300 s), answered 504; there is no per-request or per-model value.
+            // D-SG-03 (SRD ING-09): no response head by the request's first-byte deadline
+            // (`x-request-timeout-ms`, the model default or `--quic-request-timeout-ms`): 504.
             if error.is::<ResponseHeaderTimeout>() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -141,14 +156,18 @@ pub(super) fn prepare_forwarded_headers(headers: &HeaderMap) -> HeaderMap {
 
 // D-SG-02 (SRD ING-05): the trace context of the attempt span (a child of the caller's trace, or a
 // new trace when none arrived and tracing is configured) replaces `traceparent`.
+// D-SG-03 (SRD ING-09), D-SG-14 (SRD SEL-09): each attempt carries the request's first-byte
+// deadline as `x-stargate-deadline-ms` (absolute Unix ms); the pool proxy cancels at it.
 pub(super) fn headers_for_upstream_attempt(
     forwarded_headers: &HeaderMap,
     span: &Span,
     expected_queue_ms: Option<u64>,
+    deadline_unix_ms: u64,
 ) -> HeaderMap {
     let mut attempt_headers = forwarded_headers.clone();
     let context = span.context();
     inject_trace_context(&mut attempt_headers, &context);
+    super::deadline::insert_deadline_header(&mut attempt_headers, deadline_unix_ms);
     if let Some(expected_queue_ms) = expected_queue_ms {
         attempt_headers.insert(
             HeaderName::from_static(HEADER_STARGATE_EXPECTED_QUEUE_MS),
@@ -268,7 +287,8 @@ mod tests {
         let span = tracing::info_span!("attempt_header_test");
         let forwarded_headers = headers([(HEADER_MODEL, "gpt")]);
 
-        let attempt_headers = headers_for_upstream_attempt(&forwarded_headers, &span, Some(42));
+        let attempt_headers =
+            headers_for_upstream_attempt(&forwarded_headers, &span, Some(42), 1_700_000_000_123);
 
         assert_eq!(attempt_headers.get(HEADER_MODEL).unwrap(), "gpt");
         assert_eq!(
@@ -276,6 +296,11 @@ mod tests {
                 .get(HEADER_STARGATE_EXPECTED_QUEUE_MS)
                 .unwrap(),
             "42"
+        );
+        // D-SG-03 (SRD ING-09): the attempt carries the request's deadline.
+        assert_eq!(
+            attempt_headers.get("x-stargate-deadline-ms").unwrap(),
+            "1700000000123"
         );
     }
 
@@ -304,7 +329,7 @@ mod tests {
             let attempt_headers = |incoming: &HeaderMap| {
                 let request_span = super::super::trace::proxy_openai_request_span(incoming);
                 let attempt = request_span.in_scope(|| tracing::info_span!("attempt"));
-                headers_for_upstream_attempt(&HeaderMap::new(), &attempt, None)
+                headers_for_upstream_attempt(&HeaderMap::new(), &attempt, None, 1)
             };
 
             let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
@@ -414,6 +439,7 @@ mod tests {
             Method::POST,
             "/v1/chat/completions",
             HeaderMap::new(),
+            Instant::now() + std::time::Duration::from_secs(5),
             || replay_body.body_for_attempt(),
         )
         .await;

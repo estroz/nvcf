@@ -52,6 +52,21 @@
 //! with code `queue_estimate_mismatch`; the expected and local queue times that the legacy
 //! problem body carries stay in the decision log and metrics. Stargate reads only the headers.
 //!
+//! - D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): on both paths, a request that carries
+//!   Stargate's `x-stargate-deadline-ms` (absolute Unix milliseconds, pool-link
+//!   `parse_deadline_ms`) is answered `504 upstream_timeout` without calling the engine when
+//!   the deadline has already passed, and its engine request is cancelled (dropped, counted as
+//!   cancelled) when the engine has not returned a response head by then ([`EngineDeadline`]).
+//!   A malformed value is a `400`. Released Stargates send no deadline; nothing changes for
+//!   them.
+//!
+//! Design note (D-SG-03): the deadline is the caller's first-byte deadline, and Pylon relays the
+//! engine's response head as soon as it arrives, so it bounds only the wait for that head. An
+//! engine that sends its head at once and then queues before the first token is bounded by
+//! `first_output_timeout`, as before. The deadline is wall-clock time from Stargate's host: a
+//! Pylon clock ahead of Stargate's cancels early by the skew, which NTP keeps to milliseconds;
+//! Stargate enforces the same deadline on its own clock.
+//!
 //! Design note (D-API-10): pool-link writes scope `evict` for `upstream_model_unregistered`.
 //! Pylon sends that reason only for the Dynamo dialect's empty 404, which is the engine's own
 //! statement that the model left its registry: the positive signal D-API-10 asks for.
@@ -64,7 +79,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use bytes::{Buf, BufMut};
 use dynamo_pool_link::headers::{
     HEADER_DYNAMO_SESSION_ID, ServedBy, engine_request_headers, engine_session_id,
-    insert_served_by_headers, relay_response_headers,
+    insert_served_by_headers, parse_deadline_ms, relay_response_headers,
 };
 use dynamo_pool_link::refusal::{
     ErrorCode, Refusal, RetryReason, classify_engine_error, l2_error_response,
@@ -122,6 +137,54 @@ pub const DEFAULT_FIRST_OUTPUT_TIMEOUT: Duration = Duration::from_secs(300);
 pub const DEFAULT_OUTPUT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_SPECULATIVE_REQUEST_BODY_PREALLOC_BYTES: usize = 64 * 1024;
 const ERROR_CODE_INVALID_REQUEST: &str = "invalid_request";
+const ERROR_CODE_UPSTREAM_TIMEOUT: &str = "upstream_timeout";
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): the engine request ends at Stargate's deadline.
+/// Stargate's first-byte deadline for one tunnel request (`x-stargate-deadline-ms`), on this
+/// host's clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EngineDeadline {
+    /// The deadline, Unix milliseconds, as Stargate sent it.
+    unix_ms: u64,
+    /// The same instant on the runtime's clock.
+    at: tokio::time::Instant,
+}
+
+impl EngineDeadline {
+    /// The deadline in `headers`, if any, placed on the runtime clock against the wall clock
+    /// `now`. A malformed header is an error (pool-link `parse_deadline_ms`).
+    pub(super) fn from_headers(
+        headers: &HeaderMap,
+        now: SystemTime,
+    ) -> Result<Option<Self>, dynamo_pool_link::headers::RequiredHeaderError> {
+        let Some(unix_ms) = parse_deadline_ms(headers)? else {
+            return Ok(None);
+        };
+        let now_ms = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since_epoch| {
+                u64::try_from(since_epoch.as_millis()).unwrap_or(u64::MAX)
+            });
+        let remaining = Duration::from_millis(unix_ms.saturating_sub(now_ms));
+        Ok(Some(Self {
+            unix_ms,
+            at: tokio::time::Instant::now() + remaining,
+        }))
+    }
+
+    /// Whether the deadline has passed.
+    pub(super) fn has_passed(&self) -> bool {
+        tokio::time::Instant::now() >= self.at
+    }
+
+    /// Completes at the deadline; never without one.
+    async fn reached(deadline: Option<Self>) {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline.at).await,
+            None => std::future::pending().await,
+        }
+    }
+}
 pub(super) use stargate_protocol::tunnel_contract::{
     RETRY_REASON_LOCAL_CONNECT_FAILURE, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE,
 };
@@ -830,6 +893,46 @@ fn is_sse_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
+/// Answers `504 upstream_timeout` for a request whose engine deadline passed: on the pool path
+/// pool-link's OpenAI error object, on the legacy path a problem body, both non-retryable (a
+/// retry would be past the same deadline).
+async fn send_deadline_response(
+    app: &TunnelServerApp,
+    transport: &mut impl TunnelRequestTransport,
+    request_headers: &HeaderMap,
+    deadline: EngineDeadline,
+) -> Result<()> {
+    let detail = format!(
+        "no engine response before the request deadline ({} Unix ms)",
+        deadline.unix_ms
+    );
+    tracing::warn!(
+        inference_server_id = %app.inference_server_id,
+        request_id = header_text(request_headers, HEADER_REQUEST_ID).unwrap_or(""),
+        model = header_text(request_headers, HEADER_MODEL).unwrap_or(""),
+        deadline_unix_ms = deadline.unix_ms,
+        "engine request ended at Stargate's deadline"
+    );
+    if app.pool_link() {
+        let response = l2_error_response(
+            ErrorCode::UpstreamTimeout,
+            header_text(request_headers, HEADER_REQUEST_ID),
+            header_text(request_headers, HEADER_MODEL),
+            Some(&detail),
+            None,
+        );
+        return send_complete_response(transport, response.status, response.headers, response.body)
+            .await;
+    }
+    send_complete_response(
+        transport,
+        StatusCode::GATEWAY_TIMEOUT,
+        problem_response_headers(ERROR_CODE_UPSTREAM_TIMEOUT),
+        problem_details_body(StatusCode::GATEWAY_TIMEOUT, detail),
+    )
+    .await
+}
+
 pub(super) async fn forward_tunnel_request(
     app: &TunnelServerApp,
     request: TunnelRequestParts,
@@ -899,6 +1002,34 @@ pub(super) async fn forward_tunnel_request(
             }
         }
     };
+    // D-SG-03 (SRD ING-09): Stargate's deadline for this attempt; a request already past it is
+    // answered without the engine.
+    let deadline = if health_request {
+        None
+    } else {
+        match EngineDeadline::from_headers(&request_headers, SystemTime::now()) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                if let Some(lifecycle) = lifecycle.as_mut() {
+                    lifecycle.fail();
+                }
+                return send_problem_response(
+                    app,
+                    transport,
+                    &request_headers,
+                    StatusCode::BAD_REQUEST,
+                    error.to_string(),
+                )
+                .await;
+            }
+        }
+    };
+    if let Some(deadline) = deadline.filter(EngineDeadline::has_passed) {
+        if let Some(lifecycle) = lifecycle.as_mut() {
+            lifecycle.cancel();
+        }
+        return send_deadline_response(app, transport, &request_headers, deadline).await;
+    }
     let mut body_bytes = transport
         .read_request_body(&request_headers, app.max_request_body_bytes)
         .await?;
@@ -1055,6 +1186,15 @@ pub(super) async fn forward_tunnel_request(
                 lifecycle.cancel();
             }
             return Err(anyhow!("tunnel peer stopped the response stream"));
+        }
+        // D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): no engine response head by Stargate's
+        // deadline: the engine request is dropped (cancelled) and the attempt answered 504.
+        () = EngineDeadline::reached(deadline) => {
+            if let Some(lifecycle) = lifecycle.as_mut() {
+                lifecycle.cancel();
+            }
+            let deadline = deadline.expect("only a deadline completes");
+            return send_deadline_response(app, transport, &request_headers, deadline).await;
         }
     };
     let response = match upstream_result {

@@ -36,6 +36,7 @@ mod attempt;
 mod body_inspection;
 #[cfg(test)]
 mod body_inspection_tests;
+mod deadline;
 mod diagnostics;
 mod inputs;
 mod request;
@@ -61,7 +62,7 @@ use request::{
     validate_load_balancer_request_requirements,
 };
 pub use retry::ProxyRetryConfig;
-use retry::{ReplayableRequestBody, retry_budget_deadline};
+use retry::{ReplayableRequestBody, retry_budget_deadline, retry_budget_ms};
 use run::{PreparedProxyRequest, ProxyRequestRun};
 pub(crate) use scope::RoutingScopes;
 use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
@@ -351,7 +352,24 @@ fn prepare_proxy_request(
         .path_and_query()
         .map(|pq| pq.to_string())
         .unwrap_or_else(|| endpoint.path.to_string());
-    let request_inputs = parse_proxy_request_inputs(&parts.headers)?;
+    let mut request_inputs = parse_proxy_request_inputs(&parts.headers)?;
+    // D-SG-03 (SRD ING-09, OVL-04): the model's defaults, the one wait budget (the legacy
+    // `x-stargate-max-wait-ms` folded in) and the first-byte deadline.
+    let time_defaults = app
+        .lb_router
+        .request_time_defaults(&request_inputs.target.model_id);
+    let legacy_wait_budget_ms = retry_budget_ms(&parts.headers, &app.retry)?;
+    request_inputs.max_wait_ms = deadline::wait_budget_ms(
+        request_inputs.max_wait_ms,
+        legacy_wait_budget_ms,
+        time_defaults,
+    );
+    let first_byte_deadline = deadline::FirstByteDeadline::resolve(
+        request_start,
+        request_inputs.request_timeout_ms,
+        time_defaults,
+        app.quic_proxy.request_timeout(),
+    );
     let target = &request_inputs.target;
     let model_id = target.model_id.as_str();
 
@@ -368,6 +386,11 @@ fn prepare_proxy_request(
             request_slo_ms: request_inputs.request_slo_ms,
             cache_affinity_key_present: request_inputs.cache_affinity_key.is_some(),
         },
+    );
+    Span::current().record("request.timeout_ms", first_byte_deadline.timeout_ms);
+    Span::current().record(
+        "request.timeout_source",
+        first_byte_deadline.source.as_str(),
     );
 
     // Counted only once every request check below has passed.
@@ -410,7 +433,14 @@ fn prepare_proxy_request(
             })?
     };
     validate_load_balancer_request_requirements(lb_resolution.config(), &request_inputs)?;
-    let retry_deadline = retry_budget_deadline(&parts.headers, &app.retry, request_start)?;
+    // D-SG-03 (SRD ING-09), D-SG-14 (SRD SEL-09): no retry after the first-byte deadline, nor
+    // after the legacy retry budget.
+    let retry_deadline = Some(
+        retry_budget_deadline(&parts.headers, &app.retry, request_start)?
+            .map_or(first_byte_deadline.at, |legacy| {
+                legacy.min(first_byte_deadline.at)
+            }),
+    );
     let replay_body =
         ReplayableRequestBody::new(&parts.headers, body, app.retry.max_replay_body_bytes)?;
     if let Some((algorithm, outcome)) = accepted_expression {
@@ -455,6 +485,7 @@ fn prepare_proxy_request(
         replay_body,
         upstream_caller,
         routing_scope,
+        first_byte_deadline,
     })
 }
 

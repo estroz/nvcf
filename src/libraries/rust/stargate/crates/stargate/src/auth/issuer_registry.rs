@@ -38,6 +38,16 @@
 //! the smallest that carries every attribute SDD 4.7 names; field names are
 //! `snake_case` to match the rest of Stargate's file configuration.
 //!
+//! Pool relays (SDD 3.6, D-PRL-09; wire protocol 4): a pool's relay runs as its
+//! own service account holding only `publish`, and its entry names the pool it
+//! publishes for with `publishes_for: <proxy service account>` (same cluster and
+//! namespace). The relay's pool ID is then the proxies' pool ID, so the pool ID
+//! stays `<cluster>/<namespace>/<proxy service account>`; the proxies hold only
+//! `serve`. An entry without `publishes_for` keeps its earlier meaning (the
+//! account is its own pool), so registries written before protocol 4 still
+//! parse; from protocol 4 such an identity can serve but cannot open a control
+//! stream.
+//!
 //! Design note: identities are listed explicitly per namespace; there is no
 //! wildcard service account. PSA-08 asks for one workload identity per pool,
 //! so an undeclared service account in a declared namespace is refused
@@ -82,7 +92,10 @@
 //!         routing_keys: [tenant-a]
 //!         identities:
 //!           - service_account: pool-proxy
-//!             rights: [serve, publish]
+//!             rights: [serve]
+//!           - service_account: pool-relay
+//!             rights: [publish]
+//!             publishes_for: pool-proxy
 //!     ingress_callers:
 //!       - namespace: llm-gateway
 //!         service_account: gateway
@@ -236,6 +249,15 @@ pub struct IdentityConfig {
     pub service_account: String,
     /// Rights granted; at least one.
     pub rights: BTreeSet<PoolRight>,
+    /// The pool this identity publishes for, when it is a pool relay's (SDD 3.6, D-PRL-09): the
+    /// service account of the pool's proxies, in the same cluster and namespace. The identity's
+    /// pool ID is then `<cluster>/<namespace>/<publishes_for>`, the proxies' pool, and only it
+    /// may open the pool's control stream (wire protocol 4). It must hold `publish` and nothing
+    /// else, and name a service account listed in the same namespace with `serve` that is not
+    /// itself a relay. Absent: the identity is its own pool, as before (an entry without it
+    /// keeps its meaning, so registries written before protocol 4 still parse).
+    #[serde(default)]
+    pub publishes_for: Option<String>,
 }
 
 /// A separately grantable pool right (D-SEC-05, PSA-10). Neither right
@@ -531,6 +553,42 @@ fn validate_namespace(cluster_id: &str, namespace: &NamespaceConfig) -> Result<(
             identity.service_account
         );
     }
+    for identity in &namespace.identities {
+        validate_publishes_for(cluster_id, namespace, identity)?;
+    }
+    Ok(())
+}
+
+// D-SEC-05 (SRD PSA-08, PSA-10), D-PRL-09 (SRD PSA-10): a relay identity publishes for one pool
+// of its own namespace and holds nothing but `publish`; the pool's proxies hold `serve`.
+fn validate_publishes_for(
+    cluster_id: &str,
+    namespace: &NamespaceConfig,
+    identity: &IdentityConfig,
+) -> Result<()> {
+    let Some(pool) = &identity.publishes_for else {
+        return Ok(());
+    };
+    let name = &namespace.name;
+    let account = &identity.service_account;
+    ensure!(
+        is_dns1123_name(pool, 253),
+        "cluster {cluster_id:?} namespace {name:?} service_account {account:?}: publishes_for {pool:?} is not a valid Kubernetes name"
+    );
+    ensure!(
+        identity.rights == BTreeSet::from([PoolRight::Publish]),
+        "cluster {cluster_id:?} namespace {name:?} service_account {account:?}: an identity with publishes_for (a pool relay) must hold exactly [publish]"
+    );
+    let target = namespace
+        .identities
+        .iter()
+        .find(|candidate| candidate.service_account == *pool);
+    ensure!(
+        target.is_some_and(|target| {
+            target.rights.contains(&PoolRight::Serve) && target.publishes_for.is_none()
+        }),
+        "cluster {cluster_id:?} namespace {name:?} service_account {account:?}: publishes_for {pool:?} must name a service account of the same namespace that holds serve and has no publishes_for"
+    );
     Ok(())
 }
 
@@ -665,8 +723,18 @@ pub struct NamespacePolicy {
     pub models: Arc<AllowList>,
     /// Allowed routing keys; `""` is unscoped traffic.
     pub routing_keys: Arc<AllowList>,
-    /// Rights per service account.
-    pub identities: HashMap<String, BTreeSet<PoolRight>>,
+    /// Rights and pool mapping per service account.
+    pub identities: HashMap<String, IdentityPolicy>,
+}
+
+/// One compiled identity entry (D-SEC-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityPolicy {
+    /// Rights granted.
+    pub rights: BTreeSet<PoolRight>,
+    /// For a pool relay's identity, the service account of the pool it publishes for (same
+    /// cluster and namespace); `None` when the identity is its own pool (D-PRL-09).
+    pub publishes_for: Option<String>,
 }
 
 impl TrustedCluster {
@@ -686,7 +754,13 @@ impl TrustedCluster {
                             .identities
                             .iter()
                             .map(|identity| {
-                                (identity.service_account.clone(), identity.rights.clone())
+                                (
+                                    identity.service_account.clone(),
+                                    IdentityPolicy {
+                                        rights: identity.rights.clone(),
+                                        publishes_for: identity.publishes_for.clone(),
+                                    },
+                                )
                             })
                             .collect(),
                     },
@@ -1012,6 +1086,64 @@ clusters:
             "{base}      - name: team-a\n        routing_keys: ['']\n"
         ))
         .expect("empty routing key means unscoped");
+    }
+
+    // D-SEC-05 (SRD PSA-08, PSA-10), D-PRL-09 (SRD PSA-10): a relay identity's `publishes_for`
+    // names a serving account of its own namespace and the relay holds only `publish`; an entry
+    // without it keeps its earlier meaning.
+    #[test]
+    fn publishes_for_maps_a_relay_to_a_pool_of_its_namespace() {
+        let base = "version: 1\nclusters:\n  - cluster_id: a\n    region: r\n    issuer: i\n    jwks: {url: 'https://x'}\n    namespaces:\n      - name: team-a\n        identities:\n          - service_account: proxy\n            rights: [serve]\n          - service_account: both\n            rights: [serve, publish]\n";
+        let relay = |rights: &str, target: &str| {
+            format!(
+                "{base}          - service_account: relay\n            rights: {rights}\n            publishes_for: {target}\n"
+            )
+        };
+        let config = IssuerRegistryConfig::parse(&relay("[publish]", "proxy")).unwrap();
+        let identities = &config.clusters[0].namespaces[0].identities;
+        assert_eq!(identities[2].publishes_for.as_deref(), Some("proxy"));
+        assert_eq!(identities[0].publishes_for, None, "absent: its own pool");
+        let cluster = TrustedCluster::from_config(&config.clusters[0]);
+        let policy = cluster.namespace("team-a").unwrap();
+        assert_eq!(
+            policy.identities["relay"],
+            IdentityPolicy {
+                rights: [PoolRight::Publish].into(),
+                publishes_for: Some("proxy".to_owned()),
+            }
+        );
+        IssuerRegistryConfig::parse(&relay("[publish]", "both"))
+            .expect("the proxies' account may also hold publish (registries before protocol 4)");
+        IssuerRegistryConfig::parse(base).expect("registries without publishes_for still parse");
+        for (text, expected) in [
+            (
+                relay("[serve, publish]", "proxy"),
+                "must hold exactly [publish]",
+            ),
+            (relay("[serve]", "proxy"), "must hold exactly [publish]"),
+            (
+                relay("[publish]", "missing"),
+                "must name a service account of the same namespace",
+            ),
+            (
+                relay("[publish]", "relay"),
+                "must name a service account of the same namespace",
+            ),
+            (relay("[publish]", "Proxy_1"), "not a valid Kubernetes name"),
+            (
+                format!(
+                    "{}          - service_account: relay2\n            rights: [publish]\n            publishes_for: relay\n",
+                    relay("[publish]", "proxy")
+                ),
+                "must name a service account of the same namespace",
+            ),
+        ] {
+            let error = IssuerRegistryConfig::parse(&text).expect_err(&text);
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{text}: unexpected error {error:#}"
+            );
+        }
     }
 
     #[test]

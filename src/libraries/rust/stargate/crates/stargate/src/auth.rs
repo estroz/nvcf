@@ -107,6 +107,13 @@ pub enum AuthPurpose {
     // D-DSC-01 (SRD DSC-10): WatchStargates v2 authenticates callers with a pool
     // token holding any right.
     Discover,
+    /// Open a protocol 4 pool tunnel (the v2 handshake): either a pool proxy's
+    /// serving tunnel (`serve`) or a pool relay's control connection
+    /// (`publish` with a `publishes_for` mapping, D-PRL-09). Binds the routing
+    /// key. The handshake then decides which of the two the tunnel is.
+    // D-SEC-05 (SRD PSA-10), D-PRL-09 (SRD PSA-10): a relay identity opens a
+    // tunnel without the serve right; it carries the control stream only.
+    Tunnel,
 }
 
 impl AuthPurpose {
@@ -118,6 +125,7 @@ impl AuthPurpose {
             Self::Publish => "publish",
             Self::ServeAndPublish => "serve_and_publish",
             Self::Discover => "discover",
+            Self::Tunnel => "tunnel",
         }
     }
 
@@ -125,7 +133,7 @@ impl AuthPurpose {
     /// none in particular but at least one ([`Self::needs_any_right`]).
     pub const fn required_rights(self) -> &'static [PoolRight] {
         match self {
-            Self::Any | Self::Discover => &[],
+            Self::Any | Self::Discover | Self::Tunnel => &[],
             Self::Serve => &[PoolRight::Serve],
             Self::Publish => &[PoolRight::Publish],
             Self::ServeAndPublish => &[PoolRight::Serve, PoolRight::Publish],
@@ -141,6 +149,35 @@ impl AuthPurpose {
     /// routing key (identity-only and discovery purposes).
     pub const fn binds_routing_key(self) -> bool {
         !matches!(self, Self::Any | Self::Discover)
+    }
+
+    // D-SEC-05 (SRD PSA-10), D-PRL-09 (SRD PSA-10): which identities may use which surface. A
+    // relay identity (one with `publishes_for`) publishes only over a protocol 4 control stream,
+    // never over the legacy registration stream.
+    /// Whether an identity holding `rights` may use this purpose; `relay` is whether its
+    /// registry entry names a pool it publishes for (`publishes_for`).
+    ///
+    /// - `Tunnel`: `serve`, or `publish` with a mapping.
+    /// - `Discover`: any right.
+    /// - `Serve`, `Publish`, `ServeAndPublish`: every right of [`Self::required_rights`], and
+    ///   not a relay identity.
+    /// - `Any`: anyone.
+    pub fn allows(self, rights: &std::collections::BTreeSet<PoolRight>, relay: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Discover => !rights.is_empty(),
+            Self::Tunnel => {
+                rights.contains(&PoolRight::Serve)
+                    || (relay && rights.contains(&PoolRight::Publish))
+            }
+            Self::Serve | Self::Publish | Self::ServeAndPublish => {
+                !relay
+                    && self
+                        .required_rights()
+                        .iter()
+                        .all(|right| rights.contains(right))
+            }
+        }
     }
 }
 

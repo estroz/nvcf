@@ -600,10 +600,13 @@ frame ([below](#the-drain-frame)). Selection does not wait for any relay to
 acknowledge.
 
 `poolHello`'s `desiredState` and `drainDeadlineUnixMs` are ignored entirely. A
-relay that still announces `draining` has no effect on the pool; a proxy replica
+relay that still announces `draining` has no effect on the pool. A proxy replica
 that reports its own status `draining` (SIGTERM, through its feed and the relay's
-entry for it) is offered only while its pool drains, and otherwise leaves the
-work to the pool's other replicas ([pool control stream](pool-control-stream.md)).
+entry for it) leaves the work to the pool's other replicas. While this replica
+drains the pool, the relay reports the pool's active models `draining`, at the
+pool level and in every proxy entry; that pool-wide `draining` admits the
+continuing turns until the deadline, and inactive on either side still blocks
+([pool control stream](pool-control-stream.md)).
 
 ## The `drain` Frame
 

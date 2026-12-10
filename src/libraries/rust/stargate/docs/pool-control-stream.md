@@ -246,12 +246,14 @@ service account>` (D-SEC-05); it never comes from a frame.
   `--pool-state-freshness-ms` is missing, never zero. A relay replica whose
   control stream ended leaves its last report behind until it is stale, so its
   values age out rather than drop.
-- **Readiness (D-SG-09, D-PRL-09).** A proxy replica's status for a model is
-  the most restrictive of the relay's fresh pool-wide status and the proxy's
-  own fresh status, in the order draining, inactive, active; an absent
-  pool-wide value does not block a proxy that reports active. Active is
-  routable; draining is routable only while this Stargate replica drains the
-  pool (continuing turns); inactive is not.
+- **Readiness (D-SG-09, D-PRL-09, D-SG-23).** From the relay's fresh
+  pool-wide status and the proxy's own fresh status for a model: inactive on
+  either side blocks the proxy replica; the proxy's own draining (SIGTERM)
+  blocks it, and the pool's other replicas take its continuing turns; only a
+  pool-wide draining, which the relay reports in answer to this Stargate
+  replica's `drain`, admits continuing turns, and only while this replica
+  drains the pool; an absent pool-wide value does not block a proxy that
+  reports active.
 - **Reported proxies.** With a fresh entry of the tunnel's process, a model is
   offered when the entry lists it with a fresh status and fresh stats that
   carry `queue_size`, `queued_input_size` and `num_running_queries`; a model
@@ -596,9 +598,15 @@ A pool proxy replica (Pylon, the Dynamo frontend; pool-link `client` and
   at the proxy stays final. A fresh entry still decides: a model it does not
   list, or lists without fresh load counters or a fresh active status, is not
   offered on that replica.
-- Readiness combining (D-PRL-09): in the order draining, inactive, active,
-  a model draining on one side and inactive on the other is draining: it takes
-  continuing turns while this replica drains the pool, nothing otherwise.
+- Readiness combining (D-PRL-09, D-SG-23): pool-link's relay answers a
+  `drain` at the pool level and in every proxy entry alike (an active model
+  reads `draining` in both). Under a pool-wide `draining` a proxy's `draining`
+  therefore reads as that answer, not as its own: a proxy that drains on its
+  own while the pool drains still gets continuing turns and refuses them
+  retryably (one wasted hop). For the same reason, while the pool drains, a
+  model without a fresh pool-wide status takes no continuing turns: its
+  proxies' `draining` cannot be told from their own. A relay that answered the
+  drain at the pool level only would remove both.
 - Newest roster (D-PRL-09): "newest" across relay replicas is by receipt at
   this Stargate replica (rosters carry no time of their own); a relay that
   lags behind the EndpointSlices can relist a dropped replica until the next

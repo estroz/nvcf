@@ -49,12 +49,21 @@
 //! - SDD 3.3, D-SG-07 (SRD SEL-04, PRL-04, RES-09): every value keeps its observation time; a
 //!   stale value is missing, never zero. Each proxy replica is one backend of the pool's
 //!   cluster, so the existing `cluster_snapshots` sums aggregate the pool.
-//! - SDD 3.4, D-SG-09 (SRD SEL-01, DSC-12) with SDD 3.6, D-PRL-09: a proxy replica's status
-//!   for a model is the most restrictive of the relay's pool-wide readiness and the proxy's own
-//!   status from its entry, in the order draining, inactive, active; an absent pool-wide value
-//!   does not block a proxy that reports active (decided 2026-12-10). In that order a model
-//!   draining on one side and inactive on the other is draining: it takes continuing turns while
-//!   this Stargate replica drains the pool (D-SG-23), and nothing otherwise.
+//! - SDD 3.4, D-SG-09 (SRD SEL-01, DSC-12) with SDD 3.6, D-PRL-09 and D-SG-23 (SRD MDL-07):
+//!   readiness combining (decided 2026-12-10, corrected). Inactive on either side (the relay's
+//!   pool-wide readiness, the proxy's own status from its entry) blocks the replica for the
+//!   model. A proxy's own draining (SIGTERM) blocks it: the pool's other replicas take its
+//!   continuing turns. Only a pool-wide draining, which the relay reports in answer to this
+//!   Stargate replica's `drain`, admits continuing turns, and only while this replica drains the
+//!   pool. An absent pool-wide value does not block a proxy that reports active.
+//!
+//!   Design note: pool-link's relay answers a `drain` at the pool level and in every proxy
+//!   entry alike (an active model reads draining in both), so under a pool-wide draining a
+//!   proxy's draining is read as that answer, not as its own: a proxy draining on its own while
+//!   the pool drains still gets continuing turns and refuses them retryably (one wasted hop).
+//!   For the same reason, while the pool drains, a model without a fresh pool-wide status takes
+//!   no continuing turns (its proxies' draining cannot be told from their own). A relay that
+//!   answered the drain at the pool level only would remove both.
 //! - SDD 3.6, D-PRL-09, D-SG-22 (SRD RES-03, RES-04) and the decision of 2026-12-10: a proxy
 //!   replica of a member pool without a usable relay entry (a new replica the relay has not
 //!   reported yet, a relay outage, an entry of an earlier process) is routable with unknown load
@@ -477,25 +486,25 @@ pub(crate) struct BackendIdentity<'a> {
     pub(crate) url: &'a str,
 }
 
-/// A status's restriction rank: draining, then inactive, then active (D-SG-09, D-PRL-09).
-fn restriction(status: ModelStatus) -> u8 {
-    match status {
-        ModelStatus::Draining => 0,
-        ModelStatus::Inactive => 1,
-        ModelStatus::Active => 2,
-    }
-}
-
-// D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03): readiness combining, decided 2026-12-10.
-/// The most restrictive of two statuses; an absent one does not restrict.
-fn most_restrictive(left: Option<ModelStatus>, right: Option<ModelStatus>) -> Option<ModelStatus> {
-    match (left, right) {
-        (Some(left), Some(right)) => Some(if restriction(right) < restriction(left) {
-            right
-        } else {
-            left
-        }),
-        (left, right) => left.or(right),
+// D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), D-SG-23 (SRD MDL-07): readiness combining,
+// decided 2026-12-10 and corrected.
+/// Whether a proxy replica may take requests for a model, from its own status (`None`: the
+/// relays have not reported the replica) and the fresh pool-wide one (`None`: absent), while
+/// this Stargate replica drains the pool (`pool_draining`) or not. See the module docs.
+fn readiness_admits(
+    own: Option<ModelStatus>,
+    pool: Option<ModelStatus>,
+    pool_draining: bool,
+) -> bool {
+    use ModelStatus::{Active, Draining, Inactive};
+    match (own, pool) {
+        (Some(Inactive), _) | (_, Some(Inactive)) => false,
+        // The relay's answer to this replica's drain: continuing turns until the deadline. The
+        // relay answers in every proxy entry too, so a proxy's draining here reads as the same.
+        (_, Some(Draining)) => pool_draining,
+        // The proxy's own drain: the pool's other replicas take its turns.
+        (Some(Draining), Some(Active) | None) => false,
+        (Some(Active) | None, Some(Active) | None) => true,
     }
 }
 
@@ -629,13 +638,16 @@ impl ProxyBackend {
     /// - the pool is past its drain deadline, or the tunnel belongs to an earlier process;
     /// - a reported replica: its entry does not list the model, or its status or load counters
     ///   are not fresh;
-    /// - the combined status (most restrictive of the replica's and the fresh pool-wide one) is
-    ///   inactive, or draining while this Stargate replica does not drain the pool. A draining
-    ///   model takes continuing turns while the pool itself drains (D-SG-23); a replica draining
-    ///   on its own (SIGTERM) leaves the work to the pool's other replicas.
+    /// - inactive on either side (the replica's status, the fresh pool-wide one);
+    /// - the replica's own draining (SIGTERM): the pool's other replicas take its continuing
+    ///   turns;
+    /// - a pool-wide draining while this Stargate replica does not drain the pool. While it
+    ///   does, the pool-wide draining is the relay's answer to its `drain` and admits continuing
+    ///   turns (D-SG-23), with the replica's draining read as the same answer (module docs).
     ///
-    /// An unreported replica has no status of its own: only a fresh pool-wide status restricts
-    /// it, and its stats are the unknown-load values (module docs).
+    /// An absent pool-wide value does not block a replica that reports active. An unreported
+    /// replica has no status of its own: only a fresh pool-wide status restricts it, and its
+    /// stats are the unknown-load values (module docs).
     fn routable_stats(
         &self,
         model: &str,
@@ -657,10 +669,12 @@ impl ProxyBackend {
             }
             ProxyReport::Unknown => (None, ModelStats::default()),
         };
-        match most_restrictive(own_status, self.pool_status(model, now)) {
-            Some(ModelStatus::Active) | None => {}
-            Some(ModelStatus::Draining) if pool_drain.is_some() => {}
-            Some(ModelStatus::Draining | ModelStatus::Inactive) => return None,
+        if !readiness_admits(
+            own_status,
+            self.pool_status(model, now),
+            pool_drain.is_some(),
+        ) {
+            return None;
         }
         self.overlay_engine(model, &mut stats, now);
         Some(stats)
@@ -1288,11 +1302,12 @@ mod tests {
         );
     }
 
-    // D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03): a replica's status is the most restrictive of
-    // the pool-wide readiness and its own, draining before inactive before active; an absent
-    // pool-wide value does not block a replica that reports active.
+    // D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), D-SG-23 (SRD MDL-07): readiness combining:
+    // inactive on either side blocks; the replica's own draining blocks; only a pool-wide
+    // draining admits continuing turns, while this replica drains the pool; an absent pool-wide
+    // value does not block a replica that reports active.
     #[test]
-    fn readiness_is_the_most_restrictive_of_pool_and_proxy() {
+    fn readiness_combines_pool_wide_and_proxy_status() {
         let t0 = Instant::now();
         let drain = Some(t0 + Duration::from_secs(60));
         let case =
@@ -1334,16 +1349,39 @@ mod tests {
         );
         assert!(
             !case(Some(Draining), Some(Active), None),
-            "draining, and the pool does not drain here"
+            "pool-wide draining, and the pool does not drain here"
         );
         assert!(
             case(Some(Draining), Some(Active), drain),
-            "draining while the pool drains: continuing turns"
+            "pool-wide draining while the pool drains: continuing turns"
         );
-        // Draining is the most restrictive: draining and inactive combine to draining, which
-        // takes continuing turns only while the pool drains here.
-        assert!(case(Some(Inactive), Some(Draining), drain));
+        assert!(
+            case(Some(Draining), Some(Draining), drain),
+            "the relay's answer to the drain, at both levels"
+        );
+        assert!(!case(Some(Draining), Some(Draining), None));
+        // Inactive on either side blocks, also while the pool drains.
+        assert!(
+            !case(Some(Inactive), Some(Draining), drain),
+            "pool-wide inactive, the replica terminating"
+        );
         assert!(!case(Some(Inactive), Some(Draining), None));
+        assert!(!case(Some(Draining), Some(Inactive), drain));
+        assert!(!case(Some(Inactive), Some(Active), drain));
+        // The replica's own draining blocks: the pool's other replicas take its turns.
+        assert!(
+            !case(Some(Active), Some(Draining), drain),
+            "the replica drains on its own while the pool drains"
+        );
+        assert!(!case(Some(Active), Some(Draining), None));
+        assert!(
+            !case(None, Some(Draining), None),
+            "absent pool-wide value, the replica draining on its own"
+        );
+        assert!(
+            !case(None, Some(Draining), drain),
+            "no pool-wide answer to the drain"
+        );
         // An unreported replica: only the pool-wide value restricts it.
         assert!(case(None, None, None), "unknown load");
         assert!(case(Some(Active), None, None));
@@ -1473,25 +1511,37 @@ mod tests {
         );
     }
 
-    // D-SG-23 (SRD MDL-07): past the pool's drain deadline nothing is routable; before it a
-    // draining replica takes continuing turns only while the pool drains.
+    // D-SG-23 (SRD MDL-07): past the pool's drain deadline nothing is routable; before it the
+    // relay's answer to the drain admits continuing turns, only while the pool drains here.
     #[test]
     fn the_drain_deadline_ejects() {
         let t0 = Instant::now();
         let mut report = RelayReport::default();
+        // The relay's answer to a drain: draining at the pool level and in the entry.
         apply(
             &mut report,
-            &frame(vec![whole(
-                "p1",
-                None,
-                Some(1_000),
-                vec![model(ModelStatus::Draining, 1, 1)],
-            )]),
+            &PoolState {
+                models: vec![PoolModelState {
+                    model: MODEL.to_owned(),
+                    status: Some(ModelStatus::Draining),
+                    status_observed_at_unix_ms: Some(1_000),
+                    ..PoolModelState::default()
+                }],
+                ..frame(vec![whole(
+                    "p1",
+                    None,
+                    Some(1_000),
+                    vec![model(ModelStatus::Draining, 1, 1)],
+                )])
+            },
             t0,
             1_000,
         );
         let merged = backend(&[&report], "p1", t0);
-        assert!(stats(&merged, t0, None).is_none(), "draining on its own");
+        assert!(
+            stats(&merged, t0, None).is_none(),
+            "the pool does not drain here"
+        );
         let deadline = t0 + Duration::from_secs(1);
         assert!(stats(&merged, t0, Some(deadline)).is_some());
         assert!(stats(&merged, deadline, Some(deadline)).is_none());

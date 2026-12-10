@@ -1481,10 +1481,11 @@ async fn tunnels_without_an_announcement_are_not_routed() {
     server.shutdown();
 }
 
-// D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), decided 2026-12-10: a proxy replica's status for
-// a model is the most restrictive of the relay's pool-wide readiness and its own, in the order
-// draining, inactive, active; an absent pool-wide value does not block a proxy that reports
-// active.
+// D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), D-SG-23 (SRD MDL-07), decided 2026-12-10 and
+// corrected: inactive on either side blocks a proxy replica for a model; its own draining blocks
+// it; only a pool-wide draining (the relay's answer to this replica's drain) admits continuing
+// turns, while this replica drains the pool; an absent pool-wide value does not block a proxy
+// that reports active.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readiness_combines_pool_wide_and_proxy_status() {
     let server = Server::start().await;
@@ -1549,6 +1550,92 @@ async fn readiness_combines_pool_wide_and_proxy_status() {
     server
         .wait_for(MODEL, "both active", |cluster| cluster.is_some())
         .await;
+    relay
+        .state(
+            report(ModelStatus::Draining),
+            vec![pool_model(MODEL, Some(ModelStatus::Active), None)],
+        )
+        .await;
+    server
+        .wait_for(MODEL, "the proxy drains on its own", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+
+    // This replica drains the pool (`{clusters: [c1]}` selects pool A; a break-glass entry
+    // needs an end).
+    server.publish_drains(
+        DrainSourceKind::BreakGlass,
+        &[(
+            "eject-c1",
+            entry_yaml(
+                "{clusters: [c1]}",
+                Some(now_unix_ms() + 600_000),
+                Some(now_unix_ms() + 3_600_000),
+            ),
+        )],
+    );
+    let cases = [
+        (
+            ModelStatus::Draining,
+            Some(ModelStatus::Draining),
+            true,
+            "the relay's answer to the drain, at both levels: continuing turns",
+        ),
+        (
+            ModelStatus::Draining,
+            Some(ModelStatus::Active),
+            false,
+            "the proxy drains on its own while the pool drains",
+        ),
+        (
+            ModelStatus::Active,
+            Some(ModelStatus::Draining),
+            true,
+            "pool-wide draining, the proxy active: continuing turns",
+        ),
+        (
+            ModelStatus::Draining,
+            Some(ModelStatus::Inactive),
+            false,
+            "pool-wide inactive while the pool drains",
+        ),
+        (
+            ModelStatus::Active,
+            Some(ModelStatus::Draining),
+            true,
+            "continuing turns again",
+        ),
+        (
+            ModelStatus::Inactive,
+            Some(ModelStatus::Draining),
+            false,
+            "the proxy inactive while the pool drains",
+        ),
+        (
+            ModelStatus::Draining,
+            Some(ModelStatus::Draining),
+            true,
+            "continuing turns once more",
+        ),
+        (
+            ModelStatus::Draining,
+            None,
+            false,
+            "no pool-wide answer to the drain",
+        ),
+    ];
+    for (own, pool, offered, what) in cases {
+        relay
+            .state(report(own), vec![pool_model(MODEL, pool, None)])
+            .await;
+        server
+            .wait_for(MODEL, what, |cluster| match cluster {
+                Some(cluster) => offered && pool_drain_state(cluster) == DrainState::Draining,
+                None => !offered,
+            })
+            .await;
+    }
     server.shutdown();
 }
 

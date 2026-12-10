@@ -1280,6 +1280,10 @@ impl ControlSession {
         membership
             .member
             .set_capacity(self.shares.capacity(&hello.models, now));
+        // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the view age per signal.
+        membership
+            .member
+            .set_observed(self.shares.observations(&hello.models));
         let update = self.shares.registration_update(
             &ReplicaIdentity {
                 pool_id: &self.principal.pool_id,

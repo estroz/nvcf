@@ -25,6 +25,9 @@
 //!   backend of its pool's cluster, so the existing `cluster_snapshots` sums aggregate the pool.
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): the wire state maps through
 //!   pool-link's `PoolShare` into the `ModelStats` fields the load balancers already read.
+//! - SDD 3.8, D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): each group also keeps when its
+//!   value was observed, so the operator metrics can export the view age per pool and signal
+//!   ([`ReplicaShares::observations`], `routing_state::view_age`).
 //!
 //! # Freshness
 //!
@@ -63,6 +66,8 @@ use stargate_proto::pb::{
 };
 use stargate_protocol::control::StateUpdate;
 
+use crate::routing_state::{Observation, ViewObservations};
+
 /// When Stargate received a frame, on both clocks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Receipt {
@@ -93,6 +98,10 @@ struct ModelShareState {
     state_fresh_until: Instant,
     /// Stats are fresh until then.
     stats_fresh_until: Instant,
+    /// When the status and admission values were observed (the `readiness` view age).
+    state_observed: Observation,
+    /// When the stats were observed (the `load` view age).
+    stats_observed: Observation,
 }
 
 /// One replica's latest share of each announced model (D-PRL-03, D-SG-07).
@@ -132,6 +141,17 @@ impl ReplicaShares {
         receipt.at + self.freshness.saturating_sub(age)
     }
 
+    // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the same age rule as freshness.
+    fn observation(observed_unix_ms: Option<u64>, receipt: Receipt) -> Observation {
+        let observed = observed_unix_ms
+            .unwrap_or(receipt.unix_ms)
+            .min(receipt.unix_ms);
+        Observation {
+            received_at: receipt.at,
+            age_at_receipt: Duration::from_millis(receipt.unix_ms - observed),
+        }
+    }
+
     // D-PRL-03 (SRD PRL-03, PRL-06): replace-per-model, heartbeat refresh, unannounced entries
     // ignored.
     /// Applies `update`: each entry for an announced model replaces that model's share, and
@@ -149,10 +169,15 @@ impl ReplicaShares {
             .map(|entry| entry.model.as_str())
             .collect();
         let heartbeat_until = self.fresh_until(update.observed_at_unix_ms, receipt);
+        let heartbeat_observed = Self::observation(update.observed_at_unix_ms, receipt);
         for (model, state) in &mut self.models {
             if !listed.contains(model.as_str()) {
                 state.state_fresh_until = state.state_fresh_until.max(heartbeat_until);
                 state.stats_fresh_until = state.stats_fresh_until.max(heartbeat_until);
+                state.state_observed =
+                    Observation::newest(state.state_observed, heartbeat_observed);
+                state.stats_observed =
+                    Observation::newest(state.stats_observed, heartbeat_observed);
             }
         }
         let mut ignored = 0;
@@ -169,6 +194,8 @@ impl ReplicaShares {
                     share: PoolShare::from(entry.clone()),
                     state_fresh_until,
                     stats_fresh_until,
+                    state_observed: Self::observation(update.state_observed_at(entry), receipt),
+                    stats_observed: Self::observation(update.stats_observed_at(entry), receipt),
                 },
             );
         }
@@ -214,6 +241,21 @@ impl ReplicaShares {
             return None;
         }
         Some(legacy_model_stats(&state.share))
+    }
+
+    // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the view age per signal.
+    /// The oldest value this replica holds per signal over `announced` (stale ones included:
+    /// their age keeps growing); `None` for a signal no announced model has a value for.
+    pub(crate) fn observations(&self, announced: &BTreeSet<String>) -> ViewObservations {
+        announced
+            .iter()
+            .filter_map(|model| self.models.get(model))
+            .fold(ViewObservations::default(), |oldest, state| {
+                oldest.oldest(ViewObservations {
+                    readiness: Some(state.state_observed),
+                    load: Some(state.stats_observed),
+                })
+            })
     }
 
     // D-SG-23 (SRD SLO-07): drain completion counts the replica's running requests.
@@ -427,6 +469,46 @@ mod tests {
             shares
                 .routable_stats("m", first.at + Duration::from_secs(8), None)
                 .is_some()
+        );
+    }
+
+    // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): each group keeps its observation time; the
+    // replica reports the oldest per signal over its announced models, a heartbeat renews the
+    // models it does not list, and a model without a share has no value.
+    #[test]
+    fn observations_follow_the_freshness_groups() {
+        let mut shares = ReplicaShares::new(FRESHNESS);
+        let first = Receipt::now();
+        let models = announced(&["m", "n", "silent"]);
+        assert_eq!(shares.observations(&models), ViewObservations::default());
+        let mut m = active("m", 1);
+        m.stats_observed_at_unix_ms = Some(first.unix_ms - 3_000);
+        shares.apply(
+            &update(vec![m, active("n", 1)], Some(first.unix_ms - 1_000)),
+            &models,
+            first,
+        );
+        let at = |seconds| first.at + Duration::from_secs(seconds);
+        let view = shares.observations(&models);
+        assert_eq!(
+            view.ages(at(2)),
+            [Some(Duration::from_secs(3)), Some(Duration::from_secs(5))],
+            "readiness from the update's time; load from m's own older stats time"
+        );
+
+        // A heartbeat 4 s later renews both models to its own time.
+        let later = Receipt {
+            at: at(4),
+            unix_ms: first.unix_ms + 4_000,
+        };
+        shares.apply(&update(Vec::new(), Some(later.unix_ms)), &models, later);
+        assert_eq!(
+            shares.observations(&models).ages(at(6)),
+            [Some(Duration::from_secs(2)), Some(Duration::from_secs(2))]
+        );
+        assert_eq!(
+            shares.observations(&announced(&["silent"])),
+            ViewObservations::default()
         );
     }
 

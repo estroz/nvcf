@@ -419,6 +419,11 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that has a connected member drains (the MDL-20 alert input) |
 | `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a proxy sent a `drain` frame, which is a protocol violation) |
 
+Per pool and per model, the drain state, the drained shares and the capacity
+are also series (`l2_pool_draining`, `l2_model_drained_capacity_share` and the
+others in the [operator read API](operator-read-api.md#pool-and-model-metrics));
+the impact check reads them from the global metrics view.
+
 `l2_pools_draining` and `l2_models_without_capacity` exist, at 0, also with the
 feature off; the `l2_drain_*` series are created when the feature is on. The
 `pool_control_frames_total{frame="drain"}` series for `sent`, `error` and
@@ -435,6 +440,8 @@ Pod, read with `kubectl port-forward pod/<pod> 8001`; `off` disables it) has a
 It is the per-replica inspection part of the operator read API (SDD 3.8,
 D-API-06); it is no longer served on the proxy HTTP listener (port 8000), and
 it needs no token (neither the gateway's nor a pool's grants access to it).
+The metrics part of the API, with the same pools, per-model shares and
+capacity, is in the [operator read API](operator-read-api.md#pool-and-model-metrics).
 Times are RFC 3339 in UTC. Each replica
 shows its own view: only the pools connected to it (or remembered by it), and
 its own first-seen and first-match times.

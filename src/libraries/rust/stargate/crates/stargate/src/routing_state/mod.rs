@@ -34,13 +34,14 @@ mod pool_view;
 mod registration;
 mod reservations;
 mod snapshots;
+mod view_age;
 
 pub use keys::RoutingTargetKey;
 pub use snapshots::{RoutedClusterSnapshot, RoutedInferenceServerSnapshot};
 pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
-pub(crate) use pool_drains::PoolDrain;
+pub(crate) use pool_drains::{PoolDrain, PoolReport};
 pub(crate) use pool_view::{
     AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
     MemberAnnouncement, MemberEnd, MemberSlot, PoolMember, PoolView, RegistrationBlock,
@@ -52,6 +53,7 @@ pub(crate) use registration::test_registration_generation;
 pub(crate) use registration::{RegistrationGeneration, RunningRegistration};
 pub(crate) use reservations::RoutingReservation;
 pub use reservations::apply_reservation;
+pub(crate) use view_age::{Observation, VIEW_SIGNALS, ViewObservations};
 
 #[cfg(test)]
 use snapshots::RoutingTargetState;

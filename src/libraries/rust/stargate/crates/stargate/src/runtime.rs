@@ -431,6 +431,10 @@ impl StargateRuntime {
                 .with_deregistered_model_grace(self.config.deregistered_model_grace)
                 .with_drains(drains.clone()),
         );
+        // D-API-06 (SRD OBS-05, SEC-L2-09): the pool and model series, computed at scrape time.
+        crate::operator_api::register_pool_metrics(&metrics, &shared_state)
+            .inspect_err(|_| tasks.begin_shutdown())
+            .context("failed to register the pool and model metrics")?;
         // D-SG-23 (SRD MDL-07, DSC-11), D-PERF-03 (SRD PER-07): every drain-set change reaches
         // every pool in one pass.
         tasks

@@ -213,6 +213,11 @@ pub(crate) struct PoolReport {
     pub(crate) in_flight: Option<u64>,
     /// Per model, the members' reported input capacity, tokens per second, summed.
     pub(crate) capacity_input_tps: BTreeMap<String, f64>,
+    /// Per model, the members announcing it (D-API-06).
+    pub(crate) members_by_model: BTreeMap<String, usize>,
+    /// The oldest value held per signal over the members (D-API-06, D-OBS-04); none for a
+    /// remembered pool.
+    pub(crate) view: super::view_age::ViewObservations,
 }
 
 /// The attributes part of [`KnownPool`], without the first-match times.

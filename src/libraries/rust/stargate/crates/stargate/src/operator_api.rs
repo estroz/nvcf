@@ -19,6 +19,15 @@
 //! Implements SDD 3.8, D-API-06 (SRD OBS-05, SEC-L2-09) and the restricted-surface part of
 //! SDD 4.7, D-SEC-09 (SRD SEC-L2-09).
 //!
+//! # Metrics
+//!
+//! Metrics are the primary read interface (SDD D-API-06): the pool and model series in
+//! [`pool_metrics`] (`l2_pool_info`, per pool and model capacity, draining, members and
+//! tunnels, view age per pool and signal, and per model the pools, drained shares and
+//! capacity), next to the coverage and drain series that `control_plane::coverage` and
+//! `drains` keep. They are scraped from the metrics port (`--metrics-port`) and read across
+//! regions through the global metrics view; there is no aggregate API.
+//!
 //! # Restricted listener
 //!
 //! `GET /debug/state` (the replica's view: configuration, active models, the WatchStargates
@@ -53,6 +62,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 use crate::http_proxy::{ProxyAppState, debug_state};
+
+pub(crate) mod pool_metrics;
+pub(crate) use pool_metrics::register_pool_metrics;
 
 /// Default `--debug-listen-addr`: loopback only, so `/debug/state` is reachable only from
 /// inside the Pod (D-API-06, D-SEC-09).

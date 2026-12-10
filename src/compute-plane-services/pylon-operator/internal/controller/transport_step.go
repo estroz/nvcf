@@ -20,6 +20,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -176,6 +179,19 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		status.Features = append([]string(nil), decl.Declaration.Features...)
 		status.WithdrawnAt = nil
 	}
+	if decl != nil && st.FeedChecked {
+		// D-PXY-15: what the pods are rendered with, kept in status so the
+		// two-minute grace survives a restart of the operator.
+		status.FeedCertificate = st.FeedCertificate
+		status.FeedCertificateMissingSince = nil
+		if !st.FeedMissingSince.IsZero() {
+			at := metav1.NewTime(st.FeedMissingSince.Truncate(time.Second))
+			status.FeedCertificateMissingSince = &at
+		}
+		if st.FeedCertificate && st.FeedSecretMissing {
+			rc.RequeueAfter(st.FeedMissingSince.Add(transport.FeedCertificateGrace).Sub(rc.Now()))
+		}
+	}
 	if status.DeclaredAt != nil && decl != nil && status.Generation == decl.Declaration.Generation {
 		// Also with a Problem, while the generation on record is the one
 		// rendered: when it was declared.
@@ -188,9 +204,9 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	case st.Problem != nil:
 		rc.SetL2Accepted(metav1.ConditionFalse, st.Problem.Reason, st.Problem.Message)
 	case len(decl.Dropped) > 0:
-		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonFeaturesDropped, acceptedMessage(ep, status, decl))
+		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonFeaturesDropped, acceptedMessage(ep, status, decl)+feedNote(ep, st, rc.Now()))
 	default:
-		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonAccepted, acceptedMessage(ep, status, decl))
+		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonAccepted, acceptedMessage(ep, status, decl)+feedNote(ep, st, rc.Now()))
 	}
 	if w != nil {
 		w.report(rc, st, s.membership)
@@ -205,10 +221,31 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		case w.fresh:
 			// The pods withdrawing: what the latest read after the removal
 			// shows, as on deletion.
-			status.Stargates, status.Replicas = int32(len(w.members)), w.snap.Replicas()
+			status.Stargates, status.Replicas = int32(w.members), w.snap.Replicas()
 		}
 	}
 	return nil
+}
+
+// D-PXY-15 (SRD PXY-07): a pool wired before keeps L2Accepted True when its
+// feed certificate goes missing, and the message says what the pods do.
+//
+// feedNote is the sentence that names the missing feed certificate Secret: while
+// the Pylons still have their feed (within the grace) when they will be rendered
+// without it; after that, that they run without it. Empty while the Secret
+// exists.
+func feedNote(ep *pylonv1alpha1.InferenceEndpoint, st transport.State, now time.Time) string {
+	if !st.FeedChecked || !st.FeedSecretMissing {
+		return ""
+	}
+	secret := transport.FeedCertificateSecretName(ep)
+	if st.FeedCertificate {
+		return fmt.Sprintf("; the feed certificate Secret %q does not exist (missing since %s): the Pylons keep their accounting feed until %s, "+
+			"then restart without it (degraded: the relay publishes no pool totals) until it exists",
+			secret, st.FeedMissingSince.UTC().Format(time.RFC3339), st.FeedMissingSince.Add(transport.FeedCertificateGrace).UTC().Format(time.RFC3339))
+	}
+	return fmt.Sprintf("; the feed certificate Secret %q does not exist: the Pylons run without their accounting feed (degraded: the relay publishes no pool totals) "+
+		"until it exists, and roll again then", secret)
 }
 
 // D-DEP-03 (SRD MDL-01): a generation the operator did not write is never
@@ -297,7 +334,7 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 		case prior.Declared:
 			w.removed = true
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
-				"Removed %s from ConfigMap %q: %s; waiting until every transport pod has left the pool, at the latest until %s, then scaling the transport to zero",
+				"Removed %s from ConfigMap %q: %s; waiting until every relay pod has left the pool, at the latest until %s, then scaling the relay and the transport to zero",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))
 		}
 	}
@@ -314,10 +351,10 @@ func (w *inPlaceWithdrawal) describe(rc *ReconcileContext, st transport.State) s
 	}
 	cm := transport.DeclarationConfigMapName(rc.Endpoint)
 	if st.Withdrawing {
-		return fmt.Sprintf("; the pool is withdrawn in place since %s (%s removed from ConfigMap %q) and the transport keeps running until every pod has left it, at the latest until %s: %s",
+		return fmt.Sprintf("; the pool is withdrawn in place since %s (%s removed from ConfigMap %q) and the relay and the transport keep running until every relay pod has left it, at the latest until %s: %s",
 			w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm, w.deadline.UTC().Format(time.RFC3339), w.progress(sinceWithdrawal))
 	}
-	return fmt.Sprintf("; the pool was withdrawn in place at %s (%s removed from ConfigMap %q) and the transport is scaled to zero",
+	return fmt.Sprintf("; the pool was withdrawn in place at %s (%s removed from ConfigMap %q) and the relay and the transport are scaled to zero",
 		w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm)
 }
 
@@ -333,24 +370,24 @@ func (w *inPlaceWithdrawal) report(rc *ReconcileContext, st transport.State, rea
 	}
 	if w.notRemoved != nil {
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolDeclarationNotRemoved,
-			"Could not remove %s from ConfigMap %q within %s of the withdrawal: %v; scaled the transport Deployment %q to zero, "+
+			"Could not remove %s from ConfigMap %q within %s of the withdrawal: %v; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
 				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			l2.DeclarationKey, transport.DeclarationConfigMapName(rc.Endpoint), rc.Config.L2.RemovalTimeout, w.notRemoved, st.DeploymentName)
+			l2.DeclarationKey, transport.DeclarationConfigMapName(rc.Endpoint), rc.Config.L2.RemovalTimeout, w.notRemoved, st.DeploymentName, st.RelayDeploymentName)
 	}
 	switch {
 	case w.settled():
 		rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawn,
-			"Every transport pod has left the pool; scaled the transport Deployment %q to zero", st.DeploymentName)
+			"Every relay pod has left the pool; scaled the transport Deployment %q and the relay Deployment %q to zero", st.DeploymentName, st.RelayDeploymentName)
 	case !w.fresh:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"No read of the transport pods' membership completed within %s of the withdrawal; scaled the transport Deployment %q to zero, "+
-				"so the pool leaves L2 when the pods stop and Stargate's lease expires", rc.Config.L2.RemovalTimeout, st.DeploymentName)
+			"No read of the relay pods' membership completed within %s of the withdrawal; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
+				"so the pool leaves L2 when the pods stop and Stargate's lease expires", rc.Config.L2.RemovalTimeout, st.DeploymentName, st.RelayDeploymentName)
 	default:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"%s after the withdrawal, %d running transport pods had not left the pool withdrawn at generation %d (members of %d Stargate replicas) "+
-				"and the metrics of %d running pods could not be read; scaled the transport Deployment %q to zero, "+
+			"%s after the withdrawal, %d running relay pods had not left the pool withdrawn at generation %d (the best is a member of %d Stargate replicas) "+
+				"and the metrics of %d running pods could not be read; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
 				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			rc.Config.L2.RemovalTimeout, len(w.notLeft), w.generation, len(w.members), w.unscraped, st.DeploymentName)
+			rc.Config.L2.RemovalTimeout, len(w.notLeft), w.generation, w.members, w.unscraped, st.DeploymentName, st.RelayDeploymentName)
 	}
 }
 
@@ -407,12 +444,50 @@ func (s *transportStep) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 	b.Owns(&appsv1.Deployment{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.Service{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{}).
+		Owns(&networkingv1.NetworkPolicy{}).
+		// D-PXY-15, D-DEP-14: the feed's ClusterRoleBinding has no owner
+		// reference, so its drift is mapped through its owner labels.
+		Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(s.endpointOfBinding)).
+		// The feed certificate Secret is a prerequisite the platform
+		// provides: when it appears the endpoint is reconciled at once.
+		// Metadata only; the operator never reads a Secret's content.
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(s.endpointOfFeedSecret), builder.OnlyMetadata).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(s.endpointsInNamespace),
 			builder.OnlyMetadata, builder.WithPredicates(RoutingKeyLabelChanged()))
-	if cfg.L2.CAConfigMap != "" {
-		b.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(s.endpointsForCA(cfg.L2.CAConfigMap)))
+	if names := caNames(cfg); len(names) > 0 {
+		b.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(s.endpointsForCA(names...)))
 	}
 	return nil
+}
+
+// endpointOfBinding maps the feed ClusterRoleBinding to its endpoint, by the
+// owner annotations the operator wrote on it.
+func (s *transportStep) endpointOfBinding(_ context.Context, obj client.Object) []reconcile.Request {
+	a := obj.GetAnnotations()
+	if obj.GetLabels()[config.ManagedByLabel] != config.ManagedBy || a[transport.AnnotationOwnerName] == "" || a[transport.AnnotationOwnerNamespace] == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: a[transport.AnnotationOwnerNamespace], Name: a[transport.AnnotationOwnerName]}}}
+}
+
+// endpointOfFeedSecret maps a Secret named like a feed certificate
+// (pylon-<name>-l2-feed-tls) to the endpoints of its namespace whose feed
+// certificate it is.
+func (s *transportStep) endpointOfFeedSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !strings.HasSuffix(obj.GetName(), transport.FeedCertificateSecretSuffix) {
+		return nil
+	}
+	var out []reconcile.Request
+	for _, req := range s.listEndpoints(ctx, client.InNamespace(obj.GetNamespace())) {
+		ep := &pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}}
+		if transport.FeedCertificateSecretName(ep) == obj.GetName() {
+			out = append(out, req)
+		}
+	}
+	return out
 }
 
 // endpointsInNamespace maps a Namespace to the InferenceEndpoints in it.
@@ -420,14 +495,26 @@ func (s *transportStep) endpointsInNamespace(ctx context.Context, obj client.Obj
 	return s.listEndpoints(ctx, client.InNamespace(obj.GetName()))
 }
 
-// endpointsForCA maps the ConfigMap called name to InferenceEndpoints: a
+// caNames are the CA bundle ConfigMaps the pools use: the L2 CA and the feed CA,
+// once each.
+func caNames(cfg config.Config) []string {
+	var names []string
+	for _, name := range []string{cfg.L2.CAConfigMap, cfg.L2.FeedCAConfigMap} {
+		if name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// endpointsForCA maps a ConfigMap with one of the names to InferenceEndpoints: a
 // change of the source in the operator namespace requeues every endpoint, and
 // a change of a copy the operator manages requeues the endpoints in the
 // copy's namespace, which restore it.
-func (s *transportStep) endpointsForCA(name string) handler.MapFunc {
+func (s *transportStep) endpointsForCA(names ...string) handler.MapFunc {
 	operatorNamespace := s.reconciler.Config().OperatorNamespace
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
-		if obj.GetName() != name {
+		if !slices.Contains(names, obj.GetName()) {
 			return nil
 		}
 		switch {

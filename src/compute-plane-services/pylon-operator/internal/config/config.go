@@ -20,9 +20,10 @@ limitations under the License.
 //
 // The --l2-* flags are the platform settings of every L2 pool the operator
 // renders (SDD 5, D-DEP-09; SRD MDL-13, DSC-02): the discovery seed, the L2
-// CA, the TLS server name and insecure flag for local clusters, the default
-// input-TPS capacity, the feature allow-list (D-DEP-16) and the removal
-// bound (D-DEP-13). Owners never set them; they are per environment.
+// CA, the feed CA that the pool relay verifies the Pylons' feed certificates
+// with (D-PXY-15), the TLS server name and insecure flags for local clusters,
+// the default input-TPS capacity, the feature allow-list (D-DEP-16) and the
+// removal bound (D-DEP-13). Owners never set them; they are per environment.
 package config
 
 import (
@@ -47,6 +48,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
@@ -57,7 +60,7 @@ const (
 
 	// DefaultProbeInterval is the health probe period.
 	DefaultProbeInterval = 10 * time.Second
-	// DefaultScrapeInterval is the transport metrics scrape period.
+	// DefaultScrapeInterval is the relay metrics scrape period.
 	DefaultScrapeInterval = 5 * time.Second
 	// DefaultHealthProbeBindAddress serves /healthz and /readyz.
 	DefaultHealthProbeBindAddress = ":8081"
@@ -86,9 +89,10 @@ const (
 	DefaultRemovalTimeout = 2 * time.Minute
 
 	// ManagedByLabel and ManagedBy mark every object the operator creates:
-	// transport Deployments, their ServiceAccounts and declaration
-	// ConfigMaps, and the replicated L2 CA ConfigMaps. The caches of those
-	// kinds are restricted to them.
+	// transport and relay Deployments, their ServiceAccounts, the relay's
+	// Role and RoleBinding, the Pylon Service, the feed NetworkPolicy and
+	// ClusterRoleBinding, the declaration ConfigMaps and the replicated CA
+	// ConfigMaps. The caches of those kinds are restricted to them.
 	ManagedByLabel = "app.kubernetes.io/managed-by"
 	// ManagedBy is the ManagedByLabel value.
 	ManagedBy = "pylon-operator"
@@ -127,7 +131,7 @@ type Config struct {
 	TransportTerminationGracePeriodSeconds int64
 	// ProbeInterval is the period of the backend health probe.
 	ProbeInterval time.Duration
-	// ScrapeInterval is the period of the transport metrics scrape, which
+	// ScrapeInterval is the period of the relay metrics scrape, which
 	// refreshes L2Routable and L2Coverage.
 	ScrapeInterval time.Duration
 	// MaxConcurrentReconciles is how many InferenceEndpoints are reconciled
@@ -162,13 +166,37 @@ type L2Config struct {
 	// apply to DiscoverySeed.
 	TLSServerName string
 	// TLSInsecure skips Stargate certificate verification (Pylon's
-	// --quic-insecure). Local clusters only; exclusive with CAConfigMap.
+	// --quic-insecure, the relay's L2_RELAY_STARGATE_INSECURE). Local
+	// clusters only; exclusive with CAConfigMap.
 	TLSInsecure bool
 	// CAConfigMap is the ConfigMap in OperatorNamespace whose ca.crt key is
 	// the L2 CA bundle that signs Stargate's certificates. The operator
 	// replicates it into each endpoint namespace and Pylon trusts it
 	// (--tls-cert-path).
 	CAConfigMap string
+	// FeedCAConfigMap is the ConfigMap in OperatorNamespace whose ca.crt key
+	// is the CA bundle that signs the Pylons' feed certificates (the Secrets
+	// pylon-<name>-l2-feed-tls, D-PXY-15). The operator replicates it into
+	// each endpoint namespace and the pool relay trusts it (--feed-ca). It
+	// may be the same ConfigMap as CAConfigMap.
+	FeedCAConfigMap string
+	// FeedTLSInsecure makes the relay skip verification of the Pylons' feed
+	// certificates (L2_RELAY_FEED_INSECURE). Local clusters only; exclusive
+	// with FeedCAConfigMap.
+	FeedTLSInsecure bool
+	// FeedListen is the Pylons' feed bind (PYLON_L2_FEED_LISTEN): a port, or a
+	// socket address such as [::]:4434 on an IPv6-only cluster, whose port is
+	// 4434. Empty binds 4434 on 0.0.0.0 (Pylon's default host).
+	FeedListen string
+	// FeedNetworkPolicy renders the NetworkPolicy that admits UDP 4434 to the
+	// Pylons only from the relay pods (defence in depth, D-PXY-15). Off by
+	// default: a policy that selects the Pylons isolates all their ingress, so
+	// the platform must already allow their other ingress.
+	FeedNetworkPolicy bool
+	// ProductionConfigCheck sets PYLON_PRODUCTION_CONFIG_CHECK and
+	// L2_RELAY_PRODUCTION_CONFIG_CHECK on the pool's pods (D-SEC-02): they
+	// refuse insecure settings at startup. On by default; off is for k3d.
+	ProductionConfigCheck bool
 	// InputTPSCapacity is the default input-TPS capacity of a pool replica,
 	// passed to Pylon as --initial-input-tps.
 	InputTPSCapacity float64
@@ -197,10 +225,15 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&c.LeaderElect, "leader-elect", false, "Enable leader election so only one replica reconciles.")
 	fs.StringVar(&c.OperatorNamespace, "operator-namespace", defaultOperatorNamespace(), "Namespace the operator runs in, where the L2 CA ConfigMap lives. Defaults to $POD_NAMESPACE, then to the service account namespace. Required.")
 	fs.StringVar(&c.L2.DiscoverySeed, "l2-discovery-seed", "", "The environment's L2 seed, http(s)://HOST[:PORT] of the regional Stargate gRPC ingress. Pylon follows the Stargate replica list from it. Set it or --l2-seeds.")
-	fs.Var((*stringList)(&c.L2.Seeds), "l2-seeds", "Comma-separated fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME, instead of --l2-discovery-seed. For local clusters and tests.")
+	fs.Var((*stringList)(&c.L2.Seeds), "l2-seeds", "Comma-separated fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME, instead of --l2-discovery-seed. For local clusters and tests. At most one: the pool relay dials one fixed replica (L2_RELAY_STARGATE) or follows the discovery seed's list.")
 	fs.StringVar(&c.L2.TLSServerName, "l2-tls-server-name", "", "TLS server name of every --l2-seeds entry that names none.")
 	fs.BoolVar(&c.L2.TLSInsecure, "l2-tls-insecure", false, "Run transport pods with --quic-insecure, which skips Stargate certificate verification. For local k3d clusters only; set it or --l2-ca-configmap.")
 	fs.StringVar(&c.L2.CAConfigMap, "l2-ca-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the L2 CA bundle that signs Stargate's certificates. Set it or --l2-tls-insecure.")
+	fs.StringVar(&c.L2.FeedCAConfigMap, "l2-feed-ca-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the CA bundle that signs the Pylons' accounting-feed certificates (the Secrets pylon-<name>-l2-feed-tls). The pool relay verifies the feed with it. Set it or --l2-feed-tls-insecure.")
+	fs.BoolVar(&c.L2.FeedTLSInsecure, "l2-feed-tls-insecure", false, "Run pool relays with L2_RELAY_FEED_INSECURE, which skips verification of the Pylons' feed certificates. For local k3d clusters only; set it or --l2-feed-ca-configmap.")
+	fs.StringVar(&c.L2.FeedListen, "l2-feed-listen", "", "The Pylons' accounting-feed bind (PYLON_L2_FEED_LISTEN): 4434, or a socket address whose port is 4434, such as [::]:4434 on an IPv6-only cluster. Empty binds 4434 on 0.0.0.0.")
+	fs.BoolVar(&c.L2.FeedNetworkPolicy, "l2-feed-network-policy", false, "Render, for every pool, a NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods. A policy that selects the Pylons isolates all their ingress, so enable it only where the platform already allows their other ingress (the metrics scraper, anything else that reaches them); the operator renders no catch-all rule. Defence in depth: the feed is protected by TLS and a TokenReview check.")
+	fs.BoolVar(&c.L2.ProductionConfigCheck, "l2-production-config-check", true, "Set PYLON_PRODUCTION_CONFIG_CHECK and L2_RELAY_PRODUCTION_CONFIG_CHECK on the pool's pods, so they refuse insecure settings at startup. Turn it off for local k3d clusters that use --l2-tls-insecure, --l2-feed-tls-insecure or a plaintext seed.")
 	fs.Float64Var(&c.L2.InputTPSCapacity, "l2-input-tps-capacity", DefaultInputTPSCapacity, "Default input tokens per second of a pool replica, passed to Pylon as --initial-input-tps.")
 	fs.Var((*stringList)(&c.L2.AllowedFeatures), "l2-allowed-features", "Comma-separated L2 features the platform allows owners to turn on, for example kv_aware_selection. Empty allows none.")
 	fs.DurationVar(&c.L2.RemovalTimeout, "l2-removal-timeout", DefaultRemovalTimeout, "Longest wait for a deleted InferenceEndpoint's pool to leave L2 before its finalizer is released.")
@@ -287,6 +320,11 @@ func (l *L2Config) validate() []error {
 			errs = append(errs, fmt.Errorf("--l2-seeds entry %q: %w", seed, err))
 		}
 	}
+	// D-PRL-09 (SRD PRL-01): the relay announces the pool, so it dials
+	// Stargate: the environment's list, or one fixed replica.
+	if len(l.Seeds) > 1 {
+		errs = append(errs, fmt.Errorf("--l2-seeds names %d replicas, but the pool relay dials one fixed replica or follows --l2-discovery-seed's list: name one", len(l.Seeds)))
+	}
 	if l.TLSServerName != "" {
 		if msgs := validation.IsDNS1123Subdomain(l.TLSServerName); len(msgs) > 0 {
 			errs = append(errs, fmt.Errorf("--l2-tls-server-name %q is not a DNS name: %s", l.TLSServerName, strings.Join(msgs, "; ")))
@@ -303,12 +341,43 @@ func (l *L2Config) validate() []error {
 			errs = append(errs, fmt.Errorf("--l2-ca-configmap %q is not a ConfigMap name: %s", l.CAConfigMap, strings.Join(msgs, "; ")))
 		}
 	}
+	if listen := l.FeedListen; listen != "" && listen != "4434" && !strings.HasSuffix(listen, ":4434") {
+		errs = append(errs, fmt.Errorf("--l2-feed-listen %q must be 4434 or a socket address whose port is 4434, such as [::]:4434", listen))
+	}
+	// D-PXY-15 (SRD PXY-07): the relay's trust in the feed is explicit too.
+	switch {
+	case l.FeedCAConfigMap == "" && !l.FeedTLSInsecure:
+		errs = append(errs, errors.New("set --l2-feed-ca-configmap (the CA of the Pylons' feed certificates), or --l2-feed-tls-insecure for a local cluster"))
+	case l.FeedCAConfigMap != "" && l.FeedTLSInsecure:
+		errs = append(errs, errors.New("--l2-feed-ca-configmap and --l2-feed-tls-insecure are exclusive: set one"))
+	}
+	if l.FeedCAConfigMap != "" {
+		if msgs := validation.IsDNS1123Subdomain(l.FeedCAConfigMap); len(msgs) > 0 {
+			errs = append(errs, fmt.Errorf("--l2-feed-ca-configmap %q is not a ConfigMap name: %s", l.FeedCAConfigMap, strings.Join(msgs, "; ")))
+		}
+	}
 	if !(l.InputTPSCapacity > 0) || math.IsInf(l.InputTPSCapacity, 0) {
 		errs = append(errs, fmt.Errorf("--l2-input-tps-capacity must be a positive number, got %v", l.InputTPSCapacity))
 	}
 	for _, f := range l.AllowedFeatures {
 		if !featureName.MatchString(f) {
 			errs = append(errs, fmt.Errorf("--l2-allowed-features entry %q is not a feature name", f))
+		}
+	}
+	// D-SEC-02 (SRD SEC-L2-02): the pods' production check would refuse these
+	// at startup, so the operator refuses them first.
+	if l.ProductionConfigCheck {
+		for _, insecure := range []struct {
+			set  bool
+			what string
+		}{
+			{l.TLSInsecure, "--l2-tls-insecure"},
+			{l.FeedTLSInsecure, "--l2-feed-tls-insecure"},
+			{strings.HasPrefix(strings.ToLower(l.DiscoverySeed), "http://"), "a plaintext http:// --l2-discovery-seed"},
+		} {
+			if insecure.set {
+				errs = append(errs, fmt.Errorf("%s fails the pods' production configuration check; set --l2-production-config-check=false for a local cluster", insecure.what))
+			}
 		}
 	}
 	if l.RemovalTimeout <= 0 {
@@ -357,6 +426,15 @@ func validateSeed(seed string) error {
 	return nil
 }
 
+// FeedListenAddress is the value of PYLON_L2_FEED_LISTEN: FeedListen, or the
+// port 4434 when it is unset.
+func (l *L2Config) FeedListenAddress() string {
+	if l.FeedListen == "" {
+		return "4434"
+	}
+	return l.FeedListen
+}
+
 // PylonSeeds are the --l2-seed values of every transport pod: Seeds, with
 // TLSServerName appended to each entry that names no server.
 func (l *L2Config) PylonSeeds() []string {
@@ -376,12 +454,15 @@ func (l *L2Config) PylonSeeds() []string {
 // unaffected.
 //
 // The caches of the objects the transport step and the membership observer
-// read are narrowed further: Deployments, ReplicaSets, Pods and
-// ServiceAccounts to those labelled ManagedByLabel=ManagedBy, which are the
-// transport Deployments, their ReplicaSets and pods (the Deployment copies
-// its template labels to both) and their ServiceAccounts, and ConfigMaps to the labelled ones
-// (declarations and L2 CA copies) plus every ConfigMap of OperatorNamespace,
-// where the L2 CA source lives. No Secret is ever read.
+// read are narrowed further: Deployments, ReplicaSets, Pods, ServiceAccounts,
+// Roles, RoleBindings, ClusterRoleBindings and NetworkPolicies to those
+// labelled ManagedByLabel=ManagedBy, which are the transport and relay
+// Deployments, their ReplicaSets and pods (the Deployment copies its template
+// labels to both), their ServiceAccounts and the feed's RBAC and
+// NetworkPolicy, and ConfigMaps to the labelled ones (declarations and CA
+// copies) plus every ConfigMap of OperatorNamespace, where the CA sources
+// live. A Secret is read only as metadata, to see that the feed certificate
+// exists (D-PXY-15): never its content.
 func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
 	opts := ctrl.Options{
 		Scheme:                        scheme,
@@ -405,6 +486,12 @@ func (c *Config) ManagerOptions(scheme *runtime.Scheme) ctrl.Options {
 		&corev1.Pod{}:            {Label: managed},
 		&corev1.ServiceAccount{}: {Label: managed},
 		&corev1.ConfigMap{}:      {Namespaces: c.configMapNamespaces(managed)},
+		// D-PXY-15 (SRD PXY-07): the feed's objects. The ClusterRoleBinding is
+		// cluster-scoped, so it is cached whatever --watch-namespaces says.
+		&rbacv1.Role{}:                {Label: managed},
+		&rbacv1.RoleBinding{}:         {Label: managed},
+		&rbacv1.ClusterRoleBinding{}:  {Label: managed},
+		&networkingv1.NetworkPolicy{}: {Label: managed},
 	}
 	return opts
 }

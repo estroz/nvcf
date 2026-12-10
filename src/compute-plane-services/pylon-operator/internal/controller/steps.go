@@ -59,14 +59,14 @@ const EventReasonGPUProductChanged = "GPUProductChanged"
 //     L2Accepted and the declaration part of status.l2; record
 //     ReconcileContext.Transport; and set the fast negatives of L2Routable
 //     and L2Coverage (ScaledToZero, NotAccepted).
-//  5. membership: take the latest background read of the transport pods'
+//  5. membership: take the latest background read of the relay pods'
 //     metrics and compute L2Routable, L2Coverage and the membership part of
 //     status.l2 when step 4 set no fast negative; right after step 4
 //     declared the pool again, report them as pending until a read shows a
 //     member (redeclarations).
 //
 // reader reads Namespaces and lists InferenceEndpoints for the transport
-// step's watches; m gives the transport pods' membership, for status and for
+// step's watches; m gives the relay pods' membership, for status and for
 // an in-place withdrawal.
 func DefaultSteps(reader client.Reader, p *prober.Prober, g *gpu.Resolver, t *transport.Reconciler, m MembershipReader) []Step {
 	windows := newRedeclarations()

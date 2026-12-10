@@ -102,13 +102,25 @@ func NewReconciler(o Options) *Reconciler {
 }
 
 // D-DEP-14 (SRD MDL-18, SVC-06): least privilege. The rules cover exactly
-// what the operator reads and renders; it reads no Secret and needs no
-// serviceaccounts/token, since the pool token is a projected volume.
+// what the operator reads and renders; it reads Secrets as metadata only (to
+// see that the feed certificate exists) and needs no serviceaccounts/token,
+// since the pool token is a projected volume.
+//
+// Known broad grants, to narrow in productization (names are per endpoint, so
+// resourceNames is not possible): get, list and watch on Secrets in every
+// namespace (RBAC cannot limit a verb to metadata; the cache holds only
+// metadata, the existence of one named Secret per endpoint is the only use,
+// like the Dynamo operator's role; namespace-scoped Roles would narrow it);
+// delete and patch on ClusterRoleBindings and delete on NetworkPolicies, of
+// which the operator touches only its own (managed-by label and owner
+// annotations; a ValidatingAdmissionPolicy could enforce it). `bind` is
+// limited to ClusterRole system:auth-delegator, which also holds
+// subjectaccessreviews that Pylon does not need.
 //
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/status,verbs=get;patch
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch
@@ -118,14 +130,26 @@ func NewReconciler(o Options) *Reconciler {
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames="system:auth-delegator"
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 
 // The patch rule on inferenceendpoints adds and removes the l2.nvidia.com/pool
 // finalizer. The finalizers rule lets owner references set
 // blockOwnerDeletion where the OwnerReferencesPermissionEnforcement admission
-// plugin is enabled. ReplicaSets are read to tie transport pods to the
-// transport Deployment. Deployments, ReplicaSets, Pods and ServiceAccounts
-// are cached only with the managed-by label, and ConfigMaps only with it or
-// in the operator namespace; see config.ManagerOptions.
+// plugin is enabled. ReplicaSets are read to tie relay pods to the relay
+// Deployment. The relay's Role grants endpointslices get, list and watch,
+// which the operator holds itself, so it may create it; the binding of the
+// Pylons' ServiceAccount to system:auth-delegator needs the bind verb on that
+// ClusterRole, which only that name is granted (a ClusterRoleBinding, Role
+// and RoleBinding are the feed's and relay's access control, D-PXY-15).
+// Deployments, ReplicaSets, Pods, ServiceAccounts, Roles, RoleBindings,
+// ClusterRoleBindings and NetworkPolicies are cached only with the managed-by
+// label, and ConfigMaps only with it or in the operator namespace; see
+// config.ManagerOptions.
 
 // Reconcile runs the steps for one InferenceEndpoint, patches its status and
 // emits Events for condition transitions. It requeues after the probe

@@ -26,7 +26,7 @@ import (
 
 // RedeclarationGrace bounds how long after a first declaration or a
 // re-declaration L2Routable and L2Coverage stay Unknown with reason Pending
-// while no read shows a transport pod a member. Past it the conditions
+// while no read shows a relay pod a member. Past it the conditions
 // report what the pods show, with Warning events.
 const RedeclarationGrace = time.Minute
 
@@ -52,7 +52,7 @@ type redeclared struct {
 // invalidates the endpoint's readings; it closes the window when it renders
 // no declaration. The membership step reports
 // L2Routable and L2Coverage as Unknown with reason Pending, which emits no
-// event, until a read shows a transport pod a member or a configuration
+// event, until a read shows a relay pod a member or a configuration
 // refusal (membership.Snapshot.ConfigurationRefused), Stargate refuses the
 // declared generation as withdrawn, or the grace passes. Keyed by UID, a
 // same-named endpoint recreated within the grace starts without a window.

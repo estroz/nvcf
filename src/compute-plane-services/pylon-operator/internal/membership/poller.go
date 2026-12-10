@@ -33,7 +33,7 @@ const DefaultMaxInFlight = 16
 // proxies' metrics without blocking reconciles.
 //
 // Poller runs the Observer's reads in the background, so no reconcile ever
-// waits on a transport pod's network: an endpoint whose pods' metrics cannot
+// waits on a relay pod's network: an endpoint whose pods' metrics cannot
 // be reached (a NetworkPolicy, a dead node) delays nobody, not even itself.
 // A reconcile takes the latest completed snapshot of its endpoint (Latest);
 // when that is due, a new read starts in the background, at most
@@ -94,7 +94,7 @@ func (p *Poller) Latest(ctx context.Context, key types.NamespacedName, t Target,
 		at := p.Observer.now()
 		snap, err := p.Observer.Read(ctx, t)
 		if err != nil {
-			log.FromContext(ctx).Error(err, "Reading the transport pods' membership failed")
+			log.FromContext(ctx).Error(err, "Reading the relay pods' membership failed")
 			return Snapshot{}, time.Time{}, false
 		}
 		return snap, at, true
@@ -154,7 +154,7 @@ func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started ti
 	notify := p.Notify
 	p.mu.Unlock()
 	if err != nil {
-		log.FromContext(ctx).V(1).Info("Reading the transport pods' membership failed; keeping the previous snapshot",
+		log.FromContext(ctx).V(1).Info("Reading the relay pods' membership failed; keeping the previous snapshot",
 			"endpoint", key.String(), "error", err.Error())
 		return
 	}

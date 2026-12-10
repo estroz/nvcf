@@ -30,14 +30,19 @@ One k3d cluster, `pylon-op-e2e`, with three namespaces:
 Every `InferenceEndpoint` is an L2 pool of backend kind `openai_http` (L2 SDD
 D-DEP-09). For `test-model` the operator renders ServiceAccount
 `pylon-test-model`, the pool declaration in ConfigMap `pylon-test-model-l2`
-(`pool.json`), and the transport Deployment `pylon-test-model`. Pylon, in the
+(`pool.json`), the transport Deployment `pylon-test-model` and the pool relay
+Deployment `pylon-test-model-l2-relay` (L2 SDD D-PRL-09). Pylon, in the
 transport pod, runs the L2 pool path: it authenticates to Stargate with a
-projected token of that ServiceAccount (audience `stargate`), opens a QUIC
-tunnel verified against the stack CA, and announces the declaration on the
-tunnel's control stream. There is no gRPC registration and no static cluster
-token. A caller sends an OpenAI-compatible request with an API key to the
-gateway. The gateway forwards it to the router, the router sends it through
-the tunnel, and Pylon calls the backend Service.
+projected token of that ServiceAccount (audience `stargate`, the `serve` right
+only) and opens a QUIC serving tunnel verified against the stack CA. The relay,
+with its own ServiceAccount `pylon-test-model-l2-relay` (the `publish` right
+only), announces the declaration to Stargate, holds the pool's lease and
+publishes the pool's state; it reads each Pylon's accounting feed (4434/UDP,
+listed on Service `pylon-test-model`) and checks the engine. There is no gRPC
+registration and no static cluster token. A caller sends an OpenAI-compatible
+request with an API key to the gateway. The gateway forwards it to the router,
+the router sends it through a Pylon's tunnel, and Pylon calls the backend
+Service.
 
 ```mermaid
 flowchart LR
@@ -46,7 +51,11 @@ flowchart LR
     OP["Pylon Operator"] -.->|"renders and observes"| P["Pylon: pylon-test-model"]
     OP -.->|"pool.json"| CM["ConfigMap pylon-test-model-l2"]
     CM -.->|"mounted"| P
-    P -->|"QUIC tunnel, projected token, poolHello"| RT
+    P -->|"QUIC serving tunnel, projected token"| RT
+    R["Relay: pylon-test-model-l2-relay"] -->|"poolHello, lease, pool state"| RT
+    R -->|"accounting feed, 4434/UDP"| P
+    CM -.->|"mounted"| R
+    OP -.->|"reads l2_relay_* metrics"| R
     P -->|"HTTP"| B["Service openai-compatible-sample"]
 ```
 
@@ -141,7 +150,7 @@ builds the sample and imports it into the cluster in one step.
 | --- | --- |
 | `src/compute-plane-services/pylon-operator:latest` | Pylon Operator |
 | `src/invocation-plane-services/llm-api-gateway:latest` | LLM API gateway |
-| `src/libraries/rust/stargate/crates/pylon:latest` | Pylon, the transport |
+| `src/libraries/rust/stargate/crates/pylon:latest` | Pylon, the transport; the image also contains the relay binary `pylon-relay` |
 | `src/libraries/rust/stargate/crates/stargate:latest` | Stargate, the LLM request router |
 | `openai-compatible-sample:e2e` | Sample backend from `examples/function-samples/openai-compatible-sample`: model `test-model`, port 8000, `GET /health` |
 
@@ -279,8 +288,9 @@ Stargate verifies each pool's projected token against its issuer registry
 (`src/libraries/rust/stargate/docs/pool-authentication.md`). The entry for
 this cluster pins the cluster's JWKS, since the issuer URL does not resolve
 from Stargate, and lists for namespace `models` the model, the routing key and
-the pool's identity, `pylon-<InferenceEndpoint name>`, with rights `serve` and
-`publish`:
+the Pylons' identity, `pylon-<InferenceEndpoint name>`, with the `serve` right
+only, and the relay's, `pylon-<InferenceEndpoint name>-l2-relay`, with the
+`publish` right only and `publishes_for` naming the pool's account:
 
 ```bash
 ISSUER="$(kubectl get --raw /.well-known/openid-configuration | sed -n 's/.*"issuer":"\([^"]*\)".*/\1/p')"
@@ -290,7 +300,9 @@ cat > "${WORK}/issuer-registry.json" <<EOF
   "cluster_id": "spark-e2e", "region": "local", "issuer": "${ISSUER}",
   "jwks": {"pinned": ${JWKS}},
   "namespaces": [{"name": "models", "models": ["test-model"], "routing_keys": ["e2e"],
-    "identities": [{"service_account": "pylon-test-model", "rights": ["serve", "publish"]}]}]
+    "identities": [
+      {"service_account": "pylon-test-model", "rights": ["serve"]},
+      {"service_account": "pylon-test-model-l2-relay", "rights": ["publish"], "publishes_for": "pylon-test-model"}]}]
 }]}
 EOF
 kubectl -n llm-stack create configmap l2-issuer-registry --from-file=registry.json="${WORK}/issuer-registry.json"
@@ -322,8 +334,30 @@ kubectl -n pylon-operator create configmap l2-ca --from-file=ca.crt="${WORK}/ca.
 ```
 
 The operator reads the L2 CA from its own namespace and copies it next to
-each pool. Pylon verifies Stargate's QUIC certificate against it. The same CA
-verifies the gateway certificate in the `curl` commands below.
+each pool. Pylon and the relay verify Stargate's QUIC certificate against it.
+The same CA verifies the gateway certificate in the `curl` commands below.
+
+### Feed certificate
+
+Every Pylon serves its accounting feed with a certificate from the Secret
+`pylon-<InferenceEndpoint name>-l2-feed-tls` in the pool's namespace, a
+prerequisite the platform or cert-manager provides; the operator never creates
+it (`L2Accepted` is `False/FeedCertificateMissing` until it exists). On a local
+cluster, a self-signed certificate for the Pylon Service's DNS name will do,
+since the chart below sets `l2.feedTLSInsecure`:
+
+```bash
+kubectl create namespace models --dry-run=client -o yaml | kubectl apply -f -
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout "${WORK}/feed.key" -out "${WORK}/feed.crt" \
+  -subj "/CN=pylon-test-model.models.svc" -addext "subjectAltName=DNS:pylon-test-model.models.svc"
+kubectl -n models create secret tls pylon-test-model-l2-feed-tls --cert="${WORK}/feed.crt" --key="${WORK}/feed.key"
+```
+
+Pylon loads the certificate once, at startup, so a cert-manager renewal needs the
+Pylons restarted. On an IPv6-only cluster set `l2.feedListen: "[::]:4434"`.
+A deployment sets `l2.feedCAConfigMap` instead (the CA that signs those
+certificates, in key `ca.crt` of a ConfigMap in the operator namespace), and the
+relay verifies each Pylon's feed certificate with it.
 
 ### Pylon Operator
 
@@ -347,6 +381,8 @@ l2:
   seeds: [llm-request-router.llm-stack.svc.cluster.local:50072]
   tlsServerName: llm-request-router.llm-stack.svc.cluster.local
   caConfigMap: l2-ca
+  feedTLSInsecure: true
+  productionConfigCheck: false
   allowedFeatures: [kv_aware_selection]
 EOF
 
@@ -355,9 +391,16 @@ helm upgrade --install pylon-operator deploy/helm/pylon-operator/pylon-operator 
   --wait --timeout 5m
 ```
 
-- `l2.seeds` names Stargate's QUIC port directly, which suits a single local
-  router. A deployment sets `l2.discoverySeed` instead, the regional Stargate
-  gRPC ingress, and Pylon follows the Stargate replica list from it.
+- `l2.seeds` names Stargate's QUIC port directly (one replica: the relay dials
+  one fixed replica or follows a list), which suits a single local router. A
+  deployment sets `l2.discoverySeed` instead, the regional Stargate gRPC
+  ingress, and Pylon and the relay follow the Stargate replica list from it.
+- `l2.feedTLSInsecure` skips the relay's verification of the Pylons' feed
+  certificates, and `l2.productionConfigCheck: false` lets the pods start with
+  it (the production check refuses development settings); both are for local
+  clusters only. `l2.feedNetworkPolicy` is off: turning it on renders a
+  NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods, and
+  the platform must then already allow the Pylons' other ingress.
 - `l2.tlsServerName` is the name Pylon expects on Stargate's certificate.
   `l2.tlsInsecure: true` (without `caConfigMap`) skips the check on a local
   cluster.
@@ -476,12 +519,13 @@ test-model   test-model         True    True       1           20s
 ```
 
 `ROUTABLE` is the `L2Routable` condition and `STARGATES` the number of
-Stargate replicas that count a transport pod a member.
+Stargate replicas that count a relay pod a member (membership is the relay's,
+read from its `l2_relay_*` metrics).
 `kubectl -n models describe inferenceendpoint test-model` shows the four
 conditions, `status.l2` (pool ID, routing key, generation, announced features
-and membership per transport pod) and the Events.
+and membership per relay pod) and the Events.
 
-The declaration the transport pods read:
+The declaration the Pylons and the relay read:
 
 ```bash
 kubectl -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.json}'
@@ -599,7 +643,7 @@ quickstart:
 ```
 
 The end-to-end test deploys like `make deploy`, then checks the pool objects,
-the gateway API, a weight change that leaves the transport pod alone, and four
+the gateway API, a weight change that leaves the transport and relay pods alone, and four
 failure paths: the backend scaled to zero, a wrong `modelName`, the routing
 key label removed, and the endpoint deleted. It leaves the stack installed. `make ... test-cleanup`
 also removes the releases, the namespaces and the `InferenceEndpoint` CRD. The
@@ -622,7 +666,7 @@ Tuning changes only the declaration (L2 SDD D-DEP-11). The operator rewrites
 `pool.json` in ConfigMap `pylon-test-model-l2`, which the pod mounts as a
 directory and which is not part of the pod template, so the kubelet updates
 the file in place (within about a minute) and Pylon announces the change. The
-transport pod is not restarted:
+transport and relay pods are not restarted:
 
 ```bash
 kubectl -n models patch inferenceendpoint test-model --type=merge -p '{"spec":{"l2":{"weight":50}}}'
@@ -631,20 +675,26 @@ kubectl -n models get pods -l app.kubernetes.io/name=pylon,pylon.nvidia.com/endp
 ```
 
 A change to `modelName`, `service`, `health` or `maxEngineConcurrency` does
-roll the transport, since those are Pylon's arguments.
+roll the transport (and the relay, which reads the engine's address and health
+path), since those are Pylon's arguments. `spec.l2.sessionHeader` (the header in
+which Pylon hands the session key to the backend's router) also rolls the
+transport.
 
 Deleting the endpoint withdraws the pool first (D-DEP-13). The operator's
 `l2.nvidia.com/pool` finalizer holds the deletion while it removes `pool.json`
 from the ConfigMap (and keeps the ConfigMap, because a deleted ConfigMap
-leaves the mounted file in place). Each transport pod sees the file go and
-sends `withdraw` at the declaration's generation. Once every transport pod
+leaves the mounted file in place). Each relay pod sees the file go and
+sends `withdraw` at the declaration's generation. Once every relay pod
 has left the pool, or after the chart's `l2.removalTimeout` (2 minutes), the
-finalizer is released and garbage collection removes the Deployment,
-ServiceAccount and ConfigMap. A pod has left when its metrics show it
-withdrew at that generation (`pylon_l2_withdrawn{cause="deleted"}` or
-`{cause="refused"}` with `pylon_l2_withdrawn_generation`), or that it never
-had a declaration (`{cause="undeclared"}`); a Pylon without these gauges has
-left when it is a member of no Stargate replica:
+operator deletes the feed's ClusterRoleBinding (it has no owner reference),
+the finalizer is released, and garbage collection removes both Deployments, the
+ServiceAccounts, the Service, the relay's Role and RoleBinding and the
+ConfigMap. The relay stops after its pool left L2, never before: it carries
+the withdrawal. A relay pod has left when its metrics show it withdrew at that
+generation (`l2_relay_withdrawn{cause="deleted"}` or `{cause="refused"}` with
+`l2_relay_withdrawn_generation`), or that it never had a declaration
+(`{cause="undeclared"}`); a relay without these gauges has left when it is a
+member of no Stargate replica and none is joining:
 
 ```bash
 kubectl -n models delete inferenceendpoint test-model --wait=false
@@ -658,8 +708,9 @@ for that pool does not refuse it.
 
 Removing the namespace's routing key label withdraws the pool the same way
 while the endpoint stays: the operator removes `pool.json`, records the start
-in `status.l2.withdrawnAt`, keeps the transport running until every pod has
-left the pool (at most `l2.removalTimeout`), then scales it to zero. `L2Accepted` is False
+in `status.l2.withdrawnAt`, keeps the relay and the transport running until
+every relay pod has left the pool (at most `l2.removalTimeout`), then scales
+both to zero. `L2Accepted` is False
 with reason `NoRoutingKey`, and its message tells how far the withdrawal got.
 When the label comes back, the operator declares the pool again with the
 generation raised to the current time in milliseconds, so the pool rejoins at
@@ -704,43 +755,44 @@ kubectl -n models describe inferenceendpoint test-model
 | `Ready` | `NoReadyEndpoints` | The Service has no ready pod. | Backend pods and their readiness probe |
 | `Ready` | `HealthProbeFailed` | The health probe failed, timed out or returned a non-2xx status. | Backend logs, `health.path`, `service.port` |
 | `Ready` | `ModelNameMismatch` | The backend's `GET /v1/models` does not list `spec.modelName`. The operator scales the transport to zero. | The backend's model list |
-| `L2Accepted` | `Accepted` | True. The declaration is valid and rendered: ServiceAccount, ConfigMap `pylon-<name>-l2` and the transport Deployment. The message shows the pool ID, generation, routing key, features and weight. | |
+| `L2Accepted` | `Accepted` | True. The declaration is valid and rendered: the ServiceAccounts, ConfigMap `pylon-<name>-l2`, the Pylon Service, the relay's Role and RoleBinding, the feed's ClusterRoleBinding, and the transport and relay Deployments. The message shows the pool ID, generation, routing key, features and weight. | |
 | `L2Accepted` | `FeaturesDropped` | True, but a requested feature is not announced. The message names each one: not supported by `openai_http`, not allowed by the platform, or not a known feature. | `spec.l2.features`, the chart's `l2.allowedFeatures` |
-| `L2Accepted` | `NoRoutingKey` | The namespace has no `l2.nvidia.com/routing-key` label. No pool runs. A declared pool is withdrawn in place: `pool.json` goes, and the transport is scaled to zero once no pod is a member or `l2.removalTimeout` has passed. | The namespace labels |
-| `L2Accepted` | `InvalidDeclaration` | The declaration would break a pool-link rule, for example a blank `modelName`. | The message |
-| `L2Accepted` | `CABundleMissing` | ConfigMap `l2-ca` or its `ca.crt` key is missing in `pylon-operator`. The transport Deployment is not created or updated. | The chart's `l2.caConfigMap` |
-| `L2Accepted` | `ObjectConflict` | A ServiceAccount, ConfigMap or Deployment with the pool's name exists and is not the operator's. | Remove the object the message names |
+| `L2Accepted` | `NoRoutingKey` | The namespace has no `l2.nvidia.com/routing-key` label. No pool runs. A declared pool is withdrawn in place: `pool.json` goes, and the relay and the transport are scaled to zero once no relay pod is a member or `l2.removalTimeout` has passed. | The namespace labels |
+| `L2Accepted` | `InvalidDeclaration` | The declaration would break a pool-link rule, for example a blank `modelName`, or `spec.l2.sessionHeader` names a header Pylon refuses (an internal `x-stargate-*` header, a hop-by-hop header, a credential or a header the tunnel contract uses). | The message |
+| `L2Accepted` | `CABundleMissing` | The L2 CA or feed CA ConfigMap, or its `ca.crt` key, is missing in `pylon-operator`. Neither Deployment is created or updated. | The chart's `l2.caConfigMap` and `l2.feedCAConfigMap` |
+| `L2Accepted` | `FeedCertificateMissing` | The Secret `pylon-<name>-l2-feed-tls` (`tls.crt`, `tls.key`, a certificate for `pylon-<name>.<namespace>.svc`) does not exist in the endpoint's namespace, and the pool was never wired: neither Deployment is created. For a pool already wired `L2Accepted` stays True and its message names the Secret: the Pylons keep their feed for two minutes, then are rendered without it (`status.l2.feedCertificate` false), so a replaced pod starts and keeps serving, degraded: the relay publishes no pool totals; they roll again when the Secret exists. | The platform or cert-manager; see Feed certificate |
+| `L2Accepted` | `ObjectConflict` | A ServiceAccount, ConfigMap, Deployment, Service, Role, RoleBinding, NetworkPolicy or ClusterRoleBinding with the pool's name exists and is not the operator's. | Remove the object the message names |
 | `L2Accepted` | `Withdrawing` | The endpoint is being deleted; `pool.json` is removed and the operator waits for the pool to leave L2. | Wait; transport logs |
-| `L2Routable` | `Member` | True. At least one transport pod is a member of a Stargate replica. Stays True while `Ready` is False. The message names refusal codes, and transport pods that have not applied the declared generation. | Named pods: as `DeclarationNotApplied` |
-| `L2Routable` | `TransportPodsNotRunning` | No transport pod runs, for example after an image pull failure or a crash loop. | Pods and Events in `models`; the imported Pylon image |
-| `L2Routable` | `WaitingForUpstream` | `Ready` is not True and no transport pod is a member: Pylon starts its pool proxy, and joins L2, only once the backend answers its health check, which a large model may take a long time to pass. | Fix `Ready` first, or wait for the model to load |
-| `L2Routable` | `Pending` | Always Unknown, never False, and emits no Warning: `Ready` is True but Pylon has not started its pool proxy yet (its own health check of the backend has not passed); the pods' proxies run but report no Stargate replica yet, or every one they report is still joining; each for at most three minutes from the latest of the generation's declaration and the earliest start of the transport pods concerned (of their pool proxy, once seen starting), and, before any proxy runs, `Ready` becoming True (this ranks above `WaitingForUpstream`); the pool was declared for the first time (a new endpoint) or again a moment ago (the routing key label came back) and no read shows a member yet, for at most a minute; or a transport pod has not applied the declared generation yet (withdrawn at an earlier one, or started without a declaration), for at most three minutes after that generation was declared (`status.l2.declaredAt`; a change to `spec.l2.features` or `spec.l2.weight` does not restart them; pods being deleted are not counted). A configuration refusal (`not_authorized`, `routing_key_conflict`, `invalid_announcement`, `registration_conflict`) is reported at once as `NotMember`. | No Stargate replica for long: the chart's `l2.seeds` or `l2.discoverySeed`; transport logs (QUIC connect, certificate, server name). Otherwise wait |
-| `L2Routable` | `NotMember` | The pods reach Stargate replicas, but none counts them a member: the announcement is pending or Stargate refused it. The message names the refusal codes (`not_authorized`, `routing_key_conflict`, `stale_incarnation`, `registration_conflict`, `invalid_announcement`, `pool_withdrawn`, `other`); an older Pylon exports none, and its log has Stargate's reason. `L2Accepted` and the `Member` message name the codes too. When the discovery seed refuses the pool's credential, no Stargate replica is listed and the message says `the replica-list seed refused the pool's credential ... not_authorized`. When the transport pods' proxies report no Stargate replica three minutes after the pool could start, the message names the seed the pods dial and Stargate's QUIC ingress to check; when every replica they report is still joining by then, it says Stargate has not answered the announcement. | The issuer registry entry: cluster ID, namespace, routing key, model and service account `pylon-<name>`; with no Stargate replica, the chart's `l2.discoverySeed` or `l2.seeds` and the route to Stargate's QUIC ingress; transport logs |
-| `L2Routable` | `DeclarationNotApplied` | A transport pod has not applied the declared generation three minutes after it was declared: it is withdrawn at an earlier generation or started without a declaration, so the kubelet has not delivered `pool.json` to it. Only a Pylon that exports the withdrawal gauges reports it. | The pod's volumes and Events; restarting the pod reads the declaration again |
-| `L2Routable` | `PoolWithdrawnByStargate` | A transport pod withdrew the pool because Stargate refused the declared generation as withdrawn: some replica withdrew it (for example one that briefly lost its declaration file). No pod rejoins at that generation. The operator reports it with one Warning Event and does not raise the generation on its own. | Remove the namespace's routing key label and restore it once the withdrawal finished, or recreate the endpoint; both declare a higher generation |
-| `L2Routable` | `ScaledToZero` | The transport runs zero replicas because of `ModelNameMismatch`. `NotAccepted` ranks above it. | Fix `modelName` |
-| `L2Routable` | `ProxyNotStarted` | `Ready` is True, but no transport pod has started its pool proxy (they export no L2 metrics) three minutes after the pool could start: Pylon does not reach the backend from the transport pods, although the operator does. | The transport pods' logs; a NetworkPolicy between the transport pods and the backend |
+| `L2Routable` | `Member` | True. At least one relay pod is a member of a Stargate replica. Stays True while `Ready` is False: the relay announces the pool whatever the engine does, and Stargate never routes to a Pylon without a tunnel. The message reports how many Pylons the relay reads fresh, the refusal codes, and relay pods that have not applied the declared generation. | Named pods: as `DeclarationNotApplied`; the relay's `l2_relay_proxies` |
+| `L2Routable` | `NoReplicas` | No relay pod runs, for example after an image pull failure or a crash loop, so nothing announces the pool. (The Dynamo operator's name; this replaces `TransportPodsNotRunning`.) | Pods and Events of `pylon-<name>-l2-relay` in `models`; the imported Pylon image |
+| `L2Routable` | `Pending` | Always Unknown, never False, and emits no Warning: the relay pods run but report no Stargate replica yet, or every one they report is still joining, or none exports the `l2_relay_*` series yet; each for at most three minutes from the later of the generation's declaration and the earliest start of a relay pod; the pool was declared for the first time (a new endpoint) or again a moment ago (the routing key label came back) and no read shows a member yet, for at most a minute; or a relay pod has not applied the declared generation yet (withdrawn at an earlier one, or started without a declaration), for at most three minutes after that generation was declared (`status.l2.declaredAt`; a change to `spec.l2.features` or `spec.l2.weight` does not restart them; pods being deleted are not counted). A configuration refusal (`not_authorized`, `routing_key_conflict`, `invalid_announcement`, `registration_conflict`) is reported at once as `NotMember`. | No Stargate replica for long: the chart's `l2.seeds` or `l2.discoverySeed`; the relay pods' logs (QUIC connect, certificate, server name). Otherwise wait |
+| `L2Routable` | `NotMember` | The relay pods track Stargate replicas, but none counts them a member: the announcement is pending or Stargate refused it. The message counts the refusal codes (`not_authorized`, `routing_key_conflict`, `stale_incarnation`, `registration_conflict`, `invalid_announcement`, `pool_withdrawn`, `other`), and the relay's log has Stargate's reason. `L2Accepted` and the `Member` message name the codes too. When the discovery seed refuses the pool's credential, no Stargate replica is listed and the message says `the replica-list seed refused the pool's credential`. When the relay pods report no Stargate replica three minutes after the pool could start, the message names the seed the relay dials and Stargate's QUIC ingress to check; when every replica they report is still joining by then, it says Stargate has not answered the announcement. | The issuer registry entries: cluster ID, namespace, routing key, model, and the relay's service account `pylon-<name>-l2-relay` (`publish`, `publishes_for` the Pylons' account); with no Stargate replica, the chart's `l2.discoverySeed` or `l2.seeds` and the route to Stargate's QUIC ingress; the relay pods' logs |
+| `L2Routable` | `DeclarationNotApplied` | A relay pod has not applied the declared generation three minutes after it was declared: it is withdrawn at an earlier generation or started without a declaration, so the kubelet has not delivered `pool.json` to it. | The pod's volumes and Events; restarting the pod reads the declaration again |
+| `L2Routable` | `PoolWithdrawnByStargate` | A relay pod withdrew the pool because Stargate refused the declared generation as withdrawn: some replica withdrew it (for example one that briefly lost its declaration file). No pod rejoins at that generation. The operator reports it with one Warning Event and does not raise the generation on its own. | Remove the namespace's routing key label and restore it once the withdrawal finished, or recreate the endpoint; both declare a higher generation |
+| `L2Routable` | `ScaledToZero` | The transport and the relay run zero replicas because of `ModelNameMismatch`. `NotAccepted` ranks above it. | Fix `modelName` |
+| `L2Routable` | `ProxyNotRunning` | No relay pod exports the `l2_relay_*` series three minutes after the pool could start: the relay container runs `pylon-relay` but serves no relay metrics, so the Pylon image lacks it. Never blamed on Stargate. The Dynamo operator's name; this replaces `ProxyNotStarted`, and this operator reads `Pending` for the three minutes first. | The relay pods' logs; that the Pylon image contains `pylon-relay` |
 | `L2Routable` | `NotAccepted` | `L2Accepted` is False: the declaration is refused, so no pool runs. It holds from the refusal on, while the pool is withdrawn in place (whatever the pods still report) and after it; `L2Coverage` is `NotRoutable`. The conditions are never removed. | Fix `L2Accepted` first |
-| `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running transport pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. The operator reads metrics in the background, so unreachable pods slow down no other endpoint. | Network access from `pylon-operator` to the pods' port 9089 (for example a NetworkPolicy); transport logs |
-| `L2Coverage` | `AllStargates` | True. Every Stargate replica a transport pod reports counts some transport pod a member. | |
-| `L2Coverage` | `Partial` | Some reported Stargate replica counts no transport pod a member. The message names them. | Transport logs for those replicas |
+| `L2Routable` | `MetricsUnavailable` | Unknown. No pod is known to be a member, and the metrics of a running relay pod could not be read for three scrape intervals. A single failed scrape changes nothing: the pod's last reading stands in. The operator reads metrics in the background, so unreachable pods slow down no other endpoint. | Network access from `pylon-operator` to the relay pods' port 8080 (for example a NetworkPolicy); the relay pods' logs |
+| `L2Coverage` | `AllStargates` | True. One relay pod is a member of every Stargate replica it tracks, and of as many as its replica list names. | |
+| `L2Coverage` | `Partial` | No relay pod is a member of every Stargate replica. The message gives the best count; the relay's metrics do not name the missing replicas. | The relay pods' logs, which name each replica's state |
 | `L2Coverage` | `NotRoutable` | `L2Routable` is False. | Fix `L2Routable` first |
-| `L2Coverage` | `MetricsUnavailable` | Unknown. `L2Routable` is Unknown, or a reported replica has no known member while a pod's metrics cannot be read. | As for `L2Routable` |
+| `L2Coverage` | `MetricsUnavailable` | Unknown. `L2Routable` is Unknown, or no known relay pod covers while a pod's metrics cannot be read. | As for `L2Routable` |
 | `L2Coverage` | `Pending` | Unknown. `L2Routable` is Unknown with reason `Pending`. | Wait |
 
-`L2Coverage` counts only the Stargate replicas the transport pods know: a
-replica that no pod ever reached has no membership series.
+`L2Coverage` counts only the Stargate replicas the relay pods track, by
+number: a replica the relay never reached is not tracked.
 
-The operator counts only the pods of the transport Deployment it rendered,
-through their ReplicaSet; a pod that merely carries the transport's labels is
-ignored.
+The operator counts only the pods of the relay Deployment it rendered, through
+their ReplicaSet; a pod that merely carries the relay's labels is ignored, and
+so are the Pylons, whose own metrics report tunnel connectivity only.
 
 The operator also emits Events on the endpoint: one per condition
 transition to True or False (not to Unknown), `PoolWithdrawing` and
 `PoolWithdrawn` during a deletion or an in-place withdrawal, the Warning
-`PoolWithdrawalTimedOut` when a pod had not left the pool, or could not be
+`PoolWithdrawalTimedOut` when a relay pod had not left the pool, or could not be
 read, at the removal timeout, the Warning `PoolDeclarationNotRemoved` when
-`pool.json` could not be removed before it, `PoolRedeclared` when a
+`pool.json` could not be removed before it, the Warning `FeedBindingNotDeleted`
+when the feed's ClusterRoleBinding could not be deleted before it, `PoolRedeclared` when a
 withdrawn pool is declared again with a raised generation, and the Warning
 `ImplausibleGeneration` when a generation the operator did not write is
 replaced.
@@ -749,15 +801,20 @@ replaced.
 
 ```bash
 kubectl -n pylon-operator logs deployment/pylon-operator    # reconciles, probes, membership observer, removal
-kubectl -n models logs deployment/pylon-test-model          # Pylon: upstream health, tunnels, announcements, refusals
+kubectl -n models logs deployment/pylon-test-model          # Pylon: upstream health, tunnels, the accounting feed
+kubectl -n models logs deployment/pylon-test-model-l2-relay # relay: announcements, refusals, the feed, engine checks
 kubectl -n llm-stack logs deployment/llm-request-router     # Stargate: issuer registry, pool tokens, members, routing
 kubectl -n llm-stack logs deployment/llm-api-gateway        # authentication, one line per upstream request
 ```
 
 The transport Deployment and its ServiceAccount are named `pylon-` followed by
-the `InferenceEndpoint` name. Each transport pod's metrics, on port 9089,
-include `pylon_l2_stargate_member{stargate}`, 1 while that Stargate replica
-counts the pod a member.
+the `InferenceEndpoint` name; the relay's, `pylon-<name>-l2-relay`. Each relay
+pod's metrics, on port 8080, include `l2_relay_stargate_replicas{state,refusal}`
+(Stargate replicas by what they make of the relay), `l2_relay_withdrawn{cause}`,
+`l2_relay_withdrawn_generation` and `l2_relay_proxies{state}` (the feed's
+coverage). A transport pod's metrics, on port 9089, report tunnel connectivity:
+`pylon_l2_stargate_member{stargate}` is 1 while its tunnel to that replica is
+connected, and `pylon_l2_feed_connections` counts the relay connections.
 
 ### Gateway errors and model errors
 
@@ -809,7 +866,9 @@ kubectl -n llm-stack logs deployment/llm-api-gateway | grep <x-request-id>
 - [Pylon Operator chart](https://github.com/NVIDIA/nvcf/blob/main/deploy/helm/pylon-operator/README.md):
   values, platform setup for L2 pools, RBAC and CRD upgrades
 - [Pylon as an L2 pool proxy](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/pylon-pool-path.md):
-  Pylon's pool-path flags, the declaration file, readiness and withdraw
+  Pylon's pool-path flags, the declaration file, readiness and the feed
+- [Pylon pool relay](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/pylon-relay.md):
+  the relay's settings, metrics and what the operator renders for it
 - [Pool authentication](https://github.com/NVIDIA/nvcf/blob/main/src/libraries/rust/stargate/docs/pool-authentication.md):
   the issuer registry and pool identities
 - [LLM request router chart](https://github.com/NVIDIA/nvcf/blob/main/deploy/helm/llm-request-router/README.md):

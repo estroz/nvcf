@@ -39,9 +39,9 @@ import (
 // Event reasons of the removal flow.
 const (
 	// EventReasonPoolWithdrawing: pool.json was removed from the declaration
-	// ConfigMap; the transport pods withdraw the pool.
+	// ConfigMap; the relay pods withdraw the pool.
 	EventReasonPoolWithdrawing = "PoolWithdrawing"
-	// EventReasonPoolWithdrawn: every transport pod has left the pool; the
+	// EventReasonPoolWithdrawn: every relay pod has left the pool; the
 	// finalizer is released.
 	EventReasonPoolWithdrawn = "PoolWithdrawn"
 	// EventReasonPoolWithdrawalTimedOut: at the removal bound a transport
@@ -53,6 +53,10 @@ const (
 	// from the declaration ConfigMap until the removal bound; the finalizer
 	// is released anyway.
 	EventReasonPoolDeclarationNotRemoved = "PoolDeclarationNotRemoved"
+	// EventReasonFeedBindingNotDeleted: the feed's ClusterRoleBinding could
+	// not be deleted until the removal bound; the finalizer is released
+	// anyway.
+	EventReasonFeedBindingNotDeleted = "FeedBindingNotDeleted"
 )
 
 // D-DEP-13 (SRD MDL-17, PRL-02): removal by finalizer: remove the
@@ -63,7 +67,7 @@ const (
 // l2.nvidia.com/pool finalizer:
 //
 //  1. It removes pool.json from the declaration ConfigMap and keeps the
-//     ConfigMap. Each transport pod sees the file go and sends withdraw with
+//     ConfigMap. Each relay pod sees the file go and sends withdraw with
 //     the declaration's generation; Stargate's tombstone for that generation
 //     keeps a sibling that has not seen the deletion yet from bringing the
 //     pool back (D-PRL-02). Just before the update that removes the key the
@@ -73,15 +77,19 @@ const (
 //  2. Until the bound (--l2-removal-timeout from the deletion) it requeues,
 //     reporting L2Accepted False with reason Withdrawing, until a read that
 //     began after the removal, and at least a second after the
-//     deletionTimestamp, scraped every running transport pod and found each
+//     deletionTimestamp, scraped every running relay pod and found each
 //     has left the pool withdrawn at its generation (membership.Sample.Left:
 //     withdrawn at that generation, or never declared, from a Pylon with the
 //     withdrawal gauges; a member of no Stargate replica from an older one).
 //     A pod whose metrics this read could not get holds it, since an
 //     earlier reading does not prove the pod left. The reads run in the
 //     background (membership.Poller), so the wait never blocks a worker.
-//  3. It releases the finalizer. Owner references then garbage-collect the
-//     Deployment, the ServiceAccount and the ConfigMap.
+//  3. It deletes the feed's ClusterRoleBinding, which has no owner reference
+//     (DeleteFeedBinding), and releases the finalizer. Owner references then
+//     garbage-collect the relay and transport Deployments, the
+//     ServiceAccounts, the Service, the relay's Role and RoleBinding, the
+//     NetworkPolicy and the ConfigMap. The relay stops after its pool left
+//     L2, never before: it carries the withdrawal.
 //
 // The transport is left running until the release, since only running pods
 // can withdraw. A pod that is not running, or gone, has left.
@@ -131,7 +139,7 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), r.config.L2.RemovalTimeout, err, l2.Finalizer)
 		case removed:
 			r.recorder.Eventf(ep, corev1.EventTypeNormal, EventReasonPoolWithdrawing,
-				"Removed %s from ConfigMap %q; waiting until every transport pod has left the pool, at the latest until %s",
+				"Removed %s from ConfigMap %q; waiting until every relay pod has left the pool, at the latest until %s",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), deadline.UTC().Format(time.RFC3339))
 		}
 		generation, replaced := withdrawnGeneration(ep, prior.Generation, now)
@@ -146,7 +154,7 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 				fmt.Sprintf("The InferenceEndpoint is being deleted and %s is removed; %s. The finalizer %s is released when every running pod is known to have left the pool, at the latest at %s",
 					l2.DeclarationKey, w.progress(sinceDeletion), l2.Finalizer, deadline.UTC().Format(time.RFC3339)))
 			if w.fresh {
-				ep.Status.L2.Stargates = int32(len(w.members))
+				ep.Status.L2.Stargates = int32(w.members)
 				ep.Status.L2.Replicas = w.snap.Replicas()
 			}
 			if err := r.patchStatus(ctx, original, ep); err != nil {
@@ -154,6 +162,24 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 			}
 			r.metrics.SetEndpointConditions(key.String(), ep.Status.Conditions)
 			return ctrl.Result{RequeueAfter: w.requeue(r.membership, r.config.ScrapeInterval, now, deadline)}, nil
+		}
+	}
+
+	// D-DEP-13 (SRD MDL-17): the feed's ClusterRoleBinding has no owner
+	// reference, so garbage collection never removes it: it goes before the
+	// finalizer is released, after the pool left L2 (the relay carried the
+	// withdrawal). A failure keeps the finalizer until the bound; past it the
+	// binding is left, inert without the ServiceAccount, and a later endpoint
+	// of the same name takes it over.
+	if r.transport != nil {
+		if err := r.transport.DeleteFeedBinding(ctx, ep); err != nil {
+			if !expired {
+				return ctrl.Result{}, err
+			}
+			log.FromContext(ctx).Error(err, "Deleting the feed ClusterRoleBinding failed until the removal bound; releasing the finalizer")
+			r.recorder.Eventf(ep, corev1.EventTypeWarning, EventReasonFeedBindingNotDeleted,
+				"Could not delete ClusterRoleBinding %q within %s of the deletion: %v; released the finalizer %s, the binding is inert without the ServiceAccount",
+				transport.FeedClusterRoleBindingName(ep), r.config.L2.RemovalTimeout, err, l2.Finalizer)
 		}
 	}
 
@@ -165,16 +191,16 @@ func (r *Reconciler) remove(ctx context.Context, key types.NamespacedName, ep *p
 	switch {
 	case !w.fresh:
 		r.recorder.Eventf(ep, corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"No read of the transport pods' membership completed within %s of the deletion; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
+			"No read of the relay pods' membership completed within %s of the deletion; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
 			r.config.L2.RemovalTimeout, l2.Finalizer)
 	case !w.settled():
 		r.recorder.Eventf(ep, corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"%s after the deletion, %d running transport pods had not left the pool withdrawn at generation %d (members of %d Stargate replicas) "+
+			"%s after the deletion, %d running relay pods had not left the pool withdrawn at generation %d (the best is a member of %d Stargate replicas) "+
 				"and the metrics of %d running pods could not be read; released the finalizer %s, so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			r.config.L2.RemovalTimeout, len(w.notLeft), w.generation, len(w.members), w.unscraped, l2.Finalizer)
+			r.config.L2.RemovalTimeout, len(w.notLeft), w.generation, w.members, w.unscraped, l2.Finalizer)
 	default:
 		r.recorder.Eventf(ep, corev1.EventTypeNormal, EventReasonPoolWithdrawn,
-			"Every transport pod has left the pool; released the finalizer %s", l2.Finalizer)
+			"Every relay pod has left the pool; released the finalizer %s", l2.Finalizer)
 	}
 	log.FromContext(ctx).Info("Released the finalizer", "finalizer", l2.Finalizer, "freshRead", w.fresh, "notLeft", len(w.notLeft), "unscrapedPods", w.unscraped)
 	return ctrl.Result{}, nil

@@ -36,7 +36,7 @@ spec:
     - jsonPath: .status.conditions[?(@.type=="L2Routable")].status
       name: Routable
       type: string
-    - description: Stargate replicas with a member transport pod
+    - description: Stargate replicas that count a relay pod a member
       jsonPath: .status.l2.stargates
       name: Stargates
       type: integer
@@ -88,7 +88,9 @@ spec:
                     description: |-
                       Path is the HTTP path probed on service.port, for example
                       /v1/health/ready. Pylon and the router probe the same path.
-                    pattern: ^/
+                      The path may not contain a comma: the pool relay takes the health paths
+                      as a comma-separated list (L2_RELAY_ENGINE_HEALTH_PATHS).
+                    pattern: ^/[^,]*$
                     type: string
                 required:
                 - path
@@ -123,6 +125,23 @@ spec:
                     maxItems: 16
                     type: array
                     x-kubernetes-list-type: set
+                  sessionHeader:
+                    description: |-
+                      SessionHeader is the HTTP header in which Pylon hands the session key
+                      to the backend's own router (SDD D-PXY-08; the SDD calls the field
+                      session_header). Pylon never picks an engine replica: with a header set
+                      it adds the caller's session key (or Stargate's conversation key) in
+                      it, for a router that routes by session (vLLM production-stack's
+                      session router, Dynamo's x-dynamo-session-id); a router that works from
+                      the request body needs none. Unset means no header is added. The
+                      operator passes it to Pylon as PYLON_L2_SESSION_HEADER, so changing it
+                      rolls the transport pods. A name Pylon refuses (an internal x-stargate-*
+                      header, a hop-by-hop header, a credential or a header the tunnel
+                      contract uses) makes L2Accepted False with reason InvalidDeclaration.
+                    maxLength: 128
+                    minLength: 1
+                    pattern: ^[A-Za-z0-9][A-Za-z0-9._-]*$
+                    type: string
                   weight:
                     description: |-
                       Weight is the pool's traffic weight in percent, 0 to 100, for a gradual
@@ -172,7 +191,9 @@ spec:
             description: InferenceEndpointStatus is the observed state of an InferenceEndpoint.
             properties:
               conditions:
-                description: Conditions are Ready, L2Accepted, L2Routable and L2Coverage.
+                description: |-
+                  Conditions are Ready, L2Accepted, L2Routable and L2Coverage, the last
+                  two read from the pool relay's metrics.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -263,7 +284,7 @@ spec:
                       DeclaredAt is when the operator declared the current generation: the
                       pool's first declaration, or its declaration after a withdrawal, in
                       whole seconds. A tuning write (features, weight) does not move it. A
-                      transport pod that has not applied the declaration three minutes
+                      relay pod that has not applied the declaration three minutes
                       after it makes L2Routable False with reason DeclarationNotApplied.
                     format: date-time
                     type: string
@@ -275,6 +296,26 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  feedCertificate:
+                    description: |-
+                      FeedCertificate is true while the pods are rendered with their
+                      accounting-feed settings (D-PXY-15): the Secret
+                      pylon-<name>-l2-feed-tls existed at the operator's last read, or went
+                      missing less than two minutes ago. A pool wired before is never left
+                      with pods that wait for a Secret that is missing: once the Secret has been
+                      missing for two minutes the pods are rendered without the feed (they
+                      start and keep serving, degraded: the relay publishes no pool totals) and
+                      roll again when the Secret exists. A pool never wired is refused
+                      (L2Accepted False, reason FeedCertificateMissing) instead.
+                    type: boolean
+                  feedCertificateMissingSince:
+                    description: |-
+                      FeedCertificateMissingSince is when the operator first found the feed
+                      certificate Secret missing, in whole seconds, while its pods were
+                      rendered with the feed. It starts the two-minute grace; absent while the
+                      Secret exists.
+                    format: date-time
+                    type: string
                   generation:
                     description: |-
                       Generation is the generation the operator last declared, in Unix
@@ -287,31 +328,31 @@ spec:
                   poolId:
                     description: |-
                       PoolID is the pool's identity at Stargate,
-                      <clusterId>/<namespace>/<service account>, derived from the transport
-                      pods' service account token.
+                      <clusterId>/<namespace>/<service account>, derived from the Pylon
+                      pods' service account (the relay's token names it as the pool it
+                      publishes for).
                     type: string
                   replicas:
-                    description: Replicas has one entry per transport pod, sorted
-                      by pod name.
+                    description: Replicas has one entry per relay pod, sorted by pod
+                      name.
                     items:
                       description: |-
-                        L2ReplicaStatus is one transport pod's L2 membership, from its Pylon
+                        L2ReplicaStatus is one relay pod's L2 membership, from its l2_relay_*
                         metrics.
                       properties:
                         memberOf:
                           description: |-
-                            MemberOf is the number of Stargate replicas that count this pod a
-                            member.
+                            MemberOf is the number of Stargate replicas that count this relay pod
+                            a member.
                           format: int32
                           type: integer
                         pod:
-                          description: Pod is the transport pod name, which is also
-                            its L2 replica ID.
+                          description: Pod is the relay pod name.
                           type: string
                         stargates:
                           description: |-
-                            Stargates is the number of Stargate replicas this pod reports a control
-                            stream with, member or not.
+                            Stargates is the number of Stargate replicas this relay pod tracks
+                            (joining, member, refusing or unresponsive).
                           format: int32
                           type: integer
                       required:
@@ -328,8 +369,11 @@ spec:
                     type: string
                   stargates:
                     description: |-
-                      Stargates is the number of Stargate replicas that count at least one
-                      transport pod a member.
+                      Stargates is the largest number of Stargate replicas that count one
+                      relay pod a member. The relay's metrics count Stargate replicas without
+                      naming them, so replicas that count different relay pods are not told
+                      apart: with both relay pods members of every replica it is the number
+                      of replicas.
                     format: int32
                     type: integer
                   withdrawnAt:

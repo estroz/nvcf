@@ -35,6 +35,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
@@ -70,6 +72,7 @@ func valid(t *testing.T, extra ...string) Config {
 		"--operator-namespace=pylon-operator",
 		"--l2-discovery-seed=https://stargate.l2.example:443",
 		"--l2-ca-configmap=l2-ca",
+		"--l2-feed-ca-configmap=l2-feed-ca",
 	}, extra...)...)
 	require.NoError(t, err)
 	return c
@@ -88,8 +91,9 @@ func TestDefaults(t *testing.T) {
 		MetricsBindAddress:                     metricsserver.DefaultBindAddress,
 		HealthProbeBindAddress:                 ":8081",
 		L2: L2Config{
-			InputTPSCapacity: 100,
-			RemovalTimeout:   2 * time.Minute,
+			InputTPSCapacity:      100,
+			RemovalTimeout:        2 * time.Minute,
+			ProductionConfigCheck: true,
 		},
 	}, c)
 }
@@ -130,9 +134,13 @@ func TestParseAllFlags(t *testing.T) {
 		"--health-probe-bind-address=:9440",
 		"--leader-elect",
 		"--operator-namespace=ops",
-		"--l2-seeds=stargate-1.l2.svc:50072=sg-1, stargate-0.l2.svc:50072",
+		"--l2-seeds=stargate-0.l2.svc:50072",
 		"--l2-tls-server-name=stargate.l2.test",
 		"--l2-tls-insecure",
+		"--l2-feed-tls-insecure",
+		"--l2-feed-network-policy",
+		"--l2-feed-listen=[::]:4434",
+		"--l2-production-config-check=false",
 		"--l2-input-tps-capacity=2200.5",
 		"--l2-allowed-features=stateful_responses,kv_aware_selection",
 		"--l2-removal-timeout=30s",
@@ -154,15 +162,18 @@ func TestParseAllFlags(t *testing.T) {
 		LeaderElect:                            true,
 		OperatorNamespace:                      "ops",
 		L2: L2Config{
-			Seeds:            []string{"stargate-0.l2.svc:50072", "stargate-1.l2.svc:50072=sg-1"},
-			TLSServerName:    "stargate.l2.test",
-			TLSInsecure:      true,
-			InputTPSCapacity: 2200.5,
-			AllowedFeatures:  []string{"kv_aware_selection", "stateful_responses"},
-			RemovalTimeout:   30 * time.Second,
+			Seeds:             []string{"stargate-0.l2.svc:50072"},
+			TLSServerName:     "stargate.l2.test",
+			TLSInsecure:       true,
+			FeedTLSInsecure:   true,
+			FeedNetworkPolicy: true,
+			FeedListen:        "[::]:4434",
+			InputTPSCapacity:  2200.5,
+			AllowedFeatures:   []string{"kv_aware_selection", "stateful_responses"},
+			RemovalTimeout:    30 * time.Second,
 		},
 	}, c)
-	assert.Equal(t, []string{"stargate-0.l2.svc:50072=stargate.l2.test", "stargate-1.l2.svc:50072=sg-1"}, c.L2.PylonSeeds(),
+	assert.Equal(t, []string{"stargate-0.l2.svc:50072=stargate.l2.test"}, c.L2.PylonSeeds(),
 		"the server name applies to seeds that name none")
 	c.L2.TLSServerName = ""
 	assert.Equal(t, c.L2.Seeds, c.L2.PylonSeeds())
@@ -187,7 +198,7 @@ func TestValidate(t *testing.T) {
 			name: "missing required flags",
 			mutate: func(c *Config) {
 				c.ClusterID, c.PylonImage, c.OperatorNamespace = "", "", ""
-				c.L2.DiscoverySeed, c.L2.CAConfigMap = "", ""
+				c.L2.DiscoverySeed, c.L2.CAConfigMap, c.L2.FeedCAConfigMap = "", "", ""
 			},
 			wantErr: []string{
 				"--cluster-id is required",
@@ -195,6 +206,7 @@ func TestValidate(t *testing.T) {
 				"--operator-namespace is required; set it or POD_NAMESPACE",
 				"set --l2-discovery-seed (the environment's seed) or --l2-seeds",
 				"set --l2-ca-configmap (the L2 CA bundle), or --l2-tls-insecure for a local cluster",
+				"set --l2-feed-ca-configmap (the CA of the Pylons' feed certificates), or --l2-feed-tls-insecure for a local cluster",
 			},
 		},
 		{
@@ -229,7 +241,7 @@ func TestValidate(t *testing.T) {
 		},
 		{
 			name: "plaintext seed for development",
-			args: []string{"--l2-discovery-seed=http://stargate.l2.svc:50071"},
+			args: []string{"--l2-discovery-seed=http://stargate.l2.svc:50071", "--l2-production-config-check=false"},
 		},
 		{
 			name:    "server name with the discovery seed",
@@ -256,6 +268,60 @@ func TestValidate(t *testing.T) {
 			name:    "CA and insecure",
 			args:    []string{"--l2-tls-insecure"},
 			wantErr: []string{"--l2-ca-configmap and --l2-tls-insecure are exclusive"},
+		},
+		{
+			// D-PXY-15 (SRD PXY-07): the relay's trust in the feed is explicit.
+			name:    "feed CA and feed insecure",
+			args:    []string{"--l2-feed-tls-insecure"},
+			wantErr: []string{"--l2-feed-ca-configmap and --l2-feed-tls-insecure are exclusive"},
+		},
+		{
+			name:    "bad feed CA ConfigMap name",
+			args:    []string{"--l2-feed-ca-configmap=Not A Name"},
+			wantErr: []string{`--l2-feed-ca-configmap "Not A Name" is not a ConfigMap name`},
+		},
+		{
+			name: "the feed CA may be the L2 CA",
+			args: []string{"--l2-feed-ca-configmap=l2-ca"},
+		},
+		{
+			name:    "feed listen on another port",
+			args:    []string{"--l2-feed-listen=[::]:9000"},
+			wantErr: []string{`--l2-feed-listen "[::]:9000" must be 4434 or a socket address whose port is 4434`},
+		},
+		{name: "feed listen on the default port", args: []string{"--l2-feed-listen=4434"}},
+		{name: "feed listen IPv6", args: []string{"--l2-feed-listen=[::]:4434"}},
+		{
+			// D-PRL-09 (SRD PRL-01): the relay dials one fixed replica or follows the list.
+			name: "more than one fixed seed",
+			mutate: func(c *Config) {
+				c.L2.DiscoverySeed = ""
+				c.L2.Seeds = []string{"stargate-0:50072", "stargate-1:50072"}
+			},
+			wantErr: []string{"--l2-seeds names 2 replicas, but the pool relay dials one fixed replica"},
+		},
+		{
+			// D-SEC-02 (SRD SEC-L2-02): the pods' production check would refuse these.
+			name: "production check with insecure settings",
+			mutate: func(c *Config) {
+				c.L2.CAConfigMap, c.L2.TLSInsecure = "", true
+				c.L2.FeedCAConfigMap, c.L2.FeedTLSInsecure = "", true
+				c.L2.DiscoverySeed = "http://stargate.l2.example:80"
+			},
+			wantErr: []string{
+				"--l2-tls-insecure fails the pods' production configuration check",
+				"--l2-feed-tls-insecure fails the pods' production configuration check",
+				"a plaintext http:// --l2-discovery-seed fails the pods' production configuration check",
+			},
+		},
+		{
+			name: "insecure settings are allowed with the production check off",
+			args: []string{"--l2-production-config-check=false"},
+			mutate: func(c *Config) {
+				c.L2.CAConfigMap, c.L2.TLSInsecure = "", true
+				c.L2.FeedCAConfigMap, c.L2.FeedTLSInsecure = "", true
+				c.L2.DiscoverySeed = "http://stargate.l2.example:80"
+			},
 		},
 		{
 			name:    "bad CA ConfigMap name",
@@ -365,20 +431,25 @@ func TestManagerOptions(t *testing.T) {
 	assert.True(t, opts.LeaderElectionReleaseOnCancel)
 	assert.Nil(t, opts.Cache.DefaultNamespaces, "all namespaces by default")
 
-	require.Len(t, opts.Cache.ByObject, 5)
+	require.Len(t, opts.Cache.ByObject, 9)
 	managed := labels.SelectorFromSet(labels.Set{"app.kubernetes.io/managed-by": "pylon-operator"})
 	for _, by := range []cache.ByObject{
 		byObject[*appsv1.Deployment](t, opts.Cache.ByObject),
 		byObject[*appsv1.ReplicaSet](t, opts.Cache.ByObject),
 		byObject[*corev1.Pod](t, opts.Cache.ByObject),
 		byObject[*corev1.ServiceAccount](t, opts.Cache.ByObject),
+		// D-PXY-15: the feed's and the relay's access control.
+		byObject[*rbacv1.Role](t, opts.Cache.ByObject),
+		byObject[*rbacv1.RoleBinding](t, opts.Cache.ByObject),
+		byObject[*rbacv1.ClusterRoleBinding](t, opts.Cache.ByObject),
+		byObject[*networkingv1.NetworkPolicy](t, opts.Cache.ByObject),
 	} {
 		assert.Equal(t, managed.String(), by.Label.String())
 		assert.Nil(t, by.Namespaces)
 	}
 	for obj := range opts.Cache.ByObject {
 		_, isSecret := obj.(*corev1.Secret)
-		assert.False(t, isSecret, "no Secret is cached")
+		assert.False(t, isSecret, "no Secret is cached in full: the feed certificate is read as metadata")
 	}
 	configMaps := byObject[*corev1.ConfigMap](t, opts.Cache.ByObject)
 	assert.Equal(t, map[string]cache.Config{
@@ -422,4 +493,11 @@ func TestFlagValueStrings(t *testing.T) {
 	assert.Equal(t, "0", nilInt.String())
 	v := int32Value(3)
 	assert.Equal(t, "3", v.String())
+}
+
+func TestFeedListenAddress(t *testing.T) {
+	l := L2Config{}
+	assert.Equal(t, "4434", l.FeedListenAddress(), "Pylon binds 0.0.0.0 by default")
+	l.FeedListen = "[::]:4434"
+	assert.Equal(t, "[::]:4434", l.FeedListenAddress())
 }

@@ -62,10 +62,13 @@ func testConfig() config.Config {
 		// The flag's default; config.Validate requires at least 1.
 		TransportTerminationGracePeriodSeconds: config.DefaultTransportTerminationGracePeriodSeconds,
 		L2: config.L2Config{
-			DiscoverySeed:    testSeed,
-			CAConfigMap:      testCAConfigMap,
-			InputTPSCapacity: config.DefaultInputTPSCapacity,
-			RemovalTimeout:   config.DefaultRemovalTimeout,
+			DiscoverySeed: testSeed,
+			CAConfigMap:   testCAConfigMap,
+			// One bundle verifies both Stargate's and the feed's certificates.
+			FeedCAConfigMap:       testCAConfigMap,
+			ProductionConfigCheck: true,
+			InputTPSCapacity:      config.DefaultInputTPSCapacity,
+			RemovalTimeout:        config.DefaultRemovalTimeout,
 		},
 	}
 }
@@ -93,14 +96,14 @@ var minimalArgs = []string{
 	"--upstream-health-wait-ms=86400000",
 	"--l2-pool-config=/etc/pylon/l2/pool.json",
 	"--l2-token-file=/var/run/secrets/l2/token",
-	"--l2-replica-id=$(POD_NAME)",
 	"--l2-discovery-seed=https://stargate.l2.example:443",
 	"--tls-cert-path=/etc/pylon/l2-ca/ca.crt",
 	"--initial-input-tps=100",
 }
 
 // D-DEP-09 (SRD MDL-01, MDL-14, PXY-03): Pylon on the pool path only, with
-// the platform's settings and the pod name as replica ID.
+// the platform's settings; the replica ID is the POD_UID variable, not an
+// argument.
 func TestArgs(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -119,7 +122,7 @@ func TestArgs(t *testing.T) {
 				cfg.L2.TLSInsecure = true
 				cfg.L2.InputTPSCapacity = 2200.5
 			},
-			want: append(append([]string{}, minimalArgs[:7]...),
+			want: append(append([]string{}, minimalArgs[:6]...),
 				"--l2-seed=stargate-0.l2.svc:50072=stargate.l2.test",
 				"--l2-seed=10.0.0.9:50072=stargate-1",
 				"--quic-insecure",
@@ -158,7 +161,7 @@ func TestArgs(t *testing.T) {
 			got := Args(ep, cfg)
 			assert.Equal(t, tt.want, got)
 			for _, a := range got {
-				for _, legacy := range []string{"--auth-token", "--stargate-address", "--backend-connectivity", "--cluster-id", "--inference-server-id"} {
+				for _, legacy := range []string{"--auth-token", "--stargate-address", "--backend-connectivity", "--cluster-id", "--inference-server-id", "--l2-replica-id"} {
 					assert.False(t, strings.HasPrefix(a, legacy), "no legacy registration flag: %s", a)
 				}
 			}
@@ -213,27 +216,37 @@ func TestDeploymentGolden(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					ServiceAccountName:            "pylon-llama",
-					AutomountServiceAccountToken:  ptr.To(false),
+					AutomountServiceAccountToken:  ptr.To(true),
 					EnableServiceLinks:            ptr.To(false),
 					TerminationGracePeriodSeconds: ptr.To[int64](110),
 					SecurityContext: &corev1.PodSecurityContext{
 						RunAsNonRoot:   ptr.To(true),
 						RunAsUser:      ptr.To[int64](65532),
 						RunAsGroup:     ptr.To[int64](65532),
+						FSGroup:        ptr.To[int64](65532),
 						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Containers: []corev1.Container{{
 						Name:            "pylon",
 						Image:           testImage,
 						ImagePullPolicy: corev1.PullIfNotPresent,
-						Args: append(append([]string{}, minimalArgs[:9]...),
+						Args: append(append([]string{}, minimalArgs[:8]...),
 							"--max-engine-concurrency=4",
 							"--initial-input-tps=100",
 						),
 						Env: []corev1.EnvVar{
-							{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"}}},
+							// D-PXY-15, D-DEP-09: the pod UID is the replica ID, and the feed.
+							{Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"}}},
+							{Name: "PYLON_L2_FEED_LISTEN", Value: "4434"},
+							{Name: "PYLON_L2_FEED_CERT_PATH", Value: "/etc/pylon/l2-feed/tls.crt"},
+							{Name: "PYLON_L2_FEED_KEY_PATH", Value: "/etc/pylon/l2-feed/tls.key"},
+							{Name: "PYLON_L2_FEED_RELAY_ACCOUNT", Value: "models/pylon-llama-l2-relay"},
+							{Name: "PYLON_PRODUCTION_CONFIG_CHECK", Value: "true"},
 						},
-						Ports: []corev1.ContainerPort{{Name: "metrics", ContainerPort: 9089, Protocol: corev1.ProtocolTCP}},
+						Ports: []corev1.ContainerPort{
+							{Name: "metrics", ContainerPort: 9089, Protocol: corev1.ProtocolTCP},
+							{Name: "l2-feed", ContainerPort: 4434, Protocol: corev1.ProtocolUDP},
+						},
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/ready", Port: intstr.FromString("metrics")}},
 							PeriodSeconds: 3,
@@ -252,6 +265,7 @@ func TestDeploymentGolden(t *testing.T) {
 						VolumeMounts: []corev1.VolumeMount{
 							{Name: "l2-token", MountPath: "/var/run/secrets/l2", ReadOnly: true},
 							{Name: "l2-declaration", MountPath: "/etc/pylon/l2", ReadOnly: true},
+							{Name: "l2-feed-tls", MountPath: "/etc/pylon/l2-feed", ReadOnly: true},
 							{Name: "l2-ca", MountPath: "/etc/pylon/l2-ca", ReadOnly: true},
 						},
 					}},
@@ -266,6 +280,10 @@ func TestDeploymentGolden(t *testing.T) {
 						{Name: "l2-declaration", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
 							LocalObjectReference: corev1.LocalObjectReference{Name: "pylon-llama-l2"},
 							DefaultMode:          ptr.To[int32](0o444),
+						}}},
+						{Name: "l2-feed-tls", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+							SecretName:  "pylon-llama-l2-feed-tls",
+							DefaultMode: ptr.To[int32](0o440),
 						}}},
 						{Name: "l2-ca", VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
 							LocalObjectReference: corev1.LocalObjectReference{Name: "l2-ca"},
@@ -317,8 +335,8 @@ func TestDeploymentWithoutCA(t *testing.T) {
 	c := spec.Containers[0]
 	assert.NotContains(t, c.Args, "--tls-cert-path=/etc/pylon/l2-ca/ca.crt")
 	assert.Contains(t, c.Args, "--quic-insecure")
-	require.Len(t, spec.Volumes, 2)
-	assert.Equal(t, []string{"l2-token", "l2-declaration"}, []string{spec.Volumes[0].Name, spec.Volumes[1].Name})
+	require.Len(t, spec.Volumes, 3)
+	assert.Equal(t, []string{"l2-token", "l2-declaration", "l2-feed-tls"}, []string{spec.Volumes[0].Name, spec.Volumes[1].Name, spec.Volumes[2].Name})
 	assert.Empty(t, c.ImagePullPolicy, "the Kubernetes default applies when no pull policy is configured")
 }
 
@@ -327,7 +345,7 @@ func TestServiceAccountAndDeclarationConfigMap(t *testing.T) {
 	sa := ServiceAccount(ep)
 	assert.Equal(t, "pylon-llama", sa.Name)
 	assert.Equal(t, testNamespace, sa.Namespace)
-	assert.Equal(t, ptr.To(false), sa.AutomountServiceAccountToken)
+	assert.Equal(t, ptr.To(true), sa.AutomountServiceAccountToken, "Pylon calls TokenReview as this account")
 	assert.Equal(t, objectLabels(ep), sa.Labels)
 	require.Len(t, sa.OwnerReferences, 1)
 	assert.True(t, metav1.IsControlledBy(sa, ep))
@@ -415,6 +433,11 @@ func TestSpecHash(t *testing.T) {
 		}},
 		{"input TPS capacity", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.InputTPSCapacity = 50 }},
 		{"CA ConfigMap", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.CAConfigMap = "ca" }},
+		// D-PXY-08 (SRD PXY-14), D-SEC-02: Pylon settings, so they roll the pods.
+		{"session header", func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) {
+			ep.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: "x-session-id"}
+		}},
+		{"production check", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.ProductionConfigCheck = false }},
 	}
 	for _, tt := range rolls {
 		t.Run(tt.name+" rolls", func(t *testing.T) {
@@ -455,6 +478,15 @@ func TestSpecHash(t *testing.T) {
 			return 1
 		}},
 		{"cluster id", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 { c.ClusterID = "other"; return 1 }},
+		// The relay and the feed network policy are not in the Pylons' template.
+		{"feed network policy", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 {
+			c.L2.FeedNetworkPolicy = true
+			return 1
+		}},
+		{"feed CA", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 {
+			c.L2.FeedCAConfigMap = "other-feed-ca"
+			return 1
+		}},
 		{"removal timeout", func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) int32 {
 			c.L2.RemovalTimeout = time.Hour
 			return 1

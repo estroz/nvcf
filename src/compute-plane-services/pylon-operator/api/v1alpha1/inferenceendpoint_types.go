@@ -57,7 +57,9 @@ type ServiceReference struct {
 type HealthCheck struct {
 	// Path is the HTTP path probed on service.port, for example
 	// /v1/health/ready. Pylon and the router probe the same path.
-	// +kubebuilder:validation:Pattern=`^/`
+	// The path may not contain a comma: the pool relay takes the health paths
+	// as a comma-separated list (L2_RELAY_ENGINE_HEALTH_PATHS).
+	// +kubebuilder:validation:Pattern=`^/[^,]*$`
 	// +required
 	Path string `json:"path"`
 }
@@ -109,8 +111,9 @@ type InferenceEndpointSpec struct {
 // L2Spec is what a model owner may tune in the endpoint's L2 pool
 // declaration.
 //
-// D-DEP-08 (SRD MDL-12, MDL-13): the owner writes only features and weight.
-// The operator supplies everything else in the declaration and the pod: the
+// D-DEP-08 (SRD MDL-12, MDL-13), D-PXY-08 (SRD PXY-14): the owner writes only
+// features, weight and the session header its backend expects. The operator
+// supplies everything else in the declaration and the pod: the
 // identity, token, discovery seed, CA, routing key (from the namespace label
 // l2.nvidia.com/routing-key), generation, desired state, supported features
 // and component versions. The schema has no field for any of them, so the
@@ -133,6 +136,23 @@ type L2Spec struct {
 	// +kubebuilder:validation:Maximum=100
 	// +optional
 	Weight *int32 `json:"weight,omitempty"`
+
+	// SessionHeader is the HTTP header in which Pylon hands the session key
+	// to the backend's own router (SDD D-PXY-08; the SDD calls the field
+	// session_header). Pylon never picks an engine replica: with a header set
+	// it adds the caller's session key (or Stargate's conversation key) in
+	// it, for a router that routes by session (vLLM production-stack's
+	// session router, Dynamo's x-dynamo-session-id); a router that works from
+	// the request body needs none. Unset means no header is added. The
+	// operator passes it to Pylon as PYLON_L2_SESSION_HEADER, so changing it
+	// rolls the transport pods. A name Pylon refuses (an internal x-stargate-*
+	// header, a hop-by-hop header, a credential or a header the tunnel
+	// contract uses) makes L2Accepted False with reason InvalidDeclaration.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9][A-Za-z0-9._-]*$`
+	// +optional
+	SessionHeader string `json:"sessionHeader,omitempty"`
 }
 
 // GPUSource records where status.gpu.product came from.
@@ -169,11 +189,12 @@ type GPUStatus struct {
 }
 
 // L2Status is the endpoint's L2 pool as the operator rendered it and as the
-// transport pods report it.
+// relay pods report it.
 type L2Status struct {
 	// PoolID is the pool's identity at Stargate,
-	// <clusterId>/<namespace>/<service account>, derived from the transport
-	// pods' service account token.
+	// <clusterId>/<namespace>/<service account>, derived from the Pylon
+	// pods' service account (the relay's token names it as the pool it
+	// publishes for).
 	// +optional
 	PoolID string `json:"poolId,omitempty"`
 
@@ -203,10 +224,29 @@ type L2Status struct {
 	// DeclaredAt is when the operator declared the current generation: the
 	// pool's first declaration, or its declaration after a withdrawal, in
 	// whole seconds. A tuning write (features, weight) does not move it. A
-	// transport pod that has not applied the declaration three minutes
+	// relay pod that has not applied the declaration three minutes
 	// after it makes L2Routable False with reason DeclarationNotApplied.
 	// +optional
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
+
+	// FeedCertificate is true while the pods are rendered with their
+	// accounting-feed settings (D-PXY-15): the Secret
+	// pylon-<name>-l2-feed-tls existed at the operator's last read, or went
+	// missing less than two minutes ago. A pool wired before is never left
+	// with pods that wait for a Secret that is missing: once the Secret has been
+	// missing for two minutes the pods are rendered without the feed (they
+	// start and keep serving, degraded: the relay publishes no pool totals) and
+	// roll again when the Secret exists. A pool never wired is refused
+	// (L2Accepted False, reason FeedCertificateMissing) instead.
+	// +optional
+	FeedCertificate bool `json:"feedCertificate,omitempty"`
+
+	// FeedCertificateMissingSince is when the operator first found the feed
+	// certificate Secret missing, in whole seconds, while its pods were
+	// rendered with the feed. It starts the two-minute grace; absent while the
+	// Secret exists.
+	// +optional
+	FeedCertificateMissingSince *metav1.Time `json:"feedCertificateMissingSince,omitempty"`
 
 	// Features are the features the declaration announces: supported by the
 	// backend kind, allowed by the platform and requested in spec.l2.
@@ -214,32 +254,35 @@ type L2Status struct {
 	// +optional
 	Features []string `json:"features,omitempty"`
 
-	// Stargates is the number of Stargate replicas that count at least one
-	// transport pod a member.
+	// Stargates is the largest number of Stargate replicas that count one
+	// relay pod a member. The relay's metrics count Stargate replicas without
+	// naming them, so replicas that count different relay pods are not told
+	// apart: with both relay pods members of every replica it is the number
+	// of replicas.
 	// +optional
 	Stargates int32 `json:"stargates"`
 
-	// Replicas has one entry per transport pod, sorted by pod name.
+	// Replicas has one entry per relay pod, sorted by pod name.
 	// +listType=map
 	// +listMapKey=pod
 	// +optional
 	Replicas []L2ReplicaStatus `json:"replicas,omitempty"`
 }
 
-// L2ReplicaStatus is one transport pod's L2 membership, from its Pylon
+// L2ReplicaStatus is one relay pod's L2 membership, from its l2_relay_*
 // metrics.
 type L2ReplicaStatus struct {
-	// Pod is the transport pod name, which is also its L2 replica ID.
+	// Pod is the relay pod name.
 	// +required
 	Pod string `json:"pod"`
 
-	// MemberOf is the number of Stargate replicas that count this pod a
-	// member.
+	// MemberOf is the number of Stargate replicas that count this relay pod
+	// a member.
 	// +optional
 	MemberOf int32 `json:"memberOf"`
 
-	// Stargates is the number of Stargate replicas this pod reports a control
-	// stream with, member or not.
+	// Stargates is the number of Stargate replicas this relay pod tracks
+	// (joining, member, refusing or unresponsive).
 	// +optional
 	Stargates int32 `json:"stargates"`
 }
@@ -250,7 +293,8 @@ type InferenceEndpointStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions are Ready, L2Accepted, L2Routable and L2Coverage.
+	// Conditions are Ready, L2Accepted, L2Routable and L2Coverage, the last
+	// two read from the pool relay's metrics.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -274,7 +318,7 @@ type InferenceEndpointStatus struct {
 // +kubebuilder:printcolumn:name="GPU",type=string,JSONPath=`.status.gpu.product`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Routable",type=string,JSONPath=`.status.conditions[?(@.type=="L2Routable")].status`
-// +kubebuilder:printcolumn:name="Stargates",type=integer,JSONPath=`.status.l2.stargates`,description="Stargate replicas with a member transport pod"
+// +kubebuilder:printcolumn:name="Stargates",type=integer,JSONPath=`.status.l2.stargates`,description="Stargate replicas that count a relay pod a member"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 type InferenceEndpoint struct {
 	metav1.TypeMeta   `json:",inline"`

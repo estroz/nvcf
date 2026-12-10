@@ -55,9 +55,9 @@ l2:
   # gRPC ingress. Pylon follows the Stargate replica list from it. Set it or
   # seeds. Passed as --l2-discovery-seed.
   discoverySeed: ""
-  # Instead of discoverySeed, fixed Stargate replicas, HOST:PORT or
-  # HOST:PORT=SERVER_NAME. For local clusters and tests. Passed as a
-  # comma-separated --l2-seeds.
+  # Instead of discoverySeed, one fixed Stargate replica, HOST:PORT or
+  # HOST:PORT=SERVER_NAME (the pool relay dials one fixed replica or follows the
+  # list). For local clusters and tests. Passed as --l2-seeds.
   seeds: []
   # TLS server name of every seeds entry that names none. Passed as
   # --l2-tls-server-name.
@@ -69,6 +69,33 @@ l2:
   # CA bundle that signs Stargate's certificates. The operator copies it next
   # to every pool. Passed as --l2-ca-configmap.
   caConfigMap: ""
+  # Existing ConfigMap in the release namespace whose ca.crt key holds the CA
+  # bundle that signs the Pylons' accounting-feed certificates, the Secrets
+  # pylon-<endpoint>-l2-feed-tls the platform or cert-manager provides in every
+  # pool namespace (a certificate for pylon-<endpoint>.<namespace>.svc). The
+  # pool relay verifies the feed with it. It may be the same ConfigMap as
+  # caConfigMap. Set it or feedTLSInsecure. Passed as --l2-feed-ca-configmap.
+  feedCAConfigMap: ""
+  # Skip verification of the Pylons' feed certificates in the relay. Local k3d
+  # clusters only; set it or feedCAConfigMap. Passed as --l2-feed-tls-insecure.
+  feedTLSInsecure: false
+  # The Pylons' accounting-feed bind (PYLON_L2_FEED_LISTEN): 4434, or a socket
+  # address whose port is 4434, such as "[::]:4434" on an IPv6-only cluster.
+  # Empty binds 4434 on 0.0.0.0. Passed as --l2-feed-listen.
+  feedListen: ""
+  # Render, for every pool, a NetworkPolicy that admits UDP 4434 to the Pylons
+  # only from the relay pods. Off by default: a policy that selects the Pylons
+  # isolates all their ingress, so turn it on only where the platform already
+  # allows their other ingress (the metrics scraper, anything else that reaches
+  # them); the operator renders no catch-all rule. Defence in depth: the feed
+  # is protected by TLS and a TokenReview check. Passed as
+  # --l2-feed-network-policy.
+  feedNetworkPolicy: false
+  # Make the Pylons and the relay refuse insecure settings at startup
+  # (PYLON_PRODUCTION_CONFIG_CHECK, L2_RELAY_PRODUCTION_CONFIG_CHECK): no
+  # tlsInsecure, no feedTLSInsecure, no plaintext http seed. Turn it off for
+  # local k3d clusters. Passed as --l2-production-config-check.
+  productionConfigCheck: true
   # Default input tokens per second of a pool replica, which Stargate's
   # placement weighs the pool by until Pylon has measured the backend.
   # Passed as --l2-input-tps-capacity, and to Pylon as --initial-input-tps.

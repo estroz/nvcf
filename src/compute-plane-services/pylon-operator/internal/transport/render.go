@@ -69,9 +69,10 @@ const (
 	// CAKey is the CA bundle's key in the L2 CA ConfigMap.
 	CAKey = "ca.crt"
 
-	// EnvPodName carries the pod name from the downward API. The replica ID
-	// refers to it as $(POD_NAME).
-	EnvPodName = "POD_NAME"
+	// EnvPodUID carries the pod UID from the downward API: Pylon's replica
+	// ID, which the pool relay's roster keys on (the EndpointSlice endpoint's
+	// targetRef.uid) and the accounting feed requires (D-PXY-15).
+	EnvPodUID = "POD_UID"
 
 	// NameLabel and NameLabelValue identify transport pods.
 	NameLabel = "app.kubernetes.io/name"
@@ -84,6 +85,37 @@ const (
 	// template. The transport step rewrites the template only when it
 	// differs, so an unchanged spec never rolls the pods.
 	SpecHashAnnotation = "pylon.nvidia.com/transport-spec-hash"
+
+	// FeedPort is the UDP port on which every Pylon serves the accounting feed
+	// to the pool relay (PYLON_L2_FEED_LISTEN, D-PXY-15), and the relay dials
+	// (L2_RELAY_FEED_PORT). The Pylon Service lists it.
+	FeedPort int32 = 4434
+	// FeedPortName names FeedPort in the pod spec and on the Service.
+	FeedPortName = "l2-feed"
+	// FeedCertMountPath is where the feed certificate Secret is mounted.
+	FeedCertMountPath = "/etc/pylon/l2-feed"
+	// FeedCertFile and FeedKeyFile are the Secret's keys (the kubernetes.io/tls
+	// layout cert-manager writes).
+	FeedCertFile = "tls.crt"
+	// FeedKeyFile is the private key's key in the feed certificate Secret.
+	FeedKeyFile = "tls.key"
+
+	// Pylon's environment (pylon src/main.rs).
+	// EnvFeedListen is the port of the accounting feed.
+	EnvFeedListen = "PYLON_L2_FEED_LISTEN"
+	// EnvFeedCertPath is the feed's certificate chain file.
+	EnvFeedCertPath = "PYLON_L2_FEED_CERT_PATH"
+	// EnvFeedKeyPath is the feed's private key file.
+	EnvFeedKeyPath = "PYLON_L2_FEED_KEY_PATH"
+	// EnvFeedRelayAccount is <namespace>/<service account> of the one identity
+	// allowed to read the feed.
+	EnvFeedRelayAccount = "PYLON_L2_FEED_RELAY_ACCOUNT"
+	// EnvSessionHeader is the header Pylon hands the session key to the
+	// backend's router in (D-PXY-08).
+	EnvSessionHeader = "PYLON_L2_SESSION_HEADER"
+	// EnvProductionConfigCheck makes Pylon refuse insecure settings at
+	// startup (D-SEC-02).
+	EnvProductionConfigCheck = "PYLON_PRODUCTION_CONFIG_CHECK"
 
 	// UpstreamHealthWait is Pylon's --upstream-health-wait-ms: how long a
 	// starting Pylon waits for the backend's health check before it exits.
@@ -98,11 +130,15 @@ const (
 	transportUser int64 = 65532
 	// readOnlyFileMode is the mode of the mounted declaration and CA files.
 	readOnlyFileMode int32 = 0o444
+	// secretFileMode is the mode of the mounted feed certificate and key:
+	// readable by the pod's group (FSGroup) only, since the key is a secret.
+	secretFileMode int32 = 0o440
 
 	endpointKind      = "InferenceEndpoint"
 	tokenVolume       = "l2-token"
 	declarationVolume = "l2-declaration"
 	caVolume          = "l2-ca"
+	feedCertVolume    = "l2-feed-tls"
 	namePrefix        = "pylon-"
 	declarationSuffix = "-l2"
 	nameHashLength    = 8
@@ -177,12 +213,15 @@ func UpstreamURL(ep *pylonv1alpha1.InferenceEndpoint) string {
 // Args are Pylon's arguments. Pylon runs the projected-token pool path
 // (docs/pylon-pool-path.md): --l2-pool-config and --l2-token-file choose it,
 // and no legacy flag is passed (no worker token, no gRPC registration, no
-// --stargate-address). The replica ID is the pod name, and the platform
-// settings come from cfg.L2: --l2-discovery-seed or one --l2-seed per fixed
-// replica, then --tls-cert-path (the L2 CA) or --quic-insecure.
-// --max-engine-concurrency is passed when the spec sets it. Neither the
-// declaration's content nor status.gpu is an argument, so tuning the pool or
-// a GPU type change never rolls the transport (D-DEP-11).
+// --stargate-address). The replica ID is not an argument: it is the pod UID,
+// from the POD_UID variable (Env), which the accounting feed requires
+// (D-PXY-15). The platform settings come from cfg.L2: --l2-discovery-seed or
+// one --l2-seed per fixed replica, then --tls-cert-path (the L2 CA) or
+// --quic-insecure. --max-engine-concurrency is passed when the spec sets it.
+// Neither the declaration's content nor status.gpu is an argument, so tuning
+// the pool or a GPU type change never rolls the transport (D-DEP-11). Pylon
+// opens a serving tunnel only; announcing the pool is the relay's job
+// (D-PRL-09).
 func Args(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) []string {
 	args := []string{
 		"--upstream-http-base-url=" + UpstreamURL(ep),
@@ -191,7 +230,6 @@ func Args(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) []string {
 		"--upstream-health-wait-ms=" + strconv.Itoa(UpstreamHealthWait),
 		"--l2-pool-config=" + path.Join(DeclarationMountPath, l2.DeclarationKey),
 		"--l2-token-file=" + path.Join(TokenMountPath, TokenFile),
-		"--l2-replica-id=$(" + EnvPodName + ")",
 	}
 	if cfg.L2.DiscoverySeed != "" {
 		args = append(args, "--l2-discovery-seed="+escape(cfg.L2.DiscoverySeed))
@@ -216,11 +254,62 @@ func escape(s string) string {
 	return strings.ReplaceAll(s, "$", "$$")
 }
 
+// D-DEP-09 (SRD MDL-14, PSA-08), D-PXY-15 (SRD PXY-07), D-PXY-08 (SRD
+// PXY-14), D-SEC-02 (SRD SEC-L2-02): the Pylons' environment.
+//
+// Env is Pylon's environment: POD_UID (the replica ID, see Args); with feed,
+// the accounting feed, which Pylon serves to the pool relay: PYLON_L2_FEED_LISTEN
+// (cfg.L2.FeedListenAddress), the certificate and key from the feed Secret
+// (FeedCertificateSecretName) and PYLON_L2_FEED_RELAY_ACCOUNT, the one identity
+// allowed to read it (the relay's, checked with the TokenReview API); without
+// feed (the Secret is missing for a pool wired before, see Reconcile) none of
+// them, and Pylon starts without a feed; PYLON_L2_SESSION_HEADER when
+// spec.l2.sessionHeader names a header Pylon accepts; and
+// PYLON_PRODUCTION_CONFIG_CHECK=true unless the platform turned it off
+// (config.L2Config.ProductionConfigCheck, on by default, off for k3d), which
+// makes Pylon refuse --quic-insecure and a plaintext seed at startup.
+func Env(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config, feed bool) []corev1.EnvVar {
+	env := []corev1.EnvVar{
+		{Name: EnvPodUID, ValueFrom: &corev1.EnvVarSource{
+			FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.uid"},
+		}},
+	}
+	if feed {
+		env = append(env,
+			corev1.EnvVar{Name: EnvFeedListen, Value: cfg.L2.FeedListenAddress()},
+			corev1.EnvVar{Name: EnvFeedCertPath, Value: path.Join(FeedCertMountPath, FeedCertFile)},
+			corev1.EnvVar{Name: EnvFeedKeyPath, Value: path.Join(FeedCertMountPath, FeedKeyFile)},
+			corev1.EnvVar{Name: EnvFeedRelayAccount, Value: RelayAccount(ep)},
+		)
+	}
+	if ep.Spec.L2 != nil {
+		// Validated by l2.RenderAt before a Deployment is written; a name Pylon
+		// would refuse is left out here rather than rendered.
+		if header, err := l2.SessionHeader(ep.Spec.L2.SessionHeader); err == nil && header != "" {
+			env = append(env, corev1.EnvVar{Name: EnvSessionHeader, Value: header})
+		}
+	}
+	if cfg.L2.ProductionConfigCheck {
+		env = append(env, corev1.EnvVar{Name: EnvProductionConfigCheck, Value: "true"})
+	}
+	return env
+}
+
 // Deployment renders the transport Deployment of ep with the given replica
-// count. The pod template carries SpecHashAnnotation; replicas are not part
-// of the hash, so scaling never rolls the pods.
+// count and the feed settings. The pod template carries SpecHashAnnotation;
+// replicas are not part of the hash, so scaling never rolls the pods.
 func Deployment(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config, replicas int32) *appsv1.Deployment {
-	template := podTemplate(ep, cfg)
+	return DeploymentWithFeed(ep, cfg, replicas, true)
+}
+
+// D-PXY-15 (SRD PXY-07): a pod never waits for a Secret that is missing.
+//
+// DeploymentWithFeed is Deployment with or without the accounting feed: without
+// it the template has no feed environment, port, certificate volume or mount,
+// so a pod starts and serves while the feed certificate Secret is missing
+// (degraded: the relay reads no feed from it, so it publishes no pool totals).
+func DeploymentWithFeed(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config, replicas int32, feed bool) *appsv1.Deployment {
+	template := podTemplate(ep, cfg, feed)
 	template.Annotations = map[string]string{SpecHashAnnotation: specHash(template)}
 	return &appsv1.Deployment{
 		ObjectMeta: objectMeta(ep, DeploymentName(ep)),
@@ -232,13 +321,15 @@ func Deployment(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config, replicas
 	}
 }
 
-// ServiceAccount renders the pool's ServiceAccount. Pylon never calls the
-// Kubernetes API, so no API token is mounted from it; the pool token is a
-// projected token of this account with audience stargate.
+// ServiceAccount renders the pool's ServiceAccount, the Pylons' identity with
+// the serve right only. Its API token is mounted: the accounting feed checks
+// the relay's token with the TokenReview API, which Pylon calls as this
+// account (D-PXY-15, FeedClusterRoleBinding). The pool token is a projected
+// token of this account with audience stargate.
 func ServiceAccount(ep *pylonv1alpha1.InferenceEndpoint) *corev1.ServiceAccount {
 	return &corev1.ServiceAccount{
 		ObjectMeta:                   objectMeta(ep, ServiceAccountName(ep)),
-		AutomountServiceAccountToken: ptr.To(false),
+		AutomountServiceAccountToken: ptr.To(true),
 	}
 }
 
@@ -275,19 +366,18 @@ func controllerRef(ep *pylonv1alpha1.InferenceEndpoint) *metav1.OwnerReference {
 // D-DEP-09 (SRD MDL-14, PSA-08): the pool's identity and declaration in the
 // pod; D-DEP-11 (SRD MDL-15, BKD-07): the declaration mounted as a
 // directory.
-func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.PodTemplateSpec {
-	env := []corev1.EnvVar{{
-		Name: EnvPodName,
-		ValueFrom: &corev1.EnvVarSource{
-			FieldRef: &corev1.ObjectFieldSelector{APIVersion: "v1", FieldPath: "metadata.name"},
-		},
-	}}
+func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config, feed bool) corev1.PodTemplateSpec {
+	env := Env(ep, cfg, feed)
 	mounts := []corev1.VolumeMount{
 		{Name: tokenVolume, MountPath: TokenMountPath, ReadOnly: true},
 		// No subPath: the kubelet updates a ConfigMap volume in place only
 		// when the whole directory is mounted, and a removed key then removes
 		// the file, which withdraws the pool (D-DEP-13).
 		{Name: declarationVolume, MountPath: DeclarationMountPath, ReadOnly: true},
+	}
+	if feed {
+		// D-PXY-15 (SRD PXY-07): the feed's certificate and key.
+		mounts = append(mounts, corev1.VolumeMount{Name: feedCertVolume, MountPath: FeedCertMountPath, ReadOnly: true})
 	}
 	volumes := []corev1.Volume{
 		{
@@ -308,6 +398,19 @@ func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.
 			}},
 		},
 	}
+	if feed {
+		// A prerequisite the platform or cert-manager provides
+		// (FeedCertificateSecretName); only rendered while it exists. The key
+		// is group readable for the pod's fsGroup only. Pylon loads the
+		// certificate once, at startup: a renewal needs a restart.
+		volumes = append(volumes, corev1.Volume{
+			Name: feedCertVolume,
+			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{
+				SecretName:  FeedCertificateSecretName(ep),
+				DefaultMode: ptr.To(secretFileMode),
+			}},
+		})
+	}
 	if cfg.L2.CAConfigMap != "" {
 		mounts = append(mounts, corev1.VolumeMount{Name: caVolume, MountPath: CAMountPath, ReadOnly: true})
 		volumes = append(volumes, corev1.Volume{
@@ -319,14 +422,21 @@ func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.
 		})
 	}
 
+	ports := []corev1.ContainerPort{{Name: MetricsPortName, ContainerPort: MetricsPort, Protocol: corev1.ProtocolTCP}}
+	if feed {
+		// D-PXY-15 (SRD PXY-07): the accounting feed the relay dials.
+		ports = append(ports, corev1.ContainerPort{Name: FeedPortName, ContainerPort: FeedPort, Protocol: corev1.ProtocolUDP})
+	}
 	return corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{Labels: objectLabels(ep)},
 		Spec: corev1.PodSpec{
 			ServiceAccountName: ServiceAccountName(ep),
-			// Pylon never calls the Kubernetes API: no API token, and no
-			// Service environment variables that could shadow the variables
-			// Pylon reads. The pool token is the projected volume above.
-			AutomountServiceAccountToken: ptr.To(false),
+			// D-PXY-15 (SRD PXY-07): Pylon validates the relay's feed token
+			// with the TokenReview API, as its own account, so the pod's API
+			// token and CA are mounted. No Service environment variables
+			// that could shadow the variables Pylon reads. The pool token is
+			// the projected volume above.
+			AutomountServiceAccountToken: ptr.To(true),
 			EnableServiceLinks:           ptr.To(false),
 			// D-DEP-09 (SRD MDL-01, PXY-03): longer than Pylon's shutdown,
 			// so in-flight requests finish on a rollout or scale-down.
@@ -336,6 +446,7 @@ func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.
 				RunAsNonRoot:   ptr.To(true),
 				RunAsUser:      ptr.To(transportUser),
 				RunAsGroup:     ptr.To(transportUser),
+				FSGroup:        ptr.To(transportUser),
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
 			Containers: []corev1.Container{{
@@ -344,7 +455,7 @@ func podTemplate(ep *pylonv1alpha1.InferenceEndpoint, cfg config.Config) corev1.
 				ImagePullPolicy: corev1.PullPolicy(cfg.PylonImagePullPolicy),
 				Args:            Args(ep, cfg),
 				Env:             env,
-				Ports:           []corev1.ContainerPort{{Name: MetricsPortName, ContainerPort: MetricsPort, Protocol: corev1.ProtocolTCP}},
+				Ports:           ports,
 				// D-PXY-05 (SRD PXY-08, MDL-02): unready until the replica
 				// first joins a Stargate replica, so a rollout keeps the old
 				// replicas until the new ones are routable.

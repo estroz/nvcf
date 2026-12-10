@@ -12,3 +12,4 @@ pylon:
 l2:
   discoverySeed: https://stargate.l2.example.com:443
   caConfigMap: l2-ca
+  feedCAConfigMap: l2-feed-ca

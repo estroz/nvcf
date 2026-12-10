@@ -60,6 +60,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -167,7 +169,7 @@ func TestCRDValidation(t *testing.T) {
 	valid := newEndpoint(ns, "valid")
 	valid.Spec.MaxEngineConcurrency = ptr.To[int32](8)
 	valid.Spec.GPU = &pylonv1alpha1.GPUSpec{Product: "NVIDIA-GB10"}
-	valid.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "from_the_future"}, Weight: ptr.To[int32](0)}
+	valid.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "from_the_future"}, Weight: ptr.To[int32](0), SessionHeader: "x-session-id"}
 	require.NoError(t, k8sClient.Create(ctx, valid))
 
 	tests := []struct {
@@ -196,6 +198,16 @@ func TestCRDValidation(t *testing.T) {
 		{name: "duplicate feature", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
 			e.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"kv_aware_selection", "kv_aware_selection"}}
 		}, field: "spec.l2.features[1]"},
+		// D-PXY-08 (SRD PXY-14): the session header is a header name.
+		{name: "session header with a space", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: "x session"}
+		}, field: "spec.l2.sessionHeader"},
+		{name: "session header with a colon", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: "x:session"}
+		}, field: "spec.l2.sessionHeader"},
+		{name: "session header too long", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
+			e.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: strings.Repeat("a", 129)}
+		}, field: "spec.l2.sessionHeader"},
 		{name: "too many features", mutate: func(e *pylonv1alpha1.InferenceEndpoint) {
 			var many []string
 			for i := range 17 {
@@ -382,7 +394,7 @@ func (s *setupRecorder) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 	return nil
 }
 
-// pylonMetrics serves one exposition for every transport pod, or 503 while
+// pylonMetrics serves one relay exposition for every relay pod, or 503 while
 // failing.
 type pylonMetrics struct {
 	*httptest.Server
@@ -392,7 +404,7 @@ type pylonMetrics struct {
 
 func (p *pylonMetrics) set(body string) { p.body.Store(&body) }
 
-// newPylonMetrics serves body for every transport pod, or 503 while failing.
+// newPylonMetrics serves body for every relay pod, or 503 while failing.
 func newPylonMetrics(t *testing.T, body string) *pylonMetrics {
 	t.Helper()
 	pylon := &pylonMetrics{}
@@ -437,12 +449,26 @@ func testConfig(ns, operatorNS string) config.Config {
 		MetricsBindAddress:                     "0",
 		HealthProbeBindAddress:                 "0",
 		L2: config.L2Config{
-			DiscoverySeed:    "https://stargate.l2.example:443",
-			CAConfigMap:      "l2-ca",
-			InputTPSCapacity: config.DefaultInputTPSCapacity,
-			AllowedFeatures:  []string{l2.FeatureKVAwareSelection},
-			RemovalTimeout:   time.Minute,
+			DiscoverySeed:         "https://stargate.l2.example:443",
+			CAConfigMap:           "l2-ca",
+			FeedCAConfigMap:       "l2-ca",
+			FeedNetworkPolicy:     true,
+			ProductionConfigCheck: true,
+			InputTPSCapacity:      config.DefaultInputTPSCapacity,
+			AllowedFeatures:       []string{l2.FeatureKVAwareSelection},
+			RemovalTimeout:        time.Minute,
 		},
+	}
+}
+
+// createFeedSecrets creates the feed certificate Secrets the platform
+// provides (D-PXY-15), one per endpoint name, with no content: the operator
+// reads their metadata only.
+func createFeedSecrets(t *testing.T, namespace string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "pylon-" + name + "-l2-feed-tls", Namespace: namespace}}
+		require.NoError(t, k8sClient.Create(context.Background(), secret))
 	}
 }
 
@@ -461,7 +487,7 @@ func createCASource(t *testing.T, operatorNS string) *corev1.ConfigMap {
 // own until the test ends, wired as the binary wires it: membership reads run
 // in a background membership.Poller, which the membership step adds to the
 // manager. The prober reaches backendURL and the observer reaches pylonURL
-// for every transport pod.
+// for every relay pod.
 func startOperator(ctx context.Context, t *testing.T, cfg config.Config, backendURL, pylonURL string, extra ...controller.Step) {
 	t.Helper()
 	require.NoError(t, cfg.Validate())
@@ -514,6 +540,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	operatorNS := createNamespace(t, "").Name
 
 	source := createCASource(t, operatorNS)
+	createFeedSecrets(t, ns, "llama")
 	backend := newBackend(t)
 	pylon := newPylonMetrics(t, "")
 	extra := &setupRecorder{}
@@ -587,19 +614,49 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		"token_input (not supported by backend kind openai_http)")
 
 	// The API server accepted every rendered object, each owned by the
-	// endpoint and labelled for the operator's caches.
+	// endpoint and labelled for the operator's caches: the Pylons' and the
+	// relay's Deployments and ServiceAccounts, the declaration, the Pylon
+	// Service that is the relay's roster, the relay's Role and RoleBinding,
+	// and the feed's NetworkPolicy (D-PXY-15). The ClusterRoleBinding has no
+	// owner reference, and says whose it is.
 	deployKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama"}
+	relayKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2-relay"}
 	deploy := &appsv1.Deployment{}
 	require.NoError(t, k8sClient.Get(ctx, deployKey, deploy))
+	relayDeploy := &appsv1.Deployment{}
+	require.NoError(t, k8sClient.Get(ctx, relayKey, relayDeploy))
 	sa := &corev1.ServiceAccount{}
 	require.NoError(t, k8sClient.Get(ctx, deployKey, sa))
+	relaySA := &corev1.ServiceAccount{}
+	require.NoError(t, k8sClient.Get(ctx, relayKey, relaySA))
 	decl := &corev1.ConfigMap{}
 	declKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2"}
 	require.NoError(t, k8sClient.Get(ctx, declKey, decl))
-	for _, obj := range []client.Object{deploy, sa, decl} {
+	pylonService := &corev1.Service{}
+	require.NoError(t, k8sClient.Get(ctx, deployKey, pylonService))
+	relayRole := &rbacv1.Role{}
+	require.NoError(t, k8sClient.Get(ctx, relayKey, relayRole))
+	relayBinding := &rbacv1.RoleBinding{}
+	require.NoError(t, k8sClient.Get(ctx, relayKey, relayBinding))
+	feedPolicy := &networkingv1.NetworkPolicy{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2-feed"}, feedPolicy))
+	for _, obj := range []client.Object{deploy, relayDeploy, sa, relaySA, decl, pylonService, relayRole, relayBinding, feedPolicy} {
 		assert.True(t, metav1.IsControlledBy(obj, ep), "%T", obj)
 		assert.Equal(t, "pylon-operator", obj.GetLabels()["app.kubernetes.io/managed-by"], "%T", obj)
 	}
+	assert.Equal(t, int32(2), ptr.Deref(relayDeploy.Spec.Replicas, 0))
+	assert.Equal(t, []string{"pylon-relay"}, relayDeploy.Spec.Template.Spec.Containers[0].Command)
+	require.Len(t, pylonService.Spec.Ports, 1)
+	assert.Equal(t, int32(4434), pylonService.Spec.Ports[0].Port)
+	assert.Equal(t, corev1.ProtocolUDP, pylonService.Spec.Ports[0].Protocol)
+	feedBinding := &rbacv1.ClusterRoleBinding{}
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Name: transport.FeedClusterRoleBindingName(ep)}, feedBinding))
+	assert.Empty(t, feedBinding.OwnerReferences)
+	assert.Equal(t, "system:auth-delegator", feedBinding.RoleRef.Name)
+	assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: "pylon-llama", Namespace: ns}}, feedBinding.Subjects)
+	assert.Equal(t, string(ep.UID), feedBinding.Annotations["l2.nvidia.com/owner-uid"])
+	assert.Equal(t, ns, feedBinding.Annotations["l2.nvidia.com/owner-namespace"])
+	assert.Equal(t, "llama", feedBinding.Annotations["l2.nvidia.com/owner-name"])
 	assert.Equal(t, fmt.Sprintf(`{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
 		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"generation":%d}`+"\n", generation),
 		decl.Data[l2.DeclarationKey])
@@ -610,18 +667,18 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "l2-ca"}, caCopy))
 	assert.Equal(t, testCA, caCopy.Data[transport.CAKey])
 
-	// A running transport pod reaches the observer through the Pod and
+	// A running relay pod reaches the observer through the Pod and
 	// ReplicaSet caches, which hold only objects with the managed-by label,
 	// and the scrape interval requeue. Only a pod of a ReplicaSet of the
 	// endpoint's Deployment counts: a pod that carries every label but has
 	// no such owner is ignored, although it reports membership too.
-	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
-	podLabels := transport.PodLabels(ep)
+	pylon.set(relayExposition(2, 0, 2))
+	podLabels := transport.RelayPodLabels(ep)
 	podLabels[config.ManagedByLabel] = config.ManagedBy
-	rs := transportReplicaSet(t, deploy, podLabels)
+	rs := transportReplicaSet(t, relayDeploy, podLabels)
 	impostor := runningPod(t, ns, "pylon-llama-impostor", podLabels, nil)
 	pod := runningPod(t, ns, "pylon-llama-abc12", podLabels, rs)
-	waitFor(t, ep, "routable and covering through the transport pod's metrics", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+	waitFor(t, ep, "routable and covering through the relay pod's metrics", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, string(pylonv1alpha1.L2CoverageReasonAllStargates))
 		if assert.NotNil(c, got.Status.L2) {
@@ -736,7 +793,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		_, ok := declared(c)
 		assert.False(c, ok, "pool.json is removed")
 	}, waitTimeout, pollInterval)
-	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 0\n")
+	pylon.set(relayExposition(0, 0, 2))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		assert.Equal(c, int32(0), replicas(c), "scaled to zero once no pod is a member")
 	}, waitTimeout, pollInterval)
@@ -751,7 +808,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		var n int32
 		for _, e := range events.Items {
 			switch e.Reason {
-			case "NotMember", "Pending", "TransportPodsNotRunning", "NotRoutable":
+			case "NotMember", "Pending", "NoReplicas", "NotRoutable":
 				if e.InvolvedObject.Name == ep.Name && e.Type == corev1.EventTypeWarning {
 					n += e.Count
 				}
@@ -766,7 +823,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
 	})
 	last := redeclared(second)
-	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-a/sg-1\"} 1\n")
+	pylon.set(relayExposition(2, 0, 2))
 	waitFor(t, ep, "routable again", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 	})
@@ -782,6 +839,18 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 			assert.Equal(c, "rotated", got.Data[transport.CAKey])
 		}
 	}, waitTimeout, pollInterval, "the copy follows the source")
+
+	// A removed owned object is restored through the owner watch (the Service
+	// here), and drift in the feed's ClusterRoleBinding, which has no owner,
+	// through its owner labels.
+	require.NoError(t, k8sClient.Delete(ctx, pylonService))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, k8sClient.Get(ctx, deployKey, &corev1.Service{}))
+	}, waitTimeout, pollInterval, "the Pylon Service is restored")
+	require.NoError(t, k8sClient.Delete(ctx, feedBinding))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKeyFromObject(feedBinding), &rbacv1.ClusterRoleBinding{}))
+	}, waitTimeout, pollInterval, "the feed binding is restored")
 
 	// A removed declaration is restored through the owner watch.
 	require.NoError(t, k8sClient.Get(ctx, declKey, decl))
@@ -832,7 +901,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assert.Equal(c, corev1.EventTypeNormal, reasons["HealthProbeSucceeded"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonGPUProductChanged])
 		assert.Equal(c, corev1.EventTypeNormal, reasons["FeaturesDropped"])
-		assert.NotContains(c, reasons, "TransportPodsNotRunning", "no Warning while the first pods start")
+		assert.NotContains(c, reasons, "NoReplicas", "no Warning while the first pods start")
 		assert.Equal(c, corev1.EventTypeNormal, reasons["Member"])
 		assert.Equal(c, corev1.EventTypeWarning, reasons["NoReadyEndpoints"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonPoolWithdrawing])
@@ -849,7 +918,8 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err), "no transport outside --watch-namespaces")
 
 	// D-DEP-13 (SRD MDL-17, PRL-02): deletion removes pool.json and waits
-	// for the pod to leave L2 before the finalizer goes.
+	// for the relay pod to leave L2 before the finalizer goes; the feed's
+	// ClusterRoleBinding stays until then.
 	require.NoError(t, k8sClient.Delete(ctx, ep))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		got := &corev1.ConfigMap{}
@@ -867,7 +937,8 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
 		return apierrors.IsNotFound(err)
 	}, 4*time.Second, 200*time.Millisecond, "held while the pod's metrics cannot be read")
-	pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\n")
+	assert.NoError(t, k8sClient.Get(ctx, client.ObjectKeyFromObject(feedBinding), &rbacv1.ClusterRoleBinding{}), "the grant stays while the relay carries the withdrawal")
+	pylon.set(relayExposition(0, 0, 1))
 	pylon.failing.Store(false)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
@@ -878,7 +949,11 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	// again, but its first declaration takes the current time, above every
 	// generation of the old pool. envtest runs no garbage collector, so its
 	// part is played here.
-	for _, obj := range []client.Object{deploy, rs, sa, decl, pod, impostor} {
+	// The feed's ClusterRoleBinding is not garbage-collected by owner: the
+	// finalizer flow deleted it before it released the finalizer.
+	err = k8sClient.Get(ctx, client.ObjectKeyFromObject(feedBinding), &rbacv1.ClusterRoleBinding{})
+	assert.True(t, apierrors.IsNotFound(err), "the finalizer flow deletes the feed binding: %v", err)
+	for _, obj := range []client.Object{deploy, relayDeploy, rs, sa, relaySA, decl, pod, impostor, pylonService, relayRole, relayBinding, feedPolicy} {
 		require.NoError(t, client.IgnoreNotFound(k8sClient.Delete(ctx, obj)))
 	}
 	again := newEndpoint(ns, "llama")
@@ -910,6 +985,9 @@ func TestEndpointsCreatedTogether(t *testing.T) {
 	ns := createNamespace(t, "tenant-a").Name
 	operatorNS := createNamespace(t, "").Name
 	createCASource(t, operatorNS)
+	for i := range 6 {
+		createFeedSecrets(t, ns, fmt.Sprintf("model-%d", i))
+	}
 	backend := newBackend(t)
 	pylon := newPylonMetrics(t, "")
 	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
@@ -942,30 +1020,40 @@ func TestEndpointsCreatedTogether(t *testing.T) {
 	}
 }
 
-// pylonGauges is Pylon's exposition with the refusal codes and the
+// relayExposition is the relay's exposition: member Stargate replicas count it
+// a member, joining are still answering, and listed is the replica list's
+// size (negative: no list, a single-replica seed).
+func relayExposition(member, joining, listed int) string {
+	body := fmt.Sprintf("l2_relay_stargate_replicas{refusal=\"\",state=\"member\"} %d\nl2_relay_stargate_replicas{refusal=\"\",state=\"joining\"} %d\n", member, joining)
+	if listed >= 0 {
+		body += fmt.Sprintf("l2_relay_discovery_listed_replicas %d\n", listed)
+	}
+	return body
+}
+
+// relayGauges is the relay's exposition with the refusal codes and the
 // withdrawal gauges: one Stargate replica, a member or not with refusal, and
 // the pool withdrawn for cause at generation (cause "" while announced).
-func pylonGauges(member bool, refusal, cause string, generation int64) string {
-	m := 0
-	if member {
-		m = 1
-	}
+func relayGauges(member bool, refusal, cause string, generation int64) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "pylon_l2_stargate_member{refusal=%q,stargate=\"region-a/sg-0\"} %d\n", refusal, m)
-	fmt.Fprintf(&b, "pylon_l2_stargate_replicas{refusal=\"\",state=\"member\"} %d\npylon_l2_joined 1\n", m)
+	if member {
+		b.WriteString("l2_relay_stargate_replicas{refusal=\"\",state=\"member\"} 1\n")
+	} else {
+		fmt.Fprintf(&b, "l2_relay_stargate_replicas{refusal=%q,state=\"not_member\"} 1\n", refusal)
+	}
 	for _, c := range []string{"deleted", "refused", "undeclared"} {
 		v := 0
 		if c == cause {
 			v = 1
 		}
-		fmt.Fprintf(&b, "pylon_l2_withdrawn{cause=%q} %d\n", c, v)
+		fmt.Fprintf(&b, "l2_relay_withdrawn{cause=%q} %d\n", c, v)
 	}
-	fmt.Fprintf(&b, "pylon_l2_withdrawn_generation %d\n", generation)
+	fmt.Fprintf(&b, "l2_relay_withdrawn_generation %d\n", generation)
 	return b.String()
 }
 
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-13 (SRD MDL-17, PRL-02): the
-// operator against a Pylon with the refusal codes and the withdrawal gauges.
+// operator against a relay with the refusal codes and the withdrawal gauges.
 // A pod withdrawn because Stargate refused the declared generation is
 // reported, with one event, and the generation is not raised; on deletion a
 // pod withdrawn at another generation holds the finalizer, one withdrawn at
@@ -977,19 +1065,20 @@ func TestWithdrawalGauges(t *testing.T) {
 	ns := createNamespace(t, "tenant-a").Name
 	operatorNS := createNamespace(t, "").Name
 	createCASource(t, operatorNS)
+	createFeedSecrets(t, ns, "llama")
 	backend := newBackend(t)
-	pylon := newPylonMetrics(t, pylonGauges(true, "", "", 0))
+	pylon := newPylonMetrics(t, relayGauges(true, "", "", 0))
 	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
 
 	ep := newEndpoint(ns, "llama")
 	require.NoError(t, k8sClient.Create(ctx, ep))
 	deploy := &appsv1.Deployment{}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama"}, deploy))
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2-relay"}, deploy))
 	}, waitTimeout, pollInterval, "the pool is rendered")
-	podLabels := transport.PodLabels(ep)
+	podLabels := transport.RelayPodLabels(ep)
 	podLabels[config.ManagedByLabel] = config.ManagedBy
-	runningPod(t, ns, "pylon-llama-abc12", podLabels, transportReplicaSet(t, deploy, podLabels))
+	runningPod(t, ns, "pylon-llama-l2-relay-abc12", podLabels, transportReplicaSet(t, deploy, podLabels))
 	var generation int64
 	waitFor(t, ep, "routable", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
@@ -1001,7 +1090,7 @@ func TestWithdrawalGauges(t *testing.T) {
 
 	// Withdrawn at an earlier generation while declared: the pod has not
 	// applied the declaration yet, which reads Pending for three minutes.
-	pylon.set(pylonGauges(false, "", "deleted", generation-1))
+	pylon.set(relayGauges(false, "", "deleted", generation-1))
 	waitFor(t, ep, "not applied yet: Pending", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, string(pylonv1alpha1.L2RoutableReasonPending))
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, string(pylonv1alpha1.L2CoverageReasonPending))
@@ -1010,23 +1099,23 @@ func TestWithdrawalGauges(t *testing.T) {
 	// The replica-list seed refuses the pool's credential, so no Stargate
 	// replica is listed: NotMember with not_authorized, and the seed's key
 	// is no Stargate replica.
-	pylon.set("pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n" +
-		"pylon_l2_joined 1\npylon_l2_withdrawn{cause=\"deleted\"} 0\npylon_l2_withdrawn_generation 0\n")
+	pylon.set("l2_relay_stargate_replicas{refusal=\"not_authorized\",state=\"not_member\"} 1\n" +
+		"l2_relay_discovery_listed_replicas 0\nl2_relay_withdrawn{cause=\"deleted\"} 0\nl2_relay_withdrawn_generation 0\n")
 	waitFor(t, ep, "the seed's refusal", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonNotMember))
 		if cond := meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Routable)); assert.NotNil(c, cond) {
-			assert.Contains(c, cond.Message, "the replica-list seed refused the pool's credential, so no Stargate replica is listed: not_authorized (1)")
+			assert.Contains(c, cond.Message, "no Stargate replica is listed, so the replica-list seed refused the pool's credential")
 		}
 		assert.Zero(c, got.Status.L2.Stargates)
-		assert.Equal(c, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12"}}, got.Status.L2.Replicas)
+		assert.Equal(c, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-l2-relay-abc12", Stargates: 1}}, got.Status.L2.Replicas)
 	})
 
 	// Refused as withdrawn at the declared generation: reported, not raised.
-	pylon.set(pylonGauges(false, "pool_withdrawn", "refused", generation))
+	pylon.set(relayGauges(false, "pool_withdrawn", "refused", generation))
 	waitFor(t, ep, "PoolWithdrawnByStargate", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, string(pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate))
 		assert.Contains(c, meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Accepted)).Message,
-			"Stargate replicas refused 1 announcement: pool_withdrawn (1)")
+			"Stargate replicas refused 1 announcements: pool_withdrawn (1)")
 		assert.Equal(c, generation, got.Status.L2.Generation, "not raised")
 	})
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1045,18 +1134,18 @@ func TestWithdrawalGauges(t *testing.T) {
 	}, waitTimeout, pollInterval)
 
 	// Deleted: a pod withdrawn at another generation holds the finalizer.
-	pylon.set(pylonGauges(false, "", "deleted", generation-1))
+	pylon.set(relayGauges(false, "", "deleted", generation-1))
 	require.NoError(t, k8sClient.Delete(ctx, ep))
 	waitFor(t, ep, "withdrawing", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, string(pylonv1alpha1.L2AcceptedReasonWithdrawing))
 		assert.Contains(c, meta.FindStatusCondition(got.Status.Conditions, string(pylonv1alpha1.ConditionL2Accepted)).Message,
-			fmt.Sprintf("1 of 1 running transport pods have not left the pool withdrawn at generation %d", generation))
+			fmt.Sprintf("1 of 1 running relay pods have not left the pool withdrawn at generation %d", generation))
 	})
 	assert.Never(t, func() bool {
 		return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{}))
 	}, 2*time.Second, 200*time.Millisecond, "held while the pod withdrew another generation")
 
-	pylon.set(pylonGauges(false, "", "deleted", generation))
+	pylon.set(relayGauges(false, "", "deleted", generation))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ep), &pylonv1alpha1.InferenceEndpoint{})
 		assert.True(c, apierrors.IsNotFound(err), "released once the pod withdrew the declared generation: %v", err)
@@ -1077,8 +1166,9 @@ func TestNamespaceDeletionReleasesTheFinalizer(t *testing.T) {
 	ns := nsObj.Name
 	operatorNS := createNamespace(t, "").Name
 	createCASource(t, operatorNS)
+	createFeedSecrets(t, ns, "llama")
 	backend := newBackend(t)
-	pylon := newPylonMetrics(t, "pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n")
+	pylon := newPylonMetrics(t, relayGauges(true, "", "", 0))
 	cfg := testConfig(ns, operatorNS)
 	cfg.L2.RemovalTimeout = 4 * time.Second
 	startOperator(ctx, t, cfg, backend.URL, pylon.URL)
@@ -1088,12 +1178,12 @@ func TestNamespaceDeletionReleasesTheFinalizer(t *testing.T) {
 	declKey := client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2"}
 	deploy := &appsv1.Deployment{}
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama"}, deploy))
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: "pylon-llama-l2-relay"}, deploy))
 		assert.NoError(c, k8sClient.Get(ctx, declKey, &corev1.ConfigMap{}))
 	}, waitTimeout, pollInterval, "the pool is rendered")
-	podLabels := transport.PodLabels(ep)
+	podLabels := transport.RelayPodLabels(ep)
 	podLabels[config.ManagedByLabel] = config.ManagedBy
-	runningPod(t, ns, "pylon-llama-abc12", podLabels, transportReplicaSet(t, deploy, podLabels))
+	runningPod(t, ns, "pylon-llama-l2-relay-abc12", podLabels, transportReplicaSet(t, deploy, podLabels))
 	waitFor(t, ep, "routable", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
 		assertCondition(c, got, pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, string(pylonv1alpha1.L2RoutableReasonMember))
 	})
@@ -1235,4 +1325,34 @@ func assertCondition(c *assert.CollectT, ep *pylonv1alpha1.InferenceEndpoint, t 
 	}
 	assert.Equal(c, status, cond.Status, "condition %s status", t)
 	assert.Equal(c, reason, cond.Reason, "condition %s reason", t)
+}
+
+// D-DEP-14 (SRD MDL-18): an InferenceEndpoint name may be up to 253 characters.
+// The API server validates label values, so every object the operator writes for
+// a long-named endpoint, the cluster-scoped feed binding included, must carry
+// valid ones: the unit tests' fake client does not check them.
+func TestLongEndpointName(t *testing.T) {
+	requireEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ns := createNamespace(t, "tenant-a").Name
+	operatorNS := createNamespace(t, "").Name
+	createCASource(t, operatorNS)
+	backend := newBackend(t)
+	pylon := newPylonMetrics(t, "")
+	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
+
+	ep := newEndpoint(ns, strings.Repeat("l", 70))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: transport.FeedCertificateSecretName(ep), Namespace: ns}}))
+	require.NoError(t, k8sClient.Create(ctx, ep))
+	waitFor(t, ep, "accepted", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonAccepted))
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		binding := &rbacv1.ClusterRoleBinding{}
+		if assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Name: transport.FeedClusterRoleBindingName(ep)}, binding)) {
+			assert.Equal(c, ep.Name, binding.Annotations["l2.nvidia.com/owner-name"])
+		}
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: transport.RelayName(ep)}, &appsv1.Deployment{}))
+	}, waitTimeout, pollInterval)
 }

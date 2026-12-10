@@ -70,6 +70,19 @@ spec:
             {{- with .Values.l2.caConfigMap }}
             - {{ printf "--l2-ca-configmap=%s" . | quote }}
             {{- end }}
+            {{- with .Values.l2.feedCAConfigMap }}
+            - {{ printf "--l2-feed-ca-configmap=%s" . | quote }}
+            {{- end }}
+            {{- if .Values.l2.feedTLSInsecure }}
+            - "--l2-feed-tls-insecure"
+            {{- end }}
+            {{- with .Values.l2.feedListen }}
+            - {{ printf "--l2-feed-listen=%s" . | quote }}
+            {{- end }}
+            {{- if .Values.l2.feedNetworkPolicy }}
+            - "--l2-feed-network-policy"
+            {{- end }}
+            - {{ printf "--l2-production-config-check=%v" .Values.l2.productionConfigCheck | quote }}
             - {{ printf "--l2-input-tps-capacity=%v" .Values.l2.inputTPSCapacity | quote }}
             {{- with .Values.l2.allowedFeatures }}
             - {{ printf "--l2-allowed-features=%s" (join "," .) | quote }}

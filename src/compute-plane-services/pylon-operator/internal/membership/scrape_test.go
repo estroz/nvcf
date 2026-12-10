@@ -29,68 +29,105 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 )
 
-// pylonText is a trimmed exposition of Pylon on the pool path: the two
-// membership series, with the HELP text of pylon-lib's stats/metrics.rs,
-// among families the observer ignores.
-const pylonText = `# HELP pylon_build_info Build information.
-# TYPE pylon_build_info gauge
-pylon_build_info{version="0.16.0"} 1
-# HELP pylon_l2_stargate_member Binary gauge, L2 pool path: 1 when the Stargate replica counts this pool proxy replica a member
-# TYPE pylon_l2_stargate_member gauge
-pylon_l2_stargate_member{stargate="region-a/stargate-0"} 1
-pylon_l2_stargate_member{stargate="region-a/stargate-1"} 0
-pylon_l2_stargate_member{stargate="region-b/stargate-0"} 1
-# HELP pylon_l2_joined Binary gauge, L2 pool path: 1 once this pool proxy replica was a member of a Stargate replica; from then readiness follows Pylon's own state
-# TYPE pylon_l2_joined gauge
-pylon_l2_joined 1
-# HELP pylon_request_duration_seconds Request latency.
-# TYPE pylon_request_duration_seconds histogram
-pylon_request_duration_seconds_bucket{le="0.1"} 3
-pylon_request_duration_seconds_bucket{le="+Inf"} 5
-pylon_request_duration_seconds_sum 1.5
-pylon_request_duration_seconds_count 5
+// relayExposition is a trimmed exposition of pylon-relay: the series the
+// observer reads, with the HELP text of pool-link's relay::metrics, among
+// families it ignores.
+const relayExposition = `# HELP l2_relay_stargate_replicas Stargate replicas by what they make of this relay replica
+# TYPE l2_relay_stargate_replicas gauge
+l2_relay_stargate_replicas{state="joining",refusal=""} 1
+l2_relay_stargate_replicas{state="member",refusal=""} 2
+l2_relay_stargate_replicas{state="not_member",refusal=""} 0
+l2_relay_stargate_replicas{state="not_member",refusal="not_authorized"} 1
+l2_relay_stargate_replicas{state="not_member",refusal="routing_key_conflict"} 0
+l2_relay_stargate_replicas{state="unresponsive",refusal=""} 0
+# HELP l2_relay_withdrawn 1 for the current withdrawal cause
+# TYPE l2_relay_withdrawn gauge
+l2_relay_withdrawn{cause="deleted"} 0
+l2_relay_withdrawn{cause="refused"} 0
+l2_relay_withdrawn{cause="undeclared"} 0
+# TYPE l2_relay_withdrawn_generation gauge
+l2_relay_withdrawn_generation 0
+# TYPE l2_relay_discovery_listed_replicas gauge
+l2_relay_discovery_listed_replicas 4
+# TYPE l2_relay_proxies gauge
+l2_relay_proxies{state="expected"} 2
+l2_relay_proxies{state="connected"} 2
+l2_relay_proxies{state="fresh"} 1
+# TYPE l2_relay_ready gauge
+l2_relay_ready 1
+# TYPE pylon_relay_engine_checks_total counter
+pylon_relay_engine_checks_total{result="serving"} 12
 `
 
-// D-DEP-12 (SRD MDL-16, OBS-11): membership per Stargate replica from
-// pylon_l2_stargate_member.
+// D-DEP-12 (SRD MDL-16, OBS-11): membership by count from
+// l2_relay_stargate_replicas, the replica list's size, the feed's coverage
+// and the withdrawal gauges.
 func TestParse(t *testing.T) {
-	s, err := Parse(strings.NewReader(pylonText))
+	s, err := Parse(strings.NewReader(relayExposition))
 	require.NoError(t, err)
 	assert.Equal(t, Sample{
-		Stargates: map[string]bool{"region-a/stargate-0": true, "region-a/stargate-1": false, "region-b/stargate-0": true},
-		Joined:    true,
-		Proxy:     true,
+		Relay:        true,
+		Joining:      1,
+		Member:       2,
+		NotMember:    1,
+		Unresponsive: 0,
+		Refusals:     map[string]int64{"not_authorized": 1},
+		Listed:       ptr.To[int64](4),
+		Withdrawal:   &Withdrawal{},
+		Feed:         &Feed{Expected: 2, Connected: 2, Fresh: 1},
 	}, s)
-	assert.Equal(t, []string{"region-a/stargate-0", "region-b/stargate-0"}, s.MemberOf())
+	assert.EqualValues(t, 4, s.Tracked())
+	assert.False(t, s.covers(), "a member of 2 of 4 tracked")
 }
 
+// The relay's refusal label is optional (an older relay, or a not_member
+// series without a code), and the shapes read alike.
 func TestParseVariants(t *testing.T) {
 	tests := []struct {
 		name string
 		text string
 		want Sample
 	}{
-		{name: "empty exposition", text: "", want: Sample{Stargates: map[string]bool{}}},
+		{name: "empty exposition", text: "", want: Sample{}},
 		{
-			name: "untyped samples without metadata; a series without its label is ignored",
-			text: "pylon_l2_stargate_member 1\npylon_l2_stargate_member{stargate=\"s\"} 1\npylon_l2_joined 0\n",
-			want: Sample{Stargates: map[string]bool{"s": true}, Proxy: true},
+			name: "untyped samples without metadata",
+			text: "l2_relay_stargate_replicas{state=\"member\"} 1\nl2_relay_stargate_replicas{state=\"not_member\"} 2\n",
+			want: Sample{Relay: true, Member: 1, NotMember: 2},
 		},
 		{
-			name: "a replica listed twice is a member when either says so",
-			text: "pylon_l2_stargate_member{stargate=\"s\",x=\"a\"} 0\npylon_l2_stargate_member{stargate=\"s\",x=\"b\"} 1\n",
-			want: Sample{Stargates: map[string]bool{"s": true}, Proxy: true},
+			name: "the samples of one state are summed, per refusal code",
+			text: "l2_relay_stargate_replicas{state=\"not_member\",refusal=\"pool_withdrawn\"} 1\n" +
+				"l2_relay_stargate_replicas{state=\"not_member\",refusal=\"stale_incarnation\"} 2\n" +
+				"l2_relay_stargate_replicas{state=\"not_member\",refusal=\"\"} 3\n",
+			want: Sample{Relay: true, NotMember: 6, Refusals: map[string]int64{"pool_withdrawn": 1, "stale_incarnation": 2}},
 		},
 		{
-			name: "legacy registration series are not membership",
-			text: "pylon_registration_stream_connected{router=\"r\"} 1\npylon_reverse_tunnel_connected{router=\"r\"} 1\n",
-			want: Sample{Stargates: map[string]bool{}},
+			name: "a refusal code outside the set counts as other; unknown states are ignored",
+			text: "l2_relay_stargate_replicas{state=\"not_member\",refusal=\"made_up\"} 1\n" +
+				"l2_relay_stargate_replicas{state=\"from_the_future\",refusal=\"\"} 9\n",
+			want: Sample{Relay: true, NotMember: 1, Refusals: map[string]int64{"other": 1}},
+		},
+		{
+			name: "a count is capped, NaN and negative read as 0",
+			text: "l2_relay_stargate_replicas{state=\"member\"} 1e12\nl2_relay_stargate_replicas{state=\"joining\"} NaN\nl2_relay_stargate_replicas{state=\"unresponsive\"} -3\n",
+			want: Sample{Relay: true, Member: maxCount},
+		},
+		{
+			name: "a relay without the withdrawal gauges has none",
+			text: "l2_relay_stargate_replicas{state=\"member\"} 1\n",
+			want: Sample{Relay: true, Member: 1},
+		},
+		{
+			name: "the legacy Pylon series are not membership any more",
+			text: "pylon_l2_stargate_member{stargate=\"s\"} 1\npylon_l2_joined 1\npylon_l2_withdrawn{cause=\"deleted\"} 1\n",
+			want: Sample{},
 		},
 	}
 	for _, tt := range tests {
@@ -104,8 +141,8 @@ func TestParseVariants(t *testing.T) {
 
 func TestParseRejectsMalformedText(t *testing.T) {
 	for _, text := range []string{
-		"pylon_l2_stargate_member{stargate=\"r\" 1\n",
-		"pylon_l2_stargate_member{stargate=\"r\"} one\n",
+		"l2_relay_stargate_replicas{state=\"member\" 1\n",
+		"l2_relay_stargate_replicas{state=\"member\"} one\n",
 		"<html>not metrics</html>\n",
 	} {
 		_, err := Parse(strings.NewReader(text))
@@ -115,9 +152,9 @@ func TestParseRejectsMalformedText(t *testing.T) {
 
 func TestPodMetricsURL(t *testing.T) {
 	pod := &corev1.Pod{Status: corev1.PodStatus{PodIP: "10.1.2.3"}}
-	assert.Equal(t, "http://10.1.2.3:9089/metrics", PodMetricsURL(pod))
+	assert.Equal(t, "http://10.1.2.3:8080/metrics", PodMetricsURL(pod))
 	pod.Status.PodIP = "fd00::7"
-	assert.Equal(t, "http://[fd00::7]:9089/metrics", PodMetricsURL(pod))
+	assert.Equal(t, "http://[fd00::7]:8080/metrics", PodMetricsURL(pod))
 }
 
 func TestScrapeFailures(t *testing.T) {
@@ -125,7 +162,7 @@ func TestScrapeFailures(t *testing.T) {
 		assert.Equal(t, "text/plain; version=0.0.4", r.Header.Get("Accept"))
 		switch r.URL.Path {
 		case "/ok":
-			_, _ = w.Write([]byte(pylonText))
+			_, _ = w.Write([]byte(relayExposition))
 		case "/status":
 			http.Error(w, "boom", http.StatusInternalServerError)
 		case "/parse":
@@ -149,7 +186,7 @@ func TestScrapeFailures(t *testing.T) {
 	o := &Observer{Client: srv.Client(), Timeout: 200 * time.Millisecond}
 	s, err := o.scrape(context.Background(), srv.URL+"/ok")
 	require.NoError(t, err)
-	assert.Len(t, s.Stargates, 3)
+	assert.EqualValues(t, 2, s.Member)
 
 	tests := []struct {
 		url  string

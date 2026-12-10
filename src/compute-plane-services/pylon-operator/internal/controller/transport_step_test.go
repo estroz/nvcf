@@ -143,10 +143,11 @@ func TestTransportStepRendersThePool(t *testing.T) {
 	assert.True(t, got.DeclaredAt.Time.Equal(f.now), "the first declaration")
 	got.DeclaredAt = nil
 	assert.Equal(t, pylonv1alpha1.L2Status{
-		PoolID:     "spark-berlin/models/pylon-llama",
-		RoutingKey: testRoutingKey,
-		Generation: testGeneration,
-		Features:   []string{l2.FeatureKVAwareSelection},
+		PoolID:          "spark-berlin/models/pylon-llama",
+		RoutingKey:      testRoutingKey,
+		Generation:      testGeneration,
+		FeedCertificate: true,
+		Features:        []string{l2.FeatureKVAwareSelection},
 	}, *got)
 	ready, ok := f.transportReplicasReady("models/llama")
 	require.True(t, ok)
@@ -241,11 +242,11 @@ func TestTransportStepTuningKeepsThePods(t *testing.T) {
 
 func TestTransportStepCAMissing(t *testing.T) {
 	f := newFixture(t, withoutCA(), withObjects(withoutReadyTransport(healthyObjects())...))
-	msg := "L2 CA ConfigMap pylon-operator/l2-ca not found; the transport Deployment is not created or updated until it exists"
+	msg := "L2 and feed CA ConfigMap pylon-operator/l2-ca not found; the transport and relay Deployments are not created or updated until it exists"
 	f.mustReconcile()
 	f.notFound(&appsv1.Deployment{}, "pylon-llama")
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "CABundleMissing", msg)
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "TransportPodsNotRunning", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NoReplicas", "")
 	assert.Contains(t, f.events(), "Warning CABundleMissing L2Accepted is False: "+msg)
 	for _, e := range f.events() {
 		assert.NotContains(t, e, "MIIB")
@@ -306,7 +307,7 @@ func TestTransportStepScaledToZero(t *testing.T) {
 	f.mustReconcile()
 	assert.Equal(t, int32(0), *f.deployment().Spec.Replicas)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ScaledToZero",
-		`Transport Deployment "pylon-llama" is scaled to zero while Ready is False with reason ModelNameMismatch`)
+		`Transport Deployment "pylon-llama" and relay Deployment "pylon-llama-l2-relay" are scaled to zero while Ready is False with reason ModelNameMismatch`)
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason ScaledToZero")
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
 }

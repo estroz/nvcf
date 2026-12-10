@@ -3964,8 +3964,9 @@ fn deadline_request_headers(request_id: &str, deadline: &str) -> HeaderMap {
 
 // D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): an engine that has not answered by Stargate's
 // deadline (`x-stargate-deadline-ms`) has its request cancelled at the deadline, though the
-// router keeps the stream open, and the attempt is answered 504 `upstream_timeout`, not
-// retryable. The engine is not cancelled before the deadline.
+// router keeps the stream open, and the attempt is answered with a retryable 504 refusal
+// (`queue_deadline`), so a Pylon whose clock runs ahead cannot strand the request. The engine is
+// not cancelled before the deadline.
 #[tokio::test]
 async fn the_engine_request_is_cancelled_at_stargates_deadline() {
     let (engine_dropped_tx, mut engine_dropped_rx) = tokio::sync::oneshot::channel();
@@ -4000,7 +4001,8 @@ async fn the_engine_request_is_cancelled_at_stargates_deadline() {
         "answered early: {elapsed:?}"
     );
     assert_eq!(head["x-stargate-error-code"], "upstream_timeout");
-    assert!(head.get("x-stargate-retryable").is_none());
+    assert_eq!(head["x-stargate-retryable"], "true");
+    assert_eq!(head["x-stargate-retry-reason"], "queue_deadline");
     tokio::time::timeout(Duration::from_secs(1), engine_dropped_rx)
         .await
         .expect("the engine request is dropped at the deadline")
@@ -4009,9 +4011,10 @@ async fn the_engine_request_is_cancelled_at_stargates_deadline() {
     tunnel.shutdown().await;
 }
 
-// D-SG-03 (SRD ING-09): a request whose deadline has passed when it arrives is answered 504 at
-// once and never reaches the engine; a malformed deadline is a 400; a future deadline does not
-// change a normal answer.
+// D-SG-03 (SRD ING-09): a request whose deadline has passed when it arrives (for example on a
+// Pylon whose clock runs ahead of Stargate's) is answered at once with a retryable 504 refusal,
+// counted per Pylon, and never reaches the engine; a malformed deadline is a 400; a future
+// deadline does not change a normal answer.
 #[tokio::test]
 async fn deadlines_that_passed_or_are_malformed_never_reach_the_engine() {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -4029,7 +4032,7 @@ async fn deadlines_that_passed_or_are_malformed_never_reach_the_engine() {
             }
         }),
     );
-    let config = test_tunnel_config_for(engine).await;
+    let (config, metrics) = metered_test_tunnel_config_for(engine).await;
     for (deadline, status) in [
         (
             unix_ms_from_now(-1_000).to_string(),
@@ -4051,12 +4054,25 @@ async fn deadlines_that_passed_or_are_malformed_never_reach_the_engine() {
                 response.headers["x-stargate-error-code"],
                 "upstream_timeout"
             );
+            assert_eq!(response.headers["x-stargate-retryable"], "true");
+            assert_eq!(
+                response.headers["x-stargate-retry-reason"],
+                "queue_deadline"
+            );
         }
     }
     assert_eq!(
         hits.load(Ordering::SeqCst),
         1,
         "only the request within its deadline ran"
+    );
+    let inference_server_id = config.inference_server_id.clone().unwrap_or_default();
+    assert_eq!(
+        metrics
+            .retryable_responses_total(&inference_server_id, "queue_deadline", "504")
+            .get(),
+        1,
+        "the refusal is counted for this Pylon"
     );
 }
 

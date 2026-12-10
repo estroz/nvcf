@@ -2088,6 +2088,61 @@ async fn oversize_response_head_from_a_pool_is_refused() {
     }
 }
 
+// D-SG-03 (SRD ING-09): when the request's deadline runs out while the stream is still being
+// opened (the pool's only stream slot is taken), the failure is `ResponseHeaderTimeout`, which
+// the proxy answers 504 like a late head, not a transport error (502).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_that_ends_during_stream_open_is_a_header_timeout() {
+    let server = test_server_endpoint(TunnelTransportProtocol::RawQuic, |config| {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(1_u8.into());
+        config.transport_config(Arc::new(transport));
+    });
+    let server_addr = server.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let incoming = server.accept().await.expect("server should accept");
+        let connection = incoming.await.expect("server connection should complete");
+        let (_send, _recv) = connection.accept_bi().await.expect("first stream");
+        future::pending::<()>().await;
+    });
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.request_timeout = Duration::from_secs(5);
+    });
+    let registration = connect_direct_registration(&proxy, &format!("quic://{server_addr}")).await;
+    let connection = raw_connection(&registration, 0);
+    let mut first_stream = connection.open_bi().await.expect("open first stream");
+    // The server accepts a stream only once it carries data.
+    first_stream
+        .0
+        .write_all(b"x")
+        .await
+        .expect("occupy the only slot");
+
+    let started = std::time::Instant::now();
+    let error = proxy
+        .open_streaming_request_until(
+            &registration,
+            Method::POST,
+            "/v1/chat/completions",
+            test_request_headers("req-open-deadline", "model-open", "7"),
+            started + Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("no stream slot frees before the deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        error.is::<super::ResponseHeaderTimeout>(),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    drop(first_stream);
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn health_check_succeeds_through_reverse_tunnel() {
     let fixture =

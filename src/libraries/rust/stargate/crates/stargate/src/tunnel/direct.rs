@@ -272,8 +272,10 @@ impl QuicHttpProxy {
     // longer than `--quic-request-timeout-ms`.
     /// [`Self::open_streaming_request`] for a request with its own first-byte `deadline`: the
     /// stream open and the wait for the response head together take at most the time left
-    /// until `deadline`, and at most `--quic-request-timeout-ms`. Waiting past it fails with
-    /// [`super::ResponseHeaderTimeout`] (head) or a timeout error (stream open).
+    /// until `deadline`, and at most `--quic-request-timeout-ms`. Running out of that time fails
+    /// with [`super::ResponseHeaderTimeout`] whether it happens while the stream opens (the
+    /// tunnel has no free stream) or while the head is awaited, so the caller answers both
+    /// with `504`: either way no response head arrived in time.
     pub(crate) async fn open_streaming_request_until(
         &self,
         registration: &RegistrationGeneration,
@@ -303,10 +305,11 @@ impl QuicHttpProxy {
         // once this reaches zero.
         let in_flight = InFlightGuard::new(connection.in_flight().clone());
 
+        // D-SG-03 (SRD ING-09): a stream open cut by the deadline is the same 504 as a late head.
         let mut open =
             tokio::time::timeout(request_timeout, connection.open_streaming_request(request))
                 .await
-                .map_err(|_| anyhow!("quic request timed out"))??;
+                .map_err(|_| anyhow::Error::new(super::ResponseHeaderTimeout))??;
         open.in_flight = Some(in_flight);
         Ok(open)
     }

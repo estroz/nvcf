@@ -580,6 +580,45 @@ mod tests {
 
     // D-SG-04 (SRD ING-08, SEL-08): a draining pool proxy replica's refusal is retried on a
     // sibling replica of the same pool before any other pool; other reasons still leave the pool.
+    // D-SG-03 (SRD ING-09): a pool proxy's deadline refusal (Pylon: retryable 504,
+    // `queue_deadline`, sent when its clock says the deadline passed) moves the request to another
+    // pool while Stargate's own deadline has time left, and ends it once that has passed.
+    #[test]
+    fn a_pool_deadline_refusal_fails_over_within_stargates_deadline() {
+        let retry = ProxyRetryConfig::default();
+        let refusal = dynamo_pool_link::refusal::Refusal::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            dynamo_pool_link::refusal::RetryReason::QueueDeadline,
+        )
+        .response(Some("req-1"), None);
+        assert_eq!(
+            decide_upstream_response_retry(
+                refusal.status,
+                &refusal.headers,
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Retry(UpstreamRetry::AlternateCluster(
+                "queue_deadline".to_string()
+            ))
+        );
+        assert_eq!(
+            decide_upstream_response_retry(
+                refusal.status,
+                &refusal.headers,
+                &retry,
+                false,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Final(FinalRetryDisposition::Exhausted(
+                "retry_budget_exhausted".to_string()
+            ))
+        );
+    }
+
     #[test]
     fn draining_refusal_retries_a_sibling_before_another_pool() {
         let retry = ProxyRetryConfig::default();

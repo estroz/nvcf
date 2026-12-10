@@ -54,18 +54,21 @@
 //!
 //! - D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): on both paths, a request that carries
 //!   Stargate's `x-stargate-deadline-ms` (absolute Unix milliseconds, pool-link
-//!   `parse_deadline_ms`) is answered `504 upstream_timeout` without calling the engine when
-//!   the deadline has already passed, and its engine request is cancelled (dropped, counted as
-//!   cancelled) when the engine has not returned a response head by then ([`EngineDeadline`]).
-//!   A malformed value is a `400`. Released Stargates send no deadline; nothing changes for
-//!   them.
+//!   `parse_deadline_ms`) is answered without calling the engine when the deadline has already
+//!   passed, and its engine request is cancelled (dropped, counted as cancelled) when the engine
+//!   has not returned a response head by then ([`EngineDeadline`]). Both answers are a retryable
+//!   `504` refusal with reason `queue_deadline` (`send_deadline_response`). A malformed value is
+//!   a `400`. Released Stargates send no deadline; nothing changes for them.
 //!
 //! Design note (D-SG-03): the deadline is the caller's first-byte deadline, and Pylon relays the
 //! engine's response head as soon as it arrives, so it bounds only the wait for that head. An
 //! engine that sends its head at once and then queues before the first token is bounded by
 //! `first_output_timeout`, as before. The deadline is wall-clock time from Stargate's host: a
 //! Pylon clock ahead of Stargate's cancels early by the skew, which NTP keeps to milliseconds;
-//! Stargate enforces the same deadline on its own clock.
+//! Stargate enforces the same deadline on its own clock. A Pylon clock ahead by more than a
+//! request's timeout would refuse that request on arrival; the refusal is retryable, so Stargate
+//! tries another pool within its own deadline, and the refusals are counted per Pylon
+//! (`retryable_responses_total{reason="queue_deadline"}`).
 //!
 //! Design note (D-API-10): pool-link writes scope `evict` for `upstream_model_unregistered`.
 //! Pylon sends that reason only for the Dynamo dialect's empty 404, which is the engine's own
@@ -138,6 +141,8 @@ pub const DEFAULT_OUTPUT_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const MAX_SPECULATIVE_REQUEST_BODY_PREALLOC_BYTES: usize = 64 * 1024;
 const ERROR_CODE_INVALID_REQUEST: &str = "invalid_request";
 const ERROR_CODE_UPSTREAM_TIMEOUT: &str = "upstream_timeout";
+/// pool-link `RetryReason::QueueDeadline`'s wire value, for the legacy path's retry signal.
+const RETRY_REASON_QUEUE_DEADLINE: &str = "queue_deadline";
 
 // D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): the engine request ends at Stargate's deadline.
 /// Stargate's first-byte deadline for one tunnel request (`x-stargate-deadline-ms`), on this
@@ -893,42 +898,59 @@ fn is_sse_content_type(headers: &HeaderMap) -> bool {
         .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// Answers `504 upstream_timeout` for a request whose engine deadline passed: on the pool path
-/// pool-link's OpenAI error object, on the legacy path a problem body, both non-retryable (a
-/// retry would be past the same deadline).
+/// Answers a request whose engine deadline passed (on arrival, or before the engine's
+/// response head) with a retryable `504` refusal, reason `queue_deadline`: on the pool path
+/// pool-link's refusal (OpenAI error object), on the legacy path a problem body with
+/// `x-stargate-error-code: upstream_timeout` and the same retry signal. Counted as a retryable
+/// response (`retryable_responses_total{reason="queue_deadline", status="504"}`) and logged.
+///
+/// Design note (D-SG-03): retryable, because the deadline is Stargate's wall-clock time read on
+/// this host. When the clocks agree, Stargate's own deadline has passed too, so it retries
+/// nothing (no attempt starts after its deadline) and answers 504 itself. When this host's clock
+/// runs ahead of Stargate's by more than a request's timeout, every request would otherwise end
+/// here without a chance at another pool; the retryable refusal lets Stargate fail over within
+/// its own deadline, and the metric shows the skewed proxy. The engine request is cancelled
+/// before any response byte, so retrying it elsewhere cannot duplicate an answer.
 async fn send_deadline_response(
     app: &TunnelServerApp,
     transport: &mut impl TunnelRequestTransport,
     request_headers: &HeaderMap,
     deadline: EngineDeadline,
+    on_arrival: bool,
 ) -> Result<()> {
-    let detail = format!(
-        "no engine response before the request deadline ({} Unix ms)",
-        deadline.unix_ms
-    );
+    let status = StatusCode::GATEWAY_TIMEOUT;
+    let reason = RetryReason::QueueDeadline;
     tracing::warn!(
         inference_server_id = %app.inference_server_id,
         request_id = header_text(request_headers, HEADER_REQUEST_ID).unwrap_or(""),
         model = header_text(request_headers, HEADER_MODEL).unwrap_or(""),
         deadline_unix_ms = deadline.unix_ms,
-        "engine request ended at Stargate's deadline"
+        on_arrival,
+        "engine request ended at Stargate's deadline; a deadline already passed on arrival \
+         suggests this host's clock runs ahead of Stargate's"
     );
-    if app.pool_link() {
-        let response = l2_error_response(
-            ErrorCode::UpstreamTimeout,
-            header_text(request_headers, HEADER_REQUEST_ID),
-            header_text(request_headers, HEADER_MODEL),
-            Some(&detail),
-            None,
-        );
-        return send_complete_response(transport, response.status, response.headers, response.body)
-            .await;
-    }
-    send_complete_response(
+    record_failure_metric(
+        app.metrics.as_deref(),
+        &app.inference_server_id,
+        status,
+        true,
+        reason.as_str(),
+    );
+    let mut legacy_headers = problem_response_headers(ERROR_CODE_UPSTREAM_TIMEOUT);
+    insert_retry_metadata(&mut legacy_headers, true, RETRY_REASON_QUEUE_DEADLINE);
+    send_refusal(
+        app,
         transport,
-        StatusCode::GATEWAY_TIMEOUT,
-        problem_response_headers(ERROR_CODE_UPSTREAM_TIMEOUT),
-        problem_details_body(StatusCode::GATEWAY_TIMEOUT, detail),
+        request_headers,
+        Refusal::new(status, reason),
+        legacy_headers,
+        problem_details_body(
+            status,
+            format!(
+                "no engine response before the request deadline ({} Unix ms)",
+                deadline.unix_ms
+            ),
+        ),
     )
     .await
 }
@@ -1028,7 +1050,7 @@ pub(super) async fn forward_tunnel_request(
         if let Some(lifecycle) = lifecycle.as_mut() {
             lifecycle.cancel();
         }
-        return send_deadline_response(app, transport, &request_headers, deadline).await;
+        return send_deadline_response(app, transport, &request_headers, deadline, true).await;
     }
     let mut body_bytes = transport
         .read_request_body(&request_headers, app.max_request_body_bytes)
@@ -1194,7 +1216,8 @@ pub(super) async fn forward_tunnel_request(
                 lifecycle.cancel();
             }
             let deadline = deadline.expect("only a deadline completes");
-            return send_deadline_response(app, transport, &request_headers, deadline).await;
+            return send_deadline_response(app, transport, &request_headers, deadline, false)
+                .await;
         }
     };
     let response = match upstream_result {

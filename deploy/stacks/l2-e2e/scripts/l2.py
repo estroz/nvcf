@@ -547,6 +547,82 @@ def ensure_pki() -> None:
         log("created credential bundle")
 
 
+# D-PXY-15 (SRD PXY-07, SEC-L2-02): the accounting feed is QUIC with TLS, and the relay verifies the proxies'
+# certificate against a CA of its own (the feed CA), not the L2 CA that signs Stargate's certificates. The
+# harness generates the feed CA and, per pool cluster, one leaf for the proxies' Service DNS name.
+FEED_PORT = 4434
+FEED_CA_SECRET = "l2-feed-ca"          # the feed CA's certificate in the pool namespace (chart mode)
+FEED_TOKEN_AUDIENCE = "l2-feed"
+RELAY_SERVICE_ACCOUNT = "pool-relay"   # chart mode; the operators choose their own (see relay_service_account)
+
+
+def proxy_service(c: Cluster) -> str:
+    """The Service whose EndpointSlices are the relay's roster and whose DNS name is on the feed
+    certificate: the chart's `<release>-proxy`, the Dynamo operator's frontend Service
+    `<dgd>-frontend`, the Pylon Operator's `pylon-<endpoint>`."""
+    if operators_mode():
+        return f"{c.name}-frontend" if pool_kind(c) == "dynamo" else f"pylon-{c.name}"
+    return f"{c.name}-proxy"
+
+
+def feed_secret_name(c: Cluster) -> str:
+    """The Secret with the proxies' feed certificate (tls.crt, tls.key), named as each deployer expects."""
+    if operators_mode():
+        return f"{operator_service_account(c)}-feed-tls" if pool_kind(c) == "dynamo" else f"pylon-{c.name}-l2-feed-tls"
+    return f"{c.name}-feed-tls"
+
+
+def relay_service_account(c: Cluster) -> str:
+    """The relay's identity: `<dgd>-l2-relay`, `pylon-<endpoint>-l2-relay`, or the chart's `pool-relay`."""
+    if operators_mode():
+        return f"{c.name}-l2-relay" if pool_kind(c) == "dynamo" else f"pylon-{c.name}-l2-relay"
+    return RELAY_SERVICE_ACCOUNT
+
+
+def feed_dns_name(c: Cluster) -> str:
+    return f"{proxy_service(c)}.{NAMESPACE}.svc"
+
+
+def ensure_feed_pki() -> None:
+    """Generate the feed CA and one feed leaf per pool cluster (for `proxy_service(c)`'s DNS name); a
+    leaf is re-issued when the name it carries is not the current one."""
+    ca_crt, ca_key = STATE_DIR / "feed-ca.crt", STATE_DIR / "feed-ca.key"
+    if ca_crt.is_file() and run([OPENSSL, "x509", "-checkend", "86400", "-noout", "-in", ca_crt],
+                                check=False).returncode != 0:
+        for f in [ca_crt, ca_key, *STATE_DIR.glob("feed-*.crt"), *STATE_DIR.glob("feed-*.key")]:
+            f.unlink(missing_ok=True)
+    if not (ca_crt.is_file() and ca_key.is_file()):
+        conf = STATE_DIR / "feed-ca.cnf"
+        conf.write_text(openssl_conf(None))
+        run([OPENSSL, "req", "-x509", *NEW_KEY, "-config", conf, "-extensions", "ca",
+             "-subj", "/CN=l2-e2e feed CA", "-sha256", "-days", "365", "-keyout", ca_key, "-out", ca_crt])
+        log("created the feed CA")
+    for c in POOL_CLUSTERS:
+        dns = feed_dns_name(c)
+        crt, key = STATE_DIR / f"feed-{c.name}.crt", STATE_DIR / f"feed-{c.name}.key"
+        marker = STATE_DIR / f"feed-{c.name}.name"
+        if (key.is_file() and crt.is_file() and marker.is_file() and marker.read_text().strip() == dns
+                and run([OPENSSL, "verify", "-CAfile", ca_crt, crt], check=False).returncode == 0):
+            continue
+        conf = STATE_DIR / f"feed-{c.name}.cnf"
+        csr = STATE_DIR / f"feed-{c.name}.csr"
+        # a serverAuth leaf for exactly the Service's DNS name (the relay verifies that name)
+        conf.write_text("\n".join([
+            "[req]", "distinguished_name = dn", "[dn]", "[feed]", "basicConstraints = critical,CA:FALSE",
+            "keyUsage = critical,digitalSignature", "extendedKeyUsage = serverAuth",
+            f"subjectAltName = DNS:{dns}", "subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid", ""]))
+        run([OPENSSL, "req", "-new", *NEW_KEY, "-config", conf, "-subj", f"/CN={dns}", "-keyout", key, "-out", csr])
+        pkcs8 = STATE_DIR / f"feed-{c.name}.pkcs8"
+        run([OPENSSL, "pkcs8", "-topk8", "-nocrypt", "-in", key, "-out", pkcs8])
+        os.replace(pkcs8, key)
+        run([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
+             "-set_serial", str(secrets.randbits(63) + 1), "-sha256", "-days", "365",
+             "-extfile", conf, "-extensions", "feed", "-out", crt])
+        csr.unlink(missing_ok=True)
+        marker.write_text(dns + "\n")
+        log(f"created the feed certificate for {dns}")
+
+
 def credentials() -> dict:
     return json.loads((STATE_DIR / "credentials.json").read_text())
 
@@ -565,6 +641,8 @@ def apply_manifest(context: str, create_args: list) -> None:
 
 def apply_secrets() -> None:
     ca = STATE_DIR / "ca.crt"
+    if l2_path():
+        ensure_feed_pki()
     for c in CLUSTERS:
         apply_manifest(c.context, ["create", "namespace", NAMESPACE])
         if c.role == "l2":
@@ -577,6 +655,15 @@ def apply_secrets() -> None:
             apply_manifest(c.context, [
                 "-n", NAMESPACE, "create", "secret", "generic", "stargate-router-ca",
                 f"--from-file=ca.crt={ca}"])
+            if l2_path():
+                # D-PXY-15: the proxies' feed certificate (created before any pool, so no Pod waits on
+                # it) and the feed CA the relay verifies it with.
+                apply_manifest(c.context, [
+                    "-n", NAMESPACE, "create", "secret", "tls", feed_secret_name(c),
+                    f"--cert={STATE_DIR / f'feed-{c.name}.crt'}", f"--key={STATE_DIR / f'feed-{c.name}.key'}"])
+                apply_manifest(c.context, [
+                    "-n", NAMESPACE, "create", "secret", "generic", FEED_CA_SECRET,
+                    f"--from-file=ca.crt={STATE_DIR / 'feed-ca.crt'}"])
 
 
 # --------------------------------------------------------------------------
@@ -1262,11 +1349,28 @@ def ensure_model_configmap(c: Cluster) -> None:
                                *[f"--from-file={p.name}={p}" for p in files]])
 
 
+DYNAMO_WORKER_METADATA_CRD = "deploy/operator/config/crd/bases/nvidia.com_dynamoworkermetadatas.yaml"
+
+
+def ensure_dynamo_crd(c: Cluster) -> None:
+    """The DynamoWorkerMetadata CRD, from the dynamo checkout (read only): the relay requires the
+    runtime's Kubernetes discovery in pod mode (D-PRL-09), where each worker registers as one. Chart
+    mode only: in operator mode the Dynamo operator installs it."""
+    crd = DYNAMO_SRC / DYNAMO_WORKER_METADATA_CRD
+    if not crd.is_file():
+        raise L2Error(f"{crd} is missing; set L2_DYNAMO_SRC to a dynamo checkout with the L2 relay")
+    r = kubectl(c.context, "apply", "--server-side", "--force-conflicts", "-f", str(crd), check=False)
+    if r.returncode != 0:
+        raise L2Error(f"{c.name}: applying the DynamoWorkerMetadata CRD failed: {r.stderr.strip()[-300:]}")
+    kubectl(c.context, "wait", "--for=condition=Established", "crd/dynamoworkermetadatas.nvidia.com", "--timeout=60s")
+
+
 def deploy_pool(c: Cluster, imgs: dict) -> None:
     seed = next(x for x in L2_CLUSTERS if x.region == c.seed_region)
     seed_ip = node_ip(seed)
     if pool_kind(c) == "dynamo":
         ensure_model_configmap(c)
+        ensure_dynamo_crd(c)
     if l2_path():
         log(f"{c.name}: L2 pool path, {c.backends} replica(s), pool {pool_identity(c)}, "
             f"discovery seed http://{seed_ip}:50071")
@@ -1319,6 +1423,9 @@ def operator_service_account(c: Cluster) -> str:
 def pool_pod_selector(c: Cluster) -> str:
     """Label selector of a pool's proxy Pods in operator mode: the Pylon transport pods of the
     endpoint, or the DGD's frontend pods (the proxy; the mocker pods are not part of L2)."""
+    if not operators_mode():
+        # the l2-pool chart's proxy Pods (the relay's Pods carry l2-e2e/role=relay)
+        return f"app.kubernetes.io/instance={c.name},l2-e2e/role=proxy"
     if pool_kind(c) == "dynamo":
         return f"nvidia.com/dynamo-graph-deployment-name={c.name},nvidia.com/dynamo-component-type=frontend"
     return f"app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint={c.name}"
@@ -1341,12 +1448,11 @@ def pool_pods(c: Cluster) -> list:
 
 
 def server_id(c: Cluster, pod: dict | str) -> str:
-    """The replica ID a pool Pod announces (Stargate's `x-inference-server-id`). Chart mode:
-    `<pool>-<i>`. Pylon Operator: the pod name. Dynamo operator: the Pod UID."""
-    if not operators_mode():
+    """The replica ID a pool Pod announces (Stargate's `x-inference-server-id`). With the relay's
+    feed (the L2 path) it is the Pod UID in both modes and for both proxies: the relay's roster keys on
+    the EndpointSlice's targetRef.uid (D-PXY-15). On the gRPC path: `<pool>-<i>`."""
+    if not l2_path():
         return str(pod["metadata"]["name"] if isinstance(pod, dict) else pod).rpartition("-")[0]
-    if pool_kind(c) != "dynamo":
-        return pod["metadata"]["name"] if isinstance(pod, dict) else pod
     if isinstance(pod, dict):
         return pod["metadata"]["uid"]
     return kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o", "jsonpath={.metadata.uid}").stdout.strip()
@@ -1356,7 +1462,7 @@ def is_pool_server(c: Cluster, sid: str | None) -> bool:
     """True when `sid` (an `x-inference-server-id`) is the replica ID of one of pool `c`'s proxies."""
     if not sid:
         return False
-    if not operators_mode():
+    if not l2_path():
         return sid.startswith(c.name)
     cached = _SERVER_ID_CACHE.get(c.name)
     if cached is None or time.monotonic() - cached[0] > 5 or sid not in cached[1]:
@@ -1370,7 +1476,7 @@ _SERVER_ID_CACHE: dict = {}
 
 def server_ids(c: Cluster) -> dict:
     """{pod name: replica ID} of a pool's live proxy Pods."""
-    if not operators_mode():
+    if not l2_path():
         return {pod: server_id(c, pod) for pod in pool_pods(c)}
     return {p["metadata"]["name"]: server_id(c, p) for p in pool_pod_items(c)}
 
@@ -1827,10 +1933,22 @@ def build_issuer_registry(entries: list, discovery_entries: list = ()) -> dict:
             "name": NAMESPACE,
             "models": [MODEL],
             "routing_keys": [ROUTING_KEY],
-            "identities": [{"service_account": e.get("service_account", POOL_SERVICE_ACCOUNT),
-                            "rights": ["serve", "publish"]}],
+            "identities": pool_identities(e),
         }],
     } for e in entries]}
+
+
+def pool_identities(e: dict) -> list:
+    """The identities of a pool's namespace in the issuer registry. On the gRPC path one account serves
+    and publishes. With the separate relay (`relay_service_account`, wire protocol 4) the proxies'
+    account has only `serve` (their tunnels carry requests) and the relay's only `publish`, with
+    `publishes_for` naming the pool it announces for (D-SEC-05 (SRD PSA-08, PSA-10), D-PRL-09)."""
+    proxies = e.get("service_account", POOL_SERVICE_ACCOUNT)
+    relay = e.get("relay_service_account")
+    if not relay:
+        return [{"service_account": proxies, "rights": ["serve", "publish"]}]
+    return [{"service_account": proxies, "rights": ["serve"]},
+            {"service_account": relay, "rights": ["publish"], "publishes_for": proxies}]
 
 
 def check_registry(path: Path, timeout: float = 20.0) -> tuple:
@@ -1898,6 +2016,8 @@ def write_issuer_registry() -> Path:
             if c.role == "pool" and operators_mode():
                 # the identity the operator chose for this pool's owner resource
                 entry["service_account"] = operator_service_account(c)
+            if c.role == "pool" and l2_path():
+                entry["relay_service_account"] = relay_service_account(c)
             found.append(entry)
         return found
     entries = read(POOL_CLUSTERS)

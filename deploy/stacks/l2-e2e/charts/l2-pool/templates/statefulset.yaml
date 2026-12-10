@@ -93,9 +93,16 @@ spec:
         {{- include "l2-pool.selectorLabels" $ | nindent 8 }}
         l2-e2e/backend-index: {{ $index | quote }}
         l2-e2e/backend-id: {{ $backendId | quote }}
+        l2-e2e/role: proxy
     spec:
       serviceAccountName: {{ $.Values.auth.serviceAccount }}
+      {{- if eq $.Values.path "l2" }}
+      # The proxies check the relay's feed token with the TokenReview API and (Dynamo) read the
+      # EndpointSlices and DynamoWorkerMetadata, with their own pod token (D-PXY-15).
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -111,27 +118,39 @@ spec:
           command: [python, -m, dynamo.frontend]
           args:
             - --http-port=8000
-            - --discovery-backend=file
+            # The relay needs Kubernetes discovery in pod mode (D-PRL-09): the workers register as
+            # DynamoWorkerMetadata, listed through the EndpointSlices of the workers Service.
+            - --discovery-backend=kubernetes
             - --router-mode=round-robin
             # L2 pool proxy of the Dynamo frontend: follows the Stargate replica list from the
             # regional seed and dials every listed replica. Never --l2-tls-insecure.
             - --l2-discovery-seed={{ $.Values.l2.discoverySeed }}
             - --l2-pool-config=/etc/l2/pool/pool.json
             - --l2-token-file=/var/run/l2/auth/token
-            - --l2-replica-id={{ $backendId }}
             - --l2-tls-ca-path=/var/run/l2/tls/ca.crt
             # Published as max_input_tps (and the initial mean): the placement weight.
             - --l2-input-tps-capacity={{ $capacity | int }}
           env:
-            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: DYN_NAMESPACE, value: {{ include "l2-pool.dynNamespace" $ | quote }}}
             - {name: HOME, value: /home/dynamo}
             - {name: DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, value: "15"}
             - {name: RUST_LOG, value: info}
             - {name: NO_COLOR, value: "1"}
+            # The replica ID is the pod UID (the relay's roster key; DYN_L2_REPLICA_ID stays unset).
             - name: POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            # D-PXY-15: the accounting feed the relay dials (certificate for <release>-proxy.<ns>.svc).
+            - {name: DYN_L2_FEED_LISTEN, value: {{ $.Values.feed.port | quote }}}
+            - {name: DYN_L2_FEED_CERT_PATH, value: /etc/dynamo/l2-feed/tls.crt}
+            - {name: DYN_L2_FEED_KEY_PATH, value: /etc/dynamo/l2-feed/tls.key}
+            - {name: DYN_L2_FEED_RELAY_ACCOUNT, value: "{{ $.Release.Namespace }}/{{ $.Values.relay.serviceAccount }}"}
           ports:
             - {name: http, containerPort: 8000, protocol: TCP}
+            - {name: l2-feed, containerPort: {{ $.Values.feed.port }}, protocol: UDP}
           # 503 until the worker has registered and a Stargate replica first counts this replica
           # a member (the body names waiting_for: l2_membership); from then on the gate is open
           # for good, like Pylon's: a Stargate or list outage and a withdraw leave it 200. A
@@ -158,7 +177,7 @@ spec:
             - {name: worker-auth, mountPath: /var/run/l2/auth, readOnly: true}
             - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
             - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
-            - {name: shared, mountPath: /shared}
+            - {name: feed-tls, mountPath: /etc/dynamo/l2-feed, readOnly: true}
             - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
         - name: mocker
           image: {{ $.Values.images.dynamo | quote }}
@@ -167,14 +186,20 @@ spec:
           args:
             - --model-path=/models/{{ $.Values.dynamo.model.name }}
             - --model-name={{ $.Values.dynamo.model.name }}
-            - --discovery-backend=file
+            - --discovery-backend=kubernetes
             - --speedup-ratio={{ $.Values.dynamo.speedupRatio }}
             - --max-num-seqs={{ $.Values.dynamo.maxNumSeqs }}
           env:
-            - {name: DYN_FILE_KV, value: /shared/kv}
+            - {name: DYN_NAMESPACE, value: {{ include "l2-pool.dynNamespace" $ | quote }}}
             - {name: HOME, value: /home/dynamo}
             - {name: RUST_LOG, value: info}
             - {name: NO_COLOR, value: "1"}
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
           resources:
             {{- toYaml $.Values.resources.dynamoMocker | nindent 12 }}
           securityContext:
@@ -184,7 +209,6 @@ spec:
           volumeMounts:
             - {name: tmp, mountPath: /tmp}
             - {name: home, mountPath: /home/dynamo}
-            - {name: shared, mountPath: /shared}
             - {name: model, mountPath: /models/{{ $.Values.dynamo.model.name }}, readOnly: true}
         {{- else }}
         - name: mock-dynamo
@@ -223,7 +247,6 @@ spec:
             # share the declaration.
             - --l2-pool-config=/etc/l2/pool/pool.json
             - --l2-token-file=/var/run/l2/auth/token
-            - --l2-replica-id={{ $backendId }}
             {{- if $.Values.l2.seeds }}
             # Fixed replicas instead of the replica list: only the coverage scenario uses this,
             # to make a pool miss a Stargate replica that WatchStargates lists.
@@ -250,8 +273,21 @@ spec:
           env:
             - {name: RUST_LOG, value: info}
             - {name: NO_COLOR, value: "1"}
+            {{- if eq $.Values.path "l2" }}
+            # The replica ID is the pod UID (the relay's roster key, D-PXY-15); with the feed no
+            # other ID is accepted, so there is no --l2-replica-id.
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            - {name: PYLON_L2_FEED_LISTEN, value: {{ $.Values.feed.port | quote }}}
+            - {name: PYLON_L2_FEED_CERT_PATH, value: /etc/pylon/l2-feed/tls.crt}
+            - {name: PYLON_L2_FEED_KEY_PATH, value: /etc/pylon/l2-feed/tls.key}
+            - {name: PYLON_L2_FEED_RELAY_ACCOUNT, value: "{{ $.Release.Namespace }}/{{ $.Values.relay.serviceAccount }}"}
+            {{- end }}
           ports:
             - {name: metrics, containerPort: 9089, protocol: TCP}
+            {{- if eq $.Values.path "l2" }}
+            - {name: l2-feed, containerPort: {{ $.Values.feed.port }}, protocol: UDP}
+            {{- end }}
           readinessProbe:
             {{- if eq $.Values.path "l2" }}
             # 503 only until the replica's first join; afterwards Pylon's own state: 200 while
@@ -277,12 +313,11 @@ spec:
             - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
             {{- if eq $.Values.path "l2" }}
             - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
+            - {name: feed-tls, mountPath: /etc/pylon/l2-feed, readOnly: true}
             {{- end }}
       {{- end }}
       volumes:
         {{- if eq $.Values.proxy.kind "dynamo" }}
-        - name: shared
-          emptyDir: {}
         # /tmp and the home directory of the two containers (their root file systems are read-only)
         - name: tmp
           emptyDir: {}
@@ -293,9 +328,12 @@ spec:
             name: {{ $.Values.dynamo.model.configMap }}
         {{- end }}
         {{- if eq $.Values.path "l2" }}
+        - name: feed-tls
+          secret:
+            secretName: {{ $.Values.feed.certSecret | default (printf "%s-feed-tls" $.Release.Name) }}
         - name: pool-declaration
           configMap:
-            name: {{ $.Release.Name }}-declaration{{ if $.Values.declaration.perReplica }}-{{ $index }}{{ end }}
+            name: {{ $.Release.Name }}-declaration
         {{- end }}
         - name: worker-auth
           {{- if eq $.Values.auth.mode "projected" }}

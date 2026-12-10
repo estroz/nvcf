@@ -320,8 +320,14 @@ with a retryable `503` and `x-stargate-retry-reason: draining`, before any
 response byte. Stargate retries it on another backend of the same cluster
 (another replica of the same pool) first, which keeps the pool's cache, and
 on another cluster only when the cluster has no untried backend left (SDD
-D-SG-04). `queue_estimate_mismatch` is retried the same way. Released Pylons
-never send `draining`.
+D-SG-04). `queue_estimate_mismatch`, `local_connect_failure` (the replica cannot
+reach its own engine) and `model_generation_unavailable` (the replica does not
+serve the model) are retried the same way, because they concern one replica:
+a replica no relay has listed yet is routed with unknown load and answers with
+them when it cannot serve ([refusals verification](l2-verify/refusals.md)).
+On the L2 pool path a local connect failure is always retryable; on the legacy
+path it is retryable only with `--pylon-local-connect-failures-retryable`.
+Released Pylons never send `draining`.
 
 Stargate retries any other marked response on a cluster that this request has
 not tried, up to `--proxy-max-request-retries` (default 2). When no untried

@@ -1261,8 +1261,10 @@ async fn retries_stop_at_three_attempts_and_never_revisit_a_replica() {
         assert!(visits <= 3, "{id}: at most three attempts: {visits}");
         if visits == 3 {
             // The bound is reached before the healthy replica is tried: a complete answer, the
-            // last pool refusal (503), not a broken stream.
+            // last pool refusal (503), not a broken stream. GAP (D-API-03, D-SG-16): it is the
+            // pool's own `draining` refusal, not a capacity refusal.
             assert_eq!(answer.status, 503, "{id}: {}", answer.body);
+            assert_eq!(answer.error_code.as_deref(), Some("draining"), "{id}");
         } else {
             assert_eq!(answer.status, 200, "{id}: {}", answer.body);
         }

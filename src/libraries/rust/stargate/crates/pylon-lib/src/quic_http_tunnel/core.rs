@@ -3608,6 +3608,33 @@ mod tests {
         engine.shutdown().await;
     }
 
+    // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-03 (SRD PXY-04): case 1, declared and admitted but
+    // not ready. GAP, characterised so the fix flips this test: a model Pylon reports inactive (its
+    // canary failed, `bringup_ready` is false) is still admitted and forwarded to the engine, so a
+    // replica Stargate does not know is inactive (no relay lists it) gets requests the engine
+    // alone decides; the readiness Pylon reports on its feed is not enforced at the tunnel.
+    #[tokio::test]
+    async fn a_model_reported_inactive_is_still_forwarded_to_the_engine_today() {
+        let (engine, hits) = counting_engine(200, "served").await;
+        let (app, _observations) = observed_app(engine.as_str());
+        app.runtime_state.set_model_bringup_ready("model-a", false);
+        assert_eq!(
+            app.runtime_state.model_bringup_ready("model-a"),
+            Some(false)
+        );
+        let (status, headers, _) = answer(
+            app,
+            TunnelPath::PoolLink,
+            observed_request("/v1/chat/completions"),
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-stargate-retryable"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.shutdown().await;
+    }
+
     // D-PXY-14 (SRD PXY-16), D-PXY-03 (SRD PXY-04): case 5, a format the engine does not serve.
     // GAP, characterised so the day D-PXY-14 is built this test flips: Pylon does not know the
     // engine's formats (no `formats` in the declaration, no `format_not_served` refusal), forwards

@@ -26,20 +26,33 @@
 //!   ([`echo_request_id`]), errors and refusals included, whether Stargate generated the
 //!   response or passed the engine's through.
 //!
+//! - SDD 3.1, D-API-02 (SRD ING-11): a request without `x-input-tokens` gets an estimate from
+//!   its body length ([`InputTokensSource`], [`estimate_input_tokens`]): the declared
+//!   `content-length`, else the bytes `body_inspection` reads before placement. The estimate is
+//!   used where the header would be (load accounting and placement) and is forwarded to the pool
+//!   proxy as `x-input-tokens` ([`forward_estimated_input_tokens`]): the tunnel contract requires
+//!   that header (pool-link `REQUIRED_REQUEST_HEADERS`, Pylon's `validate_required_tunnel_headers`),
+//!   so released pool proxies would refuse the request without it.
+//! - SDD 3.1, D-API-02 and SDD 3.4, D-SG-11 (SRD SEL-15): a request without `x-caller-account`
+//!   has its conversation key salted with the authenticated upstream identity instead
+//!   ([`CallerAccountSalt`]); without upstream authentication (development) it stays unsalted.
+//!
 //! Every default is counted in [`RequestInputMetrics`], with bounded labels, so an operator sees
 //! which callers do not follow the contract.
 //!
-//! Compatibility: a request without `x-request-id` was refused with `400` before this change
-//! (the gateway contract listed it as required); it is now served. Callers that send it see no
-//! change, except that their ID is now also echoed on the response.
+//! Compatibility: requests without `x-request-id` or `x-input-tokens` were refused with `400`
+//! before this change (the gateway contract listed both as required); they are now served.
+//! Callers that send them see no change, except that their request ID is now also echoed on the
+//! response. A model whose configuration sets `require_input_tokens` keeps refusing a request
+//! without `x-input-tokens` (`request::validate_load_balancer_request_requirements`).
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
-use prometheus::{IntCounter, Opts};
-use stargate_protocol::tunnel_contract::HEADER_REQUEST_ID;
+use prometheus::{IntCounter, IntCounterVec, Opts};
+use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_REQUEST_ID};
 
 use crate::metrics::StargateMetrics;
 
@@ -48,6 +61,8 @@ use crate::metrics::StargateMetrics;
 #[derive(Clone, Debug)]
 pub(crate) struct RequestInputMetrics {
     request_ids_created: IntCounter,
+    input_tokens_estimated: IntCounterVec,
+    caller_account_defaulted: IntCounterVec,
 }
 
 impl RequestInputMetrics {
@@ -62,9 +77,151 @@ impl RequestInputMetrics {
              from Stargate (D-SG-02)",
         ))?;
         registry.register(Box::new(request_ids_created.clone()))?;
+        let input_tokens_estimated = IntCounterVec::new(
+            Opts::new(
+                format!("{prefix}input_tokens_estimated_total"),
+                "Inference requests without x-input-tokens whose input tokens Stargate estimated \
+                 from the body length, by source of the length (D-API-02)",
+            ),
+            &["source"],
+        )?;
+        registry.register(Box::new(input_tokens_estimated.clone()))?;
+        let caller_account_defaulted = IntCounterVec::new(
+            Opts::new(
+                format!("{prefix}caller_account_defaulted_total"),
+                "Conversation keys computed for requests without x-caller-account, by the salt \
+                 used instead: upstream_identity, or none without upstream authentication \
+                 (D-API-02, D-SG-11)",
+            ),
+            &["salt"],
+        )?;
+        registry.register(Box::new(caller_account_defaulted.clone()))?;
+        for source in InputTokensSource::ESTIMATES {
+            input_tokens_estimated
+                .with_label_values(&[source.as_str()])
+                .inc_by(0);
+        }
+        for salt in CallerAccountSalt::DEFAULTS {
+            caller_account_defaulted
+                .with_label_values(&[salt.as_str()])
+                .inc_by(0);
+        }
         Ok(Arc::new(Self {
             request_ids_created,
+            input_tokens_estimated,
+            caller_account_defaulted,
         }))
+    }
+
+    /// Counts a request whose input tokens were estimated from `source`; `Header` and
+    /// `Pending` are not estimates and are not counted.
+    pub(crate) fn record_input_tokens(&self, source: InputTokensSource) {
+        if source.is_estimate() {
+            self.input_tokens_estimated
+                .with_label_values(&[source.as_str()])
+                .inc();
+        }
+    }
+
+    /// Counts a conversation key whose salt was not the caller's `x-caller-account`.
+    pub(crate) fn record_caller_account(&self, salt: &CallerAccountSalt<'_>) {
+        if !matches!(salt, CallerAccountSalt::Header) {
+            self.caller_account_defaulted
+                .with_label_values(&[salt.as_str()])
+                .inc();
+        }
+    }
+}
+
+// D-API-02 (SRD ING-11): bytes of request body per estimated input token.
+/// Request body bytes counted as one input token when `x-input-tokens` is absent.
+///
+/// Byte-pair tokenizers average about four bytes of English text per token; the body also
+/// holds JSON syntax, roles and parameters, so the estimate overstates a text prompt, which
+/// errs towards conservative placement. Media sent inline (base64 images) is overstated much
+/// more; callers that send media should send `x-input-tokens`.
+pub(crate) const BODY_BYTES_PER_INPUT_TOKEN: u64 = 4;
+
+/// The input-token estimate for a body of `body_bytes` bytes: `ceil(body_bytes / 4)`.
+pub(crate) fn estimate_input_tokens(body_bytes: u64) -> u64 {
+    body_bytes.div_ceil(BODY_BYTES_PER_INPUT_TOKEN)
+}
+
+// D-API-02 (SRD ING-11): the tunnel contract requires `x-input-tokens`; an estimate fills it.
+/// Sets `x-input-tokens` in the headers forwarded to the pool proxy to Stargate's estimate.
+/// Only called for an estimate: a caller's own value is forwarded unchanged.
+pub(crate) fn forward_estimated_input_tokens(forwarded_headers: &mut HeaderMap, tokens: u64) {
+    forwarded_headers.insert(
+        HeaderName::from_static(HEADER_INPUT_TOKENS),
+        HeaderValue::from(tokens),
+    );
+}
+
+/// Where a request's input-token count comes from (SDD D-API-02).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputTokensSource {
+    /// The caller's `x-input-tokens`.
+    Header,
+    /// Estimated from the declared `content-length`, the exact body length.
+    ContentLength,
+    /// Estimated from the whole body, read before placement.
+    Body,
+    /// Estimated from the part of the body read before placement: the body goes on past the
+    /// inspection window (256 KiB), or the rest did not arrive before the prefetch deadline. A
+    /// lower bound.
+    BodyPrefix,
+    /// Not known yet: no `x-input-tokens` and no `content-length`. `body_inspection` reads the
+    /// start of the body before placement and replaces this with `Body` or `BodyPrefix`.
+    Pending,
+}
+
+impl InputTokensSource {
+    /// The sources that are estimates, each a label value of `input_tokens_estimated_total`.
+    pub(crate) const ESTIMATES: [Self; 3] = [Self::ContentLength, Self::Body, Self::BodyPrefix];
+
+    /// The metric label value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::ContentLength => "content_length",
+            Self::Body => "body",
+            Self::BodyPrefix => "body_prefix",
+            Self::Pending => "pending",
+        }
+    }
+
+    /// Whether Stargate estimated the count instead of reading it from the caller.
+    pub(crate) const fn is_estimate(self) -> bool {
+        matches!(self, Self::ContentLength | Self::Body | Self::BodyPrefix)
+    }
+}
+
+/// The salt of a request's conversation key (SDD D-SG-11 `k1`, D-API-02).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallerAccountSalt<'a> {
+    /// The caller's `x-caller-account`, as the `ck1` spec defines it.
+    Header,
+    /// No `x-caller-account`: the authenticated upstream identity,
+    /// `<cluster>/<namespace>/<service account>` (`auth::upstream::UpstreamCaller::identity`).
+    UpstreamIdentity(&'a str),
+    /// No `x-caller-account` and no authenticated upstream (development): the empty salt.
+    None,
+}
+
+impl CallerAccountSalt<'_> {
+    /// The defaulted salts, each a label value of `caller_account_defaulted_total`.
+    pub(crate) const DEFAULTS: [CallerAccountSalt<'static>; 2] = [
+        CallerAccountSalt::UpstreamIdentity(""),
+        CallerAccountSalt::None,
+    ];
+
+    /// The metric label value.
+    pub(crate) const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::UpstreamIdentity(_) => "upstream_identity",
+            Self::None => "none",
+        }
     }
 }
 
@@ -125,6 +282,73 @@ pub(crate) fn echo_request_id(response: &mut Response<Body>, request_id: &Header
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // D-API-02 (SRD ING-11): ceil(bytes / 4), and an empty body estimates zero tokens.
+    #[test]
+    fn input_tokens_are_a_quarter_of_the_body_length_rounded_up() {
+        for (bytes, tokens) in [
+            (0, 0),
+            (1, 1),
+            (4, 1),
+            (5, 2),
+            (4096, 1024),
+            (u64::MAX, u64::MAX / 4 + 1),
+        ] {
+            assert_eq!(estimate_input_tokens(bytes), tokens, "{bytes} bytes");
+        }
+    }
+
+    // D-API-02 (SRD ING-11): every estimate source and defaulted salt is exported from the start,
+    // and the caller's own values are never counted.
+    #[test]
+    fn defaults_are_counted_by_bounded_labels() {
+        let (stargate, inputs) = metrics();
+        let series = |name: &str| -> Vec<(String, u64)> {
+            let mut series: Vec<_> = stargate
+                .registry()
+                .gather()
+                .iter()
+                .filter(|family| family.name() == name)
+                .flat_map(|family| family.get_metric().iter())
+                .map(|metric| {
+                    (
+                        metric.get_label()[0].value().to_owned(),
+                        metric.get_counter().value() as u64,
+                    )
+                })
+                .collect();
+            series.sort();
+            series
+        };
+        assert_eq!(
+            series("stargate_input_tokens_estimated_total"),
+            [
+                ("body".to_owned(), 0),
+                ("body_prefix".to_owned(), 0),
+                ("content_length".to_owned(), 0)
+            ]
+        );
+        inputs.record_input_tokens(InputTokensSource::Header);
+        inputs.record_input_tokens(InputTokensSource::Pending);
+        inputs.record_input_tokens(InputTokensSource::ContentLength);
+        inputs.record_input_tokens(InputTokensSource::BodyPrefix);
+        assert_eq!(
+            series("stargate_input_tokens_estimated_total"),
+            [
+                ("body".to_owned(), 0),
+                ("body_prefix".to_owned(), 1),
+                ("content_length".to_owned(), 1)
+            ]
+        );
+        inputs.record_caller_account(&CallerAccountSalt::Header);
+        inputs.record_caller_account(&CallerAccountSalt::UpstreamIdentity("c/ns/gateway"));
+        inputs.record_caller_account(&CallerAccountSalt::None);
+        inputs.record_caller_account(&CallerAccountSalt::None);
+        assert_eq!(
+            series("stargate_caller_account_defaulted_total"),
+            [("none".to_owned(), 2), ("upstream_identity".to_owned(), 1)]
+        );
+    }
 
     fn metrics() -> (Arc<StargateMetrics>, Arc<RequestInputMetrics>) {
         let stargate = StargateMetrics::new().expect("metrics should initialize");

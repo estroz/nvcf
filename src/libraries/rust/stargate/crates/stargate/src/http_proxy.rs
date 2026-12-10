@@ -413,18 +413,34 @@ fn prepare_proxy_request(
             .routing_expressions_total(&algorithm.to_string(), outcome.as_str())
             .inc();
     }
+    // D-API-02 (SRD ING-11): an estimate from `content-length` is counted here; one from the
+    // body is counted when `body_inspection` makes it.
+    app.input_metrics
+        .record_input_tokens(request_inputs.input_tokens_source);
+    Span::current().record(
+        "request.input_tokens_source",
+        request_inputs.input_tokens_source.as_str(),
+    );
 
+    let mut forwarded_headers = prepare_forwarded_headers(&parts.headers);
+    if request_inputs.input_tokens_source.is_estimate() {
+        inputs::forward_estimated_input_tokens(&mut forwarded_headers, request_inputs.input_tokens);
+    }
     Ok(PreparedProxyRequest {
         request_inputs,
         lb_resolution,
         endpoint_name: endpoint.name,
         method: parts.method,
         path_and_query,
-        forwarded_headers: prepare_forwarded_headers(&parts.headers),
+        forwarded_headers,
         retry_deadline,
         request_start,
         wait_budget_start: request_start,
         replay_body,
+        upstream_caller: parts
+            .extensions
+            .get::<crate::auth::upstream::UpstreamCaller>()
+            .cloned(),
     })
 }
 

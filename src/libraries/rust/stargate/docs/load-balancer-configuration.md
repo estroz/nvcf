@@ -82,7 +82,7 @@ Detailed objects support these common fields:
 | --- | --- | --- | --- |
 | `algorithm` | algorithm name | required | Algorithm created for this object. |
 | `require_cache_affinity_key` | boolean | `false` | Reject the request with HTTP `400` when `x-cache-affinity-key` is absent or blank. |
-| `require_input_tokens` | boolean | `false` | Declares that the algorithm needs input tokens. The HTTP proxy already requires `x-input-tokens` for every inference request. |
+| `require_input_tokens` | boolean | `false` | The model needs the caller's input-token count: a request without `x-input-tokens` is refused with `400` instead of being placed by Stargate's body-length estimate. |
 | `max_input_work_seconds` | number | unset | Reject with HTTP `503` when `(request input tokens + queued input tokens) / aggregate last mean input TPS` across algorithm-eligible candidates exceeds this value or valid capacity is unavailable. |
 | `stateful_requests` | `pass` or `refuse` | `pass` | Model setting for `/v1/responses` requests that need stored state. See [Stateful requests](#stateful-requests). Only on entries in `models`; a `request_algorithms` entry that sets `refuse` is rejected at startup. |
 

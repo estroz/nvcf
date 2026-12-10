@@ -743,6 +743,7 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -834,6 +835,7 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -877,6 +879,7 @@ mod tests {
                 request_id: "req-1".to_string(),
                 target,
                 input_tokens: 1,
+                input_tokens_source: crate::http_proxy::inputs::InputTokensSource::Header,
                 priority: 0,
                 max_wait_ms: None,
                 request_slo_ms: None,
@@ -894,6 +897,7 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };

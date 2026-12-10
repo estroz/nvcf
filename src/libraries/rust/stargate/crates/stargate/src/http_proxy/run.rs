@@ -60,6 +60,10 @@ pub(super) struct PreparedProxyRequest {
     /// charged to the wait for capacity.
     pub(super) wait_budget_start: Instant,
     pub(super) replay_body: ReplayableRequestBody,
+    /// The upstream that `auth::upstream` verified, `None` when upstream authentication is off.
+    /// D-API-02 (SRD ING-11): its identity salts the conversation key of a request without
+    /// `x-caller-account`.
+    pub(super) upstream_caller: Option<crate::auth::upstream::UpstreamCaller>,
 }
 
 pub(super) struct ProxyRequestRun<'a> {
@@ -474,6 +478,7 @@ mod tests {
             request_id: "req-1".to_string(),
             target: target(),
             input_tokens: 128,
+            input_tokens_source: crate::http_proxy::inputs::InputTokensSource::Header,
             priority: 0,
             max_wait_ms: None,
             request_slo_ms: None,
@@ -540,6 +545,7 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
             replay_body: ReplayableRequestBody::new(
                 &headers,
                 Body::empty(),

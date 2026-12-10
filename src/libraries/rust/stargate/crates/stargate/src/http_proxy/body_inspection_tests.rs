@@ -720,7 +720,14 @@ async fn golden_vectors_reach_the_scan_as_the_exact_request_body() {
             HeaderName::from_static(HEADER_CALLER_ACCOUNT),
             HeaderValue::from_str(&vector.caller_account).unwrap(),
         );
-        let key = placement_key(Some(endpoint), Some(prefetched), &headers, &vector.model);
+        let salt = super::body_inspection::caller_account_salt(&headers, None);
+        let key = placement_key(
+            Some(endpoint),
+            Some(prefetched),
+            &headers,
+            &vector.model,
+            &salt,
+        );
         assert_eq!(
             key.ck1.map(|key| key.to_string()),
             vector.expected,

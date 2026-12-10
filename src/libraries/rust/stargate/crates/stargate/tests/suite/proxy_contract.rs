@@ -2059,30 +2059,38 @@ async fn embeddings_missing_model_header_returns_400() {
     .await;
 }
 
+// D-API-02 (SRD ING-11): a request without `x-input-tokens` is served with an estimate from its
+// declared length (43 bytes: 11 tokens), which reaches the engine through Pylon, whose tunnel
+// contract requires the header. Before L2 this was a 400.
 #[tokio::test]
-async fn embeddings_missing_input_tokens_returns_400_without_upstream() {
+async fn embeddings_without_input_tokens_are_served_with_an_estimate() {
     let mut fixture = ProxyFixture::start("test-sg-embeddings-no-input-tokens").await;
     let (_, capture) = fixture
-        .add_embeddings_backend("embedding-no-input-inst", r#"{"unexpected":true}"#)
+        .add_embeddings_backend("embedding-no-input-inst", r#"{"estimated":true}"#)
         .await;
 
     let http_client = reqwest::Client::new();
     let stargate_url = format!("http://{}/v1/embeddings", fixture.http_addr);
+    let body = r#"{"model":"embedding-model","input":"hello"}"#;
+    assert_eq!(body.len(), 43);
     let resp = http_client
         .post(&stargate_url)
         .header("x-model", "embedding-model")
         .header("x-request-id", "req-embedding-no-input-tokens")
         .header("content-type", "application/json")
-        .body(r#"{"model":"embedding-model","input":"hello"}"#)
+        .body(body)
         .send()
         .await
         .expect("embedding request failed");
 
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        capture.lock().expect("capture mutex poisoned").is_none(),
-        "embeddings upstream must not run without x-input-tokens"
-    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let captured = capture
+        .lock()
+        .expect("capture mutex poisoned")
+        .clone()
+        .expect("the embeddings upstream runs with an estimate");
+    assert_eq!(captured.input_tokens_header.as_deref(), Some("11"));
+    assert_eq!(captured.body, Bytes::from_static(body.as_bytes()));
 
     fixture.shutdown().await;
 }
@@ -3838,6 +3846,8 @@ async fn pulsar_missing_cache_affinity_header_returns_400() {
         .await;
 }
 
+// D-API-02 (SRD ING-11): a model whose configuration sets `require_input_tokens` keeps refusing a
+// request without `x-input-tokens`; other models estimate it.
 #[tokio::test]
 async fn pulsar_missing_input_tokens_header_returns_400() {
     PulsarHeaderFixture::start("test-sg-pulsar-missing-input")

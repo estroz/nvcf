@@ -203,3 +203,210 @@ async fn the_drain_gate_refusal_carries_the_request_id() {
     assert_eq!(sent.headers[HEADER_REQUEST_ID], "drain-gated");
     fleet.shutdown().await;
 }
+
+/// One labelled series of a request input counter.
+fn input_counter(fleet: &Fleet, name: &str, label: &str) -> u64 {
+    fleet
+        .app
+        .metrics
+        .registry()
+        .gather()
+        .iter()
+        .filter(|family| family.name() == name)
+        .flat_map(|family| family.get_metric())
+        .find(|metric| metric.get_label()[0].value() == label)
+        .map_or(0, |metric| metric.get_counter().value() as u64)
+}
+
+/// The input tokens of the routing reservations pending on `model`'s only pool. Pools report
+/// an empty queue, so every queued input token is a reservation Stargate made for a request.
+async fn reserved_input_tokens(fleet: &Fleet, model: &str) -> u64 {
+    let target = crate::routing_state::RoutingTargetKey::new(None, model);
+    let snapshot = fleet
+        .app
+        .state
+        .routing_target_snapshot(&target)
+        .await
+        .expect("the model is routable");
+    snapshot.clusters()[0].stats.queued_input_size
+}
+
+/// A chat body of exactly `len` bytes.
+fn body_of_len(len: usize) -> String {
+    let prefix = r#"{"stream":true,"messages":[{"role":"user","content":""#;
+    let suffix = r#""}]}"#;
+    let filler = len - prefix.len() - suffix.len();
+    format!("{prefix}{}{suffix}", "a".repeat(filler))
+}
+
+// D-API-02 (SRD ING-11): a request without `x-input-tokens` is served, not refused. Its input
+// tokens are estimated from the body length (a quarter of the bytes, rounded up): the declared
+// `content-length`, else the body read before placement, a lower bound when the body goes on past
+// the 256 KiB window. The estimate is what placement reserves, it reaches the pool proxy as
+// `x-input-tokens` (the tunnel requires it), and each source is counted. A caller's value is
+// used as given.
+#[tokio::test]
+async fn missing_input_tokens_are_estimated_from_the_body_length() {
+    let window = super::super::body_inspection::PREFETCH_BYTES;
+    let cases: [(&str, usize, bool, u64); 4] = [
+        ("content_length", 4000, true, 1000),
+        ("body", 1001, false, 251),
+        (
+            "body_prefix",
+            window + 4096,
+            false,
+            (window as u64 + 4096).div_ceil(4),
+        ),
+        ("header", 4000, true, 7),
+    ];
+    for (source, len, declared, expected) in cases {
+        let fleet = Fleet::start(1, Reply::AfterBody).await;
+        let body = body_of_len(len);
+        let mut request = fleet.request(CHAT, PLAIN, &[], Body::from(body.clone()));
+        if source == "header" {
+            request
+                .headers_mut()
+                .insert(HEADER_INPUT_TOKENS, HeaderValue::from(expected));
+        } else {
+            request.headers_mut().remove(HEADER_INPUT_TOKENS);
+        }
+        if declared {
+            request
+                .headers_mut()
+                .insert("content-length", HeaderValue::from(len));
+        }
+
+        let sent = send_request(&fleet, CHAT, request).await;
+
+        assert_eq!(sent.status, StatusCode::OK, "{source}");
+        assert_eq!(
+            reserved_input_tokens(&fleet, PLAIN).await,
+            expected,
+            "{source}: placement reserved the estimate"
+        );
+        let received = fleet.last_received(&sent.pool());
+        assert_eq!(
+            received.headers[HEADER_INPUT_TOKENS],
+            expected.to_string(),
+            "{source}: the pool proxy gets a valid x-input-tokens"
+        );
+        assert_eq!(
+            received.body,
+            body.as_bytes(),
+            "{source}: the body is unchanged"
+        );
+        for counted in ["content_length", "body", "body_prefix"] {
+            assert_eq!(
+                input_counter(&fleet, "stargate_input_tokens_estimated_total", counted),
+                u64::from(counted == source),
+                "{source}: {counted}"
+            );
+        }
+        fleet.shutdown().await;
+    }
+}
+
+// D-API-02 (SRD ING-11): an `x-input-tokens` value that is present but not a number is still
+// refused before routing (400, nothing sent to a pool); only an absent value is estimated. (A
+// model that sets `require_input_tokens` refuses an absent value too:
+// `request::tests::a_model_that_requires_input_tokens_refuses_an_estimate`.)
+#[tokio::test]
+async fn a_malformed_input_tokens_value_is_refused_before_routing() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let mut malformed = fleet.request(CHAT, PLAIN, &[], first_turn(1).into());
+    malformed
+        .headers_mut()
+        .insert(HEADER_INPUT_TOKENS, HeaderValue::from_static("many"));
+    let sent = send_request(&fleet, CHAT, malformed).await;
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(sent.headers["x-stargate-error-code"], "invalid_request");
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
+}
+
+/// The `ck1` header value pool-link's spec gives `body` with `salt`.
+fn expected_ck1(body: &str, salt: &str, model: &str) -> HeaderValue {
+    dynamo_pool_link::conversation_key::scan(
+        Endpoint::ChatCompletions,
+        body.as_bytes(),
+        salt,
+        model,
+    )
+    .key
+    .expect("a first turn is keyed")
+    .to_header_value()
+}
+
+fn gateway() -> crate::auth::upstream::UpstreamCaller {
+    crate::auth::upstream::UpstreamCaller {
+        cluster_id: "us-east-a".to_owned(),
+        namespace: "llm-gateway".to_owned(),
+        service_account: "gateway-ec".to_owned(),
+    }
+}
+
+// D-API-02 (SRD ING-11), D-SG-11 (SRD SEL-15): without `x-caller-account`, the conversation key is
+// salted with the authenticated upstream identity (`<cluster>/<namespace>/<service account>`),
+// counted as `upstream_identity`; with upstream authentication off it is unsalted, counted as
+// `none`; a caller's `x-caller-account` wins and is not counted. The identity is never sent to
+// the pool as `x-caller-account`.
+#[tokio::test]
+async fn the_conversation_key_salt_defaults_to_the_upstream_identity() {
+    let fleet = Fleet::start(2, Reply::AfterBody).await;
+    let body = first_turn(7);
+    let identity = gateway().identity();
+    assert_eq!(identity, "us-east-a/llm-gateway/gateway-ec");
+    let cases: [(&str, Option<&str>, bool, &str); 3] = [
+        ("upstream_identity", None, true, identity.as_str()),
+        ("none", None, false, ""),
+        ("header", Some("acct-1"), true, "acct-1"),
+    ];
+    for (salt, caller_account, authenticated, expected_salt) in cases {
+        let mut request = fleet.request(CHAT, KEYED, &[], Body::from(body.clone()));
+        if let Some(account) = caller_account {
+            request.headers_mut().insert(
+                HEADER_CALLER_ACCOUNT,
+                HeaderValue::from_str(account).unwrap(),
+            );
+        }
+        if authenticated {
+            request.extensions_mut().insert(gateway());
+        }
+
+        let sent = send_request(&fleet, CHAT, request).await;
+
+        assert_eq!(sent.status, StatusCode::OK, "{salt}");
+        let received = fleet.last_received(&sent.pool());
+        assert_eq!(
+            received.conversation_keys(),
+            [&expected_ck1(&body, expected_salt, KEYED)],
+            "{salt}"
+        );
+        assert_eq!(
+            received
+                .headers
+                .get(HEADER_CALLER_ACCOUNT)
+                .map(|value| value.to_str().unwrap()),
+            caller_account,
+            "{salt}: only the caller's own account is forwarded"
+        );
+    }
+    assert_eq!(
+        input_counter(
+            &fleet,
+            "stargate_caller_account_defaulted_total",
+            "upstream_identity"
+        ),
+        1
+    );
+    assert_eq!(
+        input_counter(&fleet, "stargate_caller_account_defaulted_total", "none"),
+        1
+    );
+    assert_ne!(
+        expected_ck1(&body, &identity, KEYED),
+        expected_ck1(&body, "", KEYED),
+        "the identity changes the key"
+    );
+    fleet.shutdown().await;
+}

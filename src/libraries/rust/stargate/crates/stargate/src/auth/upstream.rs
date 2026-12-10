@@ -59,6 +59,10 @@ use super::refusal::{AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSur
 pub const OPEN_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
 /// A verified upstream caller.
+///
+/// [`with_upstream_auth`] attaches it to every request it lets through as a request extension,
+/// so the proxy can tell an authenticated upstream from an open ingress (SDD D-API-02: trusted
+/// headers are accepted only from an authenticated upstream).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamCaller {
     /// Cluster of the caller's issuer.
@@ -67,6 +71,19 @@ pub struct UpstreamCaller {
     pub namespace: String,
     /// Caller service account.
     pub service_account: String,
+}
+
+impl UpstreamCaller {
+    // D-API-02 (SRD ING-11), D-SG-11 (SRD SEL-15): the conversation key's salt when the caller
+    // sends no `x-caller-account`.
+    /// The caller's identity, `<cluster>/<namespace>/<service account>`, in the form of a pool
+    /// ID (`PoolIdentity::pool_id`). Stable across the gateway's pods and token renewals.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.cluster_id, self.namespace, self.service_account
+        )
+    }
 }
 
 /// Verifies the gateway's bearer token.
@@ -144,6 +161,7 @@ async fn require_upstream_auth(
                 "upstream caller authenticated"
             );
             request.headers_mut().remove(header::AUTHORIZATION);
+            request.extensions_mut().insert(caller);
             next.run(request).await
         }
         Err(refusal) => {

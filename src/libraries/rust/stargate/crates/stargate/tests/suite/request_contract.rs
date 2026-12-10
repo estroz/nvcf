@@ -607,3 +607,58 @@ async fn request_ids_are_created_when_absent_and_echoed_on_every_response() {
     assert_eq!(response.headers()["x-request-id"], "unknown-model-id");
     chain.shutdown().await;
 }
+
+// D-API-02 (SRD ING-11): through Stargate and Pylon, a request without `x-input-tokens` is served.
+// Stargate estimates a quarter of the body length (the declared length, or the bytes it reads
+// before placement for a chunked upload) and sends it as `x-input-tokens`, which Pylon's tunnel
+// contract requires; the body reaches the engine unchanged.
+#[tokio::test]
+async fn a_request_without_input_tokens_is_served_with_an_estimate() {
+    let seen: Arc<std::sync::Mutex<Vec<(HeaderMap, Bytes)>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                seen.lock().unwrap().push((parts.headers, body));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-input-tokens", engine).await;
+    let body = serde_json::to_vec(&chat_body()).unwrap();
+    let expected = body.len().div_ceil(4).to_string();
+
+    for chunked in [false, true] {
+        let request = reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", chain.http_addr))
+            .header("x-model", MODEL)
+            .header("x-request-id", "req-no-input-tokens")
+            .header("content-type", "application/json");
+        let request = if chunked {
+            let body = Bytes::from(body.clone());
+            request.body(reqwest::Body::wrap_stream(futures::stream::once(
+                async move { Ok::<_, std::io::Error>(body) },
+            )))
+        } else {
+            request.body(body.clone())
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "chunked: {chunked}");
+        let _ = response.text().await;
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for (headers, received) in seen {
+        assert_eq!(headers["x-input-tokens"], expected.as_str());
+        assert_eq!(received, body);
+    }
+    chain.shutdown().await;
+}

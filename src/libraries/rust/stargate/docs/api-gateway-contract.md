@@ -140,12 +140,17 @@ POST /v1/decisions
 POST /v1/systemone
 ```
 
-Required headers:
+Required header:
 
 | Header | Owner | Meaning |
 | --- | --- | --- |
 | `x-model` | Gateway | Exact Stargate model id. |
-| `x-input-tokens` | Gateway | Unsigned input-token estimate. |
+
+Input-token estimate:
+
+| Header | Owner | Meaning |
+| --- | --- | --- |
+| `x-input-tokens` | Gateway | Unsigned input-token estimate. Send it. Without it Stargate estimates a quarter of the body length in bytes, rounded up: the `content-length`, else the bytes it reads before placement (up to 256 KiB + 1, a lower bound for longer chunked bodies). The estimate is used for placement and load accounting, forwarded to the pool as `x-input-tokens`, and counted in `stargate_input_tokens_estimated_total{source}` (`content_length`, `body`, `body_prefix`). A value that is present but not an unsigned number is still `400`, and a model whose configuration sets `require_input_tokens` still answers `400` without it. |
 
 Request ID:
 
@@ -165,7 +170,7 @@ Optional trusted headers:
 | `x-max-wait-ms` | Wait budget for temporarily infeasible candidates. For a request whose body Stargate reads before placement (see Body rules), the budget starts once that read ends, so upload time is not charged to it. |
 | `x-stargate-max-wait-ms` | Stargate internal retry budget. |
 | `x-stargate-last-cluster-id` | The `x-stargate-cluster-id` from the session's last 2xx response. Used only by algorithms with `last_cluster_affinity`. Stargate consumes it and never forwards it to pylon. |
-| `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by; empty when absent. Must be UTF-8. Forwarded unchanged. |
+| `x-caller-account` | Opaque caller account. Salt of the conversation key that `first-turn-rendezvous` places by. When absent, the salt is the authenticated gateway identity, `<cluster>/<namespace>/<service account>` (with `--require-upstream-auth`), else empty; both cases are counted in `stargate_caller_account_defaulted_total{salt}`. Must be UTF-8. Forwarded unchanged; the default salt is never forwarded. |
 | `x-dynamo-session-id`, `x-claude-code-session-id` (with `x-claude-code-agent-id`), `thread-id`, `x-session-id` | Caller session key, in that order of precedence. `first-turn-rendezvous` places a request by it only when the request has no conversation key. Forwarded unchanged, so the pool keeps the session on one replica. |
 
 The gateway must synthesize or validate these headers. Do not pass public
@@ -364,8 +369,8 @@ Gateway rules:
 2. Authenticate and authorize the caller.
 3. Derive trusted `routing_key`.
 4. Resolve and authorize the model, then set `x-model`.
-5. Set `x-request-id` (Stargate creates a UUIDv7 when it is missing) and
-   `x-input-tokens`.
+5. Set `x-request-id` and `x-input-tokens` (Stargate creates a UUIDv7 and
+   estimates the input tokens when they are missing).
 6. Enforce streaming body rules for chat and Responses.
 7. Treat `ListModels` as a short-lived hint.
 8. Keep backend response headers internal unless intentionally exposed.

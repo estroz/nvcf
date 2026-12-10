@@ -54,6 +54,12 @@ pub(super) struct ProxyRequestInputs {
     pub(super) continuing_turn: bool,
 }
 
+// D-API-02 (SRD ING-11): reads the model, routing key, priority and wait budget from the caller's
+// headers (the gateway's trust is checked before this, by `with_upstream_auth`); routing scope
+// and `x-stargate-last-pool-id` are not read yet.
+// D-SG-02 (SRD ING-04): the caller's `x-request-id` is taken as given; today it is required (400
+// without it), Stargate does not create one.
+// D-SG-03 (SRD ING-09): `x-max-wait-ms` is the wait budget; `x-request-timeout-ms` is not read.
 pub(super) fn parse_proxy_request_inputs(
     headers: &HeaderMap,
 ) -> Result<ProxyRequestInputs, ProxyRequestError> {
@@ -242,6 +248,7 @@ mod tests {
         }
     }
 
+    // D-SG-03 (SRD ING-09): an unparsable `x-max-wait-ms` is refused, never guessed.
     #[test]
     fn optional_u64_proxy_headers_reject_invalid_values() {
         for header in [
@@ -290,6 +297,7 @@ mod tests {
         );
     }
 
+    // D-API-02 (SRD ING-11): model, routing key, priority and wait budget come from the headers.
     #[test]
     fn proxy_request_inputs_parse_routing_and_control_headers() {
         let mut headers = proxy_headers();
@@ -421,6 +429,8 @@ mod tests {
         );
     }
 
+    // D-API-02 (SRD ING-11): a missing model is refused (400) before routing. D-SG-02 (SRD ING-04):
+    // today the request ID is required too.
     #[test]
     fn proxy_request_inputs_reject_missing_required_headers() {
         for missing_header in [HEADER_MODEL, HEADER_REQUEST_ID, HEADER_INPUT_TOKENS] {

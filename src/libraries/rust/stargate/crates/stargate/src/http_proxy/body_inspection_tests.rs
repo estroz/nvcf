@@ -857,8 +857,8 @@ async fn continuing_turn_without_a_hint_stays_on_a_new_full_home() {
     fleet.shutdown().await;
 }
 
-// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17): with a session key and a ck1, ck1 places
-// the pool; the session header reaches the pool unchanged next to the conversation key,
+// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17), D-API-02 (SRD ING-17): with a session key and a
+// ck1, ck1 places the pool; the session header reaches the pool unchanged next to the conversation key,
 // and conversations that share one session ID still spread over pools.
 #[tokio::test]
 async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
@@ -887,8 +887,8 @@ async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
     fleet.shutdown().await;
 }
 
-// D-SG-11, D-SG-32 (SRD UC-1, SEL-06, ING-17): without a ck1 the caller's session key
-// places the request, on every endpoint, and no conversation key is sent.
+// D-SG-11, D-SG-32 (SRD UC-1, SEL-06, ING-17), D-API-02 (SRD ING-17): without a ck1 the caller's
+// session key places the request, on every endpoint, and no conversation key is sent.
 #[tokio::test]
 async fn session_key_places_requests_without_ck1() {
     let fleet = Fleet::start(4, Reply::AfterBody).await;
@@ -981,6 +981,52 @@ async fn caller_conversation_key_is_stripped_and_replaced() {
 
     let (_, plain) = fleet.chat(PLAIN, &forged, &body).await;
     assert!(plain.conversation_keys().is_empty());
+    fleet.shutdown().await;
+}
+
+// D-API-02 (SRD ING-11, ING-17): every `x-stargate-*` header a caller sends is removed on entry
+// (the gateway's hints are consumed by Stargate, never forwarded), Stargate's own queue estimate
+// replaces a forged one, and the caller's session keys reach the pool unchanged.
+#[tokio::test]
+async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let caller = [
+        ("x-stargate-deadline-ms", "1"),
+        ("x-stargate-expected-queue-ms", "999999"),
+        ("x-stargate-retryable", "true"),
+        ("x-stargate-retry-reason", "forged"),
+        ("x-stargate-auth-token", "forged"),
+        ("x-stargate-last-cluster-id", "pool-0"),
+        ("x-stargate-max-wait-ms", "5000"),
+        ("x-stargate-future-control", "forged"),
+        (HEADER_DYNAMO_SESSION_ID, "session-dynamo"),
+        (HEADER_SESSION_ID, "session-generic"),
+        (HEADER_CLAUDE_CODE_SESSION_ID, "session-claude"),
+        ("thread-id", "session-codex"),
+    ];
+    let (_, received) = fleet.chat(PLAIN, &caller, &keyless(0)).await;
+
+    for name in received.headers.keys() {
+        let name = name.as_str();
+        assert!(
+            !name.starts_with("x-stargate-") || name == "x-stargate-expected-queue-ms",
+            "a caller control header reached the pool: {name}"
+        );
+    }
+    if let Some(estimate) = received.headers.get("x-stargate-expected-queue-ms") {
+        assert_ne!(
+            estimate, "999999",
+            "the caller's queue estimate was forwarded"
+        );
+    }
+    for (name, value) in [
+        (HEADER_DYNAMO_SESSION_ID, "session-dynamo"),
+        (HEADER_SESSION_ID, "session-generic"),
+        (HEADER_CLAUDE_CODE_SESSION_ID, "session-claude"),
+        ("thread-id", "session-codex"),
+    ] {
+        assert_eq!(received.headers[name], value, "{name}");
+    }
     fleet.shutdown().await;
 }
 

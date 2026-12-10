@@ -46,6 +46,8 @@ const ADMISSION_REASON_INPUT_WORK_CAPACITY_UNAVAILABLE: &str = "input_work_capac
 const ADMISSION_REASON_ROUTING_CAPACITY_UNAVAILABLE: &str = "routing_capacity_unavailable";
 const ROUTING_RETRY_SLEEP_MIN_MS: u64 = 1;
 const ROUTING_RETRY_SLEEP_MAX_MS: u64 = 10;
+// D-SG-03 (SRD ING-09, OVL-04): the upper bound of every routing wait, whatever `x-max-wait-ms`
+// says (60 s). Stargate's own bound on how long a request can wait for capacity.
 const ROUTING_RETRY_MAX_WAIT_MS: u64 = 60_000;
 
 pub(super) fn overloaded_response() -> Response<Body> {
@@ -223,6 +225,9 @@ pub(super) fn should_retry_routing(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() < deadline)
 }
 
+// D-SG-03 (SRD ING-09): the generic capacity retry runs only with `x-max-wait-ms`, capped at
+// `ROUTING_RETRY_MAX_WAIT_MS`; without it a request that cannot be placed is refused at once. No
+// per-model default is configurable.
 pub(super) fn routing_retry_deadline(
     request_start: Instant,
     max_wait_ms: Option<u64>,
@@ -236,6 +241,9 @@ pub(super) fn routing_retry_deadline(
 
 /// Deadline for timed load-balancer waits. Unlike generic routing retries,
 /// bucket waits do not require `x-max-wait-ms`, but they stay bounded.
+// D-SG-03 (SRD ING-09, OVL-04): timed load-balancer waits are bounded by `x-max-wait-ms` or, without
+// it, by the 60 s cap (the SDD proposes 0 s). Only the wait is bounded: the number of waiting
+// requests is not.
 pub(super) fn routing_wait_deadline(request_start: Instant, max_wait_ms: Option<u64>) -> Instant {
     let wait_ms = max_wait_ms.map_or(ROUTING_RETRY_MAX_WAIT_MS, |wait_ms| {
         wait_ms.min(ROUTING_RETRY_MAX_WAIT_MS)
@@ -636,6 +644,7 @@ mod tests {
         );
     }
 
+    // D-SG-03 (SRD ING-09, OVL-04): the wait is bounded by the header, else by the 60 s cap.
     #[test]
     fn routing_wait_deadline_is_bounded_without_max_wait_header() {
         let request_start = Instant::now();
@@ -648,6 +657,7 @@ mod tests {
         );
     }
 
+    // D-SG-03 (SRD ING-09, OVL-04): a timed wait stops at its deadline; generic retries need the header.
     #[test]
     fn routing_wait_stops_at_default_deadline_without_max_wait_header() {
         let request_start = Instant::now();
@@ -673,6 +683,7 @@ mod tests {
         )));
     }
 
+    // D-SG-03 (SRD ING-09, OVL-04): `x-max-wait-ms` is capped at 60 s.
     #[test]
     fn routing_retry_deadline_caps_max_wait_header() {
         let request_start = Instant::now();

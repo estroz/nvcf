@@ -979,8 +979,55 @@ async fn refusal_logs_identity_but_never_the_token() {
     }
 }
 
-// D-SEC-01 (SRD SEC-L2-01): the ingress accepts only the gateway's token with
-// audience stargate-ingress, leaves probes open and strips the credential.
+// D-API-02 (SRD ING-11), D-SEC-01 (SRD SEC-L2-01): with upstream authentication on, the real
+// proxy router reads no routing input from an unauthenticated caller: a request with valid
+// routing headers but no token is refused before routing, and the same request with the
+// gateway's token reaches routing (here: model not routable, since no pool is registered).
+#[tokio::test]
+async fn routing_inputs_are_read_only_from_an_authenticated_upstream() {
+    let h = Harness::new().await;
+    let upstream = Arc::new(UpstreamAuthenticator::new(
+        h.verifier.clone(),
+        h.metrics.clone(),
+    ));
+    let gateway =
+        rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate-ingress", "llm-gateway", "gateway"));
+    let app = crate::http_proxy::test_support::test_proxy_app_state();
+    let router = with_upstream_auth(crate::http_proxy::make_router(app.clone()), Some(upstream));
+    let request = |token: Option<&str>| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("x-request-id", "req-ingress")
+            .header("x-model", "no-such-model")
+            .header("x-input-tokens", "1")
+            .header("x-routing-key", "tenant-a")
+            .header("x-priority", "1")
+            .header("x-max-wait-ms", "100");
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        router.clone().oneshot(builder.body(Body::empty()).unwrap())
+    };
+
+    let refused = request(None).await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        refused.headers()["x-stargate-error-code"],
+        "unauthenticated"
+    );
+    let routed = request(Some(&gateway)).await.unwrap();
+    assert_eq!(routed.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        routed.headers()["x-stargate-error-code"],
+        "no_eligible_candidates",
+        "an authenticated request is routed"
+    );
+}
+
+// D-SEC-01 (SRD SEC-L2-01), D-API-02 (SRD SEC-L2-07): the ingress accepts only the gateway's
+// token with audience stargate-ingress, leaves probes open and strips the credential before
+// the request is forwarded.
 #[tokio::test]
 async fn upstream_auth_guards_inference_routes() {
     let h = Harness::new().await;

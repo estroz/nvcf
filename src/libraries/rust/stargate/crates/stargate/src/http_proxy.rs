@@ -434,7 +434,7 @@ async fn readyz(State(app): State<ProxyAppState>) -> StatusCode {
 }
 
 #[cfg(test)]
-mod test_support {
+pub(crate) mod test_support {
     use axum::extract::State;
     use axum::http::StatusCode;
     use std::sync::Arc;
@@ -451,7 +451,7 @@ mod test_support {
         DebugConfig, ProxyAppState, ProxyRetryConfig, ProxyTrafficState, ReadinessState, readyz,
     };
 
-    pub(super) fn test_proxy_app_state() -> ProxyAppState {
+    pub(crate) fn test_proxy_app_state() -> ProxyAppState {
         test_proxy_app_state_with_lb_config(LoadBalancerConfig::default())
     }
 

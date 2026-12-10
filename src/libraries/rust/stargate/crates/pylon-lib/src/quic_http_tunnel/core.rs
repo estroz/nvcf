@@ -1033,6 +1033,8 @@ pub(super) async fn forward_tunnel_request(
         .and_then(|lifecycle| lifecycle.required.priority);
     // A queued or reasoning backend can write nothing for minutes, so a failed write
     // is too late to notice an abandoned request. Watch for the stop directly.
+    // D-SG-05 (SRD ING-10): the engine request is dropped (cancelled) as soon as the tunnel peer
+    // stops or resets the response stream, before the head, while queued, or during the relay.
     let response_stopped = transport.response_stopped();
     tokio::pin!(response_stopped);
     let upstream_result = tokio::select! {
@@ -1198,6 +1200,10 @@ async fn send_upstream_request(
                 );
             }
         }
+        // D-SG-02 (SRD ING-05): the engine gets the trace context of Pylon's upstream span, a child of
+        // the `traceparent` Stargate sent; with no tracing configured the incoming header passes
+        // through unchanged. `x-request-id` passes because it is not filtered (on `/v1/messages`, because
+        // the allowlist names it).
         inject_trace_context(&mut upstream_headers, &span.context());
     }
     let send = async {
@@ -2719,6 +2725,8 @@ mod tests {
         );
     }
 
+    // D-SG-05 (SRD ING-10): a response the peer did not take ends the request's accounting once, as
+    // Cancelled, so the pool proxy's capacity is released.
     #[tokio::test]
     async fn downstream_finish_failure_overrides_forwarded_success_terminal_once() {
         let upstream = TestHttpServer::spawn(Router::new().route(

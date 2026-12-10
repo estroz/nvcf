@@ -925,6 +925,8 @@ async fn wait_and_widen_load_balancing_prefers_lower_ttft() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09): with a wait budget (`x-max-wait-ms` 250) a request is served from the later
+// bucket once capacity exists. This does not check the budget itself; the routing.rs unit tests do.
 #[tokio::test]
 async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     let stargate = RunningStargate::start(
@@ -992,6 +994,8 @@ async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09): without `x-max-wait-ms` a full first bucket is waited out, not refused: the
+// request is served from the later bucket. The bound on that wait is checked by the routing.rs unit tests.
 #[tokio::test]
 async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {
     let model = "wait-and-widen-no-header-model";
@@ -1062,6 +1066,8 @@ async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09): a short `x-max-wait-ms` ends the wait early with a 503; a longer one waits
+// and is served.
 #[tokio::test]
 async fn wait_and_widen_cache_affinity_prefers_stable_subset_then_falls_back() {
     let stargate = RunningStargate::start(

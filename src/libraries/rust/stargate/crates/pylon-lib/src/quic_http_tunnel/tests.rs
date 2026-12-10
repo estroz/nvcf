@@ -4083,6 +4083,129 @@ fn engine_deadlines_parse_against_the_wall_clock() {
     assert!(super::core::EngineDeadline::from_headers(&headers, now).is_err());
 }
 
+/// Sends one HTTP/3 request with `headers` to Pylon and returns the response status, or the
+/// error that ended the exchange (any step may fail for an oversize head).
+async fn try_http3_request(
+    tunnel_addr: SocketAddr,
+    path: &str,
+    headers: HeaderMap,
+    body: &'static [u8],
+) -> Result<StatusCode, String> {
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(
+        stargate_tls::build_insecure_quic_client_config_with_alpn(
+            TunnelTransportProtocol::Http3.alpn_protocols(),
+        )
+        .unwrap(),
+    );
+    let connection = endpoint
+        .connect(tunnel_addr, "stargate")
+        .unwrap()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (mut driver, mut send_request) = h3::client::builder()
+        .build(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .map_err(|error| error.to_string())?;
+    let driver_task =
+        tokio::spawn(async move { future::poll_fn(|cx| driver.poll_close(cx)).await });
+    // Let the server's SETTINGS arrive, as a real client would have them.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let uri: http::Uri = format!("https://stargate:{}{path}", tunnel_addr.port())
+        .parse()
+        .unwrap();
+    let mut request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .body(())
+        .unwrap();
+    *request.headers_mut() = headers;
+    let result = async {
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .send_data(Bytes::from_static(body))
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.finish().await.map_err(|error| error.to_string())?;
+        let response = stream
+            .recv_response()
+            .await
+            .map_err(|error| error.to_string())?;
+        while stream
+            .recv_data()
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {}
+        Ok(response.status())
+    }
+    .await;
+    connection.close(0u32.into(), b"test complete");
+    driver_task.abort();
+    result
+}
+
+// D-SG-17 (SRD SEC-L2-08): on the HTTP/3 tunnel, Pylon's h3 server advertises and enforces the
+// 1 MiB request-head cap (h3's default is unlimited): a head over it never reaches the engine; a
+// head just under it is served.
+#[tokio::test]
+async fn oversize_http3_request_heads_are_refused() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/embeddings",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"data": []}))
+            }
+        }),
+    );
+    let mut config = test_tunnel_config_for(engine).await;
+    config.tunnel_protocol = TunnelTransportProtocol::Http3;
+    let tunnel = start_quic_http_tunnel(config).await.unwrap();
+    let cap = stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES;
+    for (value_len, served) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+        let mut headers = embeddings_tunnel_headers("req-large-h3-head");
+        headers.remove("x-method");
+        headers.remove("x-path");
+        // Internal, so never forwarded: the engine's own header limit cannot decide the outcome.
+        headers.insert(
+            "x-stargate-large",
+            HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            try_http3_request(
+                tunnel.listen_addr(),
+                "/v1/embeddings",
+                headers,
+                b"{\"input\":\"hi\"}",
+            ),
+        )
+        .await
+        .expect("the request is answered or refused");
+        if served {
+            assert_eq!(result, Ok(StatusCode::OK), "{value_len} bytes");
+        } else {
+            assert!(
+                result.is_err() || result == Ok(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+                "{value_len} bytes: {result:?}"
+            );
+        }
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the capped head reached the engine"
+    );
+    tunnel.shutdown().await;
+}
+
 // D-SG-17 (SRD SEC-L2-08): on the legacy raw QUIC path, a request head over the 1 MiB cap is
 // refused before it is decoded (the stream ends without a response and the engine is never
 // called); a head just under the cap is served.

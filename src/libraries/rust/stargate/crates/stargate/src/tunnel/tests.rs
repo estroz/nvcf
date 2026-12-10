@@ -1976,82 +1976,115 @@ async fn response_header_timeout_uses_remaining_budget_after_stream_setup() {
     server_task.abort();
 }
 
-/// A raw QUIC pool proxy that answers every request with a `200` head carrying one header of
-/// `value_len` bytes, then an empty body.
-fn start_large_response_head_peer(value_len: usize) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let server = test_server_endpoint(TunnelTransportProtocol::RawQuic, |_| {});
+/// A pool proxy on `tunnel_protocol` that answers one request with a `200` head carrying one
+/// header of `value_len` bytes, then keeps the stream open.
+fn start_large_response_head_peer(
+    tunnel_protocol: TunnelTransportProtocol,
+    value_len: usize,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let server = test_server_endpoint(tunnel_protocol, |_| {});
     let addr = server.local_addr().unwrap();
+    let large = HeaderValue::from_str(&"a".repeat(value_len)).unwrap();
     let task = tokio::spawn(async move {
         let incoming = server.accept().await.expect("server should accept");
         let connection = incoming.await.expect("server connection should complete");
-        while let Ok((send, recv)) = connection.accept_bi().await {
-            tokio::spawn(async move {
+        match tunnel_protocol {
+            TunnelTransportProtocol::RawQuic => {
+                let (send, recv) = connection.accept_bi().await.expect("request stream");
                 let mut recv = RecvStream::new(recv);
-                if recv.recv_header().await.is_err() {
-                    return;
-                }
+                recv.recv_header().await.expect("request head");
                 let mut head = HeaderMap::new();
                 head.insert("x-status", HeaderValue::from_static("200"));
-                head.insert(
-                    "x-large",
-                    HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
-                );
+                head.insert("x-large", large);
                 let mut send = SendStream::new(send);
                 if send.send_header(head).await.is_ok() {
                     let _ = send.finish();
                 }
-                // Keep the stream open until Stargate is done with it.
-                while let Ok(frame) = recv.recv_body().await {
-                    if frame.into_body().is_none() {
-                        break;
-                    }
-                }
                 future::pending::<()>().await;
-            });
+            }
+            TunnelTransportProtocol::Http3 => {
+                let (_h3_connection, mut stream) = accept_h3_request(connection).await;
+                let response = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-large", large)
+                    .body(())
+                    .expect("build h3 response");
+                // h3 refuses to send a head over the client's advertised limit; the stream then
+                // ends without a head.
+                if stream.send_response(response).await.is_ok() {
+                    let _ = stream.finish().await;
+                    future::pending::<()>().await;
+                }
+            }
+            TunnelTransportProtocol::WebTransport => {
+                let (_h3_connection, _connect_stream, mut send, _recv) =
+                    accept_webtransport_request(connection).await;
+                let mut headers = HeaderMap::new();
+                headers.insert("x-large", large);
+                let head = WebTransportHttpResponseHead {
+                    status: StatusCode::OK,
+                    headers,
+                };
+                let _ = stargate_protocol::write_webtransport_http_response_head(&mut send, &head)
+                    .await;
+                let _ = stargate_protocol::finish_webtransport_http_stream(&mut send);
+                future::pending::<()>().await;
+            }
         }
     });
     (addr, task)
 }
 
-// D-SG-17 (SRD SEC-L2-08): a pool proxy's response head over the 1 MiB cap fails the attempt
-// before it is decoded; a head just under the cap is read as before.
+// D-SG-17 (SRD SEC-L2-08): on every tunnel transport, a pool proxy's response head over the 1 MiB
+// cap fails the attempt instead of being decoded (raw QUIC: Stargate's segment-table check;
+// HTTP/3: the h3 client's `max_field_section_size`; WebTransport: pool-link's head reader), and
+// never as a timeout; a head just under the cap is read as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversize_response_head_from_a_pool_is_refused() {
     let cap = super::body::MAX_RESPONSE_HEAD_BYTES;
     assert_eq!(cap, 1024 * 1024);
-    for (value_len, accepted) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
-        let (addr, server_task) = start_large_response_head_peer(value_len);
-        let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
-            config.request_timeout = Duration::from_secs(5);
-        });
-        let registration = connect_direct_registration(&proxy, &format!("quic://{addr}")).await;
-        let headers = test_request_headers("req-large-head", "model-large-head", "7");
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            post_chat(&proxy, &registration, headers, Body::empty()),
-        )
-        .await
-        .expect("the head is answered or refused, never waited on");
-        match result {
-            Ok(response) => {
-                assert!(accepted, "a {value_len}-byte header passed the cap");
-                assert_eq!(response.status, StatusCode::OK);
-                assert_eq!(response.headers["x-large"].len(), value_len);
+    for tunnel_protocol in [
+        TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::Http3,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        for (value_len, accepted) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+            let (addr, server_task) = start_large_response_head_peer(tunnel_protocol, value_len);
+            let proxy = test_quic_proxy_with(tunnel_protocol, |config| {
+                config.request_timeout = Duration::from_secs(5);
+            });
+            let registration = connect_direct_registration(&proxy, &format!("quic://{addr}")).await;
+            let headers = test_request_headers("req-large-head", "model-large-head", "7");
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                post_chat(&proxy, &registration, headers, Body::empty()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{tunnel_protocol:?} {value_len}: the head is answered or refused, never waited on")
+            });
+            match result {
+                Ok(response) => {
+                    assert!(
+                        accepted,
+                        "{tunnel_protocol:?}: a {value_len}-byte header passed the cap"
+                    );
+                    assert_eq!(response.status, StatusCode::OK);
+                    assert_eq!(response.headers["x-large"].len(), value_len);
+                }
+                Err(error) => {
+                    assert!(
+                        !accepted,
+                        "{tunnel_protocol:?}: a {value_len}-byte header was refused: {error:#}"
+                    );
+                    assert!(
+                        !error.is::<super::ResponseHeaderTimeout>(),
+                        "{tunnel_protocol:?}: refused by the timeout, not the cap: {error:#}"
+                    );
+                }
             }
-            Err(error) => {
-                assert!(
-                    !accepted,
-                    "a {value_len}-byte header was refused: {error:#}"
-                );
-                let chain = format!("{error:#}");
-                assert!(
-                    chain.contains("failed to receive response headers")
-                        && !chain.contains("timed out"),
-                    "unexpected error: {chain}"
-                );
-            }
+            server_task.abort();
         }
-        server_task.abort();
     }
 }
 

@@ -55,6 +55,8 @@ pub(super) async fn proxy_via_quic_streaming(
         .await
         .map_err(|error| {
             warn!(inference_server_id = %inference_server_id, error = %error, "quic upstream request failed");
+            // D-SG-03 (SRD ING-09): the first-byte deadline is the global `--quic-request-timeout-ms`
+            // (default 300 s), answered 504; there is no per-request or per-model value.
             if error.is::<ResponseHeaderTimeout>() {
                 StatusCode::GATEWAY_TIMEOUT
             } else {
@@ -71,6 +73,11 @@ pub(super) async fn proxy_via_quic_streaming(
     // span to attach its request context to a mid-stream failure log.
     let attempt_span = Span::current();
 
+    // D-SG-01 (SRD ING-02, ING-03): each chunk is yielded as it arrives from the tunnel, with no
+    // buffering. A tunnel failure after the head is yielded as an error, which aborts the caller's
+    // body (never a clean end); an SSE `event: error` in the caller's format is not built.
+    // D-SG-05 (SRD ING-10): dropping this body (caller gone) drops the tunnel streams; the pool
+    // proxy sees the stop and cancels the engine request. No explicit `Cancelled` code is sent.
     let body = Body::from_stream(async_stream::stream! {
         while let Some(chunk) = body_stream.recv_body().await.transpose() {
             let failed = chunk.is_err();
@@ -101,12 +108,21 @@ pub(super) async fn proxy_via_quic_streaming(
     })
 }
 
+// D-API-02 (SRD ING-11): every `x-stargate-*` header of the caller is dropped on entry
+// (`is_internal_control_header`), so a caller cannot forge Stargate's control metadata.
+// D-SG-02 (SRD ING-04, ING-05): `x-request-id` and `traceparent` are not internal, so they pass to
+// the pool proxy unchanged; `headers_for_upstream_attempt` then rewrites `traceparent`.
+// D-API-02 (SRD ING-17): the caller's session key headers pass unchanged too.
+// Not done here: `Authorization` and other caller credentials are forwarded; only the verified
+// gateway token is removed, by `with_upstream_auth` (SRD SEC-L2-07 is partial).
 pub(super) fn prepare_forwarded_headers(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded_headers = HeaderMap::new();
     copy_forwardable_headers(headers, &mut forwarded_headers);
     forwarded_headers
 }
 
+// D-SG-02 (SRD ING-05): the trace context of the attempt span (a child of the caller's trace, or a
+// new trace when none arrived and tracing is configured) replaces `traceparent`.
 pub(super) fn headers_for_upstream_attempt(
     forwarded_headers: &HeaderMap,
     span: &Span,
@@ -125,6 +141,8 @@ pub(super) fn headers_for_upstream_attempt(
     attempt_headers
 }
 
+// D-API-02 (SRD ING-11): the same filter runs on exit, so a pool cannot forward `x-stargate-*`
+// control metadata to the caller (Stargate restores `x-stargate-error-code` itself).
 fn should_forward_header(name: &HeaderName) -> bool {
     !is_hop_by_hop_header(name)
         && !is_internal_control_header(name)
@@ -166,6 +184,7 @@ mod tests {
             .collect()
     }
 
+    // D-API-02 (SRD ING-11): internal headers are stripped on entry.
     #[test]
     fn prepare_forwarded_headers_strips_internal_proxy_headers() {
         let source = headers([
@@ -203,6 +222,50 @@ mod tests {
         );
     }
 
+    // D-SG-02 (SRD ING-05): with tracing on, an attempt continues the caller's trace in a new
+    // span (same trace ID, new parent span ID), and starts a trace when none arrives.
+    #[test]
+    fn attempt_headers_continue_the_callers_trace_or_start_one() {
+        use opentelemetry::trace::TracerProvider as _;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+        let parts = |headers: &HeaderMap| -> Vec<String> {
+            headers["traceparent"]
+                .to_str()
+                .unwrap()
+                .split('-')
+                .map(str::to_owned)
+                .collect()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let attempt_headers = |incoming: &HeaderMap| {
+                let request_span = super::super::trace::proxy_openai_request_span(incoming);
+                let attempt = request_span.in_scope(|| tracing::info_span!("attempt"));
+                headers_for_upstream_attempt(&HeaderMap::new(), &attempt, None)
+            };
+
+            let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+            let caller_span_id = "00f067aa0ba902b7";
+            let continued = parts(&attempt_headers(&headers([(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )])));
+            assert_eq!(continued[1], trace_id, "the caller's trace continues");
+            assert_ne!(continued[2], caller_span_id, "the attempt is its own span");
+
+            let started = parts(&attempt_headers(&HeaderMap::new()));
+            assert_eq!(started[1].len(), 32);
+            assert_ne!(started[1], "0".repeat(32), "a valid trace starts");
+            assert_ne!(started[1], trace_id);
+        });
+    }
+
     #[test]
     fn copy_forwardable_headers_strips_internal_retry_headers() {
         let upstream = headers([
@@ -225,6 +288,7 @@ mod tests {
         assert_eq!(downstream.get("x-upstream-header").unwrap(), "preserved");
     }
 
+    // D-API-02 (SRD ING-11): every `x-stargate-*` header, any case, is removed on entry and on exit.
     #[test]
     fn control_namespace_is_filtered_in_both_directions() {
         let mut headers = HeaderMap::new();

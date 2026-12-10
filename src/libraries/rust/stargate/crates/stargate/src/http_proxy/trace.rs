@@ -30,6 +30,7 @@ macro_rules! record_fields {
     };
 }
 
+// D-SG-02 (SRD ING-05): the request span takes its parent from the caller's `traceparent`.
 pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
     let span = tracing::info_span!(
         "proxy_openai_request",
@@ -220,6 +221,7 @@ mod tests {
     use opentelemetry::trace::TraceContextExt;
     use opentelemetry_sdk::propagation::TraceContextPropagator;
 
+    // D-SG-02 (SRD ING-05): the caller's traceparent becomes the remote parent.
     #[test]
     fn traceparent_header_extracts_remote_parent_context() {
         global::set_text_map_propagator(TraceContextPropagator::new());

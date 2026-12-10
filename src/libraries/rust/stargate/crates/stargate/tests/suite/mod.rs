@@ -26,6 +26,7 @@ mod proxy_contract;
 mod pylon_pool_path;
 mod quic_forwarding;
 mod registration;
+mod request_contract;
 mod reverse_tunnel;
 mod routing_expressions;
 mod routing_key;

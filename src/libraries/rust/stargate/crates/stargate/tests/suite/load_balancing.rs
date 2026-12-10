@@ -925,6 +925,7 @@ async fn wait_and_widen_load_balancing_prefers_lower_ttft() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09): a request waits for capacity within its `x-max-wait-ms` and is served.
 #[tokio::test]
 async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     let stargate = RunningStargate::start(
@@ -992,6 +993,8 @@ async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09, OVL-04): without `x-max-wait-ms` a timed wait still ends (the 60 s cap
+// bounds it) and the request is served from the later bucket.
 #[tokio::test]
 async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {
     let model = "wait-and-widen-no-header-model";
@@ -1062,6 +1065,8 @@ async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {
     stargate.shutdown().await;
 }
 
+// D-SG-03 (SRD ING-09): a short `x-max-wait-ms` ends the wait early with a 503; a longer one waits
+// and is served.
 #[tokio::test]
 async fn wait_and_widen_cache_affinity_prefers_stable_subset_then_falls_back() {
     let stargate = RunningStargate::start(

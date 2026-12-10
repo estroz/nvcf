@@ -131,6 +131,8 @@ async fn require_upstream_auth(
     if OPEN_PATHS.contains(&request.uri().path()) {
         return next.run(request).await;
     }
+    // D-API-02 (SRD ING-11, SEC-L2-07): the routing inputs of a request are read only after its
+    // sender is verified, and the verified gateway token is removed before the request moves on.
     match auth.verify_authorization(request.headers().get(header::AUTHORIZATION)) {
         Ok(caller) => {
             debug!(

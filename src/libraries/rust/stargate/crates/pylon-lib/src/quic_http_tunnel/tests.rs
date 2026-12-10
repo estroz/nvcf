@@ -3919,6 +3919,10 @@ async fn router_abandons_request(
     engine_dropped.is_ok()
 }
 
+// D-SG-05 (SRD ING-10): the pool proxy (Pylon) drops the engine request when the router abandons
+// the stream, on raw QUIC and WebTransport, in all four engine states, within 3 s. HTTP/3 cancels
+// only on a failed write; the SDD's 1 s release bound is not measured here (the Stargate test
+// `caller_disconnect_cancels_the_engine_request` measures it end to end).
 #[tokio::test]
 async fn tunnel_drops_engine_request_when_router_abandons_stream() {
     let mut still_running = Vec::new();

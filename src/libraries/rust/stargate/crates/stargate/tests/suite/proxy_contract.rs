@@ -1995,6 +1995,7 @@ async fn non_streaming_responses_rejected_by_quic_tunnel() {
     .await;
 }
 
+// D-SG-02 (SRD ING-04): the caller's `x-request-id` reaches the engine through Stargate and Pylon.
 #[tokio::test]
 async fn embeddings_proxy_forwards_opaque_body() {
     let mut fixture = ProxyFixture::start("test-sg-embeddings").await;
@@ -2142,6 +2143,7 @@ async fn assert_non_streaming_rejected(
     fixture.shutdown().await;
 }
 
+// D-API-02 (SRD ING-11): a request without the model input is refused with 400 before routing.
 #[tokio::test]
 async fn missing_model_header_returns_400() {
     assert_missing_model_rejected(
@@ -2180,6 +2182,8 @@ async fn assert_missing_model_rejected(
     finish_stargate(handle).await;
 }
 
+// D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): the required inputs (request ID, model, input
+// tokens) are enforced on every supported endpoint.
 #[tokio::test]
 async fn supported_endpoint_required_proxy_headers_are_enforced() {
     let mut fixture = ProxyFixture::start("test-sg-required-headers").await;
@@ -3830,6 +3834,9 @@ async fn pulsar_missing_input_tokens_header_returns_400() {
         .await;
 }
 
+// D-SG-03 (SRD ING-09): the first-byte deadline (`--quic-request-timeout-ms`) answers 504.
+// D-SG-05 (SRD ING-10): the timed-out attempt is abandoned and the engine request cancelled
+// within the slow engine's remaining time (about 600 ms here).
 #[tokio::test]
 async fn submitted_post_is_not_replayed_after_header_timeout() {
     init_crypto();

@@ -129,11 +129,6 @@ metrics! {
         plain_gauge target_info("target_info", "Target metadata", ["service_version", "service_name", "commit"]);
         gauge registration_stream_connected("registration_stream_connected", "Binary gauge: 1 when a stargate registration stream is connected", ["router"]);
         gauge reverse_tunnel_connected("reverse_tunnel_connected", "Binary gauge: 1 when a reverse QUIC tunnel is connected to a stargate router", ["router"]);
-        gauge l2_stargate_member("l2_stargate_member", "Binary gauge, L2 pool path: 1 when the Stargate replica counts this pool proxy replica a member; refusal is the bounded code of a not-member reason, empty otherwise", ["stargate", "refusal"]);
-        gauge l2_stargate_replicas("l2_stargate_replicas", "L2 pool path: Stargate replicas by what they make of this pool proxy replica (state), and why not a member (refusal, with state not_member only)", ["state", "refusal"]);
-        gauge l2_joined("l2_joined", "Binary gauge, L2 pool path: 1 once this pool proxy replica was a member of a Stargate replica; from then readiness follows Pylon's own state", []);
-        gauge l2_withdrawn("l2_withdrawn", "L2 pool path: why the pool is withdrawn on this pool proxy replica: 1 for the current cause, 0 for the others; all 0 while it is not withdrawn", ["cause"]);
-        gauge l2_withdrawn_generation("l2_withdrawn_generation", "L2 pool path: the declaration generation the pool is withdrawn at on this pool proxy replica (Unix milliseconds); 0 while it is not withdrawn, or withdrawn without a generation", []);
         counter tls_reloads_total("tls_reloads_total", "TLS material reload attempts by material type and result", ["material_type", "result"]);
         gauge tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
     }
@@ -502,44 +497,6 @@ impl PylonMetrics {
     metric_observer!(bool_gauge observe_reverse_tunnel_connected(
         router_addr: &str, connected: bool
     ) => reverse_tunnel_connected[router_addr], connected);
-    // D-PXY-05 (SRD PXY-08, MDL-02): membership stays visible per Stargate replica although
-    // readiness stops following it after the first join.
-    metric_observer!(bool_gauge observe_l2_stargate_member(
-        stargate: &str, refusal: &str, member: bool
-    ) => l2_stargate_member[stargate, refusal], member);
-
-    /// Drops one membership series of a Stargate replica: one the relay role no longer lists,
-    /// or whose refusal changed.
-    pub(crate) fn forget_l2_stargate_member(&self, stargate: &str, refusal: &str) {
-        let _ = self
-            .l2_stargate_member
-            .remove_label_values(&[stargate, refusal]);
-    }
-
-    // D-DEP-12 (SRD MDL-16, OBS-11): Stargate replicas by state and refusal, without their IDs.
-    metric_observer!(count_gauge observe_l2_stargate_replicas(
-        state: &str, refusal: &str, count: usize
-    ) => l2_stargate_replicas[state, refusal], count);
-
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): why the pool is withdrawn.
-    metric_observer!(bool_gauge observe_l2_withdrawn(
-        cause: &str, current: bool
-    ) => l2_withdrawn[cause], current);
-
-    // D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal, for operators.
-    pub(crate) fn observe_l2_withdrawn_generation(&self, value: i64) {
-        let no_labels: [&str; 0] = [];
-        self.l2_withdrawn_generation
-            .with_label_values(&no_labels)
-            .set(value);
-    }
-
-    pub(crate) fn observe_l2_joined(&self, joined: bool) {
-        let no_labels: [&str; 0] = [];
-        self.l2_joined
-            .with_label_values(&no_labels)
-            .set(i64::from(joined));
-    }
 
     #[inline]
     pub fn retryable_responses_total(
@@ -799,10 +756,10 @@ owned_task_handle!(MetricsServerHandle);
 /// turns back.
 ///
 /// On the projected-token pool path (`crate::l2`, SDD 3.5, D-PXY-05) readiness
-/// waits for the first membership: 503 until a Stargate replica first counts
-/// this replica a member. From then on it follows Pylon's own state (the
-/// engine serves a model, the replica is not draining or withdrawn), whatever
-/// the Stargate replicas or the replica list do ([`Self::set_ready`]).
+/// waits for the first connected tunnel: 503 until Stargate first accepts one
+/// of this replica's tunnels. From then on it follows Pylon's own state (the
+/// engine serves a model, the replica is not draining and has a declaration),
+/// whatever the Stargate replicas or the replica list do ([`Self::set_ready`]).
 #[derive(Clone, Debug, Default)]
 pub struct StartupReadiness(Arc<AtomicBool>);
 

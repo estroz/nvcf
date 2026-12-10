@@ -22,7 +22,13 @@ mod lifecycle;
 mod load_balancing;
 mod model_routing;
 mod multi_model;
+mod pool_relay;
 mod proxy_contract;
+// D-PRL-09 (SRD PRL-01, PSA-10): Pylon's pool path still embeds the relay role that wire protocol 4
+// removed (pool-link `relay`), so a protocol 4 Stargate refuses its control stream. Its end-to-end
+// tests come back with the Pylon relay (Pylon relay workstream); `pool_relay` covers Stargate's
+// side of protocol 4 with pool-link's relay and proxies.
+#[cfg(any())]
 mod pylon_pool_path;
 mod quic_forwarding;
 mod registration;

@@ -918,6 +918,15 @@ class L2PathTest(unittest.TestCase):
         self.assertEqual(urls, ["http://127.0.0.1:41001/debug/state", "http://127.0.0.1:42000/debug/state"])
         self.assertEqual(l2.STARGATE_DEBUG_PORT, 8001)
 
+    def test_a_closed_forward_forgets_its_debug_port(self):
+        fwd = l2.Forward.__new__(l2.Forward)
+        fwd.ports = {8000: 41000, l2.STARGATE_DEBUG_PORT: 41001}
+        fwd.proc = mock.Mock()
+        fwd.proc.stdout = mock.Mock()
+        with mock.patch.dict(l2.DEBUG_PORTS, {41000: 41001, 43000: 43001}, clear=True):
+            fwd.close()
+            self.assertEqual(l2.DEBUG_PORTS, {43000: 43001})
+
     def test_l2_only_scenarios_refuse_legacy_mode(self):
         for name in ("conversation", "replica-shutdown", "pool-withdraw", "stateful", "coverage"):
             with self.assertRaises(l2.L2Error, msg=name) as cm:

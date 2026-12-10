@@ -1953,6 +1953,8 @@ class Forward:
         self._ready.set()  # process exited: unblock the constructor
 
     def close(self):
+        if DEBUG_PORTS.get(self.ports.get(8000)) == self.ports.get(STARGATE_DEBUG_PORT):
+            DEBUG_PORTS.pop(self.ports.get(8000), None)
         self.proc.terminate()
         with contextlib.suppress(Exception):
             self.proc.wait(timeout=5)

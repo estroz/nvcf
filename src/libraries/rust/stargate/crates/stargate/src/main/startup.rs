@@ -30,13 +30,15 @@ use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
 use stargate::drains::{DrainConfig, DrainSourceConfig};
-use stargate::operator_api::{is_restricted_debug_listen_addr, parse_debug_listen_addr};
+use stargate::operator_api::{
+    PoolMetricsListener, is_restricted_debug_listen_addr, parse_debug_listen_addr,
+};
 use stargate::proxy::{
     PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
     ReverseTunnelLiveness,
 };
 use stargate::replica_discovery::{
-    PeerSniTemplate, ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+    PeerSniTemplate, ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig, pool_split_grace,
 };
 use stargate::runtime::{
     BoundStargateListeners, ReverseTunnelConfig, StargateRuntime, StargateRuntimeConfig,
@@ -269,6 +271,8 @@ pub(super) fn runtime_config_from_args(
         http_listen_addr: args.http_listen_addr.parse()?,
         metrics_listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], args.metrics_port))),
         debug_listen_addr: debug_listen_addr_from_args(args)?,
+        pool_metrics_listener: PoolMetricsListener::parse(&args.pool_metrics_listener)
+            .map_err(|error| anyhow::anyhow!("invalid --pool-metrics-listener: {error}"))?,
         advertise_addr: args.advertise_addr,
         stargate_discovery_dns_name: args.stargate_discovery_dns_name.clone(),
         // `--remote-region` URLs are remote Watch URLs too.
@@ -394,6 +398,11 @@ pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStarg
         follow_peer_replica_state: args.follow_peer_replica_state,
         follow_remote_regions: args.follow_remote_regions,
         pool_coverage_grace: Duration::from_millis(args.pool_coverage_grace_ms),
+        // D-DSC-05 (SRD DSC-05, OBS-11): a split may legitimately last one lease.
+        pool_split_grace: pool_split_grace(
+            Duration::from_millis(args.pool_coverage_grace_ms),
+            Duration::from_millis(args.pool_lease_ms),
+        ),
         remote_regions: args
             .remote_region
             .iter()

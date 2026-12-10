@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use prometheus::Registry;
 use tracing::info;
 
 use stargate_forwarding::ForwardingResolver;
@@ -66,6 +67,9 @@ pub struct StargateRuntimeConfig {
     /// listener separate from the proxy (SDD 3.8, D-API-06). The binary defaults it to
     /// loopback (`operator_api::DEFAULT_DEBUG_LISTEN_ADDR`); `None` serves no `/debug/state`.
     pub debug_listen_addr: Option<SocketAddr>,
+    /// Where the pool and model series are served: the metrics port, or only the operator
+    /// listener, which must then be on (D-API-06, SRD SEC-L2-09).
+    pub pool_metrics_listener: crate::operator_api::PoolMetricsListener,
     /// Discovery address before hostname rendering; outside Kubernetes this is usually `WatchStargates.stargates[*].advertise_addr`.
     pub advertise_addr: SocketAddr,
     /// Peer-discovery DNS name; in Kubernetes this must be the headless Service publishing warming and ready peers.
@@ -324,6 +328,12 @@ impl StargateRuntime {
         let http_listen_addr = self.listeners.http_addr();
         let metrics_listen_addr = self.listeners.metrics_addr();
         let debug_listen_addr = self.listeners.debug_addr();
+        let pool_metrics_on_operator_listener =
+            self.config.pool_metrics_listener == crate::operator_api::PoolMetricsListener::Operator;
+        ensure!(
+            !pool_metrics_on_operator_listener || debug_listen_addr.is_some(),
+            "--pool-metrics-listener operator needs the operator listener (--debug-listen-addr)"
+        );
         let BoundStargateListeners {
             grpc_listener,
             model_discovery_listener,
@@ -431,10 +441,17 @@ impl StargateRuntime {
                 .with_deregistered_model_grace(self.config.deregistered_model_grace)
                 .with_drains(drains.clone()),
         );
-        // D-API-06 (SRD OBS-05, SEC-L2-09): the pool and model series, computed at scrape time.
-        crate::operator_api::register_pool_metrics(&metrics, &shared_state)
-            .inspect_err(|_| tasks.begin_shutdown())
-            .context("failed to register the pool and model metrics")?;
+        // D-API-06 (SRD OBS-05, SEC-L2-09): the pool and model series, computed at scrape time,
+        // on the metrics port or only on the restricted operator listener.
+        let operator_metrics = pool_metrics_on_operator_listener.then(|| Arc::new(Registry::new()));
+        let metrics_registry = metrics.registry();
+        crate::operator_api::register_pool_metrics(
+            operator_metrics.as_deref().unwrap_or(&metrics_registry),
+            metrics.prefix(),
+            &shared_state,
+        )
+        .inspect_err(|_| tasks.begin_shutdown())
+        .context("failed to register the pool and model metrics")?;
         // D-SG-23 (SRD MDL-07, DSC-11), D-PERF-03 (SRD PER-07): every drain-set change reaches
         // every pool in one pass.
         tasks
@@ -556,7 +573,8 @@ impl StargateRuntime {
             },
         };
         // D-API-06 (SRD OBS-05, SEC-L2-09): `/debug/state` only on the restricted listener.
-        let debug_router = crate::operator_api::make_debug_router(app_state.clone());
+        let debug_router =
+            crate::operator_api::make_debug_router(app_state.clone(), operator_metrics);
         let proxy_router = make_router(app_state);
         // D-SEC-01 (SRD SEC-L2-01): optional gateway authentication on inference routes.
         let proxy_router =
@@ -815,6 +833,7 @@ mod tests {
             http_listen_addr: "127.0.0.1:0".parse().unwrap(),
             metrics_listen_addr: None,
             debug_listen_addr: None,
+            pool_metrics_listener: Default::default(),
             advertise_addr: "127.0.0.1:0".parse().unwrap(),
             stargate_discovery_dns_name: "localhost".to_string(),
             remote_watch_stargate_urls: Vec::new(),
@@ -951,6 +970,95 @@ mod tests {
         let list = handle.replica_list.clone().unwrap().current();
         assert_eq!(list.self_entry().stargate_id, "us-east/sg-0");
         assert_eq!(handle.ack_stargate_id, list.self_entry().stargate_id);
+        handle.begin_shutdown();
+        assert!(handle.wait_for_shutdown(Duration::from_secs(10)).await);
+    }
+
+    // D-API-06 (SRD OBS-05, SEC-L2-09): with `--pool-metrics-listener operator` the pool and
+    // model series leave the metrics port's registry and are served at `/metrics` on the
+    // restricted listener, which must then be on.
+    #[tokio::test]
+    async fn pool_metrics_can_be_served_only_on_the_operator_listener() {
+        use crate::operator_api::PoolMetricsListener;
+        use crate::routing_state::{MemberAdmission, MemberAnnouncement};
+
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let start = |debug: bool| {
+            let mut config = test_runtime_config("sg-pool-metrics");
+            config.debug_listen_addr = debug.then(|| "127.0.0.1:0".parse().unwrap());
+            config.pool_metrics_listener = PoolMetricsListener::Operator;
+            let listeners = BoundStargateListeners::bind(&mut config).unwrap();
+            let discovery = Box::new(crate::discovery::SelfOnlyDiscovery::new(
+                config.advertise_addr,
+                config.stargate_id.clone(),
+                config.http_listen_addr.port(),
+            ));
+            StargateRuntime::new(config, discovery, listeners, None).start()
+        };
+        let error = start(false)
+            .await
+            .err()
+            .expect("needs the operator listener");
+        assert!(
+            error
+                .to_string()
+                .contains("--pool-metrics-listener operator"),
+            "{error}"
+        );
+
+        let handle = start(true).await.expect("runtime starts");
+        let admitted = handle
+            .state
+            .pools()
+            .admit(
+                MemberAdmission {
+                    pool_id: "c1/ns/pool",
+                    replica_id: "r1",
+                    incarnation: 1,
+                    routing_key: None,
+                    declaration_generation: None,
+                },
+                |_| false,
+            )
+            .unwrap();
+        handle.state.pools().announce(
+            &admitted.member,
+            MemberAnnouncement {
+                models: ["m".to_owned()].into(),
+                cluster_id: "c1".to_owned(),
+                region: "r1".to_owned(),
+                ..MemberAnnouncement::default()
+            },
+        );
+        assert!(
+            handle
+                .metrics
+                .registry()
+                .gather()
+                .iter()
+                .all(|family| !family.name().starts_with("stargate_l2_pool_")
+                    && !family.name().starts_with("stargate_l2_model_")),
+            "not on the metrics port"
+        );
+        let body = reqwest::get(format!(
+            "http://{}/metrics",
+            handle.debug_addr().expect("operator listener")
+        ))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+        assert!(
+            body.contains(
+                r#"stargate_l2_pool_info{cluster="c1",model="m",pool_id="c1/ns/pool",region="r1",routing_key=""} 1"#
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("stargate_l2_model_pools{model=\"m\"} 1"),
+            "{body}"
+        );
         handle.begin_shutdown();
         assert!(handle.wait_for_shutdown(Duration::from_secs(10)).await);
     }

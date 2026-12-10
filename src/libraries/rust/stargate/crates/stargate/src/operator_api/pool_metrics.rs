@@ -28,6 +28,7 @@
 //! | `l2_pool_members` | `pool_id`, `model` | Members (control streams) announcing the model |
 //! | `l2_pool_tunnels` | `pool_id`, `model` | The pool's open serving tunnels on this replica (tunnels carry every model of the pool) |
 //! | `l2_pool_view_age_seconds` | `pool_id`, `signal` (`readiness`, `load`) | Age of the oldest value held for the pool, over its members and models; absent with no value |
+//! | `l2_pool_view_missing` | `pool_id`, `signal` | Member and announced-model pairs holding no value for the signal; 0 when every one does |
 //! | `l2_model_pools` | `model` | Pools with a member that serve the model |
 //! | `l2_model_pools_draining` | `model` | Of those, the draining ones |
 //! | `l2_model_drained_pool_share` | `model` | Draining over serving pools, 0 to 1 |
@@ -60,10 +61,22 @@
 //! announces (pool-link caps the models per hello), not by a registry list.
 //!
 //! Design note (D-API-06): the SDD names the pool's attributes `cluster` and `region`, which are
-//! also common external labels of a Prometheus. A metrics pipeline that adds the scraping
-//! replica's own cluster or region must use other names (for example `stargate_cluster`,
-//! `stargate_region`), or those external labels and the pool's labels collide (Prometheus keeps
-//! the series' own value).
+//! also common names for the scraping side's own labels. A target label of the same name (scrape
+//! configuration or relabelling, `honor_labels: false`) makes Prometheus rename the series'
+//! label to `exported_cluster` / `exported_region`; an external label of the same name leaves
+//! the series' value in Prometheus, while Thanos and Mimir apply their own conflict rules. The
+//! scraping side must name its own cluster and region otherwise (for example
+//! `stargate_cluster`, `stargate_region`) or scrape with `honor_labels: true`; readers that
+//! select by these labels (the drain impact job) fail closed on an empty or `exported_*` one.
+//!
+//! Design note (D-OBS-04): a value never received has no age, so `l2_pool_view_age_seconds`
+//! alone would make a pool with a silent member or model look fresh; `l2_pool_view_missing`
+//! counts the member and model pairs without a value, and an SLO-05 sample is fresh only when
+//! it is 0 and the age is below the freshness window (`routing_state::view_age`).
+//!
+//! These series name pools, models and routing keys, and the metrics port has no
+//! authentication: it must be reachable only by the collector (SRD SEC-L2-09), or the series
+//! are served only on the restricted operator listener (`--pool-metrics-listener operator`).
 
 use std::sync::{Arc, Weak};
 use std::time::Instant;
@@ -71,10 +84,9 @@ use std::time::Instant;
 use parking_lot::Mutex;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
-use prometheus::{GaugeVec, IntGaugeVec, Opts};
+use prometheus::{GaugeVec, IntGaugeVec, Opts, Registry};
 
 use crate::drains::debug::model_impact;
-use crate::metrics::StargateMetrics;
 use crate::routing_state::{StargateState, VIEW_SIGNALS};
 
 /// The pool and model series, filled from the pool view on every scrape.
@@ -90,6 +102,7 @@ pub(crate) struct PoolMetricsCollector {
     pool_members: IntGaugeVec,
     pool_tunnels: IntGaugeVec,
     pool_view_age: GaugeVec,
+    pool_view_missing: IntGaugeVec,
     model_pools: IntGaugeVec,
     model_pools_draining: IntGaugeVec,
     model_drained_pool_share: GaugeVec,
@@ -103,17 +116,14 @@ const POOL_MODEL: [&str; 2] = ["pool_id", "model"];
 const MODEL: [&str; 1] = ["model"];
 
 // D-API-06 (SRD OBS-05, SEC-L2-09): the pool and model series of the operator read API.
-/// Registers the pool and model series of `state`'s pool view in `metrics`' registry.
+/// Registers the pool and model series of `state`'s pool view, named with `prefix`, in
+/// `registry`: the metrics port's (`StargateMetrics::registry`) or the operator listener's.
 pub(crate) fn register_pool_metrics(
-    metrics: &StargateMetrics,
+    registry: &Registry,
+    prefix: &str,
     state: &Arc<StargateState>,
 ) -> anyhow::Result<()> {
-    metrics
-        .registry()
-        .register(Box::new(PoolMetricsCollector::new(
-            metrics.prefix(),
-            state,
-        )?))?;
+    registry.register(Box::new(PoolMetricsCollector::new(prefix, state)?))?;
     Ok(())
 }
 
@@ -166,6 +176,14 @@ impl PoolMetricsCollector {
                     "l2_pool_view_age_seconds",
                     "Age of the oldest value this replica holds for the pool, by signal \
                      (readiness: status and admission; load: stats)",
+                ),
+                &["pool_id", "signal"],
+            )?,
+            pool_view_missing: IntGaugeVec::new(
+                opts(
+                    "l2_pool_view_missing",
+                    "Member and announced-model pairs of the pool holding no value for the signal; \
+                     a view age sample is fresh only when this is 0",
                 ),
                 &["pool_id", "signal"],
             )?,
@@ -224,12 +242,13 @@ impl PoolMetricsCollector {
         })
     }
 
-    fn int_vecs(&self) -> [&IntGaugeVec; 7] {
+    fn int_vecs(&self) -> [&IntGaugeVec; 8] {
         [
             &self.pool_info,
             &self.pool_draining,
             &self.pool_members,
             &self.pool_tunnels,
+            &self.pool_view_missing,
             &self.model_pools,
             &self.model_pools_draining,
             &self.model_without_capacity,
@@ -281,13 +300,21 @@ impl PoolMetricsCollector {
                     .with_label_values(&pool_model)
                     .set(pool_tunnels);
             }
-            // D-OBS-04 (SRD SLO-05): the view age per pool and signal.
-            for (signal, age) in VIEW_SIGNALS.iter().zip(report.view.ages(now)) {
+            // D-OBS-04 (SRD SLO-05): the view age per pool and signal, and the values missing
+            // from it.
+            for ((signal, age), missing) in VIEW_SIGNALS
+                .iter()
+                .zip(report.view.ages(now))
+                .zip(report.view_missing)
+            {
                 if let Some(age) = age {
                     self.pool_view_age
                         .with_label_values(&[pool_id, signal])
                         .set(age.as_secs_f64());
                 }
+                self.pool_view_missing
+                    .with_label_values(&[pool_id, signal])
+                    .set(count(missing));
             }
         }
         // D-SG-23 (SRD MDL-20): the per-model impact, as `/debug/state` `drains.models`.
@@ -366,6 +393,7 @@ mod tests {
     use super::*;
     use crate::drains::DrainSourceKind;
     use crate::drains::tests::{configmap, enabled, entry_yaml};
+    use crate::metrics::StargateMetrics;
     use crate::routing_state::{
         AdmittedMember, MemberAdmission, MemberAnnouncement, Observation, ViewObservations,
     };
@@ -406,7 +434,7 @@ mod tests {
     fn label_names(name: &str) -> &'static [&'static str] {
         match name {
             "l2_pool_info" => &["pool_id", "cluster", "region", "routing_key", "model"],
-            "l2_pool_view_age_seconds" => &["pool_id", "signal"],
+            "l2_pool_view_age_seconds" | "l2_pool_view_missing" => &["pool_id", "signal"],
             name if name.starts_with("l2_pool_") => &POOL_MODEL,
             _ => &MODEL,
         }
@@ -466,7 +494,7 @@ mod tests {
         let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
         let state =
             Arc::new(StargateState::new_with_metrics(metrics.clone()).with_drains(drains.clone()));
-        register_pool_metrics(&metrics, &state).unwrap();
+        register_pool_metrics(&metrics.registry(), metrics.prefix(), &state).unwrap();
         drains.apply_read(
             DrainSourceKind::Managed,
             Some(&configmap(&[(
@@ -486,10 +514,14 @@ mod tests {
         r1.member.set_observed(ViewObservations {
             readiness: observed(2),
             load: observed(5),
+            readiness_held: 2,
+            load_held: 1,
         });
         r2.member.set_observed(ViewObservations {
             readiness: observed(1),
             load: None,
+            readiness_held: 1,
+            load_held: 0,
         });
         let tunnels = state.pools().tunnels();
         let _tunnels = [
@@ -550,6 +582,17 @@ mod tests {
             "the oldest member's"
         );
         assert!((5.0..6.0).contains(&ages["c1/ns/pool|load"]));
+        // D-OBS-04 (SRD SLO-05): values a member or model never reported are counted: r1 holds
+        // no load for n, r2 none for m; c2's member reported nothing.
+        assert_eq!(
+            series(&metrics, "l2_pool_view_missing"),
+            values(&[
+                ("c1/ns/pool|load", 2.0),
+                ("c1/ns/pool|readiness", 0.0),
+                ("c2/ns/pool|load", 1.0),
+                ("c2/ns/pool|readiness", 1.0),
+            ])
+        );
 
         assert_eq!(
             series(&metrics, "l2_model_pools"),
@@ -610,13 +653,91 @@ mod tests {
         );
     }
 
+    // D-API-06 (SRD OBS-05), D-SG-23 (SRD MDL-20): the model series are `/debug/state`'s
+    // `drains.models`, number for number (absent where the share is null), and the models with
+    // `l2_model_without_capacity` 1 are `drains.models_without_capacity`, as many as the
+    // incrementally kept `l2_models_without_capacity` counts.
+    #[test]
+    fn model_series_match_the_debug_state_impact() {
+        let metrics = StargateMetrics::new().unwrap();
+        let drains = enabled(Duration::from_secs(300), Some(metrics.clone()));
+        let state =
+            Arc::new(StargateState::new_with_metrics(metrics.clone()).with_drains(drains.clone()));
+        register_pool_metrics(&metrics.registry(), metrics.prefix(), &state).unwrap();
+        drains.apply_read(
+            DrainSourceKind::Managed,
+            Some(&configmap(&[(
+                "two",
+                entry_yaml("{clusters: [c1, c3]}", None, None),
+            )])),
+        );
+        drains.apply_read(DrainSourceKind::BreakGlass, None);
+        let c1 = join(&state, "c1/ns/pool", "r1", None, &["m", "n"]);
+        let c2 = join(&state, "c2/ns/pool", "r1", None, &["m"]);
+        let _c3 = join(&state, "c3/ns/pool", "r1", None, &["n", "o"]);
+        c1.member
+            .set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 400.0)].into());
+        c2.member.set_capacity([("m".to_owned(), 3000.0)].into());
+
+        let debug = serde_json::to_value(crate::drains::debug::drains_debug(&state)).unwrap();
+        let models = debug["models"].as_array().unwrap();
+        assert_eq!(models.len(), 3);
+        for (field, name) in [
+            ("pools", "l2_model_pools"),
+            ("pools_draining", "l2_model_pools_draining"),
+            ("drained_pool_share", "l2_model_drained_pool_share"),
+            ("capacity_input_tps", "l2_model_capacity_input_tps"),
+            (
+                "capacity_input_tps_draining",
+                "l2_model_capacity_input_tps_draining",
+            ),
+            ("drained_capacity_share", "l2_model_drained_capacity_share"),
+        ] {
+            let expected: BTreeMap<String, f64> = models
+                .iter()
+                .filter_map(|model| {
+                    let value = model[field].as_f64()?;
+                    Some((model["model"].as_str().unwrap().to_owned(), value))
+                })
+                .collect();
+            assert_eq!(
+                series(&metrics, name),
+                expected,
+                "{name} vs drains.models {field}"
+            );
+        }
+        assert!(
+            !series(&metrics, "l2_model_drained_capacity_share").contains_key("o"),
+            "o reports no capacity: null in /debug/state, absent here"
+        );
+
+        let without: Vec<String> = series(&metrics, "l2_model_without_capacity")
+            .into_iter()
+            .filter(|(_, value)| *value == 1.0)
+            .map(|(model, _)| model)
+            .collect();
+        assert_eq!(without, ["n", "o"]);
+        assert_eq!(
+            serde_json::to_value(&without).unwrap(),
+            debug["models_without_capacity"]
+        );
+        let incremental = metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "stargate_l2_models_without_capacity")
+            .map(|family| family.get_metric()[0].get_gauge().value())
+            .unwrap();
+        assert_eq!(incremental, without.len() as f64);
+    }
+
     // D-API-06 (SRD OBS-05): a model without a fresh capacity value has no pool capacity series
     // and no drained capacity share; a pool in its lease keeps its info with no members.
     #[test]
     fn unknown_capacity_and_leased_pools() {
         let metrics = StargateMetrics::new().unwrap();
         let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
-        register_pool_metrics(&metrics, &state).unwrap();
+        register_pool_metrics(&metrics.registry(), metrics.prefix(), &state).unwrap();
         let member = join(&state, "c1/ns/pool", "r1", None, &["m"]);
         assert!(series(&metrics, "l2_pool_capacity_input_tps").is_empty());
         assert!(series(&metrics, "l2_model_drained_capacity_share").is_empty());
@@ -654,7 +775,7 @@ mod tests {
     fn a_dropped_state_yields_no_series() {
         let metrics = StargateMetrics::new().unwrap();
         let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
-        register_pool_metrics(&metrics, &state).unwrap();
+        register_pool_metrics(&metrics.registry(), metrics.prefix(), &state).unwrap();
         let _member = join(&state, "c1/ns/pool", "r1", None, &["m"]);
         assert_eq!(series(&metrics, "l2_pool_info").len(), 1);
         drop(_member);

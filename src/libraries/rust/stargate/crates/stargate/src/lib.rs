@@ -92,7 +92,7 @@ pub mod replica_discovery {
     pub use crate::control_plane::{
         DEFAULT_MAX_UNAUTHENTICATED_WATCHES, DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
         DEFAULT_POOL_COVERAGE_GRACE, DEFAULT_REMOTE_STARTUP_WAIT, PeerSniTemplate,
-        ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+        ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig, pool_split_grace,
     };
 }
 

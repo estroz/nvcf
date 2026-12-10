@@ -245,15 +245,23 @@ impl ReplicaShares {
 
     // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the view age per signal.
     /// The oldest value this replica holds per signal over `announced` (stale ones included:
-    /// their age keeps growing); `None` for a signal no announced model has a value for.
+    /// their age keeps growing), and how many announced models hold one: `readiness` when the
+    /// model's share has a status, `load` when its stats have the load counters routing needs.
     pub(crate) fn observations(&self, announced: &BTreeSet<String>) -> ViewObservations {
         announced
             .iter()
             .filter_map(|model| self.models.get(model))
             .fold(ViewObservations::default(), |oldest, state| {
+                let readiness = state.share.status.is_some();
+                let stats = &state.share.stats;
+                let load = stats.queue_size.is_some()
+                    && stats.queued_input_size.is_some()
+                    && stats.num_running_queries.is_some();
                 oldest.oldest(ViewObservations {
-                    readiness: Some(state.state_observed),
-                    load: Some(state.stats_observed),
+                    readiness: readiness.then_some(state.state_observed),
+                    load: load.then_some(state.stats_observed),
+                    readiness_held: usize::from(readiness),
+                    load_held: usize::from(load),
                 })
             })
     }
@@ -510,6 +518,21 @@ mod tests {
             shares.observations(&announced(&["silent"])),
             ViewObservations::default()
         );
+        let view = shares.observations(&models);
+        assert_eq!(
+            view.missing(models.len()),
+            [1, 1],
+            "the silent model holds no value"
+        );
+
+        // A share without a status or without the load counters holds no value for that signal.
+        let mut no_status = active("n", 1);
+        no_status.status = None;
+        no_status.stats.as_mut().unwrap().num_running_queries = None;
+        shares.apply(&update(vec![no_status], None), &models, later);
+        let view = shares.observations(&models);
+        assert_eq!((view.readiness_held, view.load_held), (1, 1));
+        assert_eq!(view.missing(models.len()), [2, 2]);
     }
 
     // D-PRL-03 (SRD PRL-03): unannounced entries are ignored and counted; a missing load

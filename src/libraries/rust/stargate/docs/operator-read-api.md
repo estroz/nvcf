@@ -29,7 +29,10 @@ OBS-11.
 ## Pool and Model Metrics
 
 Scraped from the metrics port (`--metrics-port`, 9090 in the chart), or pushed
-over OTLP by a collector that scrapes it. Prefix `stargate_` (`--metrics-prefix`).
+over OTLP by a collector that scrapes it; with `--pool-metrics-listener operator`
+they are served on the restricted listener instead
+([Restricting the series](#restricting-the-series)). Prefix `stargate_`
+(`--metrics-prefix`).
 Every series is per replica: each replica reports its own view. Series are
 computed when scraped, from one copy of the pool view, so a pool that leaves
 the view leaves every series at the next scrape.
@@ -42,6 +45,7 @@ the view leaves every series at the next scrape.
 | `l2_pool_members` | Gauge | `pool_id`, `model` | Members (accepted control streams) announcing the model |
 | `l2_pool_tunnels` | Gauge | `pool_id`, `model` | The pool's open serving tunnels on this replica, the same for each of its models |
 | `l2_pool_view_age_seconds` | Gauge | `pool_id`, `signal` | Age of the oldest value held for the pool over its members and models: `readiness` (status and admission) or `load` (stats); absent while no value is held |
+| `l2_pool_view_missing` | Gauge | `pool_id`, `signal` | Member and announced-model pairs of the pool that hold no value for the signal; 0 when every one does |
 | `l2_model_pools` | Gauge | `model` | Pools with a member that serve the model |
 | `l2_model_pools_draining` | Gauge | `model` | Of those, the draining ones |
 | `l2_model_drained_pool_share` | Gauge | `model` | Draining over serving pools, 0 to 1 |
@@ -75,15 +79,43 @@ The per-model numbers are exactly those of `/debug/state` `drains.models`
   `--allow-undeclared-models`, it is bounded only by what the pool announces.
 - `signal` is `readiness` or `load`.
 
+### View Age
+
+A member holds a `readiness` value for a model once a `stateUpdate` entry gave
+the model a status, and a `load` value once its stats carried the load counters
+routing needs (`queue_size`, `queued_input_size`, `num_running_queries`). A
+value's age is its age when Stargate received it (the proxy's observation time
+against Stargate's clock, never negative) plus the time since, the rule
+freshness uses (D-SG-07). A stale value is still held and its age keeps growing.
+
+`l2_pool_view_age_seconds` is the oldest held value per pool and signal. A value
+that was never received has no age, so the age alone would make a pool where one
+member or one model never reported look fresh; `l2_pool_view_missing` counts
+those. A sample of the view freshness SLI (SLO-05, D-OBS-04) is fresh when, for
+the pool and signal, `l2_pool_view_missing` is 0 and `l2_pool_view_age_seconds`
+is below the freshness window (`--pool-state-freshness-ms`, 5 s by default).
+
 Nothing is taken from a request, a conversation or a frame field the registry
 does not bound, so clients cannot add series (SEC-L2-09). The metrics backend
 holds pool, model and routing-key names, so restrict access to it.
 
 The pool's attributes are named `cluster` and `region`, as in the SDD and in
-drain selectors. Those are also common Prometheus external labels: give the
-scraping replica's own cluster and region other names in the metrics pipeline
-(for example `stargate_cluster` and `stargate_region`), or the two collide and
-Prometheus keeps the series' own value. The queries below assume
+drain selectors. Those are also common names for the scraping side's own
+labels, and a collision changes the series:
+
+- a target label of the same name (from the scrape configuration or
+  relabelling, with `honor_labels: false`, the default) makes Prometheus rename
+  the series' own label to `exported_cluster` or `exported_region`, and
+  `cluster` or `region` then holds the target's value;
+- an external label of the same name (Prometheus `external_labels`, a Thanos
+  sidecar, Mimir) does not replace the series' value in Prometheus, but Thanos
+  and Mimir have their own rules for conflicts with their external labels.
+
+So give the scraping side's cluster and region other names (for example
+`stargate_cluster` and `stargate_region`), or scrape Stargate with
+`honor_labels: true`. Readers that select by these labels must check them: the
+drain impact job fails closed on a pool series whose `cluster` or `region` is
+empty or that carries an `exported_*` label. The queries below assume
 `stargate_region` for the replica's region.
 
 ### Examples
@@ -100,9 +132,18 @@ sum by (stargate_region, model) (
   max by (stargate_region, pool_id, model) (stargate_l2_pool_capacity_input_tps)
 )
 
-# View freshness SLI (SLO-05, 5 s window): share of pools whose load is fresh.
+# View freshness SLI (SLO-05, 5 s window), signal load: per pool, 1 when every replica of
+# the region holds a value for every member and model (missing 0) and the oldest is younger
+# than 5 s, else 0 (no value at all counts as not fresh); averaged over the region's pools.
 avg by (stargate_region) (
-  max by (stargate_region, pool_id) (stargate_l2_pool_view_age_seconds{signal="load"}) < bool 5
+  min by (stargate_region, pool_id) (
+    (stargate_l2_pool_view_missing{signal="load"} == bool 0)
+    * on (instance, pool_id)
+    (
+      (stargate_l2_pool_view_age_seconds{signal="load"} < bool 5)
+      or on (instance, pool_id) (0 * stargate_l2_pool_view_missing{signal="load"})
+    )
+  )
 )
 
 # Alert input (MDL-20): a model with no capacity on some replica.
@@ -110,7 +151,30 @@ max by (stargate_region, model) (stargate_l2_model_without_capacity) == 1
 ```
 
 At the SRD OQ-6 scale this is a few thousand series per replica: five per pool
-and model, two per pool and seven per model.
+and model, four per pool and seven per model.
+
+## Restricting the Series
+
+The metrics port binds `0.0.0.0` with no authentication. These series name
+pools, models and routing keys (as some request series already do, for example
+`requests_total{routing_key, model}`), so the port must be reachable only by
+the metrics collector (SEC-L2-09). Either:
+
+- keep `--pool-metrics-listener metrics` (the default) and allow the metrics
+  port only from the collector with a NetworkPolicy; or
+- set `--pool-metrics-listener operator` (env `STARGATE_POOL_METRICS_LISTENER`):
+  the `l2_pool_*` and `l2_model_*` series leave the metrics port and are served
+  only at `GET /metrics` on the restricted operator listener (loopback by
+  default), for a collector inside the Pod (for example an OpenTelemetry
+  collector sidecar that pushes over OTLP). Stargate refuses to start with
+  `operator` when the operator listener is `off`.
+
+| Option | Environment variable | Default | Effect |
+| --- | --- | --- | --- |
+| `--pool-metrics-listener` | `STARGATE_POOL_METRICS_LISTENER` | `metrics` | `metrics`: the pool and model series are on `--metrics-port`; `operator`: only on the operator listener at `/metrics` |
+
+Either way the metrics backend holds these names, so restrict access to it
+too.
 
 ## `/debug/state` on the Restricted Listener
 
@@ -118,7 +182,7 @@ and model, two per pool and seven per model.
 
 | Option | Environment variable | Default | Effect |
 | --- | --- | --- | --- |
-| `--debug-listen-addr` | `STARGATE_DEBUG_LISTEN_ADDR` | `127.0.0.1:8001` | `IP:PORT` of the operator listener; `off` (or empty) disables it |
+| `--debug-listen-addr` | `STARGATE_DEBUG_LISTEN_ADDR` | `127.0.0.1:8001` | `IP:PORT` of the operator listener; `off` (or empty) disables it. Two processes on one host need different values |
 
 The default is loopback, so in Kubernetes the endpoint is reachable only from
 inside the Pod. Read it with:
@@ -158,8 +222,8 @@ l2-e2e harness port-forwards 8001 next to 8000.
 - A pool remembered after it left the view (for drains) is not exported: it
   has no members, tunnels or capacity on the replica.
 - `l2_pool_view_age_seconds` is the oldest value per pool and signal, so one
-  stale member makes the pool's sample stale; a value that is never received
-  has no age (the pool still has `l2_pool_info`).
+  stale member makes the pool's sample stale; values never received are counted
+  in `l2_pool_view_missing` instead, since they have no age.
 - Drain completion stays in `/debug/state` only.
 
 ## Not Covered Yet

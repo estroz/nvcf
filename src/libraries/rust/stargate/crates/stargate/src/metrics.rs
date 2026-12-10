@@ -164,7 +164,7 @@ define_stargate_metrics! {
         // D-DSC-05 (SRD DSC-05, OBS-11): listed replicas a pool has not reached within the grace.
         pool_coverage_missing_stargates("pool_coverage_missing_stargates", "Listed Stargate replicas a pool with a member here has not reached for longer than the coverage grace", ["pool_id"]);
         // D-DSC-05 (SRD DSC-05, OBS-11): announcement and serving tunnels disagree past the grace.
-        pool_coverage_split("pool_coverage_split", "1 while a pool's announcement and its serving tunnels on this replica have disagreed for longer than the coverage grace, by kind: announcement_without_tunnels or tunnels_without_announcement", ["pool_id", "kind"]);
+        pool_coverage_split("pool_coverage_split", "1 while a pool's announcement and its serving tunnels on this replica have disagreed for longer than the split grace (coverage grace plus pool lease), by kind: announcement_without_tunnels or tunnels_without_announcement", ["pool_id", "kind"]);
         // D-DSC-01 (SRD DSC-01): open WatchStargates streams by list view.
         watch_stargates_active_streams("watch_stargates_active_streams", "Open WatchStargates streams, by list view", ["view"]);
         // D-DSC-04 (SRD DSC-09): remote region sources serving their last known list.

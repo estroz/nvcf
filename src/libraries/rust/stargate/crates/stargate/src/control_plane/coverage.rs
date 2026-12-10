@@ -51,8 +51,9 @@
 //!
 //! The same evaluation compares, per pool, its announcement here (control-stream members in
 //! the pool view) with its open serving tunnels here (`routing_state::PoolTunnels`). Once one
-//! side has been present without the other for longer than the same grace, the pool is reported
-//! (SDD D-DSC-05: "an announcement with no tunnels and tunnels with no announcement"):
+//! side has been present without the other for longer than the split grace
+//! ([`pool_split_grace`]: the coverage grace plus the pool lease, 60 s by default), the pool is
+//! reported (SDD D-DSC-05: "an announcement with no tunnels and tunnels with no announcement"):
 //!
 //! - `announcement_without_tunnels`: members, but no serving tunnel, so no request can reach the
 //!   pool from this replica (for example the relay reaches it and the proxies do not);
@@ -63,12 +64,18 @@
 //! clears), a `warn` log when it is first reported and an `info` log when it clears, and
 //! `/debug/state` `replica_discovery.coverage.splits` (also while still within the grace).
 //!
+//! Design note (D-DSC-05): the SDD sets no bound for these reports. The split grace adds one
+//! pool lease to the coverage grace because a split may legitimately last a lease: after a
+//! withdrawal, or once a pool's members are gone, a session that is not a member keeps its
+//! tunnel open for up to one lease before it closes. With the grace alone (30 s, the same as
+//! the default lease) every withdrawal would raise a report.
+//!
 //! Design note (D-DSC-05): while a pool proxy's serving tunnel also carries its control stream
 //! (protocols 2 and 3), a member always has a tunnel, and a tunnel without an announcement is
 //! closed when no `poolHello` is accepted within the connect timeout (or one lease after a
-//! withdrawal), so both reports need a fault that outlasts the grace (for example a proxy that
-//! keeps redialing with a refused hello). They become the main split signal once proxies' tunnels
-//! and the relay's control connections are separate (protocol 4).
+//! withdrawal), so both reports need a fault that outlasts the split grace (for example a proxy
+//! that keeps redialing with a refused hello). They become the main split signal once proxies'
+//! tunnels and the relay's control connections are separate (protocol 4).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -86,6 +93,14 @@ use crate::routing_state::{CoverageReportInput, StargateState};
 
 /// Default `--pool-coverage-grace-ms`: SDD D-DSC-05, Proposed 30 s.
 pub const DEFAULT_POOL_COVERAGE_GRACE: Duration = Duration::from_secs(30);
+
+// D-DSC-05 (SRD DSC-05, OBS-11): a split may legitimately last one lease.
+/// How long a pool's announcement and serving tunnels may disagree before that is reported:
+/// the coverage grace plus the pool lease (`--pool-lease-ms`), so a session that outlives its
+/// membership by up to a lease (after a withdrawal) is never reported.
+pub fn pool_split_grace(coverage_grace: Duration, lease: Duration) -> Duration {
+    coverage_grace.saturating_add(lease)
+}
 /// How often coverage is evaluated.
 pub(crate) const COVERAGE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -146,7 +161,7 @@ pub(crate) struct PoolSplit {
     pub(crate) tunnels: usize,
     /// How long the disagreement has lasted, milliseconds.
     pub(crate) for_ms: u64,
-    /// Longer than the grace: reported in the gauge and the log.
+    /// Longer than the split grace: reported in the gauge and the log.
     pub(crate) reported: bool,
 }
 
@@ -155,6 +170,8 @@ pub(crate) struct PoolSplit {
 pub(crate) struct CoverageReport {
     pub(crate) grace_ms: u64,
     pub(crate) pools: Vec<PoolCoverage>,
+    /// How long a split may last before it is reported.
+    pub(crate) split_grace_ms: u64,
     /// Pools whose announcement and serving tunnels disagree, by pool ID and kind.
     pub(crate) splits: Vec<PoolSplit>,
 }
@@ -164,18 +181,28 @@ pub(crate) struct CoverageReport {
 #[derive(Debug)]
 pub(crate) struct CoverageTracker {
     grace: Duration,
+    /// The split grace ([`pool_split_grace`]).
+    split_grace: Duration,
     missing_since: HashMap<String, HashMap<String, Instant>>,
     /// Since when each pool's announcement and tunnels disagree, by kind.
     split_since: HashMap<(String, SplitKind), Instant>,
 }
 
 impl CoverageTracker {
+    /// A tracker with `grace` for unreached replicas and for splits.
     pub(crate) fn new(grace: Duration) -> Self {
         Self {
             grace,
+            split_grace: grace,
             missing_since: HashMap::new(),
             split_since: HashMap::new(),
         }
+    }
+
+    /// Uses `split_grace` for splits.
+    pub(crate) fn with_split_grace(mut self, split_grace: Duration) -> Self {
+        self.split_grace = split_grace;
+        self
     }
 
     // D-DSC-05 (SRD DSC-05, OBS-11): an announcement with no tunnels, tunnels with no
@@ -183,7 +210,7 @@ impl CoverageTracker {
     /// Compares, at `now`, each pool's members here (`pools`, the pools with at least one) with
     /// its open serving tunnels here (`tunnels`, by pool ID). A pool with members and no tunnel,
     /// or tunnels and no member, is listed, and marked reported once that has lasted longer than
-    /// the grace. Sorted by pool ID, then kind.
+    /// the split grace. Sorted by pool ID, then kind.
     pub(crate) fn evaluate_splits(
         &mut self,
         now: Instant,
@@ -219,7 +246,7 @@ impl CoverageTracker {
                 members,
                 tunnels,
                 for_ms: millis(lasted),
-                reported: lasted > self.grace,
+                reported: lasted > self.split_grace,
             });
         }
         self.split_since.retain(|(pool_id, kind), _| {
@@ -249,6 +276,7 @@ impl CoverageTracker {
         let mut report = CoverageReport {
             grace_ms: millis(self.grace),
             pools: Vec::with_capacity(pools.len()),
+            split_grace_ms: millis(self.split_grace),
             splits: Vec::new(),
         };
         for CoverageReportInput {
@@ -351,9 +379,9 @@ fn publish(
                 kind = split.kind.label(),
                 members = split.members,
                 tunnels = split.tunnels,
-                grace_ms = report.grace_ms,
+                split_grace_ms = report.split_grace_ms,
                 "pool's announcement and serving tunnels disagree on this replica for longer \
-                 than the coverage grace"
+                 than the split grace"
             );
         }
     }
@@ -399,16 +427,18 @@ fn publish(
     *shared.lock() = report;
 }
 
-/// Runs the coverage evaluation every [`COVERAGE_INTERVAL`] until `stop`.
+/// Runs the coverage evaluation every [`COVERAGE_INTERVAL`] until `stop`, with `grace` for
+/// unreached replicas and `split_grace` for splits.
 pub(crate) async fn run_coverage(
     state: Arc<StargateState>,
     list: watch::Receiver<Arc<ReplicaList>>,
     grace: Duration,
+    split_grace: Duration,
     metrics: Option<Arc<StargateMetrics>>,
     shared: Arc<Mutex<CoverageReport>>,
     stop: CancellationToken,
 ) {
-    let mut tracker = CoverageTracker::new(grace);
+    let mut tracker = CoverageTracker::new(grace).with_split_grace(split_grace);
     let mut previous = CoverageReport::default();
     let mut tick = tokio::time::interval(COVERAGE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -556,6 +586,7 @@ mod tests {
             state.clone(),
             list.subscribe(),
             GRACE,
+            GRACE,
             Some(metrics.clone()),
             shared.clone(),
             stop.clone(),
@@ -629,6 +660,7 @@ mod tests {
         let shared = Mutex::new(CoverageReport::default());
         let report = |missing: usize| CoverageReport {
             grace_ms: 30_000,
+            split_grace_ms: 30_000,
             pools: vec![PoolCoverage {
                 pool_id: "c/ns/pool".to_owned(),
                 listed: 3,
@@ -758,6 +790,35 @@ mod tests {
         assert!(!splits[0].reported);
     }
 
+    // D-DSC-05 (SRD OBS-11): splits wait the split grace (the coverage grace plus a lease), so a
+    // session that outlives its membership by a lease is not reported; unreached replicas wait
+    // the coverage grace only.
+    #[test]
+    fn splits_wait_the_split_grace() {
+        let split_grace = pool_split_grace(GRACE, Duration::from_secs(30));
+        assert_eq!(split_grace, Duration::from_secs(60));
+        let mut tracker = CoverageTracker::new(GRACE).with_split_grace(split_grace);
+        let t0 = Instant::now();
+        let pools = vec![input("c/ns/pool", &[])];
+        let listed = set(&["sg-0", "sg-1"]);
+        let no_tunnels = BTreeMap::new();
+        tracker.evaluate(t0, "sg-0", &listed, &pools);
+        tracker.evaluate_splits(t0, &pools, &no_tunnels);
+
+        let later = t0 + GRACE + Duration::from_secs(1);
+        let report = tracker.evaluate(later, "sg-0", &listed, &pools);
+        assert_eq!(report.pools[0].missing.len(), 1, "past the coverage grace");
+        assert_eq!(report.split_grace_ms, 60_000);
+        let splits = tracker.evaluate_splits(later, &pools, &no_tunnels);
+        assert!(!splits[0].reported, "a split may last a lease");
+        let splits = tracker.evaluate_splits(
+            t0 + split_grace + Duration::from_millis(1),
+            &pools,
+            &no_tunnels,
+        );
+        assert!(splits[0].reported, "past the split grace");
+    }
+
     // D-DSC-05 (SRD OBS-11): a reported split has a series (1) until it clears; one still
     // within the grace has none.
     #[test]
@@ -774,6 +835,7 @@ mod tests {
         };
         let report = |splits: Vec<PoolSplit>| CoverageReport {
             grace_ms: 30_000,
+            split_grace_ms: 60_000,
             pools: Vec::new(),
             splits,
         };
@@ -814,6 +876,7 @@ mod tests {
         let task = tokio::spawn(run_coverage(
             state.clone(),
             list.subscribe(),
+            GRACE,
             GRACE,
             Some(metrics.clone()),
             shared.clone(),

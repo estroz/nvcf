@@ -51,7 +51,7 @@ mod replica_list;
 mod watch_access;
 mod watch_stargates;
 
-pub use self::coverage::DEFAULT_POOL_COVERAGE_GRACE;
+pub use self::coverage::{DEFAULT_POOL_COVERAGE_GRACE, pool_split_grace};
 pub(crate) use self::replica_list::ListView;
 pub(crate) use self::replica_list::ReverseTunnelFacts;
 pub(crate) use self::replica_list::qualify_id;
@@ -110,6 +110,9 @@ pub struct WatchStargatesConfig {
     /// How long a listed replica may stay unreached by a pool before it is reported
     /// (D-DSC-05, Proposed 30 s).
     pub pool_coverage_grace: Duration,
+    /// How long a pool's announcement and serving tunnels may disagree before that is reported
+    /// (D-DSC-05): [`pool_split_grace`] of the coverage grace and the pool lease.
+    pub pool_split_grace: Duration,
     /// Region of each remote seed, by URL (`--remote-region REGION=URL`). It attributes a
     /// source to its region before the source was ever read (D-DSC-04).
     pub remote_regions: BTreeMap<String, String>,
@@ -133,6 +136,10 @@ impl Default for WatchStargatesConfig {
             follow_peer_replica_state: true,
             follow_remote_regions: true,
             pool_coverage_grace: DEFAULT_POOL_COVERAGE_GRACE,
+            pool_split_grace: pool_split_grace(
+                DEFAULT_POOL_COVERAGE_GRACE,
+                crate::tunnel::PoolControlConfig::DEFAULT_LEASE,
+            ),
             remote_regions: BTreeMap::new(),
             remote_startup_wait: DEFAULT_REMOTE_STARTUP_WAIT,
             max_unauthenticated_watches: None,
@@ -334,6 +341,7 @@ impl StargateService {
             config.state.clone(),
             replica_list.subscribe(),
             watch.pool_coverage_grace,
+            watch.pool_split_grace,
             config.metrics,
             coverage.clone(),
             tasks.shutdown_signal(),

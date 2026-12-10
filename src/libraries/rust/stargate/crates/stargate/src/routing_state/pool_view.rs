@@ -1109,6 +1109,7 @@ impl PoolView {
                     let mut capacity: BTreeMap<String, f64> = BTreeMap::new();
                     let mut members_by_model: BTreeMap<String, usize> = BTreeMap::new();
                     let mut view = ViewObservations::default();
+                    let mut view_missing = [0usize; 2];
                     for record in pool.members.values() {
                         for (model, tps) in record.member.capacity() {
                             *capacity.entry(model).or_default() += tps;
@@ -1118,7 +1119,16 @@ impl PoolView {
                         for model in &record.models {
                             *members_by_model.entry(model.clone()).or_default() += 1;
                         }
-                        view = view.oldest(record.member.observed());
+                        // D-OBS-04 (SRD SLO-05): a member or model without a value is counted,
+                        // so the age of the values held does not hide it.
+                        let observed = record.member.observed();
+                        for (sum, missing) in view_missing
+                            .iter_mut()
+                            .zip(observed.missing(record.models.len()))
+                        {
+                            *sum += missing;
+                        }
+                        view = view.oldest(observed);
                     }
                     PoolReport {
                         pool_id: pool_id.clone(),
@@ -1137,6 +1147,7 @@ impl PoolView {
                         capacity_input_tps: capacity,
                         members_by_model,
                         view,
+                        view_missing,
                     }
                 })
                 .collect();
@@ -1165,6 +1176,7 @@ impl PoolView {
                 capacity_input_tps: BTreeMap::new(),
                 members_by_model: BTreeMap::new(),
                 view: ViewObservations::default(),
+                view_missing: [0; 2],
             });
         }
         reports.sort_by(|left, right| left.pool_id.cmp(&right.pool_id));

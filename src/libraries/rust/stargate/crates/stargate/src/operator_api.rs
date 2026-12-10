@@ -28,6 +28,12 @@
 //! `drains` keep. They are scraped from the metrics port (`--metrics-port`) and read across
 //! regions through the global metrics view; there is no aggregate API.
 //!
+//! The metrics port has no authentication and carries pool IDs, model names and routing keys,
+//! so it must be restricted to the metrics collector (a NetworkPolicy; SRD SEC-L2-09). With
+//! `--pool-metrics-listener operator` ([`PoolMetricsListener::Operator`]) the pool and model
+//! series leave the metrics port and are served at `GET /metrics` on this restricted listener
+//! instead, for a collector inside the Pod.
+//!
 //! # Restricted listener
 //!
 //! `GET /debug/state` (the replica's view: configuration, active models, the WatchStargates
@@ -54,10 +60,14 @@
 //! is kept.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::Context;
 use axum::Router;
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use prometheus::{Encoder, Registry, TextEncoder};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
@@ -73,12 +83,59 @@ pub const DEFAULT_DEBUG_LISTEN_ADDR: &str = "127.0.0.1:8001";
 /// Value of `--debug-listen-addr` that disables the listener (an empty value does too).
 pub const DEBUG_LISTENER_OFF: &str = "off";
 
+/// Where the pool and model series ([`pool_metrics`]) are served (`--pool-metrics-listener`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PoolMetricsListener {
+    /// With every other series, on the metrics port (`--metrics-port`).
+    #[default]
+    Metrics,
+    /// Only on the restricted operator listener, at `GET /metrics`; needs
+    /// `--debug-listen-addr`.
+    Operator,
+}
+
+impl PoolMetricsListener {
+    /// Parses `metrics` or `operator`.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "metrics" => Ok(Self::Metrics),
+            "operator" => Ok(Self::Operator),
+            other => Err(format!("expected `metrics` or `operator`, got `{other}`")),
+        }
+    }
+}
+
 // D-API-06 (SRD OBS-05, SEC-L2-09): the operator read API is served only on its own listener.
-/// The router of the restricted operator listener: `GET /debug/state` and nothing else.
-pub(crate) fn make_debug_router(app: ProxyAppState) -> Router {
-    Router::new()
-        .route("/debug/state", get(debug_state))
-        .with_state(app)
+/// The router of the restricted operator listener: `GET /debug/state`, and `GET /metrics` with
+/// the pool and model series when they are served here (`pool_metrics`).
+pub(crate) fn make_debug_router(app: ProxyAppState, pool_metrics: Option<Arc<Registry>>) -> Router {
+    let router = Router::new().route("/debug/state", get(debug_state));
+    let router = match pool_metrics {
+        Some(registry) => router.route(
+            "/metrics",
+            get(move || std::future::ready(encode_registry(&registry))),
+        ),
+        None => router,
+    };
+    router.with_state(app)
+}
+
+/// `registry` in the Prometheus text format.
+fn encode_registry(registry: &Registry) -> Response {
+    let encoder = TextEncoder::new();
+    let mut body = Vec::new();
+    match encoder.encode(&registry.gather(), &mut body) {
+        Ok(()) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, encoder.format_type().to_owned())],
+            body,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "failed to encode the pool and model series");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
 }
 
 /// Serves `router` on the restricted operator listener until `shutdown`.
@@ -133,5 +190,14 @@ mod tests {
         ));
         assert!(parse_debug_listen_addr("localhost:8001").is_err());
         assert!(parse_debug_listen_addr("8001").is_err());
+        assert_eq!(
+            PoolMetricsListener::parse("metrics"),
+            Ok(PoolMetricsListener::Metrics)
+        );
+        assert_eq!(
+            PoolMetricsListener::parse(" operator "),
+            Ok(PoolMetricsListener::Operator)
+        );
+        assert!(PoolMetricsListener::parse("debug").is_err());
     }
 }

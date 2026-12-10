@@ -201,7 +201,7 @@ account>` (D-SEC-05); it never comes from a frame.
   are reported as `pool_coverage_missing_stargates` and in `/debug/state`
   ([replica discovery](replica-discovery.md#coverage-d-dsc-05)). A pool whose
   members and open serving tunnels on the replica disagree for longer than the
-  same grace is reported as `pool_coverage_split{pool_id, kind}`
+  grace plus one lease is reported as `pool_coverage_split{pool_id, kind}`
   ([announcement and tunnels](replica-discovery.md#announcement-and-tunnels)).
 
 ## Withdrawal Fence (D-PRL-02)

@@ -218,6 +218,9 @@ pub(crate) struct PoolReport {
     /// The oldest value held per signal over the members (D-API-06, D-OBS-04); none for a
     /// remembered pool.
     pub(crate) view: super::view_age::ViewObservations,
+    /// Per signal (`view_age::VIEW_SIGNALS` order), the member and announced-model pairs that
+    /// hold no value.
+    pub(crate) view_missing: [usize; 2],
 }
 
 /// The attributes part of [`KnownPool`], without the first-match times.

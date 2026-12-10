@@ -150,6 +150,7 @@
 mod load;
 mod metrics;
 mod proxy;
+mod session;
 #[cfg(test)]
 mod tests;
 mod token_review;
@@ -177,6 +178,7 @@ pub use proxy::{
     PoolFeed, PoolProxyConfig, PoolProxyError, PoolProxyHandle, StargateReplicas,
     load_pool_declaration, read_pool_declaration, start_pool_proxy,
 };
+pub use session::SessionHeader;
 pub use token_review::{
     IN_CLUSTER_CA_PATH, IN_CLUSTER_TOKEN_PATH, TOKEN_REVIEW_TIMEOUT, TokenReviewError,
     TokenReviewValidator,

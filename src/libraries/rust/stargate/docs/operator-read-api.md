@@ -18,7 +18,7 @@ OBS-11.
 - `crates/stargate/src/operator_api/pool_metrics.rs`: the pool and model series
   (`PoolMetricsCollector`, `register_pool_metrics`)
 - `crates/stargate/src/routing_state/view_age.rs`: view age per signal;
-  `tunnel/reverse/control/share.rs`: `ReplicaShares::observations`
+  `routing_state/relay_state.rs`: `ProxyBackend::observations`
 - `crates/stargate/src/routing_state/pool_tunnels.rs`: serving tunnels per pool
 - `crates/stargate/src/drains/debug.rs`: `model_impact`, shared by
   `/debug/state` and the metrics
@@ -39,14 +39,14 @@ the view leaves every series at the next scrape.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `l2_pool_info` | Gauge | `pool_id`, `cluster`, `region`, `routing_key`, `model` | 1 for every pool in the view (members, or its lease running) and each of its models |
-| `l2_pool_capacity_input_tps` | Gauge | `pool_id`, `model` | Input capacity, input tokens per second, summed over the pool's members (fresh `max_input_tps`, else `last_mean_input_tps`); absent while no member reports a fresh value |
+| `l2_pool_info` | Gauge | `pool_id`, `cluster`, `region`, `routing_key`, `model` | 1 for every pool in the view (relay members, attached proxies, or its lease running) and each of its models |
+| `l2_pool_capacity_input_tps` | Gauge | `pool_id`, `model` | Input capacity, input tokens per second, summed over the pool's proxy replicas attached here (fresh `max_input_tps`, else `last_mean_input_tps`, from the relays' newest fresh entries); absent while none has a fresh value |
 | `l2_pool_draining` | Gauge | `pool_id`, `model` | 1 while a drain entry in force selects the pool (a drain covers the whole pool), else 0 |
-| `l2_pool_members` | Gauge | `pool_id`, `model` | Members (accepted control streams) announcing the model |
-| `l2_pool_tunnels` | Gauge | `pool_id`, `model` | The pool's open serving tunnels on this replica, the same for each of its models |
-| `l2_pool_view_age_seconds` | Gauge | `pool_id`, `signal` | Age of the oldest value held for the pool over its members and models: `readiness` (status and admission) or `load` (stats); absent while no value is held |
-| `l2_pool_view_missing` | Gauge | `pool_id`, `signal` | Member and announced-model pairs of the pool that hold no value for the signal; 0 when every one does |
-| `l2_model_pools` | Gauge | `model` | Pools with a member that serve the model |
+| `l2_pool_members` | Gauge | `pool_id`, `model` | Members (relay replicas' accepted control streams, wire protocol 4) announcing the model |
+| `l2_pool_tunnels` | Gauge | `pool_id`, `model` | The pool's proxies' open serving tunnels on this replica (a relay's connection is not one), the same for each of its models |
+| `l2_pool_view_age_seconds` | Gauge | `pool_id`, `signal` | Age of the oldest value held for the pool over its attached proxies and models: `readiness` (status and admission) or `load` (stats); absent while no value is held |
+| `l2_pool_view_missing` | Gauge | `pool_id`, `signal` | Attached proxy and announced-model pairs of the pool that hold no value for the signal (a proxy without a relay entry holds none); 0 when every one does |
+| `l2_model_pools` | Gauge | `model` | Pools held by a relay member or an attached proxy that serve the model |
 | `l2_model_pools_draining` | Gauge | `model` | Of those, the draining ones |
 | `l2_model_drained_pool_share` | Gauge | `model` | Draining over serving pools, 0 to 1 |
 | `l2_model_capacity_input_tps` | Gauge | `model` | Input capacity of the serving pools (a pool without a fresh value counts 0) |
@@ -61,7 +61,8 @@ The per-model numbers are exactly those of `/debug/state` `drains.models`
 - coverage (D-DSC-05): `pool_coverage_missing_stargates{pool_id}`,
   `pool_coverage_split{pool_id, kind}`, `pool_coverage_stargates{pool_id}`
   ([replica discovery](replica-discovery.md#coverage-d-dsc-05));
-- membership: `pool_members{pool_id}` (control streams per pool, all models),
+- membership: `pool_members{pool_id}` (relay control streams per pool, all
+  models),
   `pool_lease_expiries_total{pool_id}`
   ([pool control stream](pool-control-stream.md));
 - drains (D-SG-23): `l2_drain_*`, `l2_pools_draining`,
@@ -81,16 +82,18 @@ The per-model numbers are exactly those of `/debug/state` `drains.models`
 
 ### View Age
 
-A member holds a `readiness` value for a model once a `stateUpdate` entry gave
-the model a status, and a `load` value once its stats carried the load counters
-routing needs (`queue_size`, `queued_input_size`, `num_running_queries`). A
-value's age is its age when Stargate received it (the proxy's observation time
-against Stargate's clock, never negative) plus the time since, the rule
+An attached proxy replica holds a `readiness` value for a model once a relay's
+entry for it (the newest entry of the tunnel's process across the pool's relay
+replicas) gave the model a status, and a `load` value once its stats carried the
+load counters routing needs (`queue_size`, `queued_input_size`,
+`num_running_queries`). A value's age is its age when Stargate received it (the
+proxy's sample time, the later of the value's group time and its entry's newest
+time, against Stargate's clock, never negative) plus the time since, the rule
 freshness uses (D-SG-07). A stale value is still held and its age keeps growing.
 
 `l2_pool_view_age_seconds` is the oldest held value per pool and signal. A value
 that was never received has no age, so the age alone would make a pool where one
-member or one model never reported look fresh; `l2_pool_view_missing` counts
+proxy or one model never reported look fresh; `l2_pool_view_missing` counts
 those. A sample of the view freshness SLI (SLO-05, D-OBS-04) is fresh when, for
 the pool and signal, `l2_pool_view_missing` is 0 and `l2_pool_view_age_seconds`
 is below the freshness window (`--pool-state-freshness-ms`, 5 s by default).
@@ -222,7 +225,7 @@ l2-e2e harness port-forwards 8001 next to 8000.
 - A pool remembered after it left the view (for drains) is not exported: it
   has no members, tunnels or capacity on the replica.
 - `l2_pool_view_age_seconds` is the oldest value per pool and signal, so one
-  stale member makes the pool's sample stale; values never received are counted
+  stale proxy makes the pool's sample stale; values never received are counted
   in `l2_pool_view_missing` instead, since they have no age.
 - Drain completion stays in `/debug/state` only.
 

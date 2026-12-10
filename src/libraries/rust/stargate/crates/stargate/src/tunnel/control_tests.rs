@@ -759,6 +759,19 @@ impl Relay {
         self.send(ControlFrame::PoolState(frame)).await
     }
 
+    /// A `poolState` with a new revision carrying `roster` and whole entries for `proxies`.
+    async fn roster_state(&mut self, roster: &[&str], proxies: Vec<ProxyState>) -> Ack {
+        self.revision += 1;
+        let frame = PoolState {
+            revision: self.revision,
+            observed_at_unix_ms: Some(now_unix_ms()),
+            roster: Some(roster.iter().map(|id| (*id).to_string()).collect()),
+            proxies,
+            models: Vec::new(),
+        };
+        self.send(ControlFrame::PoolState(frame)).await
+    }
+
     /// Reports one proxy replica's whole entry, sampled now.
     async fn report(&mut self, replica_id: &str, incarnation: u64, models: Vec<ModelState>) -> Ack {
         self.state(vec![entry(replica_id, incarnation, models)], Vec::new())
@@ -1465,6 +1478,164 @@ async fn tunnels_without_an_announcement_are_not_routed() {
             cluster.is_some()
         })
         .await;
+    server.shutdown();
+}
+
+// D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), decided 2026-12-10: a proxy replica's status for
+// a model is the most restrictive of the relay's pool-wide readiness and its own, in the order
+// draining, inactive, active; an absent pool-wide value does not block a proxy that reports
+// active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_combines_pool_wide_and_proxy_status() {
+    let server = Server::start().await;
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let report = |own: ModelStatus| {
+        let mut model = share(MODEL, 1, 1, 100.0);
+        model.status = Some(own);
+        vec![entry("p1", 100, vec![model])]
+    };
+    relay
+        .state(
+            report(ModelStatus::Active),
+            vec![pool_model(MODEL, Some(ModelStatus::Inactive), None)],
+        )
+        .await;
+    server
+        .wait_for(MODEL, "pool-wide inactive wins", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    relay
+        .state(
+            report(ModelStatus::Active),
+            vec![pool_model(MODEL, None, None)],
+        )
+        .await;
+    server
+        .wait_for(
+            MODEL,
+            "an absent pool-wide value does not block",
+            |cluster| cluster.is_some(),
+        )
+        .await;
+    relay
+        .state(
+            report(ModelStatus::Inactive),
+            vec![pool_model(MODEL, Some(ModelStatus::Active), None)],
+        )
+        .await;
+    server
+        .wait_for(MODEL, "the proxy's inactive wins", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    relay
+        .state(
+            report(ModelStatus::Active),
+            vec![pool_model(MODEL, Some(ModelStatus::Draining), None)],
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        server.cluster(MODEL).await.is_none(),
+        "draining while this replica does not drain the pool: nothing"
+    );
+    relay
+        .state(
+            report(ModelStatus::Active),
+            vec![pool_model(MODEL, Some(ModelStatus::Active), None)],
+        )
+        .await;
+    server
+        .wait_for(MODEL, "both active", |cluster| cluster.is_some())
+        .await;
+    server.shutdown();
+}
+
+/// The proxy replicas routed for [`MODEL`], sorted.
+async fn routed_ids(server: &Server) -> Vec<String> {
+    let mut ids: Vec<String> = backends(server, MODEL)
+        .await
+        .into_iter()
+        .map(|backend| backend.inference_server_id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Waits until exactly `expected` are routed for [`MODEL`].
+async fn wait_routed(server: &Server, expected: &[&str]) {
+    let started = Instant::now();
+    loop {
+        let ids = routed_ids(server).await;
+        if ids == expected {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "routed {ids:?}, expected {expected:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// D-PRL-09 (SRD PRL-04), roster removal (decided 2026-12-10): a proxy replica a relay's roster
+// listed is routed only while the pool's newest roster (across relay replicas) lists it; one it
+// dropped (unready or terminating) takes nothing even with its tunnel open, a replica no roster
+// listed yet is routable with unknown load, and during a relay outage the last roster stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_dropped_from_the_roster_is_not_routed() {
+    let server = Server::start().await;
+    let (mut a, proxies) = routable_pool(&server, POOL_A, &["p1", "p2"]).await;
+    let mut b = Relay::join(server.addr, POOL_A, "relay-b", 100).await;
+    let both = || {
+        vec![
+            entry("p1", 100, vec![share(MODEL, 1, 1, 100.0)]),
+            entry("p2", 100, vec![share(MODEL, 1, 1, 100.0)]),
+        ]
+    };
+    assert_eq!(
+        a.roster_state(&["p1", "p2"], both()).await.rejected_reason,
+        None
+    );
+    wait_routed(&server, &["p1", "p2"]).await;
+
+    // Relay B's newer roster drops p1: it takes nothing, its tunnel stays open.
+    b.roster_state(
+        &["p2"],
+        vec![entry("p2", 100, vec![share(MODEL, 1, 1, 100.0)])],
+    )
+    .await;
+    wait_routed(&server, &["p2"]).await;
+    assert!(proxies[0].connection.close_reason().is_none());
+    // An older relay's entry for p1 does not bring it back; A's newer roster does.
+    a.report("p1", 100, vec![share(MODEL, 1, 1, 100.0)]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(routed_ids(&server).await, ["p2"]);
+    a.roster_state(&["p1", "p2"], both()).await;
+    wait_routed(&server, &["p1", "p2"]).await;
+    b.roster_state(
+        &["p2"],
+        vec![entry("p2", 100, vec![share(MODEL, 1, 1, 100.0)])],
+    )
+    .await;
+    wait_routed(&server, &["p2"]).await;
+
+    // A replica no roster listed yet is routable with unknown load.
+    let _p3 = Proxy::connect(server.addr, POOL_A, "p3", 100)
+        .await
+        .unwrap();
+    wait_routed(&server, &["p2", "p3"]).await;
+
+    // A relay outage: the last roster stands, so p1 stays out; the others serve on.
+    a.close();
+    b.close();
+    wait_until("the relays left", || {
+        server.state.pools().member_count(POOL_A) == Some(0)
+    })
+    .await;
+    tokio::time::sleep(test_config().freshness).await;
+    assert_eq!(routed_ids(&server).await, ["p2", "p3"]);
     server.shutdown();
 }
 

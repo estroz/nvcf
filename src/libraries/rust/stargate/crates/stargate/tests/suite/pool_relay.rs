@@ -31,6 +31,8 @@
 //!   before the announcement), the relay's full state follows its `joined` ack, and requests go
 //!   to the proxies over their own tunnels with the load the proxies' feeds report.
 //! - D-PRL-04 (PRL-04): two relay replicas report the same proxies; nothing is counted twice.
+//! - D-PRL-09 (PRL-04), D-PXY-15 (PXY-07): a proxy that leaves the relay's roster takes no new
+//!   requests while its tunnel stays open.
 //! - D-PRL-09, D-SG-08 (DSC-06, DSC-07), D-SG-22 (RES-03): a relay outage keeps the pool a
 //!   member through its proxies' tunnels, and it keeps serving.
 //! - D-SEC-05 (PSA-08, PSA-10): an identity without a `publishes_for` mapping is refused as a
@@ -710,6 +712,51 @@ async fn a_pool_joins_through_its_relay_and_serves_over_its_proxies_tunnels() {
         assert!(body.contains("served_by"), "{body}");
     }
     assert_eq!(p1.served() + p2.served(), 6, "the relay serves no request");
+    relay.stop().await;
+    p1.stop().await;
+    p2.stop().await;
+    fixture.shutdown().await;
+}
+
+// D-PRL-09 (SRD PRL-04), D-PXY-15 (SRD PXY-07), roster removal (decided 2026-12-10): a proxy
+// replica that leaves the relay's roster (the proxy Service's serving endpoints: it went unready
+// or is terminating) takes no new requests even while its tunnel stays open; it is routed again
+// once the roster lists it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_leaving_the_roster_takes_no_new_requests() {
+    let fixture = Fixture::start("sg-relay-roster").await;
+    let p1 = Proxy::start(&fixture, "proxy-1", 0, 0).await;
+    let p2 = Proxy::start(&fixture, "proxy-2", 0, 0).await;
+    let roster = roster_of(&[&p1, &p2]);
+    let relay = RelayReplica::start(&fixture, "relay-1", RELAY_SA, roster.clone());
+    relay.wait_member().await;
+    fixture
+        .wait_offered("both proxies routed", &["proxy-1", "proxy-2"])
+        .await;
+
+    roster.set(vec![p2.endpoint()]);
+    fixture
+        .wait_offered("proxy-1 out of the roster", &["proxy-2"])
+        .await;
+    assert!(
+        matches!(&*p1.status.borrow(), ReplicaStatus::Connected(_)),
+        "its tunnel stays open"
+    );
+    let served_before = p1.served();
+    for index in 0..4 {
+        let (status, body) = fixture.chat(&format!("roster-{index}")).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(
+        p1.served(),
+        served_before,
+        "no new request on the dropped replica"
+    );
+
+    roster.set(vec![p1.endpoint(), p2.endpoint()]);
+    fixture
+        .wait_offered("listed again", &["proxy-1", "proxy-2"])
+        .await;
     relay.stop().await;
     p1.stop().await;
     p2.stop().await;

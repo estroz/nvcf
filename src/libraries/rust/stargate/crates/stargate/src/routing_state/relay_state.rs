@@ -59,6 +59,11 @@
 //!   replica of a member pool without a usable relay entry (a new replica the relay has not
 //!   reported yet, a relay outage, an entry of an earlier process) is routable with unknown load
 //!   (see "Unknown load"), unless the pool-wide status blocks the model.
+//! - SDD 3.6, D-PRL-09, roster removal (decided 2026-12-10): unknown load is for a replica no
+//!   relay has listed yet. Once a relay's roster listed a proxy replica, it is routed only while
+//!   the pool's newest roster still lists it (it left the proxy Service's serving endpoints: it
+//!   went unready or is terminating), even with a live tunnel; during a relay outage the last
+//!   roster stands. `PoolView` keeps the rosters and passes `dropped` to [`ProxyBackend::merge`].
 //! - SDD 3.6, D-PRL-08 (SRD PRL-03, PRL-07, SEL-04, BKD-04): the wire state maps through
 //!   pool-link's `PoolShare` into the `ModelStats` fields the load balancers read; the engine
 //!   values (KV capacity, use and free, max concurrency) come from the pool total, else from the
@@ -460,6 +465,9 @@ enum ProxyReport {
     Unknown,
     /// The newest fresh entry is of a later process than the tunnel's: not routed on the tunnel.
     NewerProcess { incarnation: u64, stamp: Stamp },
+    /// A relay's roster listed the replica once, and the pool's newest roster no longer does:
+    /// not routed, whatever its tunnel (it went unready or is terminating).
+    Dropped,
 }
 
 /// Who a registration update is for.
@@ -499,34 +507,53 @@ fn most_restrictive(left: Option<ModelStatus>, right: Option<ModelStatus>) -> Op
 #[derive(Clone, Debug)]
 pub(crate) struct ProxyBackend {
     report: ProxyReport,
+    /// The newest entry of the tunnel's process (or without an incarnation), fresh or not: the
+    /// view age keeps showing a value that went stale, with its growing age (D-OBS-04).
+    observed: Option<ProxyEntry>,
     pool: BTreeMap<String, PoolModelView>,
 }
 
 impl ProxyBackend {
     /// Merges `reports` for the proxy replica `replica_id` whose tunnel presented
     /// `incarnation`, at `now`. Of entries with equal times the earlier report's is used.
+    /// `dropped`: a relay's roster listed the replica and the pool's newest roster no longer
+    /// does (`PoolView` keeps the rosters); the backend is then not routed at all.
     pub(crate) fn merge<'a>(
         reports: impl Iterator<Item = &'a RelayReport> + Clone,
         replica_id: &str,
         incarnation: u64,
         now: Instant,
+        dropped: bool,
     ) -> Self {
         // D-PRL-04 (SRD PRL-04): the newest fresh entry across relay replicas, whole. On equal
         // times (the same proxy sample) the first report wins, so callers list current members
         // before departed relays' reports.
-        let newest = reports
-            .clone()
-            .filter_map(|report| report.proxies.get(replica_id))
-            .filter(|entry| entry.is_fresh(now))
-            .reduce(|best, entry| {
+        let newest_of = |entries: &mut dyn Iterator<Item = &'a ProxyEntry>| {
+            entries.reduce(|best, entry| {
                 if entry.observed_at_unix_ms > best.observed_at_unix_ms {
                     entry
                 } else {
                     best
                 }
-            });
-        // D-SG-08 (SRD DSC-07): the entry's incarnation against the tunnel's.
+            })
+        };
+        let newest = newest_of(
+            &mut reports
+                .clone()
+                .filter_map(|report| report.proxies.get(replica_id))
+                .filter(|entry| entry.is_fresh(now)),
+        );
+        let observed = newest_of(
+            &mut reports
+                .clone()
+                .filter_map(|report| report.proxies.get(replica_id))
+                .filter(|entry| entry.incarnation.is_none_or(|own| own == incarnation)),
+        )
+        .cloned();
+        // D-SG-08 (SRD DSC-07): the entry's incarnation against the tunnel's. D-PRL-09 (SRD
+        // PRL-04), decided 2026-12-10: a replica dropped from the roster is not routed.
         let report = match newest {
+            _ if dropped => ProxyReport::Dropped,
             None => ProxyReport::Unknown,
             Some(entry) => match entry.incarnation {
                 Some(entry_incarnation) if entry_incarnation > incarnation => {
@@ -548,7 +575,11 @@ impl ProxyBackend {
                 newer_group(&mut view.decode, state.roles.get(ROLE_DECODE), now);
             }
         }
-        Self { report, pool }
+        Self {
+            report,
+            observed,
+            pool,
+        }
     }
 
     /// A backend nothing is known about yet: routable with unknown load.
@@ -556,6 +587,7 @@ impl ProxyBackend {
     pub(crate) fn unknown() -> Self {
         Self {
             report: ProxyReport::Unknown,
+            observed: None,
             pool: BTreeMap::new(),
         }
     }
@@ -565,8 +597,13 @@ impl ProxyBackend {
     pub(crate) fn newer_process(&self) -> Option<u64> {
         match &self.report {
             ProxyReport::NewerProcess { incarnation, .. } => Some(*incarnation),
-            ProxyReport::Reported(_) | ProxyReport::Unknown => None,
+            ProxyReport::Reported(_) | ProxyReport::Unknown | ProxyReport::Dropped => None,
         }
+    }
+
+    /// Whether the pool's newest roster dropped this replica after listing it.
+    pub(crate) fn is_dropped(&self) -> bool {
+        matches!(self.report, ProxyReport::Dropped)
     }
 
     /// Whether a relay reported this replica (a fresh entry of the tunnel's process).
@@ -609,7 +646,7 @@ impl ProxyBackend {
             return None;
         }
         let (own_status, mut stats) = match &self.report {
-            ProxyReport::NewerProcess { .. } => return None,
+            ProxyReport::NewerProcess { .. } | ProxyReport::Dropped => return None,
             ProxyReport::Reported(entry) => {
                 let model = entry.models.get(model)?;
                 if !model.fresh_state(now) || !model.fresh_stats(now) || !model.has_load_counters()
@@ -703,7 +740,7 @@ impl ProxyBackend {
     pub(crate) fn received_at(&self) -> Option<Instant> {
         match &self.report {
             ProxyReport::Reported(entry) => Some(entry.received_at),
-            ProxyReport::Unknown | ProxyReport::NewerProcess { .. } => None,
+            ProxyReport::Unknown | ProxyReport::NewerProcess { .. } | ProxyReport::Dropped => None,
         }
     }
 
@@ -754,11 +791,13 @@ impl ProxyBackend {
     }
 
     // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the view age per signal.
-    /// The oldest value this backend uses per signal over `announced`, and how many announced
-    /// models hold one: `readiness` when the replica's entry gives the model a status, `load`
-    /// when its stats carry the load counters. A replica without a fresh entry holds none.
+    /// The oldest value held for this replica per signal over `announced`, and how many announced
+    /// models hold one: `readiness` when the newest entry of the tunnel's process gives the model
+    /// a status, `load` when its stats carry the load counters. A value that went stale is still
+    /// held, and its age keeps growing; a replica without an entry (or only one without a time)
+    /// holds none.
     pub(crate) fn observations(&self, announced: &BTreeSet<String>) -> ViewObservations {
-        let ProxyReport::Reported(entry) = &self.report else {
+        let Some(entry) = self.observed.as_ref().filter(|_| !self.is_dropped()) else {
             return ViewObservations::default();
         };
         announced
@@ -793,7 +832,7 @@ impl ProxyBackend {
                 }
             }
             ProxyReport::NewerProcess { stamp, .. } => instants.push(stamp.fresh_until),
-            ProxyReport::Unknown => {}
+            ProxyReport::Unknown | ProxyReport::Dropped => {}
         }
         for view in self.pool.values() {
             instants.extend(view.status.map(|(_, stamp)| stamp.fresh_until));
@@ -927,7 +966,7 @@ mod tests {
     }
 
     fn backend(reports: &[&RelayReport], replica: &str, now: Instant) -> ProxyBackend {
-        ProxyBackend::merge(reports.iter().copied(), replica, TUNNEL, now)
+        ProxyBackend::merge(reports.iter().copied(), replica, TUNNEL, now, false)
     }
 
     fn stats(backend: &ProxyBackend, now: Instant, drain: Option<Instant>) -> Option<ModelStats> {
@@ -1358,6 +1397,10 @@ mod tests {
             Some(ModelStats::default())
         );
         assert_eq!(merged.in_flight(&announced(&[MODEL]), stale), None);
+        // D-OBS-04 (SRD SLO-05): the stale values are still held, and their age keeps growing.
+        let observed = merged.observations(&announced(&[MODEL]));
+        assert_eq!((observed.readiness_held, observed.load_held), (1, 1));
+        assert_eq!(observed.ages(stale)[1], Some(FRESHNESS));
     }
 
     // D-PRL-03 (SRD PRL-03), D-SEC-07 (SRD PSA-11): entries for models the relay did not announce
@@ -1394,6 +1437,39 @@ mod tests {
             merged.routable_stats(MODEL, t0, None),
             None,
             "the model's state is gone"
+        );
+    }
+
+    // D-PRL-09 (SRD PRL-04), roster removal: a replica the pool's newest roster dropped after
+    // listing it is not routed, whatever its entries; one never listed keeps the other rules.
+    #[test]
+    fn a_dropped_replica_is_not_routed() {
+        let t0 = Instant::now();
+        let mut report = RelayReport::default();
+        apply(
+            &mut report,
+            &frame(vec![whole(
+                "p1",
+                Some(TUNNEL),
+                Some(1_000),
+                vec![model(ModelStatus::Active, 1, 1)],
+            )]),
+            t0,
+            1_000,
+        );
+        let dropped = ProxyBackend::merge([&report].into_iter(), "p1", TUNNEL, t0, true);
+        assert!(dropped.is_dropped());
+        assert_eq!(dropped.routable_stats(MODEL, t0, None), None);
+        assert_eq!(dropped.in_flight(&announced(&[MODEL]), t0), None);
+        assert_eq!(
+            dropped.observations(&announced(&[MODEL])),
+            ViewObservations::default()
+        );
+        assert_eq!(dropped.next_change(t0, None), None);
+        let unlisted = ProxyBackend::merge([&report].into_iter(), "p2", TUNNEL, t0, false);
+        assert_eq!(
+            unlisted.routable_stats(MODEL, t0, None),
+            Some(ModelStats::default())
         );
     }
 

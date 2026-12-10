@@ -35,16 +35,31 @@
 //! ([`DrainCounts`]); with drains off, none of this runs. Each member also records its
 //! reported in-flight count and input capacity for `/debug/state`.
 //!
-//! A pool is identified by the pool ID of its authenticated principal (D-SEC-05). It is a member
-//! of this replica's view while at least one of its proxy replicas holds an accepted control
-//! stream here; each such replica is one [`PoolMember`]. When the last member leaves, the pool
-//! stays in the view for the lease and then expires; a `withdraw` from any replica of the pool
-//! ends, at once, every member announcing the withdrawn declaration ([`PoolView::withdraw`]).
+//! A pool is identified by the pool ID of its authenticated principal (D-SEC-05). From wire
+//! protocol 4 (SDD 3.6, D-PRL-09) the pool's relay replicas announce it: a pool enters this
+//! replica's view when a relay replica's `poolHello` is accepted, and each relay replica holding
+//! an accepted control stream here is one [`PoolMember`] with its [`RelayReport`]. The pool's
+//! proxy replicas serve over their own tunnels: once the pool is in the view, each proxy
+//! replica's serving tunnel attaches as one [`PoolProxy`] ([`PoolView::attach_proxy`]); a tunnel
+//! of a pool that is not in the view waits, accepted but never routed, and attaches when a relay
+//! announces the pool ([`PoolView::subscribe_announcements`]). The lease is held by the members
+//! and the attached proxies together (D-PRL-09: "renewed by the relay's control connections and
+//! by the proxies' serving tunnels"): when the last of both leaves, the pool stays in the view
+//! for the lease and then expires; a `withdraw` from any relay replica of the pool ends, at once,
+//! every member announcing the withdrawn declaration, and when none remains the pool leaves the
+//! view and its proxies are detached ([`PoolView::withdraw`]).
 //!
-//! This table holds membership only. Each member's routing state lives in an ordinary
-//! registration (one backend per replica, `cluster_id` = pool ID), owned by the member's
-//! control-stream session and guarded by [`PoolMember::slot`], so the existing cluster
-//! aggregation sums the replicas' shares (D-SG-07, D-PRL-04).
+//! This table holds membership and the relays' reports. Each attached proxy's routing state
+//! lives in an ordinary registration (one backend per proxy replica, `cluster_id` = pool ID),
+//! owned by the proxy's serving-tunnel session and guarded by [`PoolProxy::slot`], so the
+//! existing cluster aggregation sums the proxy replicas (D-SG-07, D-PRL-04). The session routes
+//! its backend by [`PoolView::proxy_routing`]: the relays' reports merged for its replica ID and
+//! tunnel incarnation (`relay_state`). A relay replica whose control stream ended leaves its last
+//! report behind until it is wholly stale, so a relay outage lets the values age out rather than
+//! drop at once (D-PRL-09). The pool also keeps the newest roster any relay sent and which proxy
+//! replicas a roster ever listed: a listed replica that the newest roster no longer lists is not
+//! routed, even with a live tunnel; the last roster stands through a relay outage (D-PRL-09,
+//! roster removal, decided 2026-12-10).
 //!
 //! Lock order: this table's mutex is taken before the registration registry's lock, never
 //! after, so a pool's membership path can be checked and claimed atomically (D-SG-30).
@@ -86,7 +101,7 @@
 //! tombstone, keeping the higher generation) and the expiry at the end of the hold change them.
 //!
 //! Tombstones are in memory, per Stargate replica, and not shared: a `withdraw` reaches every
-//! replica the pool's proxies connect to, because every proxy replica sends it on every control
+//! replica the pool's relays connect to, because every relay replica sends it on every control
 //! stream, member or not, and each Stargate replica fences itself. A restarted or newly scaled-out
 //! Stargate replica holds none; what covers it is the relay-side rule that a `pool withdrawn`
 //! refusal from any Stargate replica becomes a local withdraw, sent on every stream. The table
@@ -411,10 +426,10 @@ pub(crate) struct MemberAnnouncement {
 
 /// An accepted admission.
 pub(crate) struct AdmittedMember {
-    /// The new member; its slot is [`MemberSlot::Pending`].
+    /// The new member (a relay replica), with an empty report.
     pub(crate) member: Arc<PoolMember>,
-    /// The member this one replaced (same replica ID, same or lower incarnation). The caller
-    /// ends it before creating the new registration, so the replica is never counted twice.
+    /// The member this one replaced (same replica ID, same or lower incarnation), for the
+    /// caller to end; its report was dropped (the relay sends its full state on `joined`).
     pub(crate) superseded: Option<Arc<PoolMember>>,
     /// The pool's drain, updated whenever the pool view re-evaluates it to a new value.
     pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
@@ -581,6 +596,12 @@ struct PoolEntry {
     /// The last report of each relay replica whose control stream ended, kept while some of it
     /// is fresh, so a relay outage lets the values age out (D-PRL-09) rather than drop them.
     retired: HashMap<String, RelayReport>,
+    /// The newest roster any relay member sent (the last one received); `None` until one
+    /// arrives. It stands while no relay reports (a relay outage), D-PRL-09.
+    roster: Option<BTreeSet<String>>,
+    /// Proxy replicas a roster has listed, with when one last did; at most
+    /// [`MAX_REMEMBERED_INCARNATIONS`], the longest unlisted forgotten first.
+    listed: HashMap<String, Instant>,
     /// Bumped when the announced models or a relay report change (see [`AttachedProxy`]).
     changes: watch::Sender<u64>,
     /// Highest incarnation seen per replica ID while the pool is in the view.
@@ -604,6 +625,8 @@ impl PoolEntry {
             members: HashMap::new(),
             proxies: HashMap::new(),
             retired: HashMap::new(),
+            roster: None,
+            listed: HashMap::new(),
             changes: watch::Sender::new(0),
             incarnations,
             lease: None,
@@ -697,6 +720,38 @@ impl PoolEntry {
         if report.has_fresh(now) {
             self.retired.insert(replica_id.to_owned(), report);
         }
+    }
+
+    // D-PRL-09 (SRD PRL-04), roster removal (decided 2026-12-10): across relay replicas the newest
+    // roster wins; a replica it listed once is routed only while the newest roster lists it.
+    /// Takes `roster`, just received from a relay member, as the pool's newest roster.
+    fn set_roster(&mut self, roster: &[String], now: Instant) {
+        let roster: BTreeSet<String> = roster.iter().cloned().collect();
+        for replica_id in &roster {
+            self.listed.insert(replica_id.clone(), now);
+        }
+        while self.listed.len() > MAX_REMEMBERED_INCARNATIONS {
+            let Some(oldest) = self
+                .listed
+                .iter()
+                .filter(|(replica_id, _)| !roster.contains(*replica_id))
+                .min_by_key(|(_, at)| **at)
+                .map(|(replica_id, _)| replica_id.clone())
+            else {
+                break;
+            };
+            self.listed.remove(&oldest);
+        }
+        self.roster = Some(roster);
+    }
+
+    /// Whether a roster listed `replica_id` once and the pool's newest roster no longer does.
+    fn dropped_from_roster(&self, replica_id: &str) -> bool {
+        self.listed.contains_key(replica_id)
+            && self
+                .roster
+                .as_ref()
+                .is_some_and(|roster| !roster.contains(replica_id))
     }
 
     /// Tells the attached proxies' sessions to compute their routing state again.
@@ -1278,6 +1333,9 @@ impl PoolView {
         let applied = record
             .report
             .apply(frame, &record.models, receipt, freshness);
+        if let Some(roster) = &frame.roster {
+            pool.set_roster(roster, receipt.at);
+        }
         pool.changed();
         Some(applied)
     }
@@ -1359,6 +1417,7 @@ impl PoolView {
             &proxy.replica_id,
             proxy.incarnation,
             now,
+            pool.dropped_from_roster(&proxy.replica_id),
         );
         Some(ProxyRouting {
             models: pool.known.models.clone(),
@@ -2616,6 +2675,51 @@ mod tests {
             .expect("the last holder");
         assert!(view.expire_lease("p", ticket, LEASE));
         assert!(!view.contains("p"));
+    }
+
+    // D-PRL-09 (SRD PRL-04), roster removal: across relay replicas the newest roster wins; a proxy
+    // it listed once is dropped when a newer roster omits it, a never-listed one is not, and the
+    // last roster stands when the relay leaves.
+    #[test]
+    fn the_newest_roster_decides_which_listed_proxies_are_routed() {
+        let (view, _drains) = view_with_drains(None, &[]);
+        let a = view.admit(admission("p", "relay-a", 1), |_| false).unwrap();
+        let b = view.admit(admission("p", "relay-b", 1), |_| false).unwrap();
+        announce_models(&view, &a.member, "c1", &["m"]);
+        announce_models(&view, &b.member, "c1", &["m"]);
+        let listed = view.attach_test_proxy("p", "p1");
+        let fresh = view.attach_test_proxy("p", "p2");
+        let roster = |ids: &[&str]| PoolState {
+            revision: 1,
+            roster: Some(ids.iter().map(|id| (*id).to_owned()).collect()),
+            ..PoolState::default()
+        };
+        let freshness = Duration::from_secs(5);
+        let dropped = |proxy: &PoolProxy| {
+            view.proxy_routing(proxy, Instant::now())
+                .unwrap()
+                .backend
+                .is_dropped()
+        };
+        view.apply_pool_state(&a.member, &roster(&["p1"]), Receipt::now(), freshness)
+            .unwrap();
+        assert!(!dropped(&listed) && !dropped(&fresh), "p2 was never listed");
+        view.apply_pool_state(&b.member, &roster(&[]), Receipt::now(), freshness)
+            .unwrap();
+        assert!(dropped(&listed), "relay B's newer roster dropped p1");
+        assert!(!dropped(&fresh));
+        view.apply_pool_state(&a.member, &roster(&["p1", "p2"]), Receipt::now(), freshness)
+            .unwrap();
+        assert!(!dropped(&listed), "the newest roster lists it again");
+        view.apply_pool_state(&a.member, &roster(&["p2"]), Receipt::now(), freshness)
+            .unwrap();
+        view.release(&a.member, LEASE);
+        view.release(&b.member, LEASE);
+        assert!(
+            dropped(&listed),
+            "the last roster stands through a relay outage"
+        );
+        assert!(!dropped(&fresh));
     }
 
     // D-PRL-09 (SRD PRL-01), D-PRL-02 (SRD PRL-02, DSC-07): a withdrawal that removes the pool

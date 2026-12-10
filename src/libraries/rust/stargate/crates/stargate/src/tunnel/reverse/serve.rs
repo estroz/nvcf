@@ -35,7 +35,9 @@
 //! - SDD 3.6, D-PRL-04 (SRD PRL-04), SDD 3.3, D-SG-07 (SRD SEL-04, PRL-04, RES-09): the backend's
 //!   state is the newest fresh relay entry for the replica, joined with this live tunnel
 //!   (`routing_state::relay_state`): a replica without a tunnel here is never chosen, and one
-//!   without a usable entry is routable with unknown load.
+//!   without a usable entry is routable with unknown load until a relay's roster lists it; once
+//!   listed, it is routed only while the pool's newest roster lists it (D-PRL-09, roster
+//!   removal), whatever its tunnel.
 //! - SDD 3.4, D-SG-23 (SRD MDL-07, UC-3): the pool's drain deadline goes to placement through the
 //!   backend's registration (`PoolDrainDeadline`), and drain completion and impact read the
 //!   replica's in-flight count and capacity from its entry.
@@ -134,6 +136,8 @@ struct ServeSession {
     waiting_logged: bool,
     /// The newer process last logged for this tunnel (D-SG-08).
     newer_logged: Option<u64>,
+    /// Whether the replica's drop from the pool's roster was logged (D-PRL-09).
+    dropped_logged: bool,
 }
 
 // D-PRL-09 (SRD PRL-01, PRL-04), D-SG-08 (SRD DSC-06, DSC-07): one proxy replica's serving
@@ -165,6 +169,7 @@ pub(super) async fn run_serve_session(runtime: ControlRuntime, handshake: ServeH
         retry_at: None,
         waiting_logged: false,
         newer_logged: None,
+        dropped_logged: false,
     };
     session.run().await;
 }
@@ -469,6 +474,17 @@ impl ServeSession {
             );
         }
         self.newer_logged = newer;
+        // D-PRL-09 (SRD PRL-04), roster removal: listed once, dropped since; no new requests.
+        let dropped = backend.is_dropped();
+        if dropped && !self.dropped_logged {
+            info!(
+                pool_id = %self.pool_id(),
+                replica_id = %self.replica_id,
+                "the pool's newest roster no longer lists this proxy replica (unready or \
+                 terminating); not routing on its tunnel"
+            );
+        }
+        self.dropped_logged = dropped;
         // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the
         // replica's in-flight count, capacity and view age for drains and the operator API.
         proxy.set_in_flight(backend.in_flight(&routing.models, now));

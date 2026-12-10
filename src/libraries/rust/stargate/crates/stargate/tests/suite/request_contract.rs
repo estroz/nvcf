@@ -460,3 +460,82 @@ async fn the_engine_gets_request_id_trace_and_session_key_and_no_control_headers
     );
     chain.shutdown().await;
 }
+
+// D-API-02 (SRD SEC-L2-07): a caller's credentials (`authorization`, `x-api-key`, `cookie`,
+// `proxy-authorization`) never reach the engine, on chat completions, Responses and embeddings.
+// Upstream authentication is off here, so Stargate itself is what removes them: the pool proxy
+// forwards credentials on these routes.
+#[tokio::test]
+async fn caller_credentials_never_reach_the_engine() {
+    let seen: Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>> = Arc::default();
+    let record = |seen: Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>| {
+        post(move |request: Request| {
+            let seen = seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                seen.lock()
+                    .unwrap()
+                    .push((parts.uri.path().to_owned(), parts.headers));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        })
+    };
+    let engine = Router::new()
+        .route("/health", health_route())
+        .route("/v1/chat/completions", record(seen.clone()))
+        .route("/v1/responses", record(seen.clone()))
+        .route("/v1/embeddings", record(seen.clone()));
+    let chain = Chain::start("test-sg-request-contract-credentials", engine).await;
+
+    for (path, body) in [
+        ("/v1/chat/completions", chat_body()),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": MODEL, "input": "hi", "stream": true}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": MODEL, "input": "hi"}),
+        ),
+    ] {
+        let response = with_proxy_headers(
+            reqwest::Client::new().post(format!("http://{}{path}", chain.http_addr)),
+            MODEL,
+            "req-credentials",
+        )
+        .header("authorization", "Bearer caller-secret")
+        .header("x-api-key", "engine-secret")
+        .header("cookie", "session=secret")
+        .header("proxy-authorization", "Basic c2VjcmV0")
+        .header("x-caller-visible", "kept")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let _ = response.text().await;
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "every route reached the engine");
+    for (path, headers) in seen {
+        for credential in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "proxy-authorization",
+        ] {
+            assert!(
+                !headers.contains_key(credential),
+                "{credential} reached the engine on {path}"
+            );
+        }
+        assert_eq!(headers["x-caller-visible"], "kept", "{path}");
+        assert_eq!(headers["x-request-id"], "req-credentials", "{path}");
+    }
+    chain.shutdown().await;
+}

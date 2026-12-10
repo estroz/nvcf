@@ -15,6 +15,7 @@
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use dynamo_pool_link::headers::CALLER_CREDENTIAL_HEADERS;
 use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
 use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_EXPECTED_QUEUE_MS, is_internal_control_header,
@@ -113,11 +114,28 @@ pub(super) async fn proxy_via_quic_streaming(
 // D-SG-02 (SRD ING-04, ING-05): `x-request-id` and `traceparent` are not internal, so they pass to
 // the pool proxy unchanged; `headers_for_upstream_attempt` then rewrites `traceparent`.
 // D-API-02 (SRD ING-17): the caller's session key headers pass unchanged too.
-// Not done here: `Authorization` and other caller credentials are forwarded; only the verified
-// gateway token is removed, by `with_upstream_auth` (SRD SEC-L2-07 is partial).
+// D-API-02 (SRD SEC-L2-07): caller credentials never reach a pool, on every route.
+/// The request headers Stargate forwards to a pool proxy: the caller's headers without
+/// hop-by-hop headers, internal `x-stargate-*` headers, `host`, `x-routing-method`, and the
+/// caller credentials of pool-link's `CALLER_CREDENTIAL_HEADERS` (`authorization`, `x-api-key`,
+/// `proxy-authorization`, `cookie`).
+///
+/// The credential rule applies on every route, including the OpenAI and Anthropic routes where
+/// the pool proxy itself forwards credentials (pool-link `engine_request_headers` strips them
+/// only on `/v1/decisions` and `/v1/systemone`, to keep Pylon's behaviour). With upstream
+/// authentication on, the gateway's own token was verified and removed before this point
+/// (`auth::upstream`); with it off, the token is removed here like any other credential.
+///
+/// Compatibility: a caller that relied on Stargate passing an engine API key through
+/// (`authorization` or `x-api-key`) no longer reaches the engine with it; the engine credential
+/// belongs to the pool proxy's own configuration (SDD D-API-02, "Caller credentials are never
+/// forwarded to pools").
 pub(super) fn prepare_forwarded_headers(headers: &HeaderMap) -> HeaderMap {
     let mut forwarded_headers = HeaderMap::new();
     copy_forwardable_headers(headers, &mut forwarded_headers);
+    for credential in &CALLER_CREDENTIAL_HEADERS {
+        forwarded_headers.remove(credential);
+    }
     forwarded_headers
 }
 
@@ -204,6 +222,45 @@ mod tests {
         assert!(!forwarded.contains_key(HEADER_STARGATE_ERROR_CODE));
         assert_eq!(forwarded.get(HEADER_MODEL).unwrap(), "gpt");
         assert_eq!(forwarded.get("x-upstream-header").unwrap(), "kept");
+    }
+
+    // D-API-02 (SRD SEC-L2-07): caller credentials are removed before a pool, whatever their
+    // case or count; the rest of the request passes.
+    #[test]
+    fn caller_credentials_never_reach_a_pool() {
+        let mut source = headers([
+            ("x-request-id", "req-credentials"),
+            ("content-type", "application/json"),
+        ]);
+        for (name, value) in [
+            ("Authorization", "Bearer caller-token"),
+            ("X-Api-Key", "engine-key"),
+            ("x-api-key", "second-key"),
+            ("Cookie", "session=secret"),
+            ("Proxy-Authorization", "Basic cHJveHk="),
+        ] {
+            source.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_static(value),
+            );
+        }
+
+        let forwarded = prepare_forwarded_headers(&source);
+
+        for credential in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "proxy-authorization",
+        ] {
+            assert!(
+                !forwarded.contains_key(credential),
+                "{credential} forwarded"
+            );
+        }
+        assert_eq!(forwarded["x-request-id"], "req-credentials");
+        assert_eq!(forwarded["content-type"], "application/json");
+        assert_eq!(forwarded.len(), 2);
     }
 
     #[test]

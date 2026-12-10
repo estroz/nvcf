@@ -116,7 +116,9 @@ pub(super) async fn build_h3_client_connection(
 ) -> Result<Http3ConnectionHandle> {
     let driver_closed = Arc::new(AtomicBool::new(false));
     let driver_closed_for_task = driver_closed.clone();
+    // D-SG-17 (SRD SEC-L2-08): response heads over the cap are refused by the h3 client.
     let (mut driver, send_request) = h3::client::builder()
+        .max_field_section_size(super::body::MAX_RESPONSE_HEAD_BYTES as u64)
         .build(h3_quinn::Connection::new(connection.clone()))
         .await
         .map_err(h3_error)

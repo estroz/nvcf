@@ -96,6 +96,10 @@ pub struct StargateRuntimeConfig {
     /// When set, inference routes require the LLM Gateway's bearer token
     /// (SDD 4.7, D-SEC-01). `None` keeps the ingress unauthenticated.
     pub upstream_authenticator: Option<Arc<UpstreamAuthenticator>>,
+    /// When set, every routing attempt is limited to the pools in the request's routing scope,
+    /// looked up in this issuer registry (SDD 3.4, D-SG-10; `--enforce-routing-scope`). `None`
+    /// filters nothing.
+    pub routing_scope_registry: Option<Arc<crate::auth::issuer_registry::IssuerRegistry>>,
     /// Startup readiness warmup configuration.
     pub warmup: WarmupConfig,
     /// Pool control stream and pool view: membership lease, value freshness, heartbeat and
@@ -494,6 +498,12 @@ impl StargateRuntime {
             .context("failed to register request input metrics")?;
         let proxy_router = make_router(ProxyAppState {
             input_metrics,
+            // D-SG-10 (SRD SEL-02, UC-5): scope enforcement (`--enforce-routing-scope`).
+            routing_scopes: self
+                .config
+                .routing_scope_registry
+                .clone()
+                .map(|registry| Arc::new(crate::http_proxy::RoutingScopes::new(registry))),
             dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {
@@ -797,6 +807,7 @@ mod tests {
             forwarding: None,
             authenticator: Arc::new(crate::auth::OpenAuthenticator),
             upstream_authenticator: None,
+            routing_scope_registry: None,
             warmup: WarmupConfig::default(),
             pool_control: PoolControlConfig::default(),
             watch_stargates: WatchStargatesConfig::default(),

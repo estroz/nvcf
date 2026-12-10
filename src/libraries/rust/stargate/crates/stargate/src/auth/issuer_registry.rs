@@ -543,31 +543,43 @@ pub struct RegistrySnapshot {
     /// Hash of the file contents this snapshot was built from.
     pub content_hash: u64,
     clusters_by_issuer: HashMap<String, Arc<TrustedCluster>>,
+    /// The same clusters by `cluster_id` (unique, checked by `validate`).
+    clusters_by_id: HashMap<String, Arc<TrustedCluster>>,
 }
 
 impl RegistrySnapshot {
     /// Builds a snapshot from a validated config.
     pub fn build(config: &IssuerRegistryConfig, revision: u64, content_hash: u64) -> Self {
-        let clusters_by_issuer = config
+        let clusters: Vec<_> = config
             .clusters
             .iter()
-            .map(|cluster| {
-                (
-                    cluster.issuer.clone(),
-                    Arc::new(TrustedCluster::from_config(cluster)),
-                )
-            })
+            .map(|cluster| Arc::new(TrustedCluster::from_config(cluster)))
+            .collect();
+        let clusters_by_issuer = clusters
+            .iter()
+            .map(|cluster| (cluster.config.issuer.clone(), cluster.clone()))
+            .collect();
+        let clusters_by_id = clusters
+            .into_iter()
+            .map(|cluster| (cluster.config.cluster_id.clone(), cluster))
             .collect();
         Self {
             revision,
             content_hash,
             clusters_by_issuer,
+            clusters_by_id,
         }
     }
 
     /// The trusted cluster whose issuer is exactly `issuer`.
     pub fn cluster_for_issuer(&self, issuer: &str) -> Option<&Arc<TrustedCluster>> {
         self.clusters_by_issuer.get(issuer)
+    }
+
+    /// The trusted cluster whose `cluster_id` is exactly `cluster_id`.
+    // D-SG-10 (SRD SEL-02, UC-5): where a pool's scope attributes are looked up.
+    pub fn cluster(&self, cluster_id: &str) -> Option<&Arc<TrustedCluster>> {
+        self.clusters_by_id.get(cluster_id)
     }
 
     /// Every trusted cluster.

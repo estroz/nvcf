@@ -118,6 +118,17 @@ impl PoolIdentity {
     pub fn pool_id(&self) -> String {
         self.to_string()
     }
+
+    /// The cluster of a pool ID made by [`Self::pool_id`]: the text before the first `/`.
+    /// `None` for an ID without `/`, which no authenticated pool has (legacy registrations may
+    /// not use `/` in their cluster IDs, and the registry refuses it in cluster IDs).
+    // D-SG-10 (SRD SEL-02, UC-5): a pool's scope comes from the registry entry of this cluster.
+    pub fn cluster_of(pool_id: &str) -> Option<&str> {
+        pool_id
+            .split_once('/')
+            .map(|(cluster, _)| cluster)
+            .filter(|cluster| !cluster.is_empty())
+    }
 }
 
 impl fmt::Display for PoolIdentity {
@@ -143,8 +154,9 @@ pub struct PoolPrincipal {
     pub region: String,
     /// Scope attributes of the pool's cluster (for example `ec`).
     // D-SG-10 (SRD SEL-02, UC-5): the source of a pool's scope is the issuer registry entry of
-    // its cluster, never the pool's own announcement. Nothing reads it for routing yet: no
-    // request scope is parsed and no placement path filters on it (design gap, see D-SG-10).
+    // its cluster, never the pool's own announcement. Placement reads the same registry entry
+    // live, by the cluster of the pool ID (`http_proxy::scope::RoutingScopes`), so a registry
+    // reload applies to the next attempt without waiting for revalidation.
     pub scopes: BTreeMap<String, String>,
     /// Rights granted to this identity.
     pub rights: BTreeSet<PoolRight>,

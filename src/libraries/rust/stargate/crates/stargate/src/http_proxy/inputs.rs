@@ -63,6 +63,8 @@ pub(crate) struct RequestInputMetrics {
     request_ids_created: IntCounter,
     input_tokens_estimated: IntCounterVec,
     caller_account_defaulted: IntCounterVec,
+    routing_scope_defaulted: IntCounter,
+    routing_scope_refusals: IntCounter,
 }
 
 impl RequestInputMetrics {
@@ -96,6 +98,18 @@ impl RequestInputMetrics {
             &["salt"],
         )?;
         registry.register(Box::new(caller_account_defaulted.clone()))?;
+        let routing_scope_defaulted = IntCounter::with_opts(Opts::new(
+            format!("{prefix}routing_scope_defaulted_total"),
+            "Inference requests without a trusted x-routing-scope, routed in the \
+             export-controlled scope ec while scope enforcement is on (D-SG-10)",
+        ))?;
+        registry.register(Box::new(routing_scope_defaulted.clone()))?;
+        let routing_scope_refusals = IntCounter::with_opts(Opts::new(
+            format!("{prefix}routing_scope_refusals_total"),
+            "Inference requests refused because no pool of the model is in the request's \
+             routing scope (D-SG-10)",
+        ))?;
+        registry.register(Box::new(routing_scope_refusals.clone()))?;
         for source in InputTokensSource::ESTIMATES {
             input_tokens_estimated
                 .with_label_values(&[source.as_str()])
@@ -110,7 +124,19 @@ impl RequestInputMetrics {
             request_ids_created,
             input_tokens_estimated,
             caller_account_defaulted,
+            routing_scope_defaulted,
+            routing_scope_refusals,
         }))
+    }
+
+    /// Counts a request routed in the default scope because it gave none (D-SG-10).
+    pub(crate) fn record_routing_scope_defaulted(&self) {
+        self.routing_scope_defaulted.inc();
+    }
+
+    /// Counts a request refused because no pool of its model is in its scope (D-SG-10).
+    pub(crate) fn record_routing_scope_refusal(&self) {
+        self.routing_scope_refusals.inc();
     }
 
     /// Counts a request whose input tokens were estimated from `source`; `Header` and

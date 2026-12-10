@@ -77,6 +77,11 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
              on WatchStargates, their lists cannot be read and they stay pending or stale"
         );
     }
+    // D-SG-10 (SRD SEL-02): the scope header is trusted only from the verified gateway.
+    ensure!(
+        !args.enforce_routing_scope || args.require_upstream_auth,
+        "--enforce-routing-scope requires --require-upstream-auth"
+    );
     let issuer_auth = issuer_auth_from_args(&args).await?;
     let proxy_transport = proxy_transport_config_from_args(&args)?;
     let reverse_tunnel = bind_reverse_tunnel_from_args(&args)?;
@@ -110,6 +115,11 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         // D-SEC-06 (SRD PSA-04) and D-SEC-08 (SRD PSA-13): with the registry
         // configured, pool auth fails closed and legacy tokens still work.
         (Some(issuer_auth), legacy) => {
+            // D-SG-10 (SRD SEL-02, UC-5): pools' scopes come from the same live registry.
+            if args.enforce_routing_scope {
+                runtime_config.routing_scope_registry =
+                    Some(issuer_auth.projected.verifier().registry().clone());
+            }
             runtime_config.authenticator = Arc::new(PoolAuthenticator::new(
                 issuer_auth.projected,
                 legacy,
@@ -290,6 +300,7 @@ pub(super) fn runtime_config_from_args(
         forwarding: None,
         authenticator: default_pool_authenticator(args),
         upstream_authenticator: None,
+        routing_scope_registry: None,
         warmup: WarmupConfig {
             warmup_duration: millis(args.readiness_warmup_ms),
             sample_interval: millis(args.readiness_stabilization_sample_interval_ms),
@@ -622,6 +633,13 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     }
     if !args.require_upstream_auth {
         violations.push("the inference ingress is unauthenticated: set --require-upstream-auth");
+    }
+    // D-SG-10 (SRD SEL-02, UC-5): export-controlled traffic must not leave its scope.
+    if !args.enforce_routing_scope {
+        violations.push(
+            "routing scope is not enforced, so export-controlled requests may reach any pool: \
+             set --enforce-routing-scope",
+        );
     }
     if args.quic_insecure {
         violations.push("--quic-insecure skips TLS certificate verification");

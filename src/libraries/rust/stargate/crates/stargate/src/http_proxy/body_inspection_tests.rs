@@ -360,24 +360,30 @@ impl Fleet {
             next_request: AtomicUsize::new(0),
         };
         for index in 0..pools {
-            let cluster_id = format!("pool-{index}");
-            let mock = MockPool::start(reply);
-            let running = fleet
-                .app
-                .state
-                .begin_registration(&RegistrationIdentity {
-                    inference_server_id: format!("{cluster_id}-replica"),
-                    cluster_id: cluster_id.clone(),
-                    inference_server_url: mock.url(),
-                    routing_key: None,
-                    reverse_tunnel: false,
-                    pool_id: None,
-                })
-                .expect("registration should begin");
-            fleet.pools.push((cluster_id, mock, running));
-            fleet.report(index, idle_stats()).await;
+            fleet.add_pool(&format!("pool-{index}"), reply).await;
         }
         fleet
+    }
+
+    /// Registers one more pool under `cluster_id`, serving every test model with idle stats.
+    /// An ID with `/` is an authenticated pool ID (`<cluster>/<namespace>/<service account>`),
+    /// registered as that pool's, as control-stream pools are; any other is a legacy cluster.
+    async fn add_pool(&mut self, cluster_id: &str, reply: Reply) {
+        let mock = MockPool::start(reply);
+        let running = self
+            .app
+            .state
+            .begin_registration(&RegistrationIdentity {
+                inference_server_id: format!("{cluster_id}-replica"),
+                cluster_id: cluster_id.to_owned(),
+                inference_server_url: mock.url(),
+                routing_key: None,
+                reverse_tunnel: false,
+                pool_id: cluster_id.contains('/').then(|| cluster_id.to_owned()),
+            })
+            .expect("registration should begin");
+        self.pools.push((cluster_id.to_owned(), mock, running));
+        self.report(self.pools.len() - 1, idle_stats()).await;
     }
 
     async fn report(&self, index: usize, stats: ModelStats) {

@@ -744,6 +744,7 @@ mod tests {
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
             upstream_caller: None,
+            routing_scope: Default::default(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -836,6 +837,7 @@ mod tests {
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
             upstream_caller: None,
+            routing_scope: Default::default(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -898,6 +900,7 @@ mod tests {
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
             upstream_caller: None,
+            routing_scope: Default::default(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };

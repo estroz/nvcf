@@ -41,6 +41,7 @@ PSA-13, SEC-L2-01, DSC-10, SVC-02, SVC-09.
 | `--pool-revalidation-interval-ms` | `STARGATE_POOL_REVALIDATION_INTERVAL_MS` | `10000` | Revalidation period for live projected-token streams and tunnels; `1` to `30000` |
 | `--pool-expiry-close-grace-ms` | `STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS` | `30000` | Longest time an expired pool tunnel keeps serving requests already on it; `1` to `300000` |
 | `--require-upstream-auth` | `STARGATE_REQUIRE_UPSTREAM_AUTH` | `false` | Requires the gateway token on every route except the probes; needs the registry |
+| `--enforce-routing-scope` | `STARGATE_ENFORCE_ROUTING_SCOPE` | `false` | Routes every attempt only to pools in the request's routing scope; needs `--require-upstream-auth` |
 | `--allow-unauthenticated-pools` | `STARGATE_ALLOW_UNAUTHENTICATED_POOLS` | `false` | Development only: accept pools without a credential when no authenticator is configured |
 | `--production-config-check` | `STARGATE_PRODUCTION_CONFIG_CHECK` | `false` | Refuses to start with insecure settings |
 
@@ -90,7 +91,7 @@ version: 1
 clusters:
   - cluster_id: us-east-a          # first segment of pool IDs; no "/"
     region: us-east-1
-    scopes: { ec: "true" }         # passed to placement as pool attributes
+    scopes: { ec: "true" }         # routing scopes this cluster's pools serve (see Routing Scope)
     issuer: https://oidc.example.com/clusters/us-east-a   # exact iss claim
     jwks:
       url: https://oidc.example.com/clusters/us-east-a/keys
@@ -328,8 +329,33 @@ verified like a pool token against `audiences.upstream`, and its
 | Issuer keys unavailable | `503` | `auth_keys_unavailable` |
 
 The verified `Authorization` header is removed before the request is
-forwarded, so the gateway credential never reaches a pool. TLS on this hop is
-not provided by Stargate yet.
+forwarded, so the gateway credential never reaches a pool. Other caller
+credentials (`x-api-key`, `cookie`, `proxy-authorization`, and `authorization`
+when upstream authentication is off) are removed too. Every refusal carries
+`x-request-id`. TLS on this hop is not provided by Stargate yet.
+
+## Routing Scope
+
+With `--enforce-routing-scope` (SDD D-SG-10), every routing attempt, retries
+included, is limited to the pools in the request's routing scope:
+
+- The request's scope is the gateway's `x-routing-scope` (trimmed,
+  lowercased), read only from a request that passed upstream authentication.
+  Without it the scope is `ec`, the most restrictive, counted in
+  `<prefix>routing_scope_defaulted_total`.
+- A pool is in scope `s` when its cluster's registry entry sets the attribute
+  `s` to `"true"` (names and value compared without case). The cluster is the
+  first segment of the pool ID. A pool without a pool ID (legacy worker-token
+  registration) is in no scope. The registry is read on every attempt, so a
+  reload applies at once.
+- When the model has pools but none is in scope, the request is refused with
+  `404 no_eligible_candidates`, as for an unknown model, and counted in
+  `<prefix>routing_scope_refusals_total`. A retry or a last-pool hint never
+  reaches a pool outside the scope.
+
+Scopes do not nest: a cluster that serves EC and other traffic lists both, for
+example `scopes: { ec: "true", global: "true" }`, and the gateway's non-EC
+account sends `x-routing-scope: global`.
 
 ## Refusals, Metrics and Logs
 
@@ -359,6 +385,7 @@ labels.
 - `--worker-auth-endpoint` is not `https://` (D-SEC-08 requires verified TLS);
 - any registry JWKS URL is not `https` (also enforced on every reload);
 - `--require-upstream-auth` is not set;
+- `--enforce-routing-scope` is not set;
 - `--quic-insecure` is set;
 - the reverse tunnel listener has no `--tls-cert-path` (self-signed
   certificate);

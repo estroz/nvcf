@@ -37,12 +37,13 @@ use super::attempt::{ProxyAttemptCounters, ProxyAttemptOutcome};
 use super::request::ProxyRequestInputs;
 use super::retry::ReplayableRequestBody;
 use super::routing::{
-    NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalizationContext,
-    classify_no_routing_choice, eligible_cluster_candidate_count, finalize_no_routing_choice,
-    input_work_admission_rejection_reason, input_work_admission_rejection_response,
-    routing_retry_deadline, routing_wait_deadline, routing_wait_delay, should_retry_routing,
-    sleep_before_routing_retry,
+    NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalization,
+    NoRoutingFinalizationContext, classify_no_routing_choice, eligible_cluster_candidate_count,
+    finalize_no_routing_choice, input_work_admission_rejection_reason,
+    input_work_admission_rejection_response, routing_retry_deadline, routing_wait_deadline,
+    routing_wait_delay, should_retry_routing, sleep_before_routing_retry,
 };
+use super::scope::{RequestScope, RoutingScopes};
 use super::trace::{RoutingTraceFields, record_routing_to_span};
 
 pub(super) struct PreparedProxyRequest {
@@ -64,6 +65,9 @@ pub(super) struct PreparedProxyRequest {
     /// D-API-02 (SRD ING-11): its identity salts the conversation key of a request without
     /// `x-caller-account`.
     pub(super) upstream_caller: Option<crate::auth::upstream::UpstreamCaller>,
+    /// D-SG-10 (SRD SEL-02): the request's routing scope; filters candidates on every attempt
+    /// when `ProxyAppState::routing_scopes` is set.
+    pub(super) routing_scope: RequestScope,
 }
 
 pub(super) struct ProxyRequestRun<'a> {
@@ -126,32 +130,57 @@ impl<'a> ProxyRequestRun<'a> {
 
     // D-SG-09 (SRD SEL-01), D-SG-23 (SRD MDL-07, UC-3): a draining pool takes no new
     // conversation from any placement path, and only continuing turns until its deadline.
+    // D-SG-10 (SRD SEL-02, UC-5): every attempt, retries included, excludes the pools outside
+    // the request's scope, so a retry never widens it.
     /// Recomputes the exclusions of this routing attempt from `candidates`: the failed clusters,
-    /// and every candidate a drain closes to this request (`drain_admits`). Every algorithm
-    /// honours exclusions, so no fallback or keyless path reaches a draining pool.
-    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) {
+    /// every candidate a drain closes to this request (`drain_admits`), and, with scope
+    /// enforcement on, every candidate outside the request's routing scope. Every algorithm
+    /// honours exclusions, so no fallback or keyless path reaches an excluded pool. Returns how
+    /// many candidates are in scope (all of them without enforcement).
+    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) -> usize {
         self.routing_exclusions.clone_from(&self.failed_cluster_ids);
         let continuing_turn = self.request.request_inputs.continuing_turn;
-        self.routing_exclusions.extend(
-            candidates
-                .iter()
-                .filter(|candidate| !drain_admits(candidate, continuing_turn))
-                .map(|candidate| candidate.cluster_id.clone()),
-        );
+        let registry = self
+            .app
+            .routing_scopes
+            .as_ref()
+            .map(|scopes| scopes.snapshot());
+        let scope = self.request.routing_scope.name.as_str();
+        let mut in_scope = 0;
+        for candidate in candidates {
+            let candidate_in_scope = registry.as_ref().is_none_or(|registry| {
+                RoutingScopes::pool_in_scope(registry, &candidate.cluster_id, scope)
+            });
+            in_scope += usize::from(candidate_in_scope);
+            if !candidate_in_scope || !drain_admits(candidate, continuing_turn) {
+                self.routing_exclusions.insert(candidate.cluster_id.clone());
+            }
+        }
+        in_scope
     }
 
     // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
+    // D-SG-10 (SRD SEL-02): a pool outside the request's scope is never an untried cluster.
     pub(super) async fn has_untried_cluster(&mut self, current_cluster_id: &str) -> bool {
+        let registry = self
+            .app
+            .routing_scopes
+            .as_ref()
+            .map(|scopes| scopes.snapshot());
         self.app
             .state
             .routing_target_snapshot(&self.request.request_inputs.target)
             .await
             .is_some_and(|snapshot| {
                 let continuing_turn = self.request.request_inputs.continuing_turn;
+                let scope = self.request.routing_scope.name.as_str();
                 snapshot.clusters().iter().any(|candidate| {
                     candidate.cluster_id != current_cluster_id
                         && !self.failed_cluster_ids.contains(&candidate.cluster_id)
                         && drain_admits(candidate, continuing_turn)
+                        && registry.as_ref().is_none_or(|registry| {
+                            RoutingScopes::pool_in_scope(registry, &candidate.cluster_id, scope)
+                        })
                 })
             })
     }
@@ -188,7 +217,10 @@ impl<'a> ProxyRequestRun<'a> {
             .map(|snapshot| snapshot.clusters())
             .unwrap_or_default();
         let num_candidates = candidates.len();
-        self.refresh_routing_exclusions(candidates);
+        let in_scope = self.refresh_routing_exclusions(candidates);
+        if num_candidates > 0 && in_scope == 0 {
+            return Some(self.refuse_out_of_scope());
+        }
         let eligible_candidate_count =
             eligible_cluster_candidate_count(candidates, self.excluded_cluster_ids());
         if eligible_candidate_count == 0 {
@@ -324,6 +356,32 @@ impl<'a> ProxyRequestRun<'a> {
                 .insert(selected_cluster.cluster.snapshot().cluster_id.clone());
         }
         chosen
+    }
+
+    // D-SG-10 (SRD SEL-02, UC-5): no pool of the model in scope is a refusal, never a widening.
+    /// The answer when the model has pools but none is in the request's routing scope: the
+    /// model is not routable in that scope, `404 no_eligible_candidates` (the alias of the SDD's
+    /// `model_not_routable`), the same answer as a model with no pool at all, so the refusal
+    /// does not reveal pools outside the caller's scope. Counted and logged with the scope.
+    fn refuse_out_of_scope(&mut self) -> Result<Response<Body>, StatusCode> {
+        self.app.input_metrics.record_routing_scope_refusal();
+        tracing::warn!(
+            request_id = %self.request.request_inputs.request_id,
+            routing_key = ?self.request.request_inputs.target.routing_key,
+            model_id = %self.request.request_inputs.target.model_id,
+            routing_scope = %self.request.routing_scope.name,
+            "no pool of the model is in the request's routing scope"
+        );
+        finalize_no_routing_choice(NoRoutingFinalizationContext {
+            metrics: self.app.metrics.as_ref(),
+            target: &self.request.request_inputs.target,
+            finalization: NoRoutingFinalization::NoCandidatesNotFound,
+            failed_backend_count: self.failed_backend_ids.len(),
+            failed_cluster_count: self.failed_cluster_ids.len(),
+            routing_retry_attempts: self.routing_retry_attempts,
+            capacity_rejected: false,
+            routing_capacity_rejected: false,
+        })
     }
 
     async fn resolve_no_routing_choice(
@@ -546,6 +604,7 @@ mod tests {
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
             upstream_caller: None,
+            routing_scope: Default::default(),
             replay_body: ReplayableRequestBody::new(
                 &headers,
                 Body::empty(),

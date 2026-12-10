@@ -43,6 +43,8 @@ pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
         request.input_tokens = field::Empty,
         // D-API-02 (SRD ING-11): `header`, or the source of Stargate's estimate.
         request.input_tokens_source = field::Empty,
+        // D-SG-10 (SRD SEL-02): the request's routing scope (given or `ec`).
+        request.routing_scope = field::Empty,
         request.priority = field::Empty,
         request.max_wait_ms = field::Empty,
         request.slo_ms = field::Empty,

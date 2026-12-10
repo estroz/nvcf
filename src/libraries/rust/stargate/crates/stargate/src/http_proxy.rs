@@ -46,6 +46,7 @@ mod routing;
 #[cfg(test)]
 mod routing_method_drift_tests;
 mod run;
+mod scope;
 mod stateful;
 mod trace;
 mod unread_body;
@@ -62,6 +63,7 @@ use request::{
 pub use retry::ProxyRetryConfig;
 use retry::{ReplayableRequestBody, retry_budget_deadline};
 use run::{PreparedProxyRequest, ProxyRequestRun};
+pub(crate) use scope::RoutingScopes;
 use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
 use unread_body::track_unread_body;
 use upstream::prepare_forwarded_headers;
@@ -233,6 +235,9 @@ pub struct ProxyAppState {
     /// D-API-02, D-SG-02 (SRD ING-04, ING-11): counters of the inputs Stargate fills in for
     /// callers that omit them (`inputs`).
     pub(crate) input_metrics: Arc<RequestInputMetrics>,
+    /// D-SG-10 (SRD SEL-02, UC-5): the pools' routing scopes from the issuer registry, when
+    /// `--enforce-routing-scope` is on; `None` filters nothing.
+    pub(crate) routing_scopes: Option<Arc<RoutingScopes>>,
 }
 
 pub fn make_router(app: ProxyAppState) -> Router {
@@ -413,6 +418,17 @@ fn prepare_proxy_request(
             .routing_expressions_total(&algorithm.to_string(), outcome.as_str())
             .inc();
     }
+    // D-SG-10 (SRD SEL-02), D-API-02 (SRD ING-11): the scope, from the authenticated upstream only.
+    let upstream_caller = parts
+        .extensions
+        .get::<crate::auth::upstream::UpstreamCaller>()
+        .cloned();
+    let routing_scope =
+        scope::RequestScope::from_request(&parts.headers, upstream_caller.is_some());
+    Span::current().record("request.routing_scope", routing_scope.name.as_str());
+    if app.routing_scopes.is_some() && routing_scope.defaulted {
+        app.input_metrics.record_routing_scope_defaulted();
+    }
     // D-API-02 (SRD ING-11): an estimate from `content-length` is counted here; one from the
     // body is counted when `body_inspection` makes it.
     app.input_metrics
@@ -437,10 +453,8 @@ fn prepare_proxy_request(
         request_start,
         wait_budget_start: request_start,
         replay_body,
-        upstream_caller: parts
-            .extensions
-            .get::<crate::auth::upstream::UpstreamCaller>()
-            .cloned(),
+        upstream_caller,
+        routing_scope,
     })
 }
 
@@ -536,6 +550,7 @@ pub(crate) mod test_support {
             discovery_debug: None,
             input_metrics: super::RequestInputMetrics::register(&metrics)
                 .expect("request input counters should register"),
+            routing_scopes: None,
             metrics,
         }
     }

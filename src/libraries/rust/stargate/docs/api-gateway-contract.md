@@ -163,6 +163,7 @@ Optional trusted headers:
 | Header | Meaning |
 | --- | --- |
 | `x-routing-key` | Authenticated routing scope. Omit for unscoped. |
+| `x-routing-scope` | Routing scope of the caller's account, for example `ec` or `global`. With `--enforce-routing-scope`, Stargate routes every attempt only to pools whose cluster serves that scope (issuer registry `scopes`); absent means `ec`. Read only with `--require-upstream-auth`. See [Pool and upstream authentication](pool-authentication.md#routing-scope). |
 | `x-routing-method` | Request-scoped load-balancer override, only for methods allowed by Stargate config, optionally with expression parameters. See [routing expressions](load-balancer-configuration.md#routing-expressions). |
 | `x-cache-affinity-key` | Opaque cache/prefix identity. Required by some LB configs. |
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |

@@ -606,6 +606,7 @@ pub fn base_config(
         forwarding: None,
         authenticator: Arc::new(stargate::auth::OpenAuthenticator),
         upstream_authenticator: None,
+        routing_scope_registry: None,
         warmup: WarmupConfig::default(),
         pool_control: stargate::proxy::PoolControlConfig::default(),
         watch_stargates: Default::default(),

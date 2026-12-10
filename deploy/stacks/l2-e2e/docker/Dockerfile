@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Image build for the L2 e2e topology (D-TST-01 (SRD PRC-01)): Stargate (with the
-# backend router), Pylon, mock-dynamo and the dev worker-auth fixture from one
-# cargo build. Harness-owned replacement for src/libraries/rust/stargate/Dockerfile,
+# backend router), Pylon (with the Pylon pool relay, `pylon-relay`, D-DEP-09), mock-dynamo
+# and the dev worker-auth fixture from one cargo build. Harness-owned replacement for src/libraries/rust/stargate/Dockerfile,
 # which cannot build a Stargate workspace that has a path dependency outside its
 # directory (dynamo-pool-link, in the ai-dynamo checkout).
 #
@@ -34,9 +34,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,id=l2e2e-target,target=${STARGATE_DIR}/target \
     set -eux; \
     touch crates/proto/proto/*.proto crates/protocol/quic.capnp 2>/dev/null || true; \
-    cargo build --release -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon; \
+    cargo build --release -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon -p pylon-relay; \
     mkdir -p /out; \
-    for bin in stargate stargate-k8s-router stargate-dev-auth mock-dynamo pylon; do \
+    for bin in stargate stargate-k8s-router stargate-dev-auth mock-dynamo pylon pylon-relay; do \
         cp target/release/${bin} /out/; \
     done
 
@@ -49,8 +49,11 @@ COPY --from=builder /out/stargate /usr/local/bin/stargate
 COPY --from=builder /out/stargate-k8s-router /usr/local/bin/stargate-k8s-router
 ENTRYPOINT ["stargate"]
 
+# Also carries pylon-relay (D-DEP-09, D-PRL-09): the relay Deployment runs this image with
+# command ["pylon-relay"], as the pylon-operator renders it.
 FROM runtime-base AS pylon-runtime
 COPY --from=builder /out/pylon /usr/local/bin/pylon
+COPY --from=builder /out/pylon-relay /usr/local/bin/pylon-relay
 ENTRYPOINT ["pylon"]
 
 FROM runtime-base AS mock-dynamo-runtime

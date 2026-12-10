@@ -635,9 +635,11 @@ def stage_pool_link(dest: Path) -> None:
 
 # What the Dynamo image build needs from a checkout: the Rust workspace members under lib/ (the
 # root Cargo.toml supplies their workspace inheritance) and the pure-Python package.
-DYNAMO_STAGE_FILES = ("Cargo.toml", "pyproject.toml", "hatch_build.py", "README.md", "LICENSE",
+DYNAMO_STAGE_FILES = ("Cargo.toml", "Cargo.lock", "pyproject.toml", "hatch_build.py", "README.md", "LICENSE",
                       "rust-toolchain.toml")
-DYNAMO_STAGE_TREES = ("lib", "components/src/dynamo")
+# `examples` and `deploy/inference-gateway` hold the root workspace's other members: cargo loads
+# every member's manifest, so building dynamo-l2-relay in the root workspace needs them (3 MB).
+DYNAMO_STAGE_TREES = ("lib", "components/src/dynamo", "examples", "deploy/inference-gateway")
 
 
 def tracked_files(src: Path, paths: tuple) -> list:
@@ -840,7 +842,7 @@ def build_all_images(prune: bool = False) -> dict:
 BUILD_MARK = 'with id "/l2e2e-target"'
 # The Dynamo image's own target cache mount. Only the two target ids: the same RUNs' cargo registry
 # and git mounts use default ids that other Rust builds share, so they are never matched.
-BUILD_MARKS = (BUILD_MARK, 'with id "/l2e2e-dynamo-target"')
+BUILD_MARKS = (BUILD_MARK, 'with id "/l2e2e-dynamo-target"', 'with id "/l2e2e-dynamo-relay-target"')
 
 
 def prune_build_cache() -> None:

@@ -2476,6 +2476,7 @@ async fn transport_local_shared_cluster_failover_stays_within_selected_cluster()
     fixture.shutdown().await;
 }
 
+// D-SG-09 (SRD SEL-01): no pool serves the requested model, so there is no candidate.
 #[tokio::test]
 async fn unknown_model_returns_404_no_eligible_candidates() {
     let (_, http_addr, handle) = start_stargate("test-sg-unknown").await;
@@ -3132,6 +3133,8 @@ async fn closed_direct_quic_connection_recovers_on_hot_path() {
     finish_stargate(handle).await;
 }
 
+// D-SG-17 (SRD PER-10): a request whose body exceeds the per-request buffer cap is
+// refused with 413 before any pool is asked.
 #[tokio::test]
 async fn replay_body_over_limit_returns_413() {
     let retry = ProxyRetryConfig {
@@ -3157,6 +3160,8 @@ async fn replay_body_over_limit_returns_413() {
     fixture.shutdown().await;
 }
 
+// D-SG-17 (SRD PER-10): a chunked body that outgrows the per-request buffer cap is
+// dropped from the buffer, so a retry that needs it ends in 413.
 #[tokio::test]
 async fn chunked_replay_overflow_records_413_request_metric() {
     let retry = ProxyRetryConfig {
@@ -3360,6 +3365,9 @@ fn dynamo_error_body(status: u16) -> &'static str {
     }
 }
 
+// D-SG-14 (SRD SEL-09): the request retry limit stops a request after 3 attempts however many
+// instances remain. D-SG-16 (SRD OVL-01): when every attempt was refused as overloaded the
+// client gets the router's overload refusal (503 `overloaded_error` today, not 529).
 #[tokio::test]
 async fn backend_errors_on_every_instance_stop_at_the_retry_limits() {
     // (label, status of each instance, instances tried, whether the client gets the router's overload response)
@@ -3427,6 +3435,8 @@ async fn backend_errors_on_every_instance_stop_at_the_retry_limits() {
     }
 }
 
+// D-SG-16 (SRD OVL-01): the only pool refuses the request before upstream execution, so the
+// client gets the capacity refusal before any byte (503 `overloaded_error` today, not 529).
 #[tokio::test]
 async fn queue_mismatch_single_backend_returns_overload() {
     let mut fixture = ProxyFixture::start("test-sg-queue-exhaust").await;
@@ -3704,6 +3714,8 @@ async fn retryable_application_errors_preserve_response_after_retries_stop() {
     }
 }
 
+// D-SG-14 (SRD SEL-09): with `max_request_retries` 1 a request makes 2 attempts and then returns
+// the last refusal, though an untried pool remains.
 #[tokio::test]
 async fn request_retry_limit_returns_last_retryable_rejection() {
     let retry = ProxyRetryConfig {
@@ -4435,6 +4447,8 @@ async fn decision_routes_enforce_required_headers_without_upstream_call() {
     fixture.shutdown().await;
 }
 
+// D-SG-17 (SRD PER-10): a declared body over the default 64 MiB cap gets 413 before
+// any body byte is read, on the decision routes.
 #[tokio::test]
 async fn decision_routes_reject_content_length_over_replay_limit_with_413() {
     let mut fixture = ProxyFixture::start("test-sg-decision-413").await;

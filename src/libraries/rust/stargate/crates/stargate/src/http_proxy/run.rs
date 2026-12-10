@@ -168,6 +168,10 @@ impl<'a> ProxyRequestRun<'a> {
         }
     }
 
+    // D-SG-18 (SRD OVL-10): a request is dispatched or refused by its own routing attempts, at
+    // arrival and after each refused attempt; Stargate has no request buffer, so nothing is
+    // held for a higher-priority arrival, and no placement path cancels accepted work. (Priority
+    // therefore orders nothing among waiting requests; each polls the load policy on its own.)
     async fn run_routing_attempt(&mut self) -> Option<Result<Response<Body>, StatusCode>> {
         self.routing_capacity_rejected = false;
         let target_snapshot = self

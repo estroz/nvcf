@@ -447,6 +447,11 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
 
 /// Reads frames off the stream in their own task: a capnp read is not cancel-safe, and the
 /// session waits on several events at once.
+///
+// D-SG-17 (SRD SEC-L2-08): every announcement and state frame is size-capped before it is
+// parsed: pool-link's `read_control_frame` refuses a frame over its 256 KiB cap from the segment
+// table, before allocating it, and a list longer than its per-list limit; either error ends the
+// stream. The caps live in pool-link, not here.
 fn spawn_frame_reader(
     tracker: &TaskTracker,
     mut recv: RecvStream,
@@ -789,7 +794,9 @@ impl ControlSession {
                 "routing key is not the one declared for this pool".to_string(),
             );
         }
-        // D-PRL-07 (SRD DSC-12, BKD-05): never route to an unknown backend kind.
+        // D-PRL-07 (SRD DSC-12, BKD-05), D-SG-09 (SRD DSC-12): never route to an unknown
+        // backend kind: the announcement is rejected before the pool joins, so it has no
+        // candidates. (Feature names the request needs are not checked at selection yet.)
         let backend_kind = match hello.backend_kind.parse::<BackendKind>() {
             Ok(kind) => kind,
             Err(error) => return FrameOutcome::Rejected(error.to_string()),

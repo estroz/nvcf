@@ -48,6 +48,13 @@ const RETRY_REASON_RETRYABLE_PROXY_ERROR: &str = "retryable_proxy_error";
 const DEFAULT_RETRY_BUDGET_MS_HEADER: &str = "x-stargate-max-wait-ms";
 const DEFAULT_MAX_REPLAY_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Retry limits of the proxy.
+///
+/// D-SG-14 (SRD SEL-09): `max_request_retries` (default 2) bounds the retries after a refusal
+/// the pool proxy marked retryable, so a request makes at most 3 such attempts. Design note:
+/// `max_connect_retries` (default 2) is a separate budget for transport failures and stale
+/// connections, so one request can make more than 3 attempts in total when both kinds occur
+/// (the SDD bounds all attempts together). There is no fleet-wide retry budget (SEL-10).
 #[derive(Clone, Debug)]
 pub struct ProxyRetryConfig {
     pub max_connect_retries: u32,
@@ -146,9 +153,13 @@ pub(super) fn decide_upstream_response_retry(
     }
 
     let retry_reason = retry_reason_from_headers(headers);
+    // D-SG-14 (SRD SEL-09): no retry once the request's deadline has passed
+    // (`retry_budget_deadline`).
     if !retry_budget_remaining {
         return retry_exhausted("retry_budget_exhausted");
     }
+    // D-SG-14 (SRD SEL-09): a refused attempt is final once `max_request_retries` retries were
+    // made (the third attempt with the default of 2).
     if request_retries >= retry.max_request_retries {
         return retry_exhausted(retry_reason);
     }
@@ -260,6 +271,10 @@ pub(super) fn should_release_queue_mismatch_reservation(
             == Some(RETRY_REASON_QUEUE_ESTIMATE_MISMATCH)
 }
 
+// D-SG-14 (SRD SEL-09): the request's deadline for retries, from `x-stargate-max-wait-ms`
+// counted from arrival. Design note: attempts are not given the remaining budget (the header is
+// a control header and is not forwarded), and without it retries have no deadline.
+/// The instant after which a failed attempt is not retried, or `None` without the header.
 pub(super) fn retry_budget_deadline(
     headers: &HeaderMap,
     retry: &ProxyRetryConfig,

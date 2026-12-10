@@ -142,6 +142,9 @@ pub struct PoolPrincipal {
     /// Region of the pool's cluster.
     pub region: String,
     /// Scope attributes of the pool's cluster (for example `ec`).
+    // D-SG-10 (SRD SEL-02, UC-5): the source of a pool's scope is the issuer registry entry of
+    // its cluster, never the pool's own announcement. Nothing reads it for routing yet: no
+    // request scope is parsed and no placement path filters on it (design gap, see D-SG-10).
     pub scopes: BTreeMap<String, String>,
     /// Rights granted to this identity.
     pub rights: BTreeSet<PoolRight>,

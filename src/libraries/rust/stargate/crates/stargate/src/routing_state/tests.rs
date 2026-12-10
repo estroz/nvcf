@@ -1960,6 +1960,59 @@ async fn reservation_inserts_high_priority_estimate_when_only_lower_priority_wor
     .await;
 }
 
+// D-SG-09 (SRD SEL-01): a model reported without stats is not ready: it is registered (known)
+// but has no candidates, and it becomes routable once the backend reports stats.
+#[tokio::test]
+async fn registration_without_model_stats_is_not_routable() {
+    let scenario = RegistrationScenario::new(Some("rk-nostats"));
+    let running = scenario.start("inst-nostats", 9998);
+    let mut update = scenario.update_default_stats(&running, "model-n", Active);
+    update.models.get_mut("model-n").unwrap().stats = None;
+    scenario.publish_connected(&running, &update).await;
+    assert!(scenario.candidates("model-n").await.is_empty());
+    assert!(
+        scenario
+            .state
+            .has_registered_model_for_target(&scenario.target("model-n"))
+    );
+
+    scenario.activate(&running, "model-n").await;
+    assert_eq!(scenario.candidates("model-n").await.len(), 1);
+}
+
+// D-SG-09 (SRD SEL-01): a model reported active but disconnected (a reverse-tunnel backend whose
+// tunnel is not up) or without a measured RTT is not a candidate.
+#[tokio::test]
+async fn a_backend_without_a_tunnel_or_an_rtt_is_not_routable() {
+    let scenario = RegistrationScenario::new(Some("rk-notunnel"));
+    let identity = RegistrationIdentity {
+        inference_server_id: "inst-rev".to_string(),
+        cluster_id: "inst-rev".to_string(),
+        inference_server_url: "http://127.0.0.1:9997".to_string(),
+        routing_key: Some("rk-notunnel".to_string()),
+        reverse_tunnel: true,
+        pool_id: None,
+    };
+    let running = scenario.state.begin_registration(&identity).unwrap();
+    let update = scenario.update_default_stats(&running, "model-t", Active);
+    scenario
+        .state
+        .apply_registration_update(&running, &update, false, Some(Duration::from_millis(5)))
+        .await;
+    assert!(scenario.candidates("model-t").await.is_empty(), "no tunnel");
+    scenario
+        .state
+        .apply_registration_update(&running, &update, true, None)
+        .await;
+    assert!(scenario.candidates("model-t").await.is_empty(), "no RTT");
+    scenario
+        .state
+        .apply_registration_update(&running, &update, true, Some(Duration::from_millis(5)))
+        .await;
+    assert_eq!(scenario.candidates("model-t").await.len(), 1);
+}
+
+// D-SG-09 (SRD SEL-01): a pool that is not active for the model is not a candidate.
 #[tokio::test]
 async fn inactive_registration_is_not_routable() {
     let scenario = RegistrationScenario::new(Some("rk-in"));
@@ -2838,6 +2891,7 @@ async fn list_active_models_reads_authoritative_routing_generations() {
     scenario.state.end_registration(running).await;
 }
 
+// D-SG-09 (SRD SEL-01): a pool is a candidate only under its own routing key.
 #[tokio::test]
 async fn different_routing_keys_isolate_candidates() {
     let scenario = RegistrationScenario::new(None);

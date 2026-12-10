@@ -596,6 +596,12 @@ impl FirstTurnRendezvousLoadBalancer {
 
         // D-SG-12 step 2 (SRD SEL-07): local pools first; all pools in scope
         // only when no local pool has headroom.
+        // D-SG-18 (SRD RES-11): under shortage this step relaxes locality before affinity:
+        // local pools first, every pool in scope only when no local pool has headroom (inert
+        // until snapshots carry a region); a walk or spill then gives up the key's home pool
+        // (affinity); with no pool left, the load policy waits or refuses. It only ranks the
+        // candidates it is given, so relaxing locality cannot widen a routing scope once the
+        // filter of D-SG-10 narrows them. Shedding low priority is not part of it.
         let local = self.place_by_key(key, request, candidates, Scope::Local, default_capacity);
         if matches!(&local, Keyed::Chosen(choice) if has_headroom(choice))
             || candidates
@@ -662,6 +668,11 @@ impl FirstTurnRendezvousLoadBalancer {
             };
             let ranked = Ranked { score, index };
 
+            // D-SG-18 (SRD OVL-05): later turns of an accepted session are ahead of new sessions
+            // of the same priority at a pool with little headroom: a new-full pool still takes
+            // continuing turns, while new conversations use only open pools (spill reaches
+            // new-full pools only when no open pool qualifies). Priority itself plays no part
+            // here.
             if request.continuing_turn {
                 // D-SG-12, D-SG-23 (SRD SEL-05): a continuing turn stays on
                 // the first pool that can take it; draining pools qualify
@@ -686,6 +697,11 @@ impl FirstTurnRendezvousLoadBalancer {
                 spill_new_full.offer(ranked, candidates);
             }
             // D-SG-12 (SRD SEL-05): bounded load for new conversations.
+            // D-SG-15 (SRD OVL-11): the headroom half of admission by session growth: a new
+            // conversation takes a pool only while it is open and within its weighted share of
+            // the load. The expected growth of the sessions already accepted there, and a
+            // ramp for a pool that just joined or recovered, are not modelled (the ramp weight
+            // is 1.0).
             if admission == Admission::Open
                 && within_load_bound(
                     pool_load(candidate),
@@ -1268,6 +1284,8 @@ mod tests {
 
     // D-SG-12 (SRD SEL-05): a continuing turn stays home through new-full and
     // load above the bound; only hard-full moves it.
+    // D-SG-18 (SRD OVL-05): the later-turns half: a new-full pool still takes the continuing
+    // turn that new conversations are kept away from (next test).
     #[test]
     fn continuing_turn_stays_home_until_hard_full() {
         let lb = balancer();
@@ -1295,6 +1313,9 @@ mod tests {
 
     // D-SG-12 (SRD SEL-05): a new conversation needs open admission and load
     // within the bound; it walks the order otherwise.
+    // D-SG-15 (SRD OVL-11): the headroom half of admission by session growth: a pool with no
+    // free slot, or above its share of the load, takes no new conversation.
+    // D-SG-18 (SRD OVL-05): new conversations stay off a new-full pool.
     #[test]
     fn new_conversation_walks_past_new_full_and_overloaded_pools() {
         let lb = balancer();
@@ -1368,6 +1389,7 @@ mod tests {
 
     // D-SG-12 (SRD SEL-05, SLO-06): a hot key fills its home to the bound,
     // then walks the order by load. Each pool stays within its bound.
+    // D-SG-15 (SRD OVL-11): new sessions fill a pool only up to its weighted share.
     #[test]
     fn hot_key_fills_home_to_the_bound_then_walks() {
         let lb = balancer();
@@ -1549,6 +1571,8 @@ mod tests {
 
     // D-SG-12 (SRD SEL-07): local pools first; other regions only when no
     // local pool has headroom.
+    // D-SG-18 (SRD RES-11): locality is relaxed (other regions used) only when the local pools
+    // have no headroom.
     #[test]
     fn widens_to_other_regions_only_without_local_headroom() {
         fn local(candidate: &RoutedClusterSnapshot) -> bool {

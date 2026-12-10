@@ -2350,6 +2350,85 @@ async fn undecodable_frames_end_the_control_stream() {
     server.shutdown();
 }
 
+// D-SG-09 (SRD DSC-12), D-PRL-07 (SRD DSC-12): Stargate never routes to a pool whose backend
+// kind it does not know: the announcement is rejected, the pool has no route, and a later
+// announcement with a known kind on the same stream is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_with_an_unknown_backend_kind_is_never_routable() {
+    let server = Server::start().await;
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .expect("v2 handshake accepted");
+    let mut hello = replica.hello_frame(&[MODEL]);
+    hello.backend_kind = "triton".to_string();
+    let ack = replica.send(ControlFrame::PoolHello(hello)).await;
+    let reason = ack
+        .rejected_reason
+        .expect("an unknown backend kind is rejected");
+    assert!(reason.contains("unknown backend kind"), "{reason}");
+    // A state update from a replica that never became a member is rejected too.
+    let ack = replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    assert!(ack.rejected_reason.is_some(), "not a member: {ack:?}");
+    assert!(
+        server.cluster(MODEL).await.is_none(),
+        "the pool has no route"
+    );
+
+    let ack = replica.hello(&[MODEL]).await;
+    assert_eq!(ack.rejected_reason, None, "a known kind is accepted");
+    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    server
+        .wait_for(MODEL, "routable with a known kind", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    server.shutdown();
+}
+
+// D-SG-17 (SRD SEC-L2-08), D-API-04 (SRD PXY-01, SVC-04): a handshake larger than the 64 KiB cap is refused from its
+// segment table, before its body is read: the peer sends only the table, and the connection
+// still ends at once (without the cap Stargate would wait for the missing bytes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_oversize_handshake_is_refused_before_it_is_read() {
+    let server = Server::start().await;
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+    endpoint.set_default_client_config(
+        build_client_config(None, true, TunnelTransportProtocol::RawQuic).expect("client config"),
+    );
+    // A handshake of one segment of `words` 8-byte words: only the segment table is sent.
+    let send_table = |words: u32| {
+        let endpoint = endpoint.clone();
+        let addr = server.addr;
+        async move {
+            let connection = endpoint
+                .connect(addr, "stargate")
+                .expect("connect")
+                .await
+                .expect("listener accepts the connection");
+            let (mut send, recv) = connection.open_bi().await.expect("handshake stream");
+            let mut table = 0u32.to_le_bytes().to_vec();
+            table.extend_from_slice(&words.to_le_bytes());
+            send.write_all(&table).await.unwrap();
+            (connection, send, recv)
+        }
+    };
+    // 8193 words (65,544 bytes) is one word over the cap: the connection ends at once.
+    let (connection, _send, _recv) = send_table(8193).await;
+    tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .expect("the oversize handshake ends the connection");
+    // 8192 words is exactly at the cap: Stargate waits for the missing bytes, so the connection
+    // stays up (this pins the test to the cap rather than to any early close).
+    let (connection, _send, _recv) = send_table(8192).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), connection.closed())
+            .await
+            .is_err(),
+        "a handshake within the cap is read, not refused"
+    );
+    server.shutdown();
+}
+
 // D-SG-30 (SRD PSA-13, MDL-06): a pool in its lease still uses the control stream, so the
 // registration stream is refused for it; a v1 tunnel never attaches to a control-stream
 // member's registration.

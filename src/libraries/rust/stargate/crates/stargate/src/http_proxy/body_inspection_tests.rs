@@ -74,7 +74,10 @@ const PLAIN: &str = "model-plain";
 const REFUSING: &str = "model-refusing";
 /// The golden vectors' model, configured like `KEYED`.
 const VECTOR_MODEL: &str = "llama-3.1-70b";
-const MODELS: [&str; 5] = [KEYED, KEYED_PASS, PLAIN, REFUSING, VECTOR_MODEL];
+/// `wait-and-widen`: refuses locally when no pool has capacity within the wait budget
+/// (`selection_tests`).
+const WAITING: &str = "model-waiting";
+const MODELS: [&str; 6] = [KEYED, KEYED_PASS, PLAIN, REFUSING, VECTOR_MODEL, WAITING];
 const ALGORITHM: &str = "first-turn-rendezvous";
 
 const CHAT: OpenAiProxyEndpoint = OpenAiProxyEndpoint::CHAT_COMPLETIONS;
@@ -97,6 +100,7 @@ fn lb_config() -> LoadBalancerConfig {
                     "stateful_requests": "refuse"
                 }},
                 "{PLAIN}": "power-of-n",
+                "{WAITING}": "wait-and-widen",
                 "{REFUSING}": {{"algorithm": "power-of-n", "stateful_requests": "refuse"}}
             }}
         }}"#
@@ -135,6 +139,9 @@ struct MockPool {
     /// When set, the pool reads the body and then refuses with a retryable
     /// `503`, as Pylon's admission does, before any response byte.
     refuse: Arc<AtomicBool>,
+    /// While `true`, the pool records a request but does not answer it
+    /// (`selection_tests`: accepted work that is still running).
+    hold: tokio::sync::watch::Sender<bool>,
 }
 
 impl MockPool {
@@ -149,6 +156,8 @@ impl MockPool {
             .expect("mock pool endpoint should bind");
         let received = Arc::new(Mutex::new(Vec::new()));
         let refuse = Arc::new(AtomicBool::new(false));
+        let (hold, _) = tokio::sync::watch::channel(false);
+        let accept_hold = hold.clone();
         let accept_endpoint = endpoint.clone();
         let accept_received = Arc::clone(&received);
         let accept_refuse = Arc::clone(&refuse);
@@ -156,6 +165,7 @@ impl MockPool {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let received = Arc::clone(&accept_received);
                 let refuse = Arc::clone(&accept_refuse);
+                let hold = accept_hold.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
@@ -168,6 +178,7 @@ impl MockPool {
                             reply,
                             refuse,
                             Arc::clone(&received),
+                            hold.subscribe(),
                         ));
                     }
                 });
@@ -177,6 +188,7 @@ impl MockPool {
             endpoint,
             received,
             refuse,
+            hold,
         }
     }
 
@@ -201,6 +213,7 @@ async fn serve_stream(
     reply: Reply,
     refuse: bool,
     received: Arc<Mutex<Vec<Received>>>,
+    mut hold: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut recv = RecvStream::new(quinn_recv);
     let Ok(headers) = recv.recv_header().await else {
@@ -219,6 +232,8 @@ async fn serve_stream(
         headers,
         body: Bytes::from(body),
     });
+    // Accepted, not yet answered: stays in flight until the hold is released.
+    let _ = hold.wait_for(|held| !*held).await;
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         HeaderName::from_static("x-status"),
@@ -1848,3 +1863,5 @@ async fn requests_wait_for_the_drain_set_to_be_enforced() {
     evaluator.await.unwrap();
     fleet.shutdown().await;
 }
+
+mod selection_tests;

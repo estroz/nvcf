@@ -28,7 +28,7 @@
 //! | [`config`] | 3.6 D-PRL-09; 5 D-DEP-09; 3.7 D-DSC-02; 4.7 D-SEC-02, D-SEC-03 | Flags and environment, checked: one Stargate target, explicit trust, one proxy roster source, the engine; the production configuration check |
 //! | [`run`] | 3.6 D-PRL-09, D-PRL-01, D-PRL-02, D-PRL-03; 3.5 D-PXY-15; 3.7 D-DSC-03, D-DSC-04 | pool-link's relay core assembled: control streams, the feed, the declaration's lifecycle (withdraw, rejoin), readiness |
 //! | [`roster`] | 3.5 D-PXY-15 | The proxy roster from the Pylon Service's EndpointSlices (`targetRef.uid`, pod IP and feed port; serving falls back to ready) |
-//! | [`engine`] | 3.6 D-PRL-09; 3.3 D-SG-07 | The pool-wide state: the engine's `/health` and `/v1/models` per declared model (ready active, not listed or unhealthy inactive, undecided absent; frozen values age out) |
+//! | [`engine`] | 3.6 D-PRL-09; 3.3 D-SG-07 | The pool-wide state: the engine's `/health` and `/v1/models` per declared model, active or absent only (listed by a healthy engine active; not listed, unhealthy or undecided absent): one sample through the engine Service never makes the pool inactive |
 //! | [`metrics`] | 5 D-DEP-12; 3.7 D-DSC-05 | The shared `l2_relay_*` series and the engine checks' counter |
 //! | [`http`] | 3.6 D-PRL-09; 5 D-DEP-09 | `/metrics`, `/health` (readiness), `/live` |
 //!
@@ -68,7 +68,7 @@
 //! | `L2_RELAY_REPLICA_ID` (`--replica-id`) | optional | Default `POD_UID` |
 //! | `L2_RELAY_HTTP_PORT` (`--http-port`) | 8080 (default) | `/metrics`, `/health`, `/live` |
 //! | `L2_RELAY_FULL_REFRESH_SECS`, `L2_RELAY_SOURCE_FRESHNESS_SECS`, `L2_RELAY_DECLARATION_POLL_MS` | optional | 30 s, 5 s, 5000 ms |
-//! | `L2_RELAY_PRODUCTION_CONFIG_CHECK` (`--production-config-check`) | `true` | Refuses the development settings below and a missing Stargate token |
+//! | `L2_RELAY_PRODUCTION_CONFIG_CHECK` (`--production-config-check`) | `true` | Refuses the development settings below, a missing Stargate token, and a replica ID that is not the pod UID |
 //! | `L2_RELAY_STARGATE_INSECURE`, `L2_RELAY_FEED_INSECURE`, `L2_RELAY_STARGATE` (with `L2_RELAY_STARGATE_SERVER_NAME`), `L2_RELAY_PROXIES` | development only | Skip verification; one Stargate replica without the list; fixed proxies (`ID=HOST:PORT[=NAME]`) without the EndpointSlice watch |
 //! | `POD_UID`, `POD_NAMESPACE` | downward API (`metadata.uid`, `metadata.namespace`) | The replica ID and the roster's namespace |
 //!
@@ -105,6 +105,13 @@
 //! - Design note (D-PRL-09): the pool-wide engine state (KV capacity and use, max concurrency)
 //!   is not gathered in this slice: the engine checks give readiness only, and each Pylon's
 //!   entry carries the engine values as that Pylon sees them (see [`engine`]).
+//! - Design note (D-PRL-09): the pool-wide readiness is active or absent, never inactive. The
+//!   SDD's "not ready is inactive" and "a declared model missing from discovery is announced
+//!   inactive" would turn one engine pod's answer, sampled through the engine Service, into the
+//!   pool's; inactive comes from the Pylons' feeds, which Stargate combines (see [`engine`]).
+//! - Design note (D-PXY-15, D-PRL-09): an unready Pylon leaves the roster (`serving` false) and
+//!   its entry goes; Stargate routes to a proxy replica the relay once listed only while the
+//!   newest roster lists it (a Stargate rule), so its live tunnel gets no traffic meanwhile.
 //! - Design note (D-PRL-09, D-DEP-01): the assembly ([`run`]), the metrics collector
 //!   ([`metrics`]) and the HTTP port ([`http`]) are the Dynamo relay's, copied: they need no
 //!   Kubernetes client and no Dynamo runtime and could move into pool-link's `relay` module.

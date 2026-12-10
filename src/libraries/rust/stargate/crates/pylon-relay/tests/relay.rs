@@ -51,9 +51,12 @@ use dynamo_pool_link::feed::{
 use dynamo_pool_link::relay::{InMemoryRoster, WithdrawalCause};
 use dynamo_pool_link::state::ModelStatus;
 use dynamo_pool_link::wire::control::{ControlFrame, PoolState};
+use k8s_openapi::api::core::v1::ObjectReference;
+use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointSlice};
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use pylon_lib::l2::{
-    PYLON_BACKEND_KIND, PoolDeclaration, PoolFeed, PoolProxyConfig, StargateReplicas,
-    start_pool_proxy,
+    PYLON_BACKEND_KIND, PoolDeclaration, PoolFeed, PoolProxyConfig, PoolProxyHandle,
+    StargateReplicas, start_pool_proxy,
 };
 use pylon_lib::{PylonRuntimeState, StartupReadiness, TunnelForwardingConfig};
 use pylon_relay::config::StargateTarget;
@@ -62,6 +65,7 @@ use pylon_relay::engine::{
 };
 use pylon_relay::http::{HttpState, router};
 use pylon_relay::metrics::RelayMetrics;
+use pylon_relay::roster::roster_from_slices;
 use pylon_relay::run::{RelayHandle, RelayStartOptions, is_ready, start};
 use stargate::{ControlPeer, TestStargate, WAIT, within};
 use stargate_proto::pb::InferenceServerStatus;
@@ -280,23 +284,22 @@ async fn the_relay_announces_publishes_withdraws_and_rejoins() {
     assert_eq!(get_text(&http, "/health").await.0, StatusCode::OK);
     assert_eq!(get_text(&http, "/live").await.0, StatusCode::OK);
 
-    // D-PRL-09 (SRD PRL-01, PRL-03): the engine's list decides each declared model.
+    // D-PRL-09 (SRD PRL-01, PRL-03): a model the engine lists is active pool-wide; one it does
+    // not list is absent (each Pylon's feed decides), never inactive.
     control
-        .wait_for("model-a active, model-b inactive", |control| {
-            let states = control.states();
-            states.iter().any(|state| {
+        .wait_for("model-a active", |control| {
+            control.states().iter().any(|state| {
                 matches!(
                     model_status(state, "model-a"),
                     Some((Some(ModelStatus::Active), Some(_)))
                 )
-            }) && states.iter().any(|state| {
-                matches!(
-                    model_status(state, "model-b"),
-                    Some((Some(ModelStatus::Inactive), Some(_)))
-                )
             })
         })
         .await;
+    assert!(control.states().iter().all(|state| {
+        model_status(state, "model-b")
+            .is_none_or(|(status, time)| status.is_none() && time.is_none())
+    }));
 
     // D-DEP-12 (SRD MDL-16, OBS-11): the shared relay series and the engine checks.
     let (_, metrics) = get_text(&http, "/metrics").await;
@@ -417,10 +420,10 @@ async fn a_missing_declaration_dials_nothing_until_it_appears() {
 }
 
 // D-PRL-09 (SRD PRL-03), D-SG-07 (SRD SEL-04): when the engine can no longer be checked, the
-// relay publishes no fresher pool-level status: the last one keeps its time and ages out at
-// Stargate, while the relay stays a member (its readiness does not depend on the engine).
+// relay publishes the pool-wide status absent (no time: nothing old is re-stamped, and nothing
+// is inactive), while the relay stays a member (its readiness does not depend on the engine).
 #[tokio::test]
-async fn an_unreachable_engine_leaves_the_last_readiness_to_age_out() {
+async fn an_unreachable_engine_makes_the_pool_wide_status_absent() {
     let stargate = TestStargate::start();
     let engine = Engine::start(&["model-a"]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -465,13 +468,25 @@ async fn an_unreachable_engine_leaves_the_last_readiness_to_age_out() {
         .await;
 
     engine.stop().await;
-    wait_until("an undecided round", || {
-        relay.engine.stats().values()[2].1 >= 1
-    })
-    .await;
-    let frozen = newest(&control);
+    control
+        .wait_for("model-a absent", |control| {
+            control
+                .states()
+                .last()
+                .and_then(|state| model_status(state, "model-a"))
+                == Some((None, None))
+        })
+        .await;
+    let last_active = newest(&control);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(newest(&control), frozen, "the status is not re-stamped");
+    assert_eq!(newest(&control), last_active, "no status is re-stamped");
+    assert!(
+        control.states().iter().all(|state| {
+            model_status(state, "model-a")
+                .is_none_or(|(status, _)| status != Some(ModelStatus::Inactive))
+        }),
+        "never inactive pool-wide"
+    );
     assert!(relay.handle.is_ready(), "the relay stays a member");
     shutdown.cancel();
     within(relay.handle.wait()).await;
@@ -489,6 +504,66 @@ fn feed_certificate() -> (FeedServerTls, TlsTrust) {
         .unwrap(),
         TlsTrust::from_pem(pem.as_bytes()).unwrap(),
     )
+}
+
+/// A real Pylon pool path ready to be read by the relay.
+struct RunningPylon {
+    handle: PoolProxyHandle,
+    /// The relay's trust in its feed certificate.
+    trust: TlsTrust,
+    /// Pylon's own Stargate replica, which holds its tunnel.
+    stargate: TestStargate,
+    /// Pylon's tunnel, as its Stargate replica sees it.
+    tunnel: quinn::Connection,
+}
+
+/// Starts a Pylon pool path (replica [`PYLON_ID`], incarnation [`PYLON_INCARNATION`]) forwarding
+/// to `engine`, declared by the file at `path`, with its feed on a free port for the relay
+/// account; waits until its tunnel is connected and it is ready.
+async fn start_pylon(engine: &str, path: &Path) -> RunningPylon {
+    let relay_account = ServiceAccountName::new("team-a", "pylon-pool-a-l2-relay");
+    let (tls, trust) = feed_certificate();
+    let pylon_stargate = TestStargate::start();
+    let runtime_state =
+        PylonRuntimeState::new(InferenceServerStatus::Active, &["model-a".to_owned()]);
+    let mut pylon_client = pylon_stargate.client_config(PYLON_ID);
+    pylon_client.incarnation = PYLON_INCARNATION;
+    let mut pylon_config = PoolProxyConfig::new(
+        pylon_client,
+        engine.to_owned(),
+        path.to_owned(),
+        PoolDeclaration::new(PYLON_BACKEND_KIND, ["model-a"]),
+        StargateReplicas::Static(vec![pylon_stargate.target()]),
+        Duration::from_secs(3),
+    );
+    pylon_config.declaration_poll_interval = Duration::from_millis(50);
+    pylon_config.feed = Some(PoolFeed {
+        config: FeedServerConfig::new(
+            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+            tls,
+            relay_account.clone(),
+            "replaced-by-the-tunnel",
+            1,
+        ),
+        validator: Arc::new(StaticTokenValidator::new().with_token(FEED_TOKEN, relay_account)),
+    });
+    let pylon = start_pool_proxy(
+        pylon_config,
+        TunnelForwardingConfig {
+            runtime_state,
+            ..TunnelForwardingConfig::default()
+        },
+        StartupReadiness::default(),
+    )
+    .unwrap();
+    let tunnel = pylon_stargate.accept().await;
+    wait_until("Pylon ready", || pylon.is_ready()).await;
+    RunningPylon {
+        handle: pylon,
+        trust,
+        stargate: pylon_stargate,
+        tunnel,
+    }
 }
 
 /// Whether `state` has Pylon's entry with `model` in `status`.
@@ -516,43 +591,12 @@ async fn a_pylon_feed_reaches_stargate_through_the_relay() {
     write_declaration(&path, &["model-a"], GENERATION);
 
     // Pylon: the engine above, a tunnel to its own Stargate replica, the feed.
-    let relay_account = ServiceAccountName::new("team-a", "pylon-pool-a-l2-relay");
-    let (tls, trust) = feed_certificate();
-    let pylon_stargate = TestStargate::start();
-    let runtime_state =
-        PylonRuntimeState::new(InferenceServerStatus::Active, &["model-a".to_owned()]);
-    let mut pylon_client = pylon_stargate.client_config(PYLON_ID);
-    pylon_client.incarnation = PYLON_INCARNATION;
-    let mut pylon_config = PoolProxyConfig::new(
-        pylon_client,
-        engine.url.clone(),
-        path.clone(),
-        PoolDeclaration::new(PYLON_BACKEND_KIND, ["model-a"]),
-        StargateReplicas::Static(vec![pylon_stargate.target()]),
-        Duration::from_secs(3),
-    );
-    pylon_config.declaration_poll_interval = Duration::from_millis(50);
-    pylon_config.feed = Some(PoolFeed {
-        config: FeedServerConfig::new(
-            "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
-            tls,
-            relay_account.clone(),
-            "replaced-by-the-tunnel",
-            1,
-        ),
-        validator: Arc::new(StaticTokenValidator::new().with_token(FEED_TOKEN, relay_account)),
-    });
-    let pylon = start_pool_proxy(
-        pylon_config,
-        TunnelForwardingConfig {
-            runtime_state,
-            ..TunnelForwardingConfig::default()
-        },
-        StartupReadiness::default(),
-    )
-    .unwrap();
-    let pylon_tunnel = pylon_stargate.accept().await;
-    wait_until("Pylon ready", || pylon.is_ready()).await;
+    let RunningPylon {
+        handle: pylon,
+        trust,
+        stargate: _pylon_stargate,
+        tunnel: pylon_tunnel,
+    } = start_pylon(&engine.url, &path).await;
 
     // The relay: Pylon is its roster.
     let stargate = TestStargate::start();
@@ -623,9 +667,106 @@ async fn a_pylon_feed_reaches_stargate_through_the_relay() {
                 .any(|state| pylon_entry(state, "model-a", ModelStatus::Draining))
         })
         .await;
+    assert!(
+        pylon_tunnel.close_reason().is_none(),
+        "the draining report reached Stargate before Pylon's tunnel closed"
+    );
     within(pylon_tunnel.closed()).await;
     within(stopping).await.unwrap();
     shutdown.cancel();
     within(relay.handle.wait()).await;
+    engine.stop().await;
+}
+
+/// One EndpointSlice of the Pylon Service with Pylon's pod at `127.0.0.1`.
+fn pylon_slice(serving: bool, terminating: bool) -> EndpointSlice {
+    EndpointSlice {
+        metadata: ObjectMeta {
+            name: Some("pylon-pool-a-abcde".to_owned()),
+            ..ObjectMeta::default()
+        },
+        address_type: "IPv4".to_owned(),
+        endpoints: vec![Endpoint {
+            addresses: vec!["127.0.0.1".to_owned()],
+            conditions: Some(EndpointConditions {
+                ready: Some(serving && !terminating),
+                serving: Some(serving),
+                terminating: Some(terminating),
+            }),
+            target_ref: Some(ObjectReference {
+                kind: Some("Pod".to_owned()),
+                uid: Some(PYLON_ID.to_owned()),
+                ..ObjectReference::default()
+            }),
+            ..Endpoint::default()
+        }],
+        ports: None,
+    }
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07), D-PRL-09 (SRD PRL-04, PRL-07): a Pylon whose endpoint turns
+// unready (serving false, not terminating) leaves the roster the relay publishes, and its entry
+// goes with it: Stargate then routes to it no more, since it routes to a proxy replica the relay
+// once listed only while the newest roster still lists it (B1's rule). A terminating Pylon that
+// still serves stays listed.
+#[tokio::test]
+async fn an_unready_pylon_leaves_the_published_roster() {
+    let engine = Engine::start(&["model-a"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pool.json");
+    write_declaration(&path, &["model-a"], GENERATION);
+    let pylon = start_pylon(&engine.url, &path).await;
+    let feed_port = pylon.handle.feed_addr().unwrap().port();
+    let roster_of =
+        |slice: EndpointSlice| roster_from_slices(&[slice], feed_port, FEED_SERVER_NAME);
+
+    let stargate = TestStargate::start();
+    let roster = Arc::new(InMemoryRoster::new());
+    roster.set(roster_of(pylon_slice(true, false)));
+    let shutdown = CancellationToken::new();
+    let relay = relay(
+        &stargate,
+        &path,
+        &engine.url,
+        roster.clone(),
+        feed_config(pylon.trust.clone()),
+        &shutdown,
+    );
+    let connection = stargate.accept().await;
+    let control = ControlPeer::accept(&connection).await;
+    control
+        .wait_for("Pylon listed and reporting", |control| {
+            control
+                .states()
+                .iter()
+                .any(|state| state.roster.as_deref() == Some(&[PYLON_ID.to_owned()][..]))
+                && control
+                    .states()
+                    .iter()
+                    .any(|state| pylon_entry(state, "model-a", ModelStatus::Active))
+        })
+        .await;
+
+    // Terminating but still serving: still listed.
+    roster.set(roster_of(pylon_slice(true, true)));
+    assert_eq!(roster.get().map(|roster| roster.len()), Some(1));
+
+    // Unready, not terminating: gone from the published roster, and its entry with it.
+    roster.set(roster_of(pylon_slice(false, false)));
+    control
+        .wait_for("the empty roster", |control| {
+            control
+                .states()
+                .iter()
+                .any(|state| state.roster.as_deref() == Some(&[][..]))
+        })
+        .await;
+    let coverage = relay.handle.relay().proxy_coverage();
+    assert_eq!(coverage.expected, Some(0));
+    assert!(relay.handle.relay().view().proxies.is_empty());
+
+    shutdown.cancel();
+    within(relay.handle.wait()).await;
+    within(pylon.handle.shutdown()).await;
     engine.stop().await;
 }

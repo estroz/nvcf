@@ -38,7 +38,8 @@ with no leader election. Each replica:
   D-PRL-02);
 - watches the Pylon Service's EndpointSlices (the expected roster) and dials
   every Pylon pod's feed port with its `l2-feed` token (D-PXY-15);
-- checks the engine once for the whole pool (`/health`, `/v1/models`);
+- checks the engine once for the whole pool (`/health`, `/v1/models`) for a
+  pool-wide readiness that is active or absent;
 - combines both and publishes the pool keyed by Pylon replica (`poolState`),
   with complete-or-absent totals, change-driven, with a full refresh every
   30 s and at once on a `joined` ack (D-PRL-03, D-PRL-04, D-PRL-09).
@@ -65,26 +66,48 @@ the feed port, and the server name is the Pylon Service's DNS name
 - A Pylon in the roster without a fresh feed (5 s) makes the pool totals
   absent; a Pylon that leaves the roster is dropped.
 
+An unready Pylon (its engine does not serve a model, or it is shutting down)
+turns `serving: false` on its endpoint after its readiness probe's failure
+threshold, and leaves the roster the relay publishes (`poolState.roster`), its
+entry with it. Its tunnel may still be up. Stargate routes to a Pylon replica
+that the relay once listed only while the relay's newest roster still lists it
+(a Stargate rule), so such a Pylon receives no traffic until it is ready and
+listed again. Before that, its own feed already reports its models inactive or
+draining. A Pylon that was never listed (a new pod whose first report has not
+arrived) is routable with unknown load once its tunnel is up and its pool is a
+member.
+
 ## Engine Checks
 
 The relay checks the engine the Pylons forward to (`--engine-url`, the Pylons'
-`--upstream-http-base-url`) every second:
+`--upstream-http-base-url`) every second. The pool-wide readiness it publishes
+is active or absent, never inactive:
 
-| The engine | Each declared model |
+| The round | Each declared model |
 | --- | --- |
-| answers a health path with 2xx and lists the model in `/v1/models` | `active` |
-| answers a health path with 2xx and does not list the model | `inactive` |
-| answers its health path with another status | `inactive` |
-| cannot be reached, times out, serves none of the health paths, or does not answer or parse `/v1/models` | nothing new is published |
+| a health path answers 2xx and `/v1/models` lists the model | `active`, stamped with the time the round started |
+| a health path answers 2xx and the model is not listed | absent |
+| the health path answers another status | absent |
+| the engine cannot be reached, times out, serves none of the health paths, or does not answer or parse `/v1/models` | absent |
 
 Health paths are tried in order (default `/health`, then `/v1/health/ready`);
-a 404 or 405 tries the next. Every deciding round stamps the status with the
-time the round started. A round that cannot decide publishes nothing: the
-last status keeps its old time and ages out at Stargate after its freshness
-window (D-SG-07), instead of being re-stamped as fresh. Meanwhile Stargate
-uses each Pylon's own status from its feed: an absent pool-wide value does not
-block a Pylon that reports `active`. The relay's own readiness does not depend
-on the engine.
+a 404 or 405 tries the next.
+
+Why never inactive: the engine is a Service over several engine pods, and each
+round goes through it to one pod (kube-proxy picks it, or a pooled connection
+pins it). One round is one sample of one pod. A terminating pod answering 503
+during an engine rollout, one of several pods failing its health check before
+its readiness probe takes it out, or a model rolled out to some pods only would
+otherwise mark the model inactive on every Pylon, because Stargate takes the
+most restrictive of the pool-wide status and each Pylon's own. Each Pylon
+already reports its engine's readiness for its own entry on its feed (its
+health checks and canaries), and an absent pool-wide value never blocks a
+Pylon that reports `active`; inactive therefore comes from the Pylons' feeds.
+
+An absent value carries no time, so nothing stale is re-stamped as fresh. An
+active value that rounds stop confirming ages out at Stargate after its
+freshness window (D-SG-07). The relay's own readiness does not depend on the
+engine.
 
 The engine's KV and concurrency values are not gathered in this slice (the
 pool total carries the Pylons' summed accounting; each Pylon's entry carries
@@ -152,8 +175,16 @@ EndpointSlice watch).
 ## Production Configuration Check
 
 `--production-config-check` (D-SEC-02) fails startup, listing every finding,
-when `--stargate-insecure` or `--feed-insecure` is set, the seed is plaintext
-`http://`, or no `--stargate-token` is given.
+when any of these holds (the Dynamo relay's list, plus `--proxy`):
+
+- `--stargate-insecure` or `--feed-insecure` is set;
+- the seed is plaintext `http://`;
+- no `--stargate-token` is given;
+- `--proxy` (`L2_RELAY_PROXIES`) is set: roster IDs are the Pylons' pod UIDs,
+  which change on every restart, so a fixed list expects pods that are gone
+  (the pool totals stay absent) or misses new ones;
+- the replica ID is not this pod's UID: neither `POD_UID` nor `--replica-id`
+  set, an explicit ID other than `POD_UID`, or an ID that is not a UUID.
 
 ## What the pylon-operator Renders
 
@@ -189,11 +220,14 @@ cargo test -p pylon-relay
 ```
 
 Unit tests cover the settings and the production check, the roster mapping
-and watch loop, the engine checks (health fallback, unhealthy, undecided, no
-re-stamping), metrics labels and the declaration watcher. The end-to-end tests
-run the relay against an in-process Stargate replica over QUIC: announcement,
-readiness, the engine checks' readiness, metrics and HTTP, withdraw and rejoin,
-an undeclared start, an unreachable engine's status left to age out, and the
-feed round trip from a real Pylon pool path (its feed port, the relay's feed
-client, Pylon's entry, a complete total, and Pylon's draining on SIGTERM) to
+and watch loop (an unready pod leaves, a terminating pod that serves stays),
+the engine checks (health fallback, active or absent, one unhealthy engine pod
+of two never making the pool inactive, absent once undecided), metrics labels
+and the declaration watcher. The end-to-end tests run the relay against an
+in-process Stargate replica over QUIC: announcement, readiness, the engine
+checks' readiness, metrics and HTTP, withdraw and rejoin, an undeclared start,
+an unreachable engine making the pool-wide status absent, an unready Pylon
+leaving the published roster, and the feed round trip from a real Pylon pool
+path (its feed port, the relay's feed client, Pylon's entry, a complete total,
+and Pylon's draining on SIGTERM, reported before its tunnel closes) to
 `poolState`.

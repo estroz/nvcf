@@ -32,8 +32,9 @@
 //!   readiness (`crate::engine`).
 //!
 //! The production configuration check (D-SEC-02, `--production-config-check`) refuses
-//! `--stargate-insecure`, `--feed-insecure`, a plaintext `http://` seed, and a relay without a
-//! Stargate token ([`production_config_violations`]).
+//! `--stargate-insecure`, `--feed-insecure`, a plaintext `http://` seed, a relay without a
+//! Stargate token, fixed proxies (`--proxy`), and a replica ID that is not this pod's UID
+//! ([`production_config_violations`]); the Dynamo relay's list plus `--proxy`.
 //!
 //! The variable names are the Dynamo relay's (`L2_RELAY_*`, ai-dynamo/dynamo
 //! `lib/global/l2-relay`), so both operators render the shared settings alike; the engine and
@@ -190,8 +191,9 @@ pub struct RelayArgs {
     /// How often the declaration file is read, milliseconds.
     #[arg(long, env = "L2_RELAY_DECLARATION_POLL_MS", default_value_t = 5_000)]
     pub declaration_poll_ms: u64,
-    /// Refuse insecure settings at startup (D-SEC-02): --stargate-insecure, --feed-insecure, a
-    /// plaintext http --seed, and no --stargate-token.
+    /// Refuse development-only settings at startup (D-SEC-02): --stargate-insecure,
+    /// --feed-insecure, a plaintext http --seed, no --stargate-token, --proxy, and a replica ID
+    /// that is not this pod's UID.
     #[arg(long, env = "L2_RELAY_PRODUCTION_CONFIG_CHECK", value_parser = clap::builder::BoolishValueParser::new())]
     pub production_config_check: bool,
 }
@@ -264,7 +266,7 @@ impl RelayArgs {
         lookup: impl Fn(&str) -> Option<String>,
     ) -> Result<RelayConfig, RelayConfigError> {
         if self.production_config_check {
-            let violations = production_config_violations(self);
+            let violations = production_config_violations(self, &lookup);
             if !violations.is_empty() {
                 return Err(RelayConfigError::Production(violations));
             }
@@ -560,36 +562,91 @@ fn is_plaintext(seed: &str) -> bool {
 }
 
 // D-SEC-02 (SRD SEC-L2-02, PSA-01): the pool side's production configuration check.
-/// The insecure settings `--production-config-check` refuses, in words for the error: an
-/// unverified Stargate or feed certificate, a plaintext seed (the Stargate token without TLS),
-/// and no Stargate token.
-pub fn production_config_violations(args: &RelayArgs) -> Vec<String> {
+/// The development-only settings `--production-config-check` refuses, one sentence each naming
+/// the flag and its variable: an unverified Stargate or feed certificate, a plaintext seed (the
+/// Stargate token without TLS), no Stargate token, fixed proxies (`--proxy`), and a replica ID
+/// that is not this pod's UID. `lookup` is the environment (`POD_UID`). The same list as the
+/// Dynamo relay's (ai-dynamo/dynamo `lib/global/l2-relay`), plus `--proxy`, which only this relay
+/// has.
+pub fn production_config_violations(
+    args: &RelayArgs,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut violations = Vec::new();
     if args.stargate_insecure {
         violations.push(
-            "--stargate-insecure skips the verification of Stargate's certificates".to_owned(),
+            "--stargate-insecure (L2_RELAY_STARGATE_INSECURE) skips the verification of \
+             Stargate's certificates"
+                .to_owned(),
         );
     }
     if args.feed_insecure {
         violations.push(
-            "--feed-insecure skips the verification of the Pylons' feed certificates, so the \
-             feed token goes to any peer at a roster address"
+            "--feed-insecure (L2_RELAY_FEED_INSECURE) skips the verification of the Pylons' feed \
+             certificates, so the feed token goes to any peer at a roster address"
                 .to_owned(),
         );
     }
     if let Some(seed) = args.seed.as_deref().filter(|seed| is_plaintext(seed)) {
         violations.push(format!(
-            "--seed {} is plaintext http: the Stargate token would be sent without TLS",
+            "--seed (L2_RELAY_SEED) {} is plaintext http: the Stargate token would be sent \
+             without TLS",
             seed.trim()
         ));
     }
     if args.stargate_token.is_none() {
         violations.push(
-            "no --stargate-token: the relay would present no publish credential to Stargate"
+            "no --stargate-token (L2_RELAY_STARGATE_TOKEN): the relay would present no publish \
+             credential to Stargate"
                 .to_owned(),
         );
     }
+    // D-PXY-15 (SRD PXY-07, PRL-07): roster IDs are the Pylons' pod UIDs, which change on every
+    // restart; only the EndpointSlice watch follows them.
+    if args.proxies.iter().any(|proxy| !proxy.trim().is_empty()) {
+        violations.push(
+            "--proxy (L2_RELAY_PROXIES) fixes the proxy roster: Pylon pod UIDs change on every \
+             restart, so a fixed list expects pods that are gone (the pool totals stay absent) or \
+             misses new ones; use --proxy-service (L2_RELAY_PROXY_SERVICE)"
+                .to_owned(),
+        );
+    }
+    if let Some(violation) = replica_id_violation(args.replica_id.as_deref(), lookup) {
+        violations.push(violation);
+    }
     violations
+}
+
+// D-SEC-02 (SRD SEC-L2-02, PSA-01), D-PRL-09 (SRD PRL-01): Stargate tells relay replicas apart
+// by their replica ID, the pod UID.
+/// Why the replica ID is not this pod's UID, if it is not: neither `POD_UID` nor `--replica-id`
+/// set, an explicit ID other than `POD_UID`, or an ID that is not a UUID (the Dynamo relay's
+/// rule).
+fn replica_id_violation(
+    explicit: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let pod_uid = lookup("POD_UID")
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let explicit = explicit.map(str::trim).filter(|value| !value.is_empty());
+    match (explicit, pod_uid.as_deref()) {
+        (None, None) => Some(
+            "no pod UID: neither POD_UID nor --replica-id (L2_RELAY_REPLICA_ID) is set; set \
+             POD_UID from the downward API (metadata.uid)"
+                .to_owned(),
+        ),
+        (Some(id), Some(pod_uid)) if id != pod_uid => Some(format!(
+            "--replica-id (L2_RELAY_REPLICA_ID) {id:?} is not this pod's UID (POD_UID \
+             {pod_uid:?}): Stargate tells relay replicas apart by it"
+        )),
+        (Some(id), _) | (None, Some(id)) => uuid::Uuid::try_parse(id).is_err().then(|| {
+            format!(
+                "the replica ID {id:?} is not a pod UID (a UUID): set POD_UID or --replica-id \
+                 (L2_RELAY_REPLICA_ID) from the downward API (metadata.uid)"
+            )
+        }),
+    }
 }
 
 fn pool_link(error: impl std::fmt::Display) -> RelayConfigError {
@@ -813,16 +870,20 @@ mod tests {
         assert!(matches!(discovery.token, Some(TokenProvider::File(_))));
     }
 
+    /// A Kubernetes pod UID, as the downward API gives it.
+    const POD_UID_VALUE: &str = "6f1c0b4e-2d7a-4c1e-9b8f-3a5d2e7c9f01";
+
     // D-SEC-02 (SRD SEC-L2-02, PSA-01): --production-config-check refuses unverified
-    // certificates on both sides, a plaintext seed and a missing Stargate token; a secure
-    // configuration passes.
+    // certificates on both sides, a plaintext seed, a missing Stargate token, fixed proxies and a
+    // replica ID that is not the pod's UID, all at once; a production configuration passes.
     #[test]
-    fn the_production_check_refuses_insecure_settings() {
+    fn the_production_check_refuses_development_settings() {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
         let certified = rcgen::generate_simple_self_signed(vec!["stargate".to_owned()]).unwrap();
         std::fs::write(&ca, certified.cert.pem()).unwrap();
         let ca = ca.display().to_string();
+        let pod = [("POD_UID", POD_UID_VALUE), ("POD_NAMESPACE", "team-a")];
         let secure = parse(&[
             "--seed",
             "https://stargate.l2.example",
@@ -839,34 +900,61 @@ mod tests {
             "--production-config-check",
         ])
         .unwrap();
-        assert!(production_config_violations(&secure).is_empty());
-        assert!(secure.resolve(lookup(&POD)).is_ok());
+        assert!(production_config_violations(&secure, &lookup(&pod)).is_empty());
+        assert!(secure.resolve(lookup(&pod)).is_ok());
 
         let insecure = parse(&[
             "--seed",
             "http://stargate.l2.example",
             "--stargate-insecure",
             "--feed-insecure",
-            "--proxy-service",
-            "pylon-pool-a",
-            "--feed-port",
-            "4434",
+            "--proxy",
+            "pylon-a=127.0.0.1:4434",
+            "--replica-id",
+            "relay-a",
             "--production-config-check",
         ])
         .unwrap();
-        assert_eq!(production_config_violations(&insecure).len(), 4);
-        let refused = error(&insecure);
+        let violations = production_config_violations(&insecure, &lookup(&pod));
+        assert_eq!(violations.len(), 6, "{violations:?}");
+        let refused = insecure
+            .resolve(lookup(&pod))
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
         for expected in [
             "production configuration check failed",
             "--stargate-insecure",
             "--feed-insecure",
-            "--seed http://stargate.l2.example",
+            "--seed (L2_RELAY_SEED) http://stargate.l2.example",
             "--stargate-token",
+            "--proxy (L2_RELAY_PROXIES)",
+            "is not this pod's UID",
         ] {
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
         let mut opt_in = insecure.clone();
         opt_in.production_config_check = false;
-        assert!(opt_in.resolve(lookup(&POD)).is_ok(), "the check is opt-in");
+        opt_in.replica_id = None;
+        assert!(opt_in.resolve(lookup(&pod)).is_ok(), "the check is opt-in");
+
+        // The replica ID rule alone.
+        let rule = |explicit: Option<&str>, env: &[(&str, &str)]| {
+            replica_id_violation(explicit, &lookup(env))
+        };
+        assert!(rule(None, &[("POD_UID", POD_UID_VALUE)]).is_none());
+        assert!(rule(Some(POD_UID_VALUE), &[("POD_UID", POD_UID_VALUE)]).is_none());
+        assert!(rule(Some(POD_UID_VALUE), &[]).is_none());
+        assert!(rule(None, &[]).unwrap().contains("no pod UID"));
+        assert!(
+            rule(Some("relay-a"), &[("POD_UID", POD_UID_VALUE)])
+                .unwrap()
+                .contains("is not this pod's UID")
+        );
+        assert!(
+            rule(None, &[("POD_UID", "relay-uid-1")])
+                .unwrap()
+                .contains("not a pod UID (a UUID)")
+        );
     }
 }

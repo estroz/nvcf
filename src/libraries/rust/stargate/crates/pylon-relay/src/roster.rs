@@ -516,4 +516,41 @@ mod tests {
         );
         cancel.cancel();
     }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): a pod that turns unready (serving false, not terminating)
+    // leaves the roster at the next slice update; a terminating pod that still serves stays.
+    #[tokio::test]
+    async fn an_unready_pod_leaves_the_roster() {
+        let (events, mut roster, cancel) = follow_fake();
+        let send = |event: WatchEvent| events.unbounded_send(event).unwrap();
+        let with = |serving: bool, terminating: bool| {
+            let mut pylon = endpoint(Some("uid-1"), "10.0.0.1", Some(serving));
+            pylon.conditions.as_mut().unwrap().terminating = Some(terminating);
+            slice(
+                "slice-a",
+                "IPv4",
+                vec![pylon, endpoint(Some("uid-2"), "10.0.0.2", Some(true))],
+            )
+        };
+        send(Ok(watcher::Event::Init));
+        send(Ok(watcher::Event::InitApply(with(true, false))));
+        send(Ok(watcher::Event::InitDone));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-1".to_owned(), "uid-2".to_owned()])
+        );
+        send(Ok(watcher::Event::Apply(with(false, false))));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-2".to_owned()]),
+            "unready and not terminating: gone"
+        );
+        send(Ok(watcher::Event::Apply(with(true, true))));
+        assert_eq!(
+            next_roster(&mut roster).await,
+            Some(vec!["uid-1".to_owned(), "uid-2".to_owned()]),
+            "terminating but serving: listed"
+        );
+        cancel.cancel();
+    }
 }

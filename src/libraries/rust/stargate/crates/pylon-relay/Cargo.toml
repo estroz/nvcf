@@ -57,6 +57,8 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# The production check's replica ID rule (a pod UID is a UUID).
+uuid = { workspace = true }
 
 [dev-dependencies]
 # The feed round trip runs a real Pylon pool path and its feed port (D-PXY-15).

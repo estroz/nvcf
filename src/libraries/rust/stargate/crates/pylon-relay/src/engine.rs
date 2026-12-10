@@ -19,27 +19,33 @@
 //! An OpenAI HTTP pool is one engine Service behind its Pylons (D-DEP-09: Pylon reaches the
 //! engine through its ClusterIP Service and never picks a replica). The relay checks that engine
 //! once for the whole pool, every [`EngineCheckConfig::interval`] (1 s), and maps each round to
-//! one `relay::ModelSnapshot` per declared model, following D-PRL-09's rules:
+//! one `relay::ModelSnapshot` per declared model.
+//!
+//! The pool-wide readiness is active or absent, never inactive. Each round goes through the
+//! engine Service to one engine pod (kube-proxy picks it, or a pooled connection pins it), so
+//! one round is one sample of one pod, not the pool's truth: a terminating pod answering 503
+//! during an engine rollout, one of several pods failing its health check before its readiness
+//! probe takes it out, or a model rolled out to some pods only would otherwise mark the model
+//! inactive on every Pylon, since Stargate takes the most restrictive of the pool-wide status and
+//! each Pylon's own (RELAY.md). Each Pylon already reports its engine's readiness for its own
+//! entry on its feed (its health checks and canaries), and an absent pool-wide value never
+//! blocks a Pylon that reports active. So:
 //!
 //! - Health: `GET` each health path in order ([`DEFAULT_HEALTH_PATHS`], Pylon's own defaults:
 //!   `/health`, then `/v1/health/ready`); the first the engine serves decides (a 404 or 405 tries
-//!   the next). 2xx is healthy; any other status is unhealthy: every declared model is
-//!   `NotReady` (announced inactive).
+//!   the next). 2xx is healthy.
 //! - Model names: when healthy, `GET` the model list ([`DEFAULT_MODELS_PATH`], `/v1/models`,
-//!   OpenAI's `{"data": [{"id": ...}]}`). A declared model the engine lists is `Ready` (active);
-//!   one it does not list is `NotReady` (a declared model missing from discovery is announced
-//!   inactive).
-//! - Unknown is absent, and stale values age out: a round that cannot decide (the engine
-//!   unreachable or timing out, a health path it does not serve, a model list it does not answer
-//!   or that does not parse) publishes nothing. The previous snapshot stays with its old
-//!   observation times, so Stargate ages its status out after the freshness window (5 s,
-//!   D-SG-07) instead of the relay re-stamping frozen state as fresh; until a round decides
-//!   again, Stargate reads each Pylon's own status from its feed (RELAY.md: an absent pool-wide
-//!   value does not block a proxy that reports active).
-//! - Times: every deciding round stamps `readiness_observed_at_unix_ms` with the time the round
-//!   started (Unix ms), so the values' age is never understated. A round that decides sends a
-//!   new snapshot even when only the time advanced: the relay's heartbeat refreshes nothing by
-//!   itself.
+//!   OpenAI's `{"data": [{"id": ...}]}`).
+//! - A declared model is `Ready` (active) when the round was healthy and the engine lists it,
+//!   stamped with the time the round started (Unix ms), so its age is never understated.
+//! - Otherwise it is absent (no readiness, no time): an unhealthy round, a model the engine does
+//!   not list, or a round that cannot decide (the engine unreachable or timing out, a health path
+//!   it does not serve, a model list it does not answer or that does not parse). An absent value
+//!   carries no time, so nothing stale is ever re-stamped as fresh; Stargate then reads each
+//!   Pylon's own status from its feed.
+//! - Every round sends a new snapshot when something changed, the time of an active value
+//!   included: the relay's heartbeat refreshes nothing by itself, and Stargate ages an active
+//!   value out after the freshness window (5 s, D-SG-07) once rounds stop confirming it.
 //!
 //! Engine state (KV capacity and use, max concurrency) is not gathered in this first slice:
 //! `engine` stays `None` (absent), so the relay's pool total carries the Pylons' summed
@@ -51,9 +57,16 @@
 //! Pylon (bringup), which reports a model inactive on its feed when its canary fails. Moving the
 //! canary to the relay, once per pool, is the next slice with calibration.
 //!
-//! Design note (D-PRL-09): a model list the engine does not serve (404) leaves the readiness
-//! unknown rather than guessing from health alone; every OpenAI-compatible engine Pylon fronts
-//! serves `/v1/models` (Pylon's own model discovery reads it).
+//! Design note (D-PRL-09): the SDD lists "a declared model missing from discovery is announced
+//! inactive" and "not ready is inactive" for the relay's readiness. For an engine reached
+//! through one Service those rules would turn one pod's answer into the pool's (above), so the
+//! Pylon relay reports active or absent only, and inactive comes from the Pylons' feeds, which
+//! Stargate combines (most restrictive wins). A pool-wide inactive needs a pool-wide view of the
+//! engine pods (every endpoint of the engine Service checked), a later slice.
+//!
+//! Design note (D-PRL-09): a model list the engine does not serve (404) leaves the round
+//! undecided (absent); every OpenAI-compatible engine Pylon fronts serves `/v1/models` (Pylon's
+//! own model discovery reads it).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -115,43 +128,34 @@ impl CheckOutcome {
     }
 }
 
-// D-PRL-09 (SRD PRL-01, PRL-03): the readiness mapping of the separate relay, for an engine.
+// D-PRL-09 (SRD PRL-01, PRL-03): the readiness mapping of the separate relay, for an engine
+// sampled through its Service: active or absent, never inactive.
 /// The pool snapshot a round's `outcome` means for the `declared` models, observed at
-/// `observed_at` (Unix ms); `None` when the round decided nothing (the previous snapshot stays,
-/// its times not advanced).
-pub fn snapshot(
-    declared: &[String],
-    outcome: &CheckOutcome,
-    observed_at: u64,
-) -> Option<PoolSnapshot> {
+/// `observed_at` (Unix ms): `Ready` with that time for a model a healthy engine lists, absent (no
+/// readiness, no time) for every other model and for every model of an unhealthy or undecided
+/// round. See the module docs for why one round never makes a model inactive.
+pub fn snapshot(declared: &[String], outcome: &CheckOutcome, observed_at: u64) -> PoolSnapshot {
     let served = match outcome {
         CheckOutcome::Serving(served) => Some(served),
-        CheckOutcome::Unhealthy(_) => None,
-        CheckOutcome::Unknown(_) => return None,
+        CheckOutcome::Unhealthy(_) | CheckOutcome::Unknown(_) => None,
     };
-    let readiness = |model: &str| {
-        if served.is_some_and(|served| served.contains(model)) {
-            ModelReadiness::Ready
-        } else {
-            ModelReadiness::NotReady
-        }
-    };
-    Some(PoolSnapshot {
+    PoolSnapshot {
         models: declared
             .iter()
             .map(|model| {
+                let ready = served.is_some_and(|served| served.contains(model));
                 (
                     model.clone(),
                     ModelSnapshot {
-                        readiness: Some(readiness(model)),
-                        readiness_observed_at_unix_ms: Some(observed_at),
+                        readiness: ready.then_some(ModelReadiness::Ready),
+                        readiness_observed_at_unix_ms: ready.then_some(observed_at),
                         engine: None,
                         roles: Default::default(),
                     },
                 )
             })
             .collect(),
-    })
+    }
 }
 
 /// OpenAI's model list, the part read here.
@@ -383,25 +387,25 @@ async fn run_checks(
                 CheckOutcome::Unhealthy(status) => tracing::warn!(
                     engine = %config.base_url,
                     status,
-                    "engine check: unhealthy; the pool's models are reported inactive"
+                    "engine check: unhealthy; the pool-wide readiness is absent and each Pylon's \
+                     own status decides"
                 ),
                 CheckOutcome::Unknown(reason) => tracing::warn!(
                     engine = %config.base_url,
                     %reason,
-                    "engine check undecided; the pool-wide readiness ages out until it decides \
-                     again"
+                    "engine check undecided; the pool-wide readiness is absent and each Pylon's \
+                     own status decides"
                 ),
             }
             last_label = Some(outcome.label());
         }
         let names = declared.borrow_and_update().clone();
-        if let Some(snapshot) = snapshot(&names, &outcome, started) {
-            sender.send_if_modified(|current| {
-                let changed = *current != snapshot;
-                *current = snapshot;
-                changed
-            });
-        }
+        let snapshot = snapshot(&names, &outcome, started);
+        sender.send_if_modified(|current| {
+            let changed = *current != snapshot;
+            *current = snapshot;
+            changed
+        });
     }
 }
 
@@ -421,38 +425,47 @@ mod tests {
         snapshot.models.get(model).and_then(|model| model.readiness)
     }
 
-    // D-PRL-09 (SRD PRL-01, PRL-03): listed is active, not listed or unhealthy is inactive,
-    // undecided publishes nothing; every value carries the round's time and no engine state.
+    // D-PRL-09 (SRD PRL-01, PRL-03): a model a healthy engine lists is active with the round's
+    // time; a model it does not list, and every model of an unhealthy or undecided round, is
+    // absent with no time: one sample of one engine pod never makes the pool inactive.
     #[test]
-    fn rounds_map_to_readiness_or_to_nothing() {
+    fn rounds_map_to_active_or_absent() {
         let declared = names(&["model-a", "model-b"]);
         let serving = CheckOutcome::Serving(["model-a".to_owned()].into());
-        let snapshot_now = snapshot(&declared, &serving, 1_000).unwrap();
+        let snapshot_now = snapshot(&declared, &serving, 1_000);
         assert_eq!(
             readiness(&snapshot_now, "model-a"),
             Some(ModelReadiness::Ready)
         );
         assert_eq!(
+            snapshot_now.models["model-a"].readiness_observed_at_unix_ms,
+            Some(1_000)
+        );
+        assert_eq!(
             readiness(&snapshot_now, "model-b"),
-            Some(ModelReadiness::NotReady),
-            "declared but missing from the engine's list"
+            None,
+            "declared but missing from this engine pod's list: absent"
+        );
+        assert_eq!(
+            snapshot_now.models["model-b"].readiness_observed_at_unix_ms,
+            None
         );
         for model in snapshot_now.models.values() {
-            assert_eq!(model.readiness_observed_at_unix_ms, Some(1_000));
             assert_eq!(model.engine, None);
             assert!(model.roles.is_empty());
         }
-        let unhealthy = snapshot(&declared, &CheckOutcome::Unhealthy(503), 2_000).unwrap();
-        assert!(
-            unhealthy
-                .models
-                .values()
-                .all(|model| model.readiness == Some(ModelReadiness::NotReady))
-        );
-        assert_eq!(
-            snapshot(&declared, &CheckOutcome::Unknown("down".to_owned()), 3_000),
-            None
-        );
+        for outcome in [
+            CheckOutcome::Unhealthy(503),
+            CheckOutcome::Unknown("down".to_owned()),
+        ] {
+            let absent = snapshot(&declared, &outcome, 2_000);
+            assert_eq!(absent.models.len(), 2);
+            assert!(
+                absent.models.values().all(|model| model.readiness.is_none()
+                    && model.readiness_observed_at_unix_ms.is_none()),
+                "{outcome:?}"
+            );
+        }
     }
 
     /// An engine that answers each path with the status and body `routes` give.
@@ -541,11 +554,11 @@ mod tests {
         ));
     }
 
-    // D-PRL-09 (SRD PRL-03), D-SG-07 (SRD SEL-04): the source re-stamps its snapshot while rounds
-    // decide, follows the declared names, and stops advancing the times once the engine cannot
-    // be checked, so the values age out at Stargate.
+    // D-PRL-09 (SRD PRL-03), D-SG-07 (SRD SEL-04): the source re-stamps an active value while
+    // rounds confirm it, follows the declared names, and turns the value absent (no time, never
+    // a re-stamped old one) once the engine cannot be checked.
     #[tokio::test]
-    async fn checks_stamp_while_deciding_and_freeze_when_undecided() {
+    async fn checks_stamp_while_confirming_and_turn_absent_when_undecided() {
         let (url, server) = engine(vec![("/health", 200, "ok"), ("/v1/models", 200, MODELS)]).await;
         let (declared_tx, declared) = watch::channel(names(&["model-a"]));
         let checks = EngineChecks::start(config(&url), declared).unwrap();
@@ -570,29 +583,92 @@ mod tests {
             snapshots.wait_for(|snapshot| time(snapshot, "model-a") > time(&first, "model-a")),
         )
         .await
-        .expect("the time advances while rounds decide")
+        .expect("the time advances while rounds confirm the model")
         .unwrap();
 
         declared_tx.send_replace(names(&["model-a", "model-b"]));
         tokio::time::timeout(
             Duration::from_secs(5),
-            snapshots.wait_for(|snapshot| {
-                readiness(snapshot, "model-b") == Some(ModelReadiness::NotReady)
-            }),
+            snapshots.wait_for(|snapshot| snapshot.models.contains_key("model-b")),
         )
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(
+            readiness(&checks.get(), "model-b"),
+            None,
+            "not listed: absent"
+        );
 
-        // The engine goes away: rounds stop deciding, and the snapshot keeps its old times.
+        // The engine goes away: the value turns absent, with no time.
         server.abort();
         let _ = server.await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let frozen = checks.get();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(checks.get(), frozen, "no re-stamping of frozen state");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            snapshots.wait_for(|snapshot| readiness(snapshot, "model-a").is_none()),
+        )
+        .await
+        .expect("absent once undecided")
+        .unwrap();
+        assert_eq!(time(&checks.get(), "model-a"), None);
         let stats = checks.stats().values();
         assert!(stats[0].1 >= 2, "{stats:?}");
         assert!(stats[2].1 >= 1, "{stats:?}");
+    }
+
+    // D-PRL-09 (SRD PRL-01, PRL-03): an engine Service over two pods, one of them unhealthy
+    // (requests alternate between them): the pool-wide readiness is active or absent, never
+    // inactive, so one pod's answer never takes the model away from every Pylon.
+    #[tokio::test]
+    async fn one_unhealthy_engine_pod_never_makes_the_pool_inactive() {
+        use std::sync::atomic::AtomicUsize;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route(
+                "/health",
+                get({
+                    let requests = requests.clone();
+                    move || {
+                        let request = requests.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            if request.is_multiple_of(2) {
+                                (HttpStatus::OK, "ok")
+                            } else {
+                                (HttpStatus::SERVICE_UNAVAILABLE, "draining")
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(DEFAULT_MODELS_PATH, get(|| async { MODELS }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let (_declared_tx, declared) = watch::channel(names(&["model-a"]));
+        let checks = EngineChecks::start(config(&url), declared).unwrap();
+        let mut snapshots = checks.subscribe();
+        let mut seen = Vec::new();
+        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+            while seen.len() < 6 {
+                snapshots.changed().await.unwrap();
+                seen.push(readiness(&snapshots.borrow_and_update(), "model-a"));
+            }
+        })
+        .await;
+        assert!(observed.is_ok(), "{seen:?}");
+        assert!(seen.contains(&Some(ModelReadiness::Ready)), "{seen:?}");
+        assert!(seen.contains(&None), "{seen:?}");
+        assert!(
+            !seen.contains(&Some(ModelReadiness::NotReady)),
+            "never inactive: {seen:?}"
+        );
+        assert!(
+            checks.stats().values()[1].1 >= 1,
+            "unhealthy rounds were sampled"
+        );
+        server.abort();
     }
 }

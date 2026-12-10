@@ -20,11 +20,20 @@
 //!   PSA-13, MDL-06). Compatibility: the ack a v1 client receives is the one released Stargates
 //!   send (`accepted`, `reason`; every v2 field at its v1 default).
 //! - v2 handshakes (SDD 3.8, D-API-04; SRD PXY-01, SVC-04) from a projected pool identity over
-//!   raw QUIC get the v2 ack (selected version, Stargate ID, lease and heartbeat) and then run the
-//!   pool control stream (`control`, D-API-05). They need no registration: membership comes from
-//!   the control stream. A v2 handshake without a pool identity, or over HTTP/3, is served as v1.
-//! - The v2 tunnel counts as one of its pool's serving tunnels while its session runs
-//!   (`routing_state::PoolTunnels`; SDD 3.7, D-DSC-05; SRD DSC-05, OBS-11).
+//!   raw QUIC negotiate wire protocol 4 (SDD 3.6, D-PRL-09); an offer of 2 or 3 (the relay role
+//!   embedded in every pool proxy, removed) is refused. They get the v2 ack (selected version,
+//!   Stargate ID, lease and heartbeat) and need no registration. What follows depends on the
+//!   identity (D-SEC-05, the issuer registry's `publishes_for`):
+//!   - a pool relay's identity (`publish` with a `publishes_for` mapping): the connection
+//!     carries the pool's control stream (`control`, D-API-05), which announces, leases and
+//!     publishes the pool;
+//!   - a pool proxy's identity (`serve`): the connection is a serving tunnel (`serve`), routed
+//!     once the pool's relay announced the pool; a control stream on it is refused.
+//!
+//!   A v2 handshake without a pool identity, or over HTTP/3, is served as v1.
+//! - A proxy's serving tunnel counts as one of its pool's serving tunnels while it is open
+//!   (`routing_state::PoolTunnels`; SDD 3.7, D-DSC-05; SRD DSC-05, OBS-11); a relay's connection
+//!   does not.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +47,7 @@ use stargate_protocol::{HandshakeRequest, TunnelTransportProtocol};
 use crate::auth::PoolPrincipal;
 
 use super::control::{ControlHandshake, run_control_session};
+use super::serve::{ServeHandshake, run_serve_session};
 use super::{
     ReverseConnectionCleanupKind, ReverseDispatchContext, spawn_reverse_connection_cleanup,
     spawn_reverse_connection_revalidation,
@@ -85,10 +95,12 @@ pub(super) async fn handle_reverse_handshake(
 
     let result = match proxy
         .authenticator
-        // D-SEC-05 (SRD PSA-10): accepting requests over a tunnel needs the serve right.
+        // D-SEC-05 (SRD PSA-10), D-PRL-09 (SRD PSA-10): a tunnel needs the serve right, or a
+        // relay identity (publish with publishes_for) for its control stream; the v1 path below
+        // still needs serve.
         .authenticate_for(
             handshake.auth_token.as_deref(),
-            crate::auth::AuthPurpose::Serve,
+            crate::auth::AuthPurpose::Tunnel,
         )
         .await
     {
@@ -136,6 +148,26 @@ pub(super) async fn handle_reverse_handshake(
                 "serving a v2 reverse handshake as v1"
             ),
         }
+    }
+
+    // D-SEC-05 (SRD PSA-10): a v1 tunnel serves requests, so a pool identity needs `serve` (a
+    // relay identity authenticated for its control stream only).
+    if result
+        .pool
+        .as_ref()
+        .is_some_and(|pool| !pool.has_right(crate::auth::PoolRight::Serve))
+    {
+        warn!(
+            inference_server_id = %inference_server_id,
+            "reverse handshake NACK: v1 tunnel from an identity without the serve right"
+        );
+        send_handshake_nack(
+            &mut quinn_send,
+            "authentication failed",
+            proxy.config.connect_timeout,
+        )
+        .await?;
+        bail!("v1 reverse handshake without the serve right: {inference_server_id}");
     }
 
     // D-SEC-05 (SRD PSA-09): the tunnel attaches only to a registration made
@@ -229,8 +261,10 @@ pub(super) async fn handle_reverse_handshake(
 }
 
 // D-API-04 (SRD PXY-01, SVC-04): the v2 ack; D-SG-08 (SRD DSC-06, DSC-07): lease and heartbeat;
-// D-SEC-05 (SRD PSA-09): the control stream that follows is bound to `pool`.
-/// Accepts a v2 handshake from `pool` and runs its control session until it ends.
+// D-SEC-05 (SRD PSA-09): the session that follows is bound to `pool`; D-PRL-09 (SRD PRL-01,
+// PSA-10): a relay identity's connection carries the control stream, a proxy's serves.
+/// Accepts a v2 handshake from `pool` and runs its relay control session or its serving-tunnel
+/// session until it ends.
 async fn accept_v2_handshake(
     connection: Connection,
     mut quinn_send: SendStream,
@@ -279,9 +313,27 @@ async fn accept_v2_handshake(
         .await?;
         bail!("v2 handshake from a pool on the registration path: {replica_id}");
     }
-    let protocol_version =
+    // D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): versions 2 and 3 (the relay role embedded in
+    // every pool proxy) are refused; MIN_SUPPORTED_PROTOCOL_VERSION is 4.
+    let Some(protocol_version) =
         stargate_protocol::negotiate_protocol_version(handshake.protocol_version)
-            .context("v2 handshake offers a supported version")?;
+    else {
+        let reason = format!(
+            "unsupported protocol version {}: this Stargate accepts {} and {} to {}",
+            handshake.protocol_version,
+            stargate_protocol::LEGACY_PROTOCOL_VERSION,
+            stargate_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            stargate_protocol::PROTOCOL_VERSION,
+        );
+        warn!(
+            pool_id = %pool.pool_id,
+            replica_id = %replica_id,
+            offered = handshake.protocol_version,
+            "reverse handshake NACK: {reason}"
+        );
+        send_handshake_nack(&mut quinn_send, &reason, proxy.config.connect_timeout).await?;
+        bail!("v2 handshake offers an unsupported version: {replica_id}");
+    };
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
@@ -294,30 +346,46 @@ async fn accept_v2_handshake(
         .await
         .context("send v2 ACK")?;
     quinn_send.finish().context("finish v2 ACK stream")?;
+    let relay = pool.is_relay();
     info!(
         pool_id = %pool.pool_id,
         replica_id = %replica_id,
         incarnation = handshake.incarnation,
         protocol_version,
-        "reverse tunnel v2 established; awaiting its control stream"
+        role = if relay { "relay" } else { "proxy" },
+        "reverse tunnel v2 established"
     );
-    // D-DSC-05 (SRD DSC-05, OBS-11): the serving tunnel counts for its pool while it is open,
-    // announced or not, so coverage can report tunnels without an announcement.
-    let _tunnel = dispatch.state.pools().tunnels().track(&pool.pool_id);
-    dispatch
-        .control_sessions
-        .track_future(run_control_session(
-            dispatch.control.clone(),
-            ControlHandshake {
-                connection,
-                principal: pool,
-                replica_id,
-                incarnation: handshake.incarnation,
-                // D-API-05 (SRD DSC-11): frames newer than the peer's version are never sent.
-                protocol_version,
-            },
-        ))
-        .await;
+    // D-SG-21 (SRD RES-08, SVC-03): both sessions are tracked, so shutdown waits for their
+    // goAway drain before the listener closes the remaining connections.
+    if relay {
+        dispatch
+            .control_sessions
+            .track_future(run_control_session(
+                dispatch.control.clone(),
+                ControlHandshake {
+                    connection,
+                    principal: pool,
+                    replica_id,
+                    incarnation: handshake.incarnation,
+                    // D-API-05 (SRD DSC-11): frames newer than the peer's version are never sent.
+                    protocol_version,
+                },
+            ))
+            .await;
+    } else {
+        dispatch
+            .control_sessions
+            .track_future(run_serve_session(
+                dispatch.control.clone(),
+                ServeHandshake {
+                    connection,
+                    principal: pool,
+                    replica_id,
+                    incarnation: handshake.incarnation,
+                },
+            ))
+            .await;
+    }
     Ok(())
 }
 

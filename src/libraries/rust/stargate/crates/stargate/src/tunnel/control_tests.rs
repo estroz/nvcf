@@ -13,14 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Tests of the Stargate side of the pool control stream (SDD 3.8 D-API-04, D-API-05; SDD 3.3
-//! D-SG-07, D-SG-08, D-SG-21; SDD 3.4 D-SG-23 top-down drains, end to end from a drain entry to
-//! placement; SDD 3.6 D-PRL-01..04; SDD 4.7 D-SEC-03, D-SEC-05, D-SEC-07; SDD 3.7 D-DSC-05).
+//! Tests of the Stargate side of the pool control stream and the proxies' serving tunnels on
+//! wire protocol 4 (SDD 3.8 D-API-04, D-API-05; SDD 3.3 D-SG-07, D-SG-08, D-SG-21; SDD 3.4
+//! D-SG-23 top-down drains, end to end from a drain entry to placement; SDD 3.6 D-PRL-01..04,
+//! D-PRL-09; SDD 4.7 D-SEC-03, D-SEC-05, D-SEC-07; SDD 3.7 D-DSC-05).
 //!
-//! The pool proxy here is an in-test v2 client built from pool-link's wire types: it dials the
-//! reverse listener over raw QUIC, sends a v2 handshake, opens the control stream and serves
-//! request streams with a fixed body naming its replica. The real client (pool-link `client`,
-//! D-PXY-01) arrives in a parallel slice.
+//! The pool relay and the pool proxies here are in-test clients built from pool-link's wire
+//! types: a relay dials the reverse listener over raw QUIC with a relay identity (`publish` and
+//! a `publishes_for` mapping), sends a v2 handshake and runs the control stream (`poolHello`,
+//! `poolState`, `withdraw`, `tokenRefresh`); a proxy dials with a serve identity and serves
+//! Stargate's request streams with a fixed body naming its replica. The real relay and proxies
+//! (pool-link `relay`, `client`, `feed`) run in the integration suite (`tests/suite/pool_relay.rs`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -38,9 +41,11 @@ use stargate_proto::pb::{
 };
 use tokio_util::sync::CancellationToken;
 
+use dynamo_pool_link::names::ROLE_DECODE;
 use stargate_protocol::control::{
     Ack, ControlFrame, DesiredState, Drain, ModelAnnouncement, ModelState, ModelStats, ModelStatus,
-    PoolHello, StateUpdate, TokenRefresh, Withdraw, read_control_frame, write_control_frame,
+    PoolHello, PoolModelState, PoolState, ProxyState, RoleState, StateUpdate, TokenRefresh,
+    Withdraw, read_control_frame, write_control_frame,
 };
 use stargate_protocol::{
     HandshakeAck, HandshakeRequest, PROTOCOL_VERSION, RecvStream, SendStream,
@@ -56,7 +61,7 @@ use crate::auth::{
     PoolRight, WorkerAuthenticator,
 };
 use crate::control_plane::{
-    RegistrationConnectionConfig, ReverseTunnelRegistrationConfig,
+    CoverageTracker, RegistrationConnectionConfig, ReverseTunnelRegistrationConfig, SplitKind,
     process_registration_stream_for_test,
 };
 use crate::drains::tests::entry_yaml;
@@ -73,34 +78,46 @@ const POOL_C: &str = "c3/team-c/pool";
 const MODEL: &str = "m";
 const STARGATE_ID: &str = "sg-test-0";
 const WAIT: Duration = Duration::from_secs(3);
+/// pool-link's permanent refusal prefix for an identity that may not announce (code
+/// `not_authorized`).
+const NOT_AUTHORIZED: &str = "identity lacks the publish right";
 
 fn install_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
-/// Test pool authenticator. Tokens:
-/// - `pool:<pool id>[@<seconds>][#<routing key>]`: the pool's identity with the identity's
-///   current rights ([`Self::set_rights`], both by default), valid one hour (or `<seconds>`)
-///   after the test start, bound to `<routing key>` (unscoped without one);
-/// - `serve-only:<pool id>`: an identity that only holds `serve`;
+/// Test pool authenticator. Tokens (`<pool id>` is `<cluster>/<namespace>/<proxy account>`):
+/// - `relay:<pool id>[@<seconds>][#<routing key>]`: the pool's relay identity (service account
+///   `<proxy account>-relay`, `publishes_for: <proxy account>`) with the relay's current rights
+///   ([`Self::set_relay_rights`], `publish` by default);
+/// - `pool:<pool id>[@<seconds>][#<routing key>]`: a proxy identity of the pool with the proxies'
+///   current rights ([`Self::set_rights`], `serve` by default);
+/// - `publish-only:<pool id>`: an identity that holds `publish` without a `publishes_for`
+///   mapping (a registry entry written before protocol 4);
 /// - `legacy`: a legacy worker token (no pool).
 ///
-/// `authenticate_for` refuses a purpose the identity lacks a right for (`missing_right`), as
-/// the real projected authenticator does. Revalidation uses a controllable clock, the current
-/// rights and the current declared-model list.
+/// Every token is valid one hour (or `<seconds>`) after the test start and bound to
+/// `<routing key>` (unscoped without one). `authenticate_for` refuses a purpose the identity may
+/// not use (`AuthPurpose::allows`, `missing_right`), as the real projected authenticator does.
+/// Revalidation uses a controllable clock, the current rights, the current relay mapping and
+/// the current declared-model list.
 struct PoolTokens {
     start: SystemTime,
     now: parking_lot::Mutex<SystemTime>,
     models: parking_lot::Mutex<Option<BTreeSet<String>>>,
     rights: parking_lot::Mutex<BTreeSet<PoolRight>>,
+    relay_rights: parking_lot::Mutex<BTreeSet<PoolRight>>,
+    /// When set, relay identities lost their `publishes_for` mapping.
+    mapping_revoked: AtomicBool,
     revalidation: parking_lot::Mutex<Option<Duration>>,
     revoked: AtomicBool,
     /// Authenticate without checking the purpose's rights, like an authenticator that has no
     /// separate rights; the session must still never widen or keep rights on a refresh.
     ignore_purpose: AtomicBool,
-    /// When set, the next revalidation blocks this long: it holds the session inside a
-    /// revalidation tick, so a test can make a tick span a freshness transition.
-    stall_next_revalidation: parking_lot::Mutex<Option<Duration>>,
+    /// When set, the next revalidation of a proxy's principal blocks this long: it holds the
+    /// serving-tunnel session inside a revalidation tick, so a test can make a tick span a
+    /// freshness transition.
+    stall_next_proxy_revalidation: parking_lot::Mutex<Option<Duration>>,
 }
 
 impl PoolTokens {
@@ -110,11 +127,13 @@ impl PoolTokens {
             start,
             now: parking_lot::Mutex::new(start),
             models: parking_lot::Mutex::new(None),
-            rights: parking_lot::Mutex::new([PoolRight::Serve, PoolRight::Publish].into()),
+            rights: parking_lot::Mutex::new([PoolRight::Serve].into()),
+            relay_rights: parking_lot::Mutex::new([PoolRight::Publish].into()),
+            mapping_revoked: AtomicBool::new(false),
             revalidation: parking_lot::Mutex::new(Some(Duration::from_millis(20))),
             revoked: AtomicBool::new(false),
             ignore_purpose: AtomicBool::new(false),
-            stall_next_revalidation: parking_lot::Mutex::new(None),
+            stall_next_proxy_revalidation: parking_lot::Mutex::new(None),
         })
     }
 
@@ -124,6 +143,10 @@ impl PoolTokens {
 
     fn set_rights(&self, rights: &[PoolRight]) {
         *self.rights.lock() = rights.iter().copied().collect();
+    }
+
+    fn set_relay_rights(&self, rights: &[PoolRight]) {
+        *self.relay_rights.lock() = rights.iter().copied().collect();
     }
 
     fn advance(&self, by: Duration) {
@@ -137,6 +160,7 @@ impl PoolTokens {
         })
     }
 
+    /// A proxy principal of `pool_id` (its identity is the pool's account).
     fn principal(
         &self,
         pool_id: &str,
@@ -167,12 +191,48 @@ impl PoolTokens {
             expires_at: self.start + lifetime,
             pod_name: None,
             registry_revision: 1,
+            publishes_for: None,
         }
+    }
+
+    /// The relay principal of `pool_id`: its own account, publishing for the pool's.
+    fn relay_principal(
+        &self,
+        pool_id: &str,
+        lifetime: Duration,
+        routing_key: Option<&str>,
+    ) -> PoolPrincipal {
+        let mut principal = self.principal(
+            pool_id,
+            lifetime,
+            self.relay_rights.lock().clone(),
+            routing_key,
+        );
+        let pool_account = principal.identity.service_account.clone();
+        principal.identity.service_account = format!("{pool_account}-relay");
+        principal.publishes_for = Some(pool_account);
+        principal
     }
 }
 
 fn refused(reason: AuthRefusalReason) -> anyhow::Error {
     anyhow::Error::new(AuthRefusal::new(reason))
+}
+
+/// `<pool id>[@<seconds>][#<routing key>]`.
+fn parse_token(rest: &str) -> (&str, Duration, Option<&str>) {
+    let (rest, routing_key) = match rest.split_once('#') {
+        Some((rest, key)) => (rest, Some(key)),
+        None => (rest, None),
+    };
+    match rest.split_once('@') {
+        Some((pool_id, seconds)) => (
+            pool_id,
+            Duration::from_secs(seconds.parse().unwrap()),
+            routing_key,
+        ),
+        None => (rest, Duration::from_secs(3600), routing_key),
+    }
 }
 
 #[async_trait::async_trait]
@@ -189,37 +249,36 @@ impl WorkerAuthenticator for PoolTokens {
     ) -> anyhow::Result<AuthResult> {
         let principal = match token {
             Some("legacy") => return Ok(AuthResult::default()),
-            Some(token) if token.starts_with("serve-only:") => self.principal(
-                &token["serve-only:".len()..],
+            Some(token) if token.starts_with("publish-only:") => self.principal(
+                &token["publish-only:".len()..],
                 Duration::from_secs(3600),
-                [PoolRight::Serve].into(),
+                [PoolRight::Publish].into(),
                 None,
             ),
-            Some(token) if token.starts_with("pool:") => {
-                let rest = &token["pool:".len()..];
-                let (rest, routing_key) = match rest.split_once('#') {
-                    Some((rest, key)) => (rest, Some(key)),
-                    None => (rest, None),
-                };
-                let (pool_id, lifetime) = match rest.split_once('@') {
-                    Some((pool_id, seconds)) => {
-                        (pool_id, Duration::from_secs(seconds.parse().unwrap()))
-                    }
-                    None => (rest, Duration::from_secs(3600)),
-                };
+            Some(token) if token.starts_with("relay:") || token.starts_with("pool:") => {
+                let relay = token.starts_with("relay:");
+                let rest = token.split_once(':').map_or("", |(_, rest)| rest);
+                let (pool_id, lifetime, routing_key) = parse_token(rest);
                 if *self.now.lock() > self.start + lifetime {
                     return Err(refused(AuthRefusalReason::Expired));
                 }
-                let rights = self.rights.lock().clone();
-                self.principal(pool_id, lifetime, rights, routing_key)
+                if relay {
+                    if self.mapping_revoked.load(Ordering::SeqCst) {
+                        let mut principal = self.relay_principal(pool_id, lifetime, routing_key);
+                        principal.publishes_for = None;
+                        principal
+                    } else {
+                        self.relay_principal(pool_id, lifetime, routing_key)
+                    }
+                } else {
+                    let rights = self.rights.lock().clone();
+                    self.principal(pool_id, lifetime, rights, routing_key)
+                }
             }
             _ => return Err(refused(AuthRefusalReason::BadSignature)),
         };
         if !self.ignore_purpose.load(Ordering::SeqCst)
-            && !purpose
-                .required_rights()
-                .iter()
-                .all(|right| principal.rights.contains(right))
+            && !purpose.allows(&principal.rights, principal.publishes_for.is_some())
         {
             return Err(refused(AuthRefusalReason::MissingRight));
         }
@@ -233,9 +292,11 @@ impl WorkerAuthenticator for PoolTokens {
         &self,
         principal: &Arc<PoolPrincipal>,
     ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
-        let stall = self.stall_next_revalidation.lock().take();
-        if let Some(stall) = stall {
-            std::thread::sleep(stall);
+        if principal.publishes_for.is_none() {
+            let stall = self.stall_next_proxy_revalidation.lock().take();
+            if let Some(stall) = stall {
+                std::thread::sleep(stall);
+            }
         }
         if self.revoked.load(Ordering::SeqCst) {
             return Err(AuthRefusal::new(AuthRefusalReason::UnknownIdentity));
@@ -243,7 +304,15 @@ impl WorkerAuthenticator for PoolTokens {
         if *self.now.lock() > principal.expires_at {
             return Err(AuthRefusal::new(AuthRefusalReason::Expired));
         }
-        if !principal.rights.is_subset(&self.rights.lock()) {
+        let current = if principal.publishes_for.is_some() {
+            if self.mapping_revoked.load(Ordering::SeqCst) {
+                return Err(AuthRefusal::new(AuthRefusalReason::MissingRight));
+            }
+            self.relay_rights.lock().clone()
+        } else {
+            self.rights.lock().clone()
+        };
+        if !principal.rights.is_subset(&current) {
             return Err(AuthRefusal::new(AuthRefusalReason::MissingRight));
         }
         Ok(Arc::new(PoolPrincipal {
@@ -423,6 +492,15 @@ impl Server {
         }
     }
 
+    /// Waits until `pool_id` has `count` attached proxy replicas.
+    async fn wait_attached(&self, pool_id: &str, count: usize) {
+        let pools = self.state.pools();
+        wait_until(&format!("{count} proxies attached to {pool_id}"), || {
+            pools.proxy_count(pool_id) == Some(count)
+        })
+        .await;
+    }
+
     fn metric(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
         self.metrics
             .registry()
@@ -450,22 +528,6 @@ impl Server {
     fn shutdown(&self) {
         self.tasks.begin_shutdown();
     }
-}
-
-/// An in-test v2 pool proxy replica.
-struct Replica {
-    _endpoint: Endpoint,
-    connection: Connection,
-    ack: HandshakeAck,
-    control: Option<(quinn::SendStream, quinn::RecvStream)>,
-    replica_id: String,
-    incarnation: u64,
-    revision: u64,
-    /// Declaration generation sent in `poolHello` (D-PRL-02); `None` by default.
-    generation: Option<u64>,
-    /// `drain` frames Stargate sent, not yet taken by [`Self::next_drain`] (D-SG-23); they are
-    /// not acked, so they can arrive between any two frames.
-    drains: std::collections::VecDeque<Drain>,
 }
 
 async fn handshake(
@@ -532,9 +594,79 @@ fn serve_requests(connection: Connection, replica_id: String) {
     });
 }
 
-impl Replica {
-    /// Handshakes and opens the control stream; `Err` carries the NACK reason.
+/// An in-test pool proxy replica: a serving tunnel only (wire protocol 4).
+struct Proxy {
+    _endpoint: Endpoint,
+    connection: Connection,
+    ack: HandshakeAck,
+}
+
+impl Proxy {
+    /// Handshakes with a proxy identity of `pool_id` and serves requests; `Err` carries the NACK
+    /// reason.
     async fn connect(
+        addr: SocketAddr,
+        pool_id: &str,
+        replica_id: &str,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        Self::connect_with(addr, &format!("pool:{pool_id}"), replica_id, incarnation).await
+    }
+
+    async fn connect_with(
+        addr: SocketAddr,
+        token: &str,
+        replica_id: &str,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        let (endpoint, connection, ack) =
+            handshake(addr, &v2_request(token, replica_id, incarnation)).await;
+        if !ack.accepted {
+            return Err(ack.reason);
+        }
+        serve_requests(connection.clone(), replica_id.to_string());
+        Ok(Self {
+            _endpoint: endpoint,
+            connection,
+            ack,
+        })
+    }
+
+    fn close(&self) {
+        self.connection.close(0u32.into(), b"test");
+    }
+}
+
+/// An in-test pool relay replica: a connection that carries the control stream only.
+struct Relay {
+    _endpoint: Endpoint,
+    connection: Connection,
+    ack: HandshakeAck,
+    control: Option<(quinn::SendStream, quinn::RecvStream)>,
+    replica_id: String,
+    incarnation: u64,
+    revision: u64,
+    /// Declaration generation sent in `poolHello` (D-PRL-02); `None` by default.
+    generation: Option<u64>,
+    /// `drain` frames Stargate sent, not yet taken by [`Self::next_drain`] (D-SG-23); they are
+    /// not acked, so they can arrive between any two frames.
+    drains: std::collections::VecDeque<Drain>,
+}
+
+impl Relay {
+    /// Handshakes with the relay identity of `pool_id` and opens the control stream; `Err`
+    /// carries the NACK reason.
+    async fn connect(
+        addr: SocketAddr,
+        pool_id: &str,
+        replica_id: &str,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        Self::connect_with(addr, &format!("relay:{pool_id}"), replica_id, incarnation).await
+    }
+
+    /// [`Self::connect`] with any token: a control stream on any tunnel.
+    async fn connect_with(
         addr: SocketAddr,
         token: &str,
         replica_id: &str,
@@ -543,7 +675,7 @@ impl Replica {
         Self::connect_at(addr, token, replica_id, incarnation, PROTOCOL_VERSION).await
     }
 
-    /// [`Self::connect`], offering `protocol_version`.
+    /// [`Self::connect_with`], offering `protocol_version`.
     async fn connect_at(
         addr: SocketAddr,
         token: &str,
@@ -559,7 +691,6 @@ impl Replica {
         if !ack.accepted {
             return Err(ack.reason);
         }
-        serve_requests(connection.clone(), replica_id.to_string());
         let control = connection.open_bi().await.expect("control stream");
         Ok(Self {
             _endpoint: endpoint,
@@ -574,13 +705,15 @@ impl Replica {
         })
     }
 
+    /// Connects and announces `[MODEL]`; the hello is accepted and admits a member.
     async fn join(addr: SocketAddr, pool_id: &str, replica_id: &str, incarnation: u64) -> Self {
-        let mut replica = Self::connect(addr, &format!("pool:{pool_id}"), replica_id, incarnation)
+        let mut relay = Self::connect(addr, pool_id, replica_id, incarnation)
             .await
             .expect("v2 handshake accepted");
-        let ack = replica.hello(&[MODEL]).await;
+        let ack = relay.hello(&[MODEL]).await;
         assert_eq!(ack.rejected_reason, None, "hello accepted");
-        replica
+        assert!(ack.joined, "the hello admitted a member");
+        relay
     }
 
     fn hello_frame(&mut self, models: &[&str]) -> PoolHello {
@@ -613,14 +746,23 @@ impl Replica {
         self.send(ControlFrame::PoolHello(hello)).await
     }
 
-    async fn update(&mut self, models: Vec<ModelState>) -> Ack {
+    /// A `poolState` with a new revision: whole entries for `proxies` and pool-level `models`.
+    async fn state(&mut self, proxies: Vec<ProxyState>, models: Vec<PoolModelState>) -> Ack {
         self.revision += 1;
-        let update = StateUpdate {
+        let frame = PoolState {
             revision: self.revision,
-            models,
             observed_at_unix_ms: Some(now_unix_ms()),
+            roster: None,
+            proxies,
+            models,
         };
-        self.send(ControlFrame::StateUpdate(update)).await
+        self.send(ControlFrame::PoolState(frame)).await
+    }
+
+    /// Reports one proxy replica's whole entry, sampled now.
+    async fn report(&mut self, replica_id: &str, incarnation: u64, models: Vec<ModelState>) -> Ack {
+        self.state(vec![entry(replica_id, incarnation, models)], Vec::new())
+            .await
     }
 
     async fn send(&mut self, frame: ControlFrame) -> Ack {
@@ -688,6 +830,7 @@ fn now_unix_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// One model of a proxy replica's accounting: active, with load counters and a capacity.
 fn share(model: &str, queue: u64, running: u64, input_tps: f64) -> ModelState {
     ModelState {
         model: model.to_string(),
@@ -704,6 +847,32 @@ fn share(model: &str, queue: u64, running: u64, input_tps: f64) -> ModelState {
     }
 }
 
+/// A proxy replica's whole entry in a relay's report, sampled now.
+fn entry(replica_id: &str, incarnation: u64, models: Vec<ModelState>) -> ProxyState {
+    ProxyState {
+        replica_id: replica_id.to_string(),
+        incarnation: Some(incarnation),
+        observed_at_unix_ms: Some(now_unix_ms()),
+        models: Some(models),
+    }
+}
+
+/// A model's pool-level state: `status` observed now, an optional total observed now.
+fn pool_model(
+    model: &str,
+    status: Option<ModelStatus>,
+    total: Option<ModelStats>,
+) -> PoolModelState {
+    PoolModelState {
+        model: model.to_string(),
+        status,
+        status_observed_at_unix_ms: Some(now_unix_ms()),
+        total_observed_at_unix_ms: total.as_ref().map(|_| now_unix_ms()),
+        total,
+        roles: Vec::new(),
+    }
+}
+
 async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     let started = Instant::now();
     while !check() {
@@ -712,27 +881,97 @@ async fn wait_until(what: &str, mut check: impl FnMut() -> bool) {
     }
 }
 
-// D-API-04 (SRD PXY-01, SVC-04): a v2 pool proxy gets the v2 ack; v1 clients get the unchanged
-// v1 ack; a v2 offer without a pool identity is served as v1; a malformed v2 handshake is
-// refused.
+async fn backends(
+    server: &Server,
+    model: &str,
+) -> Vec<crate::routing_state::RoutedInferenceServerSnapshot> {
+    server
+        .state
+        .candidates_for_target(&RoutingTargetKey::new(None, model))
+        .await
+}
+
+/// A pool announced by relay `relay-a` with proxy replicas `proxies` (incarnation 100) attached
+/// and reported with `share(MODEL, 1, 1, 100.0)`.
+async fn routable_pool(server: &Server, pool_id: &str, proxies: &[&str]) -> (Relay, Vec<Proxy>) {
+    let mut relay = Relay::join(server.addr, pool_id, "relay-a", 100).await;
+    let mut connected = Vec::new();
+    for replica in proxies {
+        connected.push(
+            Proxy::connect(server.addr, pool_id, replica, 100)
+                .await
+                .expect("serving tunnel accepted"),
+        );
+    }
+    server.wait_attached(pool_id, proxies.len()).await;
+    let entries = proxies
+        .iter()
+        .map(|replica| entry(replica, 100, vec![share(MODEL, 1, 1, 100.0)]))
+        .collect();
+    assert_eq!(relay.state(entries, Vec::new()).await.rejected_reason, None);
+    let count = proxies.len();
+    server
+        .wait_for_pool(MODEL, pool_id, "the pool routable", |cluster| {
+            cluster.is_some_and(|cluster| {
+                cluster.active_backend_count == count
+                    && cluster.stats.num_running_queries == count as u64
+            })
+        })
+        .await;
+    (relay, connected)
+}
+
+/// Sends a request through `backend`'s tunnel; returns the body.
+async fn request_through(
+    server: &Server,
+    backend: &crate::routing_state::RoutedInferenceServerSnapshot,
+) -> String {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", HeaderValue::from_static("req-1"));
+    headers.insert("x-model", HeaderValue::from_static(MODEL));
+    headers.insert("x-input-tokens", HeaderValue::from_static("1"));
+    let response = server
+        .proxy
+        .proxy_request_streaming(
+            &backend.registration,
+            Method::POST,
+            "/v1/chat/completions",
+            headers,
+            Body::empty(),
+        )
+        .await
+        .expect("request through the pool tunnel");
+    let mut body = response.body_stream;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.recv_body().await.unwrap() {
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+// D-API-04 (SRD PXY-01, SVC-04): a v2 pool proxy and a relay get the v2 ack; v1 clients get the
+// unchanged v1 ack; a v2 offer without a pool identity is served as v1; a malformed v2 handshake
+// is refused.
 #[tokio::test]
 async fn v2_handshake_gets_v2_ack_and_v1_ack_is_unchanged() {
     let server = Server::start().await;
-    let replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let v2_ack = HandshakeAck {
+        accepted: true,
+        reason: String::new(),
+        protocol_version: PROTOCOL_VERSION,
+        stargate_id: Some(STARGATE_ID.to_string()),
+        lease_ms: 400,
+        heartbeat_ms: 100,
+    };
+    let proxy = Proxy::connect(server.addr, POOL_A, "r1", 100)
         .await
         .expect("v2 handshake accepted");
-    assert_eq!(
-        replica.ack,
-        HandshakeAck {
-            accepted: true,
-            reason: String::new(),
-            protocol_version: PROTOCOL_VERSION,
-            stargate_id: Some(STARGATE_ID.to_string()),
-            lease_ms: 400,
-            heartbeat_ms: 100,
-        }
-    );
-    assert!(!replica.ack.is_legacy());
+    assert_eq!(proxy.ack, v2_ack);
+    assert!(!proxy.ack.is_legacy());
+    let relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
+        .await
+        .expect("v2 handshake accepted");
+    assert_eq!(relay.ack, v2_ack);
 
     // v1: a released Pylon attaching to its gRPC registration.
     let _registrations: Vec<_> = ["legacy-1", "legacy-2"]
@@ -768,7 +1007,7 @@ async fn v2_handshake_gets_v2_ack_and_v1_ack_is_unchanged() {
     assert_eq!(ack, v1_ack, "v1 clients get the released ack");
     assert!(ack.is_legacy());
 
-    // A v2 offer with a legacy token has no pool to bind a control stream to: served as v1.
+    // A v2 offer with a legacy token has no pool to bind a session to: served as v1.
     let (_endpoint2, _connection2, ack) =
         handshake(server.addr, &v2_request("legacy", "legacy-2", 7)).await;
     assert_eq!(ack, v1_ack);
@@ -781,38 +1020,68 @@ async fn v2_handshake_gets_v2_ack_and_v1_ack_is_unchanged() {
     server.shutdown();
 }
 
-// D-PRL-01 (SRD PRL-01), D-PRL-03 (SRD PRL-03), D-PRL-04 (SRD PRL-04), D-SG-07 (SRD PRL-04): two
-// replicas' hellos and updates make the pool routable as one cluster whose stats are the sum
-// of the two shares, each counted once; requests reach each replica over its own tunnel.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_replicas_make_the_pool_routable_without_double_counting() {
+// D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): protocol versions 2 and 3 (the relay role
+// embedded in every pool proxy) are refused at the handshake; a newer offer negotiates 4.
+#[tokio::test]
+async fn protocol_versions_2_and_3_are_refused() {
     let server = Server::start().await;
-    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    assert!(
-        server.cluster(MODEL).await.is_none(),
-        "announced but without state: known, not routable"
-    );
-    assert!(
-        server
-            .state
-            .has_registered_model_for_target(&RoutingTargetKey::new(None, MODEL))
-    );
-    assert_eq!(
-        r1.update(vec![share(MODEL, 2, 4, 100.0)])
-            .await
-            .rejected_reason,
-        None
-    );
-    assert_eq!(
-        r2.update(vec![share(MODEL, 3, 5, 200.0)])
-            .await
-            .rejected_reason,
-        None
-    );
+    for (token, version) in [
+        (format!("pool:{POOL_A}"), 2),
+        (format!("pool:{POOL_A}"), 3),
+        (format!("relay:{POOL_A}"), 3),
+    ] {
+        let (_endpoint, _connection, ack) = handshake(
+            server.addr,
+            &HandshakeRequest {
+                protocol_version: version,
+                ..v2_request(&token, "r1", 100)
+            },
+        )
+        .await;
+        assert!(!ack.accepted, "version {version}");
+        assert!(
+            ack.reason
+                .starts_with(&format!("unsupported protocol version {version}")),
+            "{}",
+            ack.reason
+        );
+    }
+    let relay = Relay::connect_at(server.addr, &format!("relay:{POOL_A}"), "relay-a", 100, 9)
+        .await
+        .expect("a newer offer is accepted");
+    assert_eq!(relay.ack.protocol_version, 4);
+    server.shutdown();
+}
+
+// D-PRL-09 (SRD PRL-01, PRL-04), D-PRL-04 (SRD PRL-04), D-SG-07 (SRD PRL-04): the relay's report
+// makes the pool routable as one cluster whose stats are the sum of its two proxy replicas, each
+// counted once; requests reach each replica over its own tunnel, and the relay's connection
+// serves none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxies_are_routed_by_the_relay_report_without_double_counting() {
+    let server = Server::start().await;
+    let mut relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    let _p1 = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    let _p2 = Proxy::connect(server.addr, POOL_A, "p2", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 2).await;
+    let ack = relay
+        .state(
+            vec![
+                entry("p1", 100, vec![share(MODEL, 2, 4, 100.0)]),
+                entry("p2", 100, vec![share(MODEL, 3, 5, 200.0)]),
+            ],
+            Vec::new(),
+        )
+        .await;
+    assert_eq!(ack.rejected_reason, None);
+    assert!(!ack.joined, "only a hello's ack can say joined");
     server
-        .wait_for(MODEL, "both replicas routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        .wait_for(MODEL, "both proxies routed by the report", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 5)
         })
         .await;
     let assert_sums = |cluster: &RoutedClusterSnapshot| {
@@ -827,13 +1096,21 @@ async fn two_replicas_make_the_pool_routable_without_double_counting() {
     assert_sums(&server.cluster(MODEL).await.unwrap());
     assert_eq!(server.clusters(MODEL).await.len(), 1);
 
-    // Heartbeats and repeated identical state never count a replica twice.
+    // Heartbeats and repeated identical reports never count a replica twice.
     for _ in 0..3 {
-        r1.update(Vec::new()).await;
-        r1.update(vec![share(MODEL, 2, 4, 100.0)]).await;
+        let heartbeat = relay
+            .send(ControlFrame::PoolState(PoolState {
+                revision: relay.revision,
+                ..PoolState::default()
+            }))
+            .await;
+        assert_eq!(heartbeat.rejected_reason, None);
+        relay
+            .report("p1", 100, vec![share(MODEL, 2, 4, 100.0)])
+            .await;
     }
     assert_sums(&server.cluster(MODEL).await.unwrap());
-    assert_eq!(server.metric("pool_members", &[("pool_id", POOL_A)]), 2.0);
+    assert_eq!(server.metric("pool_members", &[("pool_id", POOL_A)]), 1.0);
     assert_eq!(
         server.metric("pool_coverage_stargates", &[("pool_id", POOL_A)]),
         1.0
@@ -841,234 +1118,438 @@ async fn two_replicas_make_the_pool_routable_without_double_counting() {
 
     // Each backend reaches its own replica through its own tunnel.
     let mut reached = BTreeSet::new();
-    for backend in server
-        .state
-        .candidates_for_target(&RoutingTargetKey::new(None, MODEL))
-        .await
-    {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-request-id", HeaderValue::from_static("req-1"));
-        headers.insert("x-model", HeaderValue::from_static(MODEL));
-        headers.insert("x-input-tokens", HeaderValue::from_static("1"));
-        let response = server
-            .proxy
-            .proxy_request_streaming(
-                &backend.registration,
-                Method::POST,
-                "/v1/chat/completions",
-                headers,
-                Body::empty(),
-            )
-            .await
-            .expect("request through the pool tunnel");
-        let mut body = response.body_stream;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.recv_body().await.unwrap() {
-            bytes.extend_from_slice(&chunk);
-        }
-        let text = String::from_utf8(bytes).unwrap();
+    for backend in backends(&server, MODEL).await {
+        let text = request_through(&server, &backend).await;
         assert_eq!(text, format!("replica:{}", backend.inference_server_id));
         reached.insert(text);
     }
-    assert_eq!(reached.len(), 2);
+    assert_eq!(
+        reached,
+        BTreeSet::from(["replica:p1".to_owned(), "replica:p2".to_owned()]),
+        "never the relay"
+    );
     assert!(
         server.metric(
             "pool_control_frames_total",
-            &[("frame", "state_update"), ("result", "applied")]
-        ) >= 8.0
+            &[("frame", "pool_state"), ("result", "applied")]
+        ) >= 7.0
     );
     server.shutdown();
 }
 
-// D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-PRL-04 (SRD PRL-04): a restarted replica (higher
-// incarnation) replaces its old share, and a lower incarnation is refused.
+// D-PRL-03 (SRD PRL-03, PRL-06), Q-12: the ack of a hello that admits a member Stargate held no
+// state for carries `joined`: the first hello, a hello after a withdrawal, and a reconnect that
+// supersedes the previous stream; a re-announcement on a member's stream does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn restarted_replica_replaces_its_share_and_stale_incarnation_is_refused() {
-    let server = Server::start().await;
-    let mut old = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut other = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    old.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    other.update(vec![share(MODEL, 3, 3, 100.0)]).await;
-    server
-        .wait_for(MODEL, "two replicas", |cluster| {
-            cluster.is_some_and(|cluster| cluster.stats.queue_size == 5)
-        })
-        .await;
-
-    let mut restarted = Replica::join(server.addr, POOL_A, "r1", 200).await;
-    restarted.update(vec![share(MODEL, 7, 7, 100.0)]).await;
-    server
-        .wait_for(
-            MODEL,
-            "the restarted share replacing the old one",
-            |cluster| {
-                cluster.is_some_and(|cluster| {
-                    cluster.active_backend_count == 2 && cluster.stats.queue_size == 10
-                })
-            },
-        )
-        .await;
-    // The superseded tunnel is idle, so Stargate closes it.
-    tokio::time::timeout(WAIT, old.connection.closed())
-        .await
-        .expect("superseded tunnel closes");
-    assert_eq!(server.metric("pool_members", &[("pool_id", POOL_A)]), 2.0);
-
-    let refused = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 150).await;
-    assert!(
-        refused
-            .as_ref()
-            .err()
-            .is_some_and(|reason| reason.contains("stale incarnation")),
-        "{:?}",
-        refused.err()
-    );
-    let cluster = server.cluster(MODEL).await.unwrap();
-    assert_eq!(cluster.stats.queue_size, 10);
-    server.shutdown();
-}
-
-// D-SG-08 (SRD DSC-14), D-PRL-03 (SRD PRL-03): a revision that is not newer is acked without
-// being applied; an empty update with the current revision is a heartbeat; state before a
-// hello is refused.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_revision_is_acked_without_being_applied() {
-    let server = Server::start().await;
-    let mut early = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r0", 1)
+async fn joined_is_set_when_a_hello_admits_a_member() {
+    let server = Server::start_with(PoolControlConfig {
+        lease: Duration::from_secs(3),
+        ..test_config()
+    })
+    .await;
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .unwrap();
-    let ack = early.update(vec![share(MODEL, 1, 1, 1.0)]).await;
-    assert!(
-        ack.rejected_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("not a member")),
-        "{ack:?}"
-    );
+    relay.generation = Some(1);
+    let first = relay.hello(&[MODEL]).await;
+    assert_eq!(first.rejected_reason, None);
+    assert!(first.joined, "a new member");
+    let again = relay.hello(&[MODEL, "n"]).await;
+    assert_eq!(again.rejected_reason, None);
+    assert!(!again.joined, "a member's re-announcement keeps its state");
+    let stale_hello = PoolHello {
+        revision: 1,
+        ..relay.hello_frame(&[MODEL])
+    };
+    let stale = relay.send(ControlFrame::PoolHello(stale_hello)).await;
+    assert!(!stale.joined, "a stale hello admits nothing");
 
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.revision = 4;
-    let ack = replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    assert_eq!(ack.accepted_revision, 5);
+    assert_eq!(withdraw_at(&mut relay, Some(1)).await.rejected_reason, None);
+    relay.generation = Some(2);
+    let rejoined = relay.hello(&[MODEL]).await;
+    assert_eq!(rejoined.rejected_reason, None);
+    assert!(rejoined.joined, "admitted again after the withdrawal");
+
+    let mut reconnected = Relay::connect(server.addr, POOL_A, "relay-a", 100)
+        .await
+        .unwrap();
+    reconnected.generation = Some(2);
+    let superseding = reconnected.hello(&[MODEL]).await;
+    assert!(superseding.joined, "the new stream starts without state");
+    server.shutdown();
+}
+
+// D-PRL-04 (SRD PRL-04), D-PRL-09 (SRD PRL-04): across two relay replicas Stargate keeps, per
+// proxy replica, the entry with the newest observation time within freshness, whole (no field
+// of the older entry survives); losing one relay replica removes nothing while the other reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_newest_entry_wins_across_two_relay_replicas() {
+    let server = Server::start().await;
+    let mut a = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    let mut b = Relay::join(server.addr, POOL_A, "relay-b", 100).await;
+    let _p1 = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    let now = now_unix_ms();
+    let mut with_capacity = share(MODEL, 7, 7, 100.0);
+    with_capacity.stats.as_mut().unwrap().max_input_tps = Some(5000.0);
+    let newer = ProxyState {
+        observed_at_unix_ms: Some(now),
+        ..entry("p1", 100, vec![share(MODEL, 2, 2, 100.0)])
+    };
+    let older = ProxyState {
+        observed_at_unix_ms: Some(now - 100),
+        ..entry("p1", 100, vec![with_capacity])
+    };
+    // The newer entry arrives first; the older one from the other relay changes nothing.
+    b.state(vec![newer], Vec::new()).await;
+    a.state(vec![older], Vec::new()).await;
     server
-        .wait_for(MODEL, "applied state", |cluster| {
+        .wait_for(MODEL, "the newest entry", |cluster| {
             cluster.is_some_and(|cluster| cluster.stats.queue_size == 2)
         })
         .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cluster = server.cluster(MODEL).await.unwrap();
+    assert_eq!(cluster.stats.queue_size, 2);
+    assert_eq!(cluster.stats.max_input_tps, Some(100.0), "never mixed");
+    assert_eq!(cluster.active_backend_count, 1, "one backend per proxy");
 
-    for stale_revision in [4, 5] {
-        let ack = replica
-            .send(ControlFrame::StateUpdate(StateUpdate {
-                revision: stale_revision,
-                models: vec![share(MODEL, 9, 9, 100.0)],
-                observed_at_unix_ms: Some(now_unix_ms()),
-            }))
-            .await;
-        assert_eq!(ack.accepted_revision, 5);
-        assert_eq!(
-            ack.rejected_reason, None,
-            "stale frames are acked, not rejected"
-        );
-    }
-    let heartbeat = replica
-        .send(ControlFrame::StateUpdate(StateUpdate {
-            revision: 5,
-            models: Vec::new(),
-            observed_at_unix_ms: Some(now_unix_ms()),
-        }))
+    // A's next report is newer: it wins. (Each sample below is a few milliseconds later than
+    // the one before, as two samples of one proxy are.)
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    a.report("p1", 100, vec![share(MODEL, 4, 4, 100.0)]).await;
+    server
+        .wait_for(MODEL, "relay A's newer report", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 4)
+        })
         .await;
-    assert_eq!(heartbeat.accepted_revision, 5);
-    assert_eq!(server.cluster(MODEL).await.unwrap().stats.queue_size, 2);
+
+    // Relay A leaves: B's report is the only one; nothing is removed.
+    a.close();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    b.report("p1", 100, vec![share(MODEL, 3, 3, 100.0)]).await;
+    server
+        .wait_for(MODEL, "relay B alone", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 3)
+        })
+        .await;
+    wait_until("one relay member", || {
+        server.state.pools().member_count(POOL_A) == Some(1)
+    })
+    .await;
+    server.shutdown();
+}
+
+// D-PRL-09 (SRD PRL-03, PRL-07): totals are complete or absent. A fresh total gives the pool's
+// engine values to every proxy backend; without one the decode role's are used, else the proxy's
+// own; a total without an observation time is absent, never zero.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pool_totals_are_complete_or_absent() {
+    let server = Server::start().await;
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1", "p2"]).await;
+    let mut own = share(MODEL, 1, 1, 100.0);
+    own.stats.as_mut().unwrap().max_engine_concurrency = Some(8);
+    let entries = || {
+        vec![
+            entry("p1", 100, vec![own.clone()]),
+            entry("p2", 100, vec![own.clone()]),
+        ]
+    };
+    let engine = |concurrency: u64, kv: u64| ModelStats {
+        max_engine_concurrency: Some(concurrency),
+        kv_cache_capacity_tokens: Some(kv),
+        ..ModelStats::default()
+    };
+    let concurrency = |cluster: Option<&RoutedClusterSnapshot>| {
+        cluster.map(|cluster| {
+            (
+                cluster.stats.max_engine_concurrency,
+                cluster.stats.kv_cache_capacity_tokens,
+            )
+        })
+    };
+
+    relay
+        .state(
+            entries(),
+            vec![pool_model(
+                MODEL,
+                Some(ModelStatus::Active),
+                Some(engine(64, 4096)),
+            )],
+        )
+        .await;
+    server
+        .wait_for(MODEL, "the pool total", |cluster| {
+            concurrency(cluster) == Some((64, 4096))
+        })
+        .await;
     assert_eq!(
-        server.metric(
-            "pool_control_frames_total",
-            &[("frame", "state_update"), ("result", "stale")]
-        ),
-        2.0
+        server
+            .cluster(MODEL)
+            .await
+            .unwrap()
+            .stats
+            .num_running_queries,
+        2,
+        "the summed load is the backends', not the total's"
     );
+
+    // An absent total: the decode role of a disaggregated pool.
+    let mut disaggregated = pool_model(MODEL, Some(ModelStatus::Active), None);
+    disaggregated.roles = vec![
+        RoleState {
+            role: "prefill".to_string(),
+            stats: Some(engine(999, 1)),
+            observed_at_unix_ms: Some(now_unix_ms()),
+        },
+        RoleState {
+            role: ROLE_DECODE.to_string(),
+            stats: Some(engine(32, 2048)),
+            observed_at_unix_ms: Some(now_unix_ms()),
+        },
+    ];
+    relay.state(entries(), vec![disaggregated]).await;
+    server
+        .wait_for(MODEL, "the decode role", |cluster| {
+            concurrency(cluster) == Some((32, 2048))
+        })
+        .await;
+
+    // A total without a time is absent: the proxy's own view.
+    let mut timeless = pool_model(MODEL, Some(ModelStatus::Active), Some(engine(64, 4096)));
+    timeless.total_observed_at_unix_ms = None;
+    relay.state(entries(), vec![timeless]).await;
+    server
+        .wait_for(MODEL, "the proxy's own view", |cluster| {
+            concurrency(cluster) == Some((8, 0))
+        })
+        .await;
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07), D-PRL-09 (SRD PRL-04): the relay entry's incarnation against the live
+// tunnel's: equal or none uses it; lower is ignored (routable with unknown load); higher keeps
+// the old tunnel out of routing until the new process's tunnel arrives, which then serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_incarnation_mismatch_rules() {
+    let server = Server::start().await;
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+
+    relay
+        .report("p1", 50, vec![share(MODEL, 9, 9, 100.0)])
+        .await;
+    server
+        .wait_for(MODEL, "an earlier process's entry is ignored", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 0)
+        })
+        .await;
+
+    relay
+        .report("p1", 200, vec![share(MODEL, 4, 4, 100.0)])
+        .await;
+    server
+        .wait_for(
+            MODEL,
+            "a later process's entry: the old tunnel takes nothing",
+            |cluster| cluster.is_none(),
+        )
+        .await;
+    let _restarted = Proxy::connect(server.addr, POOL_A, "p1", 200)
+        .await
+        .unwrap();
+    server
+        .wait_for(MODEL, "the new process's tunnel serves", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 4)
+        })
+        .await;
+    assert_eq!(server.state.pools().proxy_count(POOL_A), Some(1));
+
+    let mut no_incarnation = entry("p1", 0, vec![share(MODEL, 6, 6, 100.0)]);
+    no_incarnation.incarnation = None;
+    relay.state(vec![no_incarnation], Vec::new()).await;
+    server
+        .wait_for(
+            MODEL,
+            "an entry without an incarnation matches by ID",
+            |cluster| cluster.is_some_and(|cluster| cluster.stats.queue_size == 6),
+        )
+        .await;
+    server.shutdown();
+}
+
+// D-PRL-09 (SRD PRL-01), D-DSC-05 (SRD DSC-05, OBS-11), decided 2026-12-10: a pool becomes
+// routable only after its relay's announcement. Serving tunnels of an unannounced pool are
+// accepted, counted and never routed, and coverage reports them as tunnels without an
+// announcement; once the relay announces, they attach and are routable with unknown load until
+// the relay reports them; after a withdrawal they are not routed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tunnels_without_an_announcement_are_not_routed() {
+    let server = Server::start().await;
+    let pools = server.state.pools();
+    let _p1 = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    wait_until("the tunnel counts", || pools.tunnels().count(POOL_A) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pools.member_count(POOL_A), None, "not announced");
+    assert!(server.cluster(MODEL).await.is_none());
+    assert!(
+        !server
+            .state
+            .has_registered_model_for_target(&RoutingTargetKey::new(None, MODEL)),
+        "never registered"
+    );
+    let mut coverage = CoverageTracker::new(Duration::ZERO);
+    let splits = coverage.evaluate_splits(
+        Instant::now(),
+        &pools.coverage_reports(),
+        &pools.tunnels().snapshot(),
+    );
+    assert_eq!(splits.len(), 1);
+    assert_eq!(splits[0].pool_id, POOL_A);
+    assert_eq!(splits[0].kind, SplitKind::TunnelsWithoutAnnouncement);
+
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
+        .await
+        .unwrap();
+    relay.generation = Some(1);
+    assert!(relay.hello(&[MODEL]).await.joined);
+    server.wait_attached(POOL_A, 1).await;
+    server
+        .wait_for(MODEL, "routable with unknown load", |cluster| {
+            cluster.is_some_and(|cluster| {
+                cluster.stats.queue_size == 0 && cluster.stats.max_input_tps.is_none()
+            })
+        })
+        .await;
     assert_eq!(
-        server.metric(
-            "pool_control_frames_total",
-            &[("frame", "state_update"), ("result", "rejected")]
-        ),
+        pools.tunnels().count(POOL_A),
+        1,
+        "the relay's connection does not count"
+    );
+    assert!(
+        coverage
+            .evaluate_splits(
+                Instant::now(),
+                &pools.coverage_reports(),
+                &pools.tunnels().snapshot()
+            )
+            .is_empty(),
+        "announced and served"
+    );
+    relay
+        .report("p1", 100, vec![share(MODEL, 3, 3, 100.0)])
+        .await;
+    server
+        .wait_for(MODEL, "reported", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 3)
+        })
+        .await;
+
+    assert_eq!(withdraw_at(&mut relay, Some(1)).await.rejected_reason, None);
+    server
+        .wait_for(
+            MODEL,
+            "a withdrawn pool's tunnel is not routed",
+            |cluster| cluster.is_none(),
+        )
+        .await;
+    assert_eq!(pools.tunnels().count(POOL_A), 1, "the tunnel stays open");
+    relay.generation = Some(2);
+    assert!(relay.hello(&[MODEL]).await.joined);
+    server
+        .wait_for(MODEL, "re-announced: attached again", |cluster| {
+            cluster.is_some()
+        })
+        .await;
+    server.shutdown();
+}
+
+// D-PRL-09 (SRD PRL-01), D-SG-08 (SRD DSC-06, DSC-07), D-SG-22 (SRD RES-03): the proxies'
+// tunnels renew the lease, so a relay outage keeps a member pool; its values age out and the
+// proxies stay routable with unknown load; a new proxy replica attaches meanwhile. Only when the
+// last tunnel goes too does the lease run, and the pool expires after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_outage_keeps_a_member_pool() {
+    let server = Server::start().await;
+    let (relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let pools = server.state.pools();
+    relay.close();
+    wait_until("the relay member left", || {
+        pools.member_count(POOL_A) == Some(0)
+    })
+    .await;
+    tokio::time::sleep(test_config().lease + Duration::from_millis(200)).await;
+    assert!(pools.contains(POOL_A), "the tunnel holds the pool");
+    assert_eq!(pools.lease_expires_at(POOL_A), None);
+    server
+        .wait_for(MODEL, "values age out: unknown load", |cluster| {
+            cluster.is_some_and(|cluster| {
+                cluster.active_backend_count == 1 && cluster.stats.num_running_queries == 0
+            })
+        })
+        .await;
+
+    let p2 = Proxy::connect(server.addr, POOL_A, "p2", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 2).await;
+    server
+        .wait_for(MODEL, "a new proxy routable with unknown load", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
+        })
+        .await;
+
+    for proxy in proxies.iter().chain([&p2]) {
+        proxy.close();
+    }
+    wait_until("the lease runs", || {
+        pools.lease_expires_at(POOL_A).is_some()
+    })
+    .await;
+    wait_until("the lease expires", || !pools.contains(POOL_A)).await;
+    assert_eq!(
+        server.metric("pool_lease_expiries_total", &[("pool_id", POOL_A)]),
         1.0
     );
     server.shutdown();
 }
 
-// D-SG-07 (SRD SEL-04): a value older than the freshness window counts as missing (the share
-// stops being offered; it is never offered with zeros), and a heartbeat renews it.
+// D-SG-08 (SRD DSC-06, DSC-07), D-PRL-02 (SRD PRL-02): after the last relay stream and proxy
+// tunnel close the pool stays a member for the lease, a relay reconnect within it resumes the
+// pool, and then it expires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn values_go_missing_after_the_freshness_window() {
+async fn lease_outlives_the_last_connection_then_expires() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "fresh share routable", |cluster| cluster.is_some())
-        .await;
-    let fresh_since = Instant::now();
-    server
-        .wait_for(MODEL, "stale share missing", |cluster| cluster.is_none())
-        .await;
-    assert!(
-        fresh_since.elapsed() >= Duration::from_millis(300),
-        "the share stayed fresh for its window"
-    );
-    assert!(
-        server
-            .state
-            .has_registered_model_for_target(&RoutingTargetKey::new(None, MODEL)),
-        "a stale model is unknown load, not an unknown model"
-    );
-
-    replica.update(Vec::new()).await;
-    server
-        .wait_for(MODEL, "a heartbeat renews the share", |cluster| {
-            cluster.is_some_and(|cluster| cluster.stats.queue_size == 2)
-        })
-        .await;
-
-    // Stats observed long before they arrived are stale on arrival.
-    let mut old_stats = share(MODEL, 4, 4, 100.0);
-    old_stats.stats_observed_at_unix_ms = Some(now_unix_ms() - 60_000);
-    replica.update(vec![old_stats]).await;
-    server
-        .wait_for(MODEL, "stats stale on arrival", |cluster| cluster.is_none())
-        .await;
-    server.shutdown();
-}
-
-// D-SG-08 (SRD DSC-06, DSC-07), D-PRL-02 (SRD PRL-02): after the last control stream closes the
-// pool stays a member for the lease, a reconnect within it resumes the pool, and then it
-// expires.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lease_outlives_the_last_control_stream_then_expires() {
-    let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
-
-    replica.close();
-    server
-        .wait_for(MODEL, "share dropped with its tunnel", |cluster| {
-            cluster.is_none()
-        })
-        .await;
+    let relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
     let pools = server.state.pools();
+    relay.close();
+    wait_until("lease running", || pools.lease_expires_at(POOL_A).is_some()).await;
     assert!(pools.contains(POOL_A), "leased pool stays in the view");
     assert_eq!(pools.member_count(POOL_A), Some(0));
 
-    // Reconnecting within the lease resumes the pool.
-    let mut back = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    back.update(vec![share(MODEL, 3, 3, 100.0)]).await;
+    // A proxy tunnel within the lease attaches and holds the pool; a relay reconnect resumes it.
+    let proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    assert_eq!(
+        pools.lease_expires_at(POOL_A),
+        None,
+        "the tunnel renews the lease"
+    );
+    let back = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(pools.contains(POOL_A), "the reconnect cancelled the lease");
+    assert!(pools.contains(POOL_A));
     assert_eq!(
         server.metric("pool_lease_expiries_total", &[("pool_id", POOL_A)]),
         0.0
     );
 
+    proxy.close();
     let closed_at = Instant::now();
     back.close();
     wait_until("lease expiry", || !pools.contains(POOL_A)).await;
@@ -1084,74 +1565,69 @@ async fn lease_outlives_the_last_control_stream_then_expires() {
     server.shutdown();
 }
 
-// D-DSC-05 (SRD DSC-05, OBS-11): a v2 tunnel counts as one of its pool's serving tunnels from
-// the handshake, before any announcement, until it closes; a tunnel whose hello never comes is
-// closed after the connect timeout and stops counting.
+// D-DSC-05 (SRD DSC-05, OBS-11): a proxy's serving tunnel counts for its pool from the
+// handshake until it closes, announced or not; a relay's connection never counts, and one whose
+// hello never comes is closed after the connect timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_v2_tunnel_counts_for_its_pool_while_open() {
+async fn a_serving_tunnel_counts_for_its_pool_while_open() {
     let server = Server::start().await;
     let tunnels = server.state.pools().tunnels().clone();
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
         .await
-        .expect("v2 handshake accepted");
+        .unwrap();
     wait_until("the tunnel counts", || tunnels.count(POOL_A) == 1).await;
+    let relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
     assert_eq!(
-        server.state.pools().member_count(POOL_A),
-        None,
-        "a tunnel without an announcement"
+        tunnels.count(POOL_A),
+        1,
+        "the relay's connection does not count"
     );
-    let ack = replica.hello(&[MODEL]).await;
-    assert_eq!(ack.rejected_reason, None);
-    assert_eq!(server.state.pools().member_count(POOL_A), Some(1));
-    assert_eq!(tunnels.count(POOL_A), 1, "one tunnel, now announced");
-
-    replica.close();
+    proxy.close();
     wait_until("the closed tunnel stops counting", || {
         tunnels.count(POOL_A) == 0
     })
     .await;
+    drop(relay);
 
-    let _silent = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r2", 100)
+    let silent = Relay::connect(server.addr, POOL_B, "relay-b", 100)
         .await
-        .expect("v2 handshake accepted");
-    wait_until("the silent tunnel counts", || tunnels.count(POOL_A) == 1).await;
-    wait_until("closed without a hello", || tunnels.count(POOL_A) == 0).await;
+        .unwrap();
+    let opened = Instant::now();
+    tokio::time::timeout(WAIT, silent.connection.closed())
+        .await
+        .expect("closed without a hello");
+    assert!(opened.elapsed() >= Duration::from_millis(500));
+    assert_eq!(tunnels.count(POOL_B), 0);
     server.shutdown();
 }
 
 // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends the pool's membership at once,
-// every replica included, with no lease; the withdrawn declaration stays fenced, and a replica
-// rejoins only with a new hello for a newer declaration.
+// every relay replica included, with no lease; the proxies' tunnels stay open but are no longer
+// routed. The withdrawn declaration stays fenced, and a relay rejoins only with a new hello for
+// a newer declaration, which routes the proxies again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn withdraw_removes_the_pool_at_once() {
     let server = Server::start().await;
-    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    r1.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    r2.update(vec![share(MODEL, 3, 3, 100.0)]).await;
-    server
-        .wait_for(MODEL, "both routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
-        })
-        .await;
+    let (mut r1, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let mut r2 = Relay::join(server.addr, POOL_A, "relay-b", 100).await;
+    assert_eq!(server.state.pools().member_count(POOL_A), Some(2));
 
-    let ack = r1
-        .send(ControlFrame::Withdraw(Withdraw {
-            reason: "declaration deleted".to_string(),
-            declaration_generation: None,
-        }))
-        .await;
+    let ack = withdraw_at(&mut r1, None).await;
     assert_eq!(ack.rejected_reason, None);
     assert!(
         !server.state.pools().contains(POOL_A),
         "no lease after a withdraw"
     );
     server
-        .wait_for(MODEL, "every replica's routes gone", |cluster| {
+        .wait_for(MODEL, "every proxy's routes gone", |cluster| {
             cluster.is_none()
         })
         .await;
-    let ack = r2.update(vec![share(MODEL, 3, 3, 100.0)]).await;
+    assert!(
+        proxies[0].connection.close_reason().is_none(),
+        "the proxy's tunnel stays open"
+    );
+    let ack = r2.report("p1", 100, vec![share(MODEL, 3, 3, 100.0)]).await;
     assert!(ack.rejected_reason.is_some(), "no longer a member");
 
     // The withdrawn declaration (no generation) stays fenced for r2, whose process started
@@ -1165,39 +1641,52 @@ async fn withdraw_removes_the_pool_at_once() {
     // A recreated declaration rejoins with a new hello (D-PRL-02: a declaration with a
     // generation is newer than the withdrawn one, which had none).
     r2.generation = Some(1);
-    assert_eq!(r2.hello(&[MODEL]).await.rejected_reason, None);
-    r2.update(vec![share(MODEL, 3, 3, 100.0)]).await;
+    let rejoined = r2.hello(&[MODEL]).await;
+    assert_eq!(rejoined.rejected_reason, None);
+    assert!(rejoined.joined);
+    r2.report("p1", 100, vec![share(MODEL, 3, 3, 100.0)]).await;
     server
-        .wait_for(MODEL, "rejoined", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 1)
+        .wait_for(MODEL, "rejoined, the proxy routed again", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 3)
         })
         .await;
     server.shutdown();
 }
 
 // D-SEC-07 (SRD PSA-11), D-PRL-03 (SRD PRL-03): models the namespace does not declare are
-// refused, and state for models a replica did not announce is ignored and counted.
+// refused, and state for models the relay did not announce is ignored and counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undeclared_models_are_refused() {
     let server = Server::start().await;
     server.tokens.declare_models(&[MODEL]);
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .unwrap();
-    assert_eq!(replica.hello(&[MODEL, "x"]).await.rejected_reason, None);
-    replica
-        .update(vec![
-            share(MODEL, 1, 1, 100.0),
-            share("x", 1, 1, 100.0),
-            share("y", 1, 1, 100.0),
-        ])
+    assert_eq!(relay.hello(&[MODEL, "x"]).await.rejected_reason, None);
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    relay
+        .state(
+            vec![entry(
+                "p1",
+                100,
+                vec![
+                    share(MODEL, 1, 1, 100.0),
+                    share("x", 1, 1, 100.0),
+                    share("y", 1, 1, 100.0),
+                ],
+            )],
+            vec![pool_model("z", Some(ModelStatus::Active), None)],
+        )
         .await;
     server
         .wait_for(MODEL, "declared model routable", |cluster| {
-            cluster.is_some()
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 1)
         })
         .await;
-    for model in ["x", "y"] {
+    for model in ["x", "y", "z"] {
         assert!(server.cluster(model).await.is_none());
         assert!(
             !server
@@ -1218,7 +1707,7 @@ async fn undeclared_models_are_refused() {
             "pool_control_ignored_models_total",
             &[("pool_id", POOL_A), ("reason", "unannounced")]
         ),
-        2.0
+        3.0
     );
 
     // Narrowing the declaration applies to the live stream at the next revalidation.
@@ -1229,39 +1718,93 @@ async fn undeclared_models_are_refused() {
     server.shutdown();
 }
 
+// D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10), D-PRL-09 (SRD PSA-10): the issuer registry's
+// `publishes_for` authorizes a relay identity for its pool's control stream and nothing else. A
+// proxy identity's control stream is refused (its tunnel keeps serving), and so is an identity
+// that holds `publish` without a mapping; a relay identity cannot serve, on v2 or v1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publishes_for_authorizes_the_relay_and_nothing_else() {
+    let server = Server::start().await;
+    let (_relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+
+    // A serve-only tunnel that opens a control stream: refused with a permanent reason, counted;
+    // the tunnel still serves.
+    let mut from_proxy = Relay::connect_with(server.addr, &format!("pool:{POOL_A}"), "p2", 100)
+        .await
+        .expect("the serving tunnel is accepted");
+    let ack = from_proxy.hello(&[MODEL]).await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(NOT_AUTHORIZED)),
+        "{ack:?}"
+    );
+    assert_eq!(
+        dynamo_pool_link::control::refusal_code(ack.rejected_reason.as_deref().unwrap()),
+        "not_authorized"
+    );
+    assert_eq!(
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "control_stream"), ("result", "rejected")]
+        ),
+        1.0
+    );
+    assert_eq!(server.state.pools().member_count(POOL_A), Some(1));
+    server.wait_attached(POOL_A, 2).await;
+    assert!(from_proxy.connection.close_reason().is_none());
+
+    // `publish` without `publishes_for` (a registry entry from before protocol 4): neither a
+    // relay nor a proxy.
+    let refused = Relay::connect_with(server.addr, &format!("publish-only:{POOL_B}"), "x", 1).await;
+    assert_eq!(refused.err().as_deref(), Some("authentication failed"));
+
+    // A relay identity's connection serves no request: only the proxies are backends.
+    let routed: BTreeSet<String> = backends(&server, MODEL)
+        .await
+        .into_iter()
+        .map(|backend| backend.inference_server_id)
+        .collect();
+    assert_eq!(routed, BTreeSet::from(["p1".to_owned(), "p2".to_owned()]));
+    // A relay identity cannot attach a v1 tunnel either.
+    let (_endpoint, _connection, ack) = handshake(
+        server.addr,
+        &HandshakeRequest {
+            inference_server_id: "relay-a".to_string(),
+            auth_token: Some(format!("relay:{POOL_A}")),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!ack.accepted);
+    assert_eq!(ack.reason, "authentication failed");
+    drop(proxies);
+    server.shutdown();
+}
+
 // D-SEC-05 (SRD PSA-08, PSA-09, PSA-10, DSC-10): the control stream is bound to the handshake's
-// pool: replica IDs are scoped per pool, a token refresh for another pool, another routing key,
-// another replica identity or a missing publish right are refused, and a pool uses one
+// pool: replica IDs are scoped per pool, a hello for another routing key or replica is refused,
+// a token refresh for another pool revokes the stream's credential, and a pool uses one
 // membership path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cross_pool_binding_is_refused() {
     let server = Server::start().await;
-    let mut a = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    a.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    // Pool B uses the same replica ID: its own backend in its own cluster, A is untouched.
-    let mut b = Replica::join(server.addr, POOL_B, "r1", 999).await;
-    b.update(vec![share(MODEL, 5, 5, 100.0)]).await;
-    let started = Instant::now();
-    loop {
-        let clusters = server.clusters(MODEL).await;
-        if clusters.len() == 2 {
-            let mut by_pool: Vec<_> = clusters
-                .iter()
-                .map(|cluster| (cluster.cluster_id.clone(), cluster.stats.queue_size))
-                .collect();
-            by_pool.sort();
-            assert_eq!(
-                by_pool,
-                vec![(POOL_A.to_string(), 2), (POOL_B.to_string(), 5)]
-            );
-            break;
-        }
-        assert!(
-            started.elapsed() < WAIT,
-            "both pools routable: {clusters:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let (mut a, _a_proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    // Pool B uses the same replica IDs: its own backend in its own cluster, A is untouched.
+    let (mut b, _b_proxies) = routable_pool(&server, POOL_B, &["p1"]).await;
+    b.report("p1", 100, vec![share(MODEL, 5, 5, 100.0)]).await;
+    server
+        .wait_for_pool(MODEL, POOL_B, "pool B's own state", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 5)
+        })
+        .await;
+    assert_eq!(
+        server
+            .pool_cluster(MODEL, POOL_A)
+            .await
+            .map(|cluster| cluster.stats.queue_size),
+        Some(1)
+    );
 
     let mut hello = a.hello_frame(&[MODEL]);
     hello.routing_key = Some("tenant-b".to_string());
@@ -1279,11 +1822,6 @@ async fn cross_pool_binding_is_refused() {
             .rejected_reason
             .is_some()
     );
-
-    let mut serve_only = Replica::connect(server.addr, &format!("serve-only:{POOL_C}"), "r1", 1)
-        .await
-        .expect("serving is authorized");
-    assert!(serve_only.hello(&[MODEL]).await.rejected_reason.is_some());
 
     // One membership path per pool, both ways.
     let registered = |pool_id: &str, id: &str| RegistrationIdentity {
@@ -1303,23 +1841,27 @@ async fn cross_pool_binding_is_refused() {
     let grpc = server
         .state
         .begin_registration(&registered(POOL_C, "grpc-1"))
-        .expect("pool C is not on the control stream");
-    let refused = Replica::connect(server.addr, &format!("pool:{POOL_C}"), "r7", 1).await;
-    assert!(
-        refused
-            .as_ref()
-            .err()
-            .is_some_and(|reason| reason.contains("registration stream")),
-        "{:?}",
-        refused.err()
-    );
+        .expect("pool C is not on the control-stream path");
+    for refused in [
+        Relay::connect(server.addr, POOL_C, "relay-c", 1)
+            .await
+            .err(),
+        Proxy::connect(server.addr, POOL_C, "p7", 1).await.err(),
+    ] {
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|reason| reason.contains("registration stream")),
+            "{refused:?}"
+        );
+    }
     server.state.end_registration(grpc).await;
 
-    // A refresh with another pool's credential revokes this stream's credential: refused,
-    // routes gone, tunnel closed. Pool B is untouched.
+    // A refresh with another pool's relay credential revokes this stream's credential: refused,
+    // the relay leaves, its connection closes. Pool B is untouched.
     let ack = a
         .send(ControlFrame::TokenRefresh(TokenRefresh {
-            token: format!("pool:{POOL_B}"),
+            token: format!("relay:{POOL_B}"),
         }))
         .await;
     assert!(
@@ -1330,33 +1872,28 @@ async fn cross_pool_binding_is_refused() {
     );
     tokio::time::timeout(WAIT, a.connection.closed())
         .await
-        .expect("the revoked tunnel closes once idle");
-    let started = Instant::now();
-    loop {
-        let clusters = server.clusters(MODEL).await;
-        if clusters.len() == 1 {
-            assert_eq!(clusters[0].cluster_id, POOL_B);
-            break;
-        }
-        assert!(started.elapsed() < WAIT, "pool A's routes go: {clusters:?}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+        .expect("the revoked connection closes");
+    wait_until("pool A's relay left", || {
+        server.state.pools().member_count(POOL_A) == Some(0)
+    })
+    .await;
+    assert_eq!(server.state.pools().member_count(POOL_B), Some(1));
     server.shutdown();
 }
 
-// D-SEC-03 (SRD PSA-02, PSA-06): a refreshed token moves the connection's expiry forward, so
-// the expiry close no longer fires.
+// D-SEC-03 (SRD PSA-02, PSA-06): a refreshed relay token moves the connection's expiry forward,
+// so the expiry close no longer fires.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn token_refresh_extends_the_connection_expiry() {
     let server = Server::start().await;
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}@3600"), "r1", 100)
-        .await
-        .unwrap();
-    replica.hello(&[MODEL]).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    let ack = replica
+    let mut relay =
+        Relay::connect_with(server.addr, &format!("relay:{POOL_A}@3600"), "relay-a", 100)
+            .await
+            .unwrap();
+    assert_eq!(relay.hello(&[MODEL]).await.rejected_reason, None);
+    let ack = relay
         .send(ControlFrame::TokenRefresh(TokenRefresh {
-            token: format!("pool:{POOL_A}@10800"),
+            token: format!("relay:{POOL_A}@10800"),
         }))
         .await;
     assert_eq!(ack.rejected_reason, None);
@@ -1364,25 +1901,34 @@ async fn token_refresh_extends_the_connection_expiry() {
     server.tokens.advance(Duration::from_secs(2 * 3600));
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        replica.connection.close_reason().is_none(),
-        "the refreshed credential keeps the tunnel open past the old expiry"
+        relay.connection.close_reason().is_none(),
+        "the refreshed credential keeps the connection open past the old expiry"
     );
-    replica.update(Vec::new()).await;
-    assert!(server.cluster(MODEL).await.is_some(), "still routable");
+    assert_eq!(server.state.pools().member_count(POOL_A), Some(1));
     server.shutdown();
 }
 
 // D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): a refused refresh keeps the old credential, so
-// the expiry close still fires at its expiry.
+// the expiry close still fires at its expiry; a proxy's tunnel, which has no control stream to
+// refresh on, closes at its token's expiry and its routes go (the proxy redials).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_token_refresh_leaves_the_expiry_close_in_place() {
+async fn expired_credentials_close_relay_and_proxy_connections() {
     let server = Server::start().await;
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}@3600"), "r1", 100)
+    let mut relay =
+        Relay::connect_with(server.addr, &format!("relay:{POOL_A}@3600"), "relay-a", 100)
+            .await
+            .unwrap();
+    assert_eq!(relay.hello(&[MODEL]).await.rejected_reason, None);
+    let proxy = Proxy::connect_with(server.addr, &format!("pool:{POOL_A}@3600"), "p1", 100)
         .await
         .unwrap();
-    replica.hello(&[MODEL]).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    let ack = replica
+    relay
+        .report("p1", 100, vec![share(MODEL, 2, 2, 100.0)])
+        .await;
+    server
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .await;
+    let ack = relay
         .send(ControlFrame::TokenRefresh(TokenRefresh {
             token: "not-a-token".to_string(),
         }))
@@ -1394,14 +1940,17 @@ async fn failed_token_refresh_leaves_the_expiry_close_in_place() {
         "{ack:?}"
     );
     assert!(
-        replica.connection.close_reason().is_none(),
+        relay.connection.close_reason().is_none(),
         "the current token is still valid"
     );
 
     server.tokens.advance(Duration::from_secs(2 * 3600));
-    tokio::time::timeout(WAIT, replica.connection.closed())
+    tokio::time::timeout(WAIT, relay.connection.closed())
         .await
-        .expect("the expired tunnel closes");
+        .expect("the expired relay connection closes");
+    tokio::time::timeout(WAIT, proxy.connection.closed())
+        .await
+        .expect("the expired serving tunnel closes once idle");
     server
         .wait_for(
             MODEL,
@@ -1412,21 +1961,52 @@ async fn failed_token_refresh_leaves_the_expiry_close_in_place() {
     server.shutdown();
 }
 
-// D-SG-21 (SRD RES-08, DSC-03, SVC-03): on graceful shutdown each control stream gets goAway
-// with the drain deadline, the replica takes no new request, and its tunnel closes with
-// StreamStopCode::GoAway once idle.
+// D-SEC-06 (SRD PSA-12), D-SEC-05 (SRD PSA-10): a proxy whose `serve` right is revoked stops
+// taking requests at once (its tunnel is revalidated like any pool credential) and its tunnel
+// closes once idle, with code 0 so the proxy redials; the relay keeps the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_proxy_credential_stops_routing() {
+    let server = Server::start().await;
+    let (_relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    server.tokens.set_rights(&[]);
+    server
+        .wait_for(MODEL, "no route on the revoked tunnel", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    let error = tokio::time::timeout(WAIT, proxies[0].connection.closed())
+        .await
+        .expect("the revoked tunnel closes once idle");
+    assert!(!dynamo_pool_link::client::is_go_away_close(&error));
+    assert_eq!(server.state.pools().member_count(POOL_A), Some(1));
+    server.shutdown();
+}
+
+fn assert_go_away_close(error: &quinn::ConnectionError) {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(
+                close.error_code,
+                quinn::VarInt::from_u32(3),
+                "StreamStopCode::GoAway"
+            );
+        }
+        other => panic!("expected an application close, got {other:?}"),
+    }
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): on graceful shutdown the relay's control stream gets
+// goAway with the drain deadline, the proxies take no new request, and both the relay's
+// connection and the idle serving tunnel close with StreamStopCode::GoAway, which a protocol 4
+// proxy reads as Stargate's go-away (pool-link `client::is_go_away_close`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn go_away_on_graceful_shutdown() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
+    let (mut relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
 
     let before = now_unix_ms();
     server.shutdown();
-    match replica.recv().await {
+    match relay.recv().await {
         ControlFrame::GoAway(go_away) => {
             let deadline = go_away.drain_deadline_unix_ms.expect("drain deadline");
             assert!(
@@ -1441,42 +2021,85 @@ async fn go_away_on_graceful_shutdown() {
             cluster.is_none()
         })
         .await;
-    let error = tokio::time::timeout(WAIT, replica.connection.closed())
+    let error = tokio::time::timeout(WAIT, proxies[0].connection.closed())
         .await
-        .expect("the tunnel closes once idle");
-    match error {
-        quinn::ConnectionError::ApplicationClosed(close) => {
-            assert_eq!(
-                close.error_code,
-                quinn::VarInt::from_u32(3),
-                "StreamStopCode::GoAway"
-            );
-        }
-        other => panic!("expected an application close, got {other:?}"),
-    }
+        .expect("the idle serving tunnel closes");
+    assert_go_away_close(&error);
+    assert!(dynamo_pool_link::client::is_go_away_close(&error));
+    let error = tokio::time::timeout(WAIT, relay.connection.closed())
+        .await
+        .expect("the relay connection closes");
+    assert_go_away_close(&error);
     tokio::time::timeout(WAIT, server.tasks.wait())
         .await
         .expect("shutdown completes");
 }
 
-// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PERF-03 (SRD PER-07): a drain entry drains a
-// connected pool at once, with no frame from it: placement takes no new conversations to it and
-// keeps continuing turns, the other pool is untouched; removing the entry restores the pool.
+// D-SG-21 (SRD RES-08, SVC-03): with a request in flight at shutdown, the serving tunnel closes
+// with StreamStopCode::GoAway at the goAway drain deadline, inside the process shutdown budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn go_away_closes_a_busy_tunnel_at_its_drain_deadline() {
+    let server = Server::start().await;
+    let (_relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let backend = backends(&server, MODEL).await.remove(0);
+    let in_flight = backend
+        .registration
+        .tunnel_connections()
+        .connection_set()
+        .expect("tunnel installed")
+        .connection(0)
+        .in_flight()
+        .clone();
+    let proxy = server.proxy.clone();
+    let request = tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-request-id", HeaderValue::from_static("req-slow"));
+        headers.insert("x-model", HeaderValue::from_static(MODEL));
+        headers.insert("x-input-tokens", HeaderValue::from_static("1"));
+        let _ = proxy
+            .proxy_request_streaming(
+                &backend.registration,
+                Method::POST,
+                "/slow",
+                headers,
+                Body::empty(),
+            )
+            .await;
+    });
+    wait_until("request in flight", || {
+        in_flight.load(Ordering::Acquire) == 1
+    })
+    .await;
+
+    let shutdown_at = Instant::now();
+    server.shutdown();
+    let error = tokio::time::timeout(WAIT, proxies[0].connection.closed())
+        .await
+        .expect("the busy tunnel closes at the drain deadline");
+    assert!(
+        shutdown_at.elapsed() >= Duration::from_millis(450),
+        "the in-flight request kept the tunnel open until the deadline"
+    );
+    assert_go_away_close(&error);
+    tokio::time::timeout(WAIT, server.tasks.wait())
+        .await
+        .expect("shutdown completes");
+    request.abort();
+}
+
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-PERF-03 (SRD PER-07): a drain entry drains a connected
+// pool at once, with no frame from it: placement takes no new conversations to it and keeps
+// continuing turns, the other pool is untouched; removing the entry restores the pool. Drain
+// completion reads the proxies' in-flight counts from the relay's report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drain_entry_drains_a_connected_pool_until_it_is_removed() {
     let server = Server::start().await;
-    let mut a = Replica::join(server.addr, POOL_A, "a1", 100).await;
-    let mut b = Replica::join(server.addr, POOL_B, "b1", 100).await;
-    a.update(vec![share(MODEL, 1, 2, 100.0)]).await;
-    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let (mut a, _a_proxies) = routable_pool(&server, POOL_A, &["a1"]).await;
+    let (_b, _b_proxies) = routable_pool(&server, POOL_B, &["b1"]).await;
+    a.report("a1", 100, vec![share(MODEL, 1, 2, 100.0)]).await;
     server
-        .wait_for_pool(MODEL, POOL_A, "pool A routable", |cluster| {
-            cluster.is_some()
-        })
-        .await;
-    server
-        .wait_for_pool(MODEL, POOL_B, "pool B routable", |cluster| {
-            cluster.is_some()
+        .wait_for_pool(MODEL, POOL_A, "pool A's report", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.num_running_queries == 2)
         })
         .await;
 
@@ -1512,15 +2135,26 @@ async fn a_drain_entry_drains_a_connected_pool_until_it_is_removed() {
         0.0,
         "pool B still serves the model"
     );
-    let debug = serde_json::to_value(crate::drains::debug::drains_debug(&server.state)).unwrap();
-    let pools = debug["pools"].as_array().unwrap();
-    let pool_a = pools
-        .iter()
-        .find(|pool| pool["pool_id"] == POOL_A)
-        .expect("pool A in /debug/state");
+    // A fresh report, so the in-flight count is current however long the waits above took.
+    a.report("a1", 100, vec![share(MODEL, 1, 2, 100.0)]).await;
+    let pool_a = || {
+        let debug =
+            serde_json::to_value(crate::drains::debug::drains_debug(&server.state)).unwrap();
+        debug["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pool| pool["pool_id"] == POOL_A)
+            .cloned()
+            .expect("pool A in /debug/state")
+    };
+    wait_until("the proxy's in-flight count", || pool_a()["in_flight"] == 2).await;
+    let pool_a = pool_a();
     assert_eq!(pool_a["draining"], true);
     assert_eq!(pool_a["names"], serde_json::json!(["pool-a-upgrade"]));
-    assert_eq!(pool_a["in_flight"], 2, "the replica's running requests");
+    assert_eq!(pool_a["members"], 1);
+    assert_eq!(pool_a["proxies"], 1);
+    assert_eq!(pool_a["in_flight"], 2, "the proxy's running requests");
     assert_eq!(pool_a["complete"], false);
 
     server.publish_drains(DrainSourceKind::Managed, &[]);
@@ -1533,19 +2167,14 @@ async fn a_drain_entry_drains_a_connected_pool_until_it_is_removed() {
     server.shutdown();
 }
 
-// D-SG-23 (SRD MDL-07, MDL-20, UC-3): continuing turns keep a draining pool until the deadline;
-// a replica reporting its own `draining` is still offered while the pool drains; at the
-// deadline the pool takes nothing. The only pool of the model draining leaves it without
-// capacity.
+// D-SG-23 (SRD MDL-07, MDL-20, UC-3), D-PRL-09: continuing turns keep a draining pool until the
+// deadline; a proxy the relay reports `draining` (the relay echoes Stargate's drain) is still
+// offered while the pool drains; at the deadline the pool takes nothing. The only pool of the
+// model draining leaves it without capacity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuing_turns_stay_until_the_deadline_then_the_pool_takes_nothing() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
-
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
     server.publish_drains(
         DrainSourceKind::BreakGlass,
         &[(
@@ -1559,10 +2188,17 @@ async fn continuing_turns_stay_until_the_deadline_then_the_pool_takes_nothing() 
     );
     let mut draining = share(MODEL, 2, 2, 100.0);
     draining.status = Some(ModelStatus::Draining);
-    replica.update(vec![draining]).await;
+    relay
+        .state(
+            vec![entry("p1", 100, vec![draining])],
+            vec![pool_model(MODEL, Some(ModelStatus::Draining), None)],
+        )
+        .await;
     server
         .wait_for(MODEL, "draining, still offered", |cluster| {
-            cluster.is_some_and(|cluster| pool_drain_state(cluster) == DrainState::Draining)
+            cluster.is_some_and(|cluster| {
+                pool_drain_state(cluster) == DrainState::Draining && cluster.stats.queue_size == 2
+            })
         })
         .await;
     assert_eq!(server.metric("l2_models_without_capacity", &[]), 1.0);
@@ -1590,12 +2226,20 @@ async fn a_pool_that_joins_during_a_drain_is_drained() {
             ),
         )],
     );
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .unwrap();
-    assert_eq!(replica.hello(&[MODEL, "n"]).await.rejected_reason, None);
-    replica
-        .update(vec![share(MODEL, 1, 1, 100.0), share("n", 1, 1, 100.0)])
+    assert_eq!(relay.hello(&[MODEL, "n"]).await.rejected_reason, None);
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    relay
+        .report(
+            "p1",
+            100,
+            vec![share(MODEL, 1, 1, 100.0), share("n", 1, 1, 100.0)],
+        )
         .await;
     for model in [MODEL, "n"] {
         server
@@ -1611,28 +2255,26 @@ async fn a_pool_that_joins_during_a_drain_is_drained() {
     server.shutdown();
 }
 
-// D-SG-23 (SRD DSC-11, MDL-07): an old proxy that still announces `draining` has no effect, and
-// one announcing `active` does not end a drain from the set.
+// D-SG-23 (SRD DSC-11, MDL-07): a relay that still announces `draining` has no effect, and one
+// announcing `active` does not end a drain from the set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_announced_desired_state_has_no_effect() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut hello = replica.hello_frame(&[MODEL]);
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let mut hello = relay.hello_frame(&[MODEL]);
     hello.desired_state = Some(DesiredState::Draining);
     hello.drain_deadline_unix_ms = Some(now_unix_ms() + 100);
     assert_eq!(
-        replica
+        relay
             .send(ControlFrame::PoolHello(hello))
             .await
             .rejected_reason,
         None
     );
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
         .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    replica.update(Vec::new()).await;
     let cluster = server.cluster(MODEL).await.expect("still routable");
     assert_eq!(
         cluster.drain_deadline, None,
@@ -1651,10 +2293,12 @@ async fn an_announced_desired_state_has_no_effect() {
             cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
         })
         .await;
-    let mut hello = replica.hello_frame(&[MODEL]);
+    let mut hello = relay.hello_frame(&[MODEL]);
     hello.desired_state = Some(DesiredState::Active);
-    replica.send(ControlFrame::PoolHello(hello)).await;
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    relay.send(ControlFrame::PoolHello(hello)).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
     assert!(
         server
             .cluster(MODEL)
@@ -1666,20 +2310,12 @@ async fn an_announced_desired_state_has_no_effect() {
 }
 
 // D-SG-23 (SRD MDL-07, UC-3): with entries in both ConfigMaps the earliest deadline wins; an
-// entry without a deadline gets the default after this replica first saw it, which a member's
+// entry without a deadline gets the default after this replica first saw it, which a relay's
 // reconnect does not restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
     let server = Server::start().await;
-    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    r1.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    r2.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
-        })
-        .await;
+    let (relay, _proxies) = routable_pool(&server, POOL_A, &["p1", "p2"]).await;
 
     let published = Instant::now();
     server.publish_drains(
@@ -1730,16 +2366,12 @@ async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
     let deadline = server.cluster(MODEL).await.unwrap().drain_deadline;
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut again = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let again = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    tokio::time::timeout(WAIT, relay.connection.closed())
         .await
-        .unwrap();
-    assert_eq!(again.hello(&[MODEL]).await.rejected_reason, None);
-    again.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    tokio::time::timeout(WAIT, r1.connection.closed())
-        .await
-        .expect("the older tunnel is superseded");
+        .expect("the older relay stream is superseded");
     server
-        .wait_for(MODEL, "both members again", |cluster| {
+        .wait_for(MODEL, "both proxies still routed", |cluster| {
             cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
         })
         .await;
@@ -1748,7 +2380,7 @@ async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
         deadline,
         "a reconnect does not restart the default"
     );
-    drop(r2);
+    drop(again);
     server.shutdown();
 }
 
@@ -1757,11 +2389,7 @@ async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_drain_ends_at_its_ends_at() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
+    let (_relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
     server.publish_drains(
         DrainSourceKind::BreakGlass,
         &[(
@@ -1786,14 +2414,15 @@ async fn a_drain_ends_at_its_ends_at() {
     server.shutdown();
 }
 
-// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-API-05 (SRD DSC-11): the proxy learns its pool's drain:
-// a `drain` frame right after the ack of the hello that makes it a member (not draining here),
-// then one on every change of state, deadline or names, and a not-draining frame (never with a
-// deadline) when the drain ends. A member joining a draining pool gets the drain at once.
+// D-SG-23 (SRD MDL-07, DSC-11, UC-3), D-API-05 (SRD DSC-11): the drain frame goes to the relay's
+// control stream: right after the ack of the hello that makes it a member (not draining here),
+// then on every change of state, deadline or names, and a not-draining frame (never with a
+// deadline) when the drain ends. A relay replica joining a draining pool gets the drain at once.
+// Proxies need no drain frame: their tunnels carry none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_frames_follow_the_pool_drain() {
+async fn drain_frames_go_to_the_relay() {
     let server = Server::start().await;
-    let mut r1 = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let mut r1 = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
     assert_eq!(r1.next_drain().await, Drain::default(), "sent on joining");
 
     let deadline = now_unix_ms() + 600_000;
@@ -1835,11 +2464,11 @@ async fn drain_frames_follow_the_pool_drain() {
         "the names changed"
     );
 
-    let mut r2 = Replica::join(server.addr, POOL_A, "r2", 100).await;
+    let mut r2 = Relay::join(server.addr, POOL_A, "relay-b", 100).await;
     assert_eq!(
         r2.next_drain().await,
         Drain::in_force(later, ["region", "upgrade"]),
-        "a member joining a draining pool"
+        "a relay replica joining a draining pool"
     );
 
     server.publish_drains(DrainSourceKind::Managed, &[]);
@@ -1859,7 +2488,7 @@ async fn drain_frames_follow_the_pool_drain() {
     );
     // Acks still flow: drain frames are not acked.
     assert_eq!(
-        r1.update(vec![share(MODEL, 1, 1, 100.0)])
+        r1.report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
             .await
             .rejected_reason,
         None
@@ -1878,76 +2507,37 @@ async fn a_rejoining_session_gets_the_drain_frame_again() {
         DrainSourceKind::Managed,
         &[("c1", entry_yaml("{clusters: [c1]}", Some(deadline), None))],
     );
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .unwrap();
-    replica.generation = Some(1);
-    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    relay.generation = Some(1);
+    assert_eq!(relay.hello(&[MODEL]).await.rejected_reason, None);
     let expected = Drain::in_force(deadline, ["c1"]);
-    assert_eq!(replica.next_drain().await, expected, "on joining");
+    assert_eq!(relay.next_drain().await, expected, "on joining");
 
-    assert_eq!(
-        withdraw_at(&mut replica, Some(1)).await.rejected_reason,
-        None
-    );
+    assert_eq!(withdraw_at(&mut relay, Some(1)).await.rejected_reason, None);
     assert!(
-        replica.no_drain_within(Duration::from_millis(100)).await,
+        relay.no_drain_within(Duration::from_millis(100)).await,
         "not a member: no frame"
     );
-    replica.generation = Some(2);
-    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
+    relay.generation = Some(2);
+    assert_eq!(relay.hello(&[MODEL]).await.rejected_reason, None);
     assert_eq!(
-        replica.next_drain().await,
+        relay.next_drain().await,
         expected,
         "sent again after the new join"
     );
     server.shutdown();
 }
 
-// D-SG-23 (SRD DSC-11), D-API-05 (SRD DSC-11): a proxy that negotiated version 2 cannot read the
-// frame and never gets one; its pool still drains in placement.
+// D-API-05 (SRD DSC-11), D-SG-23 (SRD DSC-11): a `drain` frame from a relay is a protocol
+// violation, refused and counted under its own label; the stream goes on. So is a `stateUpdate`
+// (protocols 2 and 3 only).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_version_2_peer_gets_no_drain_frame() {
+async fn inbound_drain_and_state_update_frames_are_refused() {
     let server = Server::start().await;
-    let mut replica = Replica::connect_at(server.addr, &format!("pool:{POOL_A}"), "r1", 100, 2)
-        .await
-        .expect("v2 handshake accepted");
-    assert_eq!(replica.ack.protocol_version, 2);
-    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
-    server.publish_drains(
-        DrainSourceKind::Managed,
-        &[(
-            "c1",
-            entry_yaml("{clusters: [c1]}", Some(now_unix_ms() + 600_000), None),
-        )],
-    );
-    server
-        .wait_for(MODEL, "draining", |cluster| {
-            cluster.is_some_and(|cluster| cluster.drain_deadline.is_some())
-        })
-        .await;
-    assert!(replica.no_drain_within(Duration::from_millis(300)).await);
-    assert_eq!(
-        server.metric(
-            "pool_control_frames_total",
-            &[("frame", "drain"), ("result", "sent")]
-        ),
-        0.0
-    );
-    server.shutdown();
-}
-
-// D-API-05 (SRD DSC-11), D-SG-23 (SRD DSC-11): a `drain` frame from a proxy is a protocol
-// violation, refused and counted under its own label; the stream goes on.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_inbound_drain_frame_is_refused() {
-    let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let ack = replica
+    let mut relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    let ack = relay
         .send(ControlFrame::Drain(Drain::in_force(now_unix_ms(), ["x"])))
         .await;
     assert_eq!(
@@ -1961,9 +2551,30 @@ async fn an_inbound_drain_frame_is_refused() {
         ),
         1.0
     );
+    relay.revision += 1;
+    let ack = relay
+        .send(ControlFrame::StateUpdate(StateUpdate {
+            revision: relay.revision,
+            models: vec![share(MODEL, 1, 1, 100.0)],
+            observed_at_unix_ms: Some(now_unix_ms()),
+        }))
+        .await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("poolState")),
+        "{ack:?}"
+    );
     assert_eq!(
-        replica
-            .update(vec![share(MODEL, 1, 1, 100.0)])
+        server.metric(
+            "pool_control_frames_total",
+            &[("frame", "state_update"), ("result", "rejected")]
+        ),
+        1.0
+    );
+    assert_eq!(
+        relay
+            .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
             .await
             .rejected_reason,
         None
@@ -1973,24 +2584,12 @@ async fn an_inbound_drain_frame_is_refused() {
 
 // D-SG-23 (SRD MDL-07, UC-3): a deadline at or before now ejects the pool at once: it loses its
 // routes (continuing turns move to the next pool and pay one cache miss), while the other pool
-// keeps serving; the proxy is told with the past deadline.
+// keeps serving; the relay is told with the past deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_past_deadline_ejects_the_pool_at_once() {
     let server = Server::start().await;
-    let mut a = Replica::join(server.addr, POOL_A, "a1", 100).await;
-    let mut b = Replica::join(server.addr, POOL_B, "b1", 100).await;
-    a.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for_pool(MODEL, POOL_A, "pool A routable", |cluster| {
-            cluster.is_some()
-        })
-        .await;
-    server
-        .wait_for_pool(MODEL, POOL_B, "pool B routable", |cluster| {
-            cluster.is_some()
-        })
-        .await;
+    let (mut a, _a_proxies) = routable_pool(&server, POOL_A, &["a1"]).await;
+    let (_b, _b_proxies) = routable_pool(&server, POOL_B, &["b1"]).await;
     assert_eq!(a.next_drain().await, Drain::default());
 
     let past = now_unix_ms() - 60_000;
@@ -2020,19 +2619,9 @@ async fn a_past_deadline_ejects_the_pool_at_once() {
     server.shutdown();
 }
 
-async fn backends(
-    server: &Server,
-    model: &str,
-) -> Vec<crate::routing_state::RoutedInferenceServerSnapshot> {
-    server
-        .state
-        .candidates_for_target(&RoutingTargetKey::new(None, model))
-        .await
-}
-
 // D-SEC-05 (SRD PSA-08, PSA-09): a projected principal's cluster is always its own pool ID. The
 // registry refuses any other, and the gRPC registration path forces it: pool A registering with
-// pool B's ID as its cluster (same routing key) neither blocks B's hello nor receives B's
+// pool B's ID as its cluster (same routing key) neither blocks B's announcement nor receives B's
 // traffic.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projected_registration_cannot_occupy_another_pools_cluster() {
@@ -2104,13 +2693,7 @@ async fn projected_registration_cannot_occupy_another_pools_cluster() {
         .expect("pool A's registration");
     assert_eq!(registered.cluster_id(), POOL_A);
 
-    let mut b = Replica::join(server.addr, POOL_B, "r1", 1).await;
-    b.update(vec![share(MODEL, 4, 4, 100.0)]).await;
-    server
-        .wait_for(MODEL, "pool B routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.cluster_id == POOL_B)
-        })
-        .await;
+    let (_b, _b_proxies) = routable_pool(&server, POOL_B, &["r1"]).await;
     let routed = backends(&server, MODEL).await;
     assert_eq!(routed.len(), 1, "{routed:?}");
     assert_eq!(routed[0].cluster_id, POOL_B);
@@ -2121,23 +2704,22 @@ async fn projected_registration_cannot_occupy_another_pools_cluster() {
 }
 
 // D-SEC-03 (SRD PSA-06), D-SEC-05 (SRD PSA-10), D-SEC-06 (SRD PSA-12): a refresh never keeps
-// rights the identity lost. The publish right is revoked and a refresh arrives before any
-// revalidation tick: the member stops publishing. A refresh that authenticates with fewer
-// rights (an authenticator without separate rights) revokes the credential too.
+// rights or a mapping the identity lost. The relay's `publish` right is revoked and a refresh
+// arrives before any revalidation tick: the member leaves; so does one whose refresh carries no
+// `publishes_for` mapping any more. A refresh that authenticates with fewer rights (an
+// authenticator without separate rights) revokes the credential too. The proxies' tunnels keep
+// the pool, routable with unknown load once the departed relay's values age out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refresh_after_publish_is_revoked_ends_the_member() {
     let server = Server::start().await;
     *server.tokens.revalidation.lock() = None;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-        .await;
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let pools = server.state.pools();
 
-    server.tokens.set_rights(&[PoolRight::Serve]);
-    let ack = replica
+    server.tokens.set_relay_rights(&[]);
+    let ack = relay
         .send(ControlFrame::TokenRefresh(TokenRefresh {
-            token: format!("pool:{POOL_A}"),
+            token: format!("relay:{POOL_A}"),
         }))
         .await;
     assert!(
@@ -2146,29 +2728,42 @@ async fn refresh_after_publish_is_revoked_ends_the_member() {
             .is_some_and(|reason| reason.contains("missing_right")),
         "{ack:?}"
     );
+    tokio::time::timeout(WAIT, relay.connection.closed())
+        .await
+        .expect("the revoked connection closes");
+    wait_until("the relay member left", || {
+        pools.member_count(POOL_A) == Some(0)
+    })
+    .await;
+    assert!(pools.contains(POOL_A), "the proxy's tunnel holds the pool");
     server
-        .wait_for(MODEL, "the member stops publishing", |cluster| {
-            cluster.is_none()
+        .wait_for(MODEL, "unknown load once the values age out", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.num_running_queries == 0)
         })
         .await;
-    tokio::time::timeout(WAIT, replica.connection.closed())
-        .await
-        .expect("the revoked tunnel closes once idle");
 
-    // Without purpose checks in the authenticator, the session's own rights check revokes.
-    server
-        .tokens
-        .set_rights(&[PoolRight::Serve, PoolRight::Publish]);
-    let mut replica = Replica::join(server.addr, POOL_A, "r2", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    server
-        .wait_for(MODEL, "routable again", |cluster| cluster.is_some())
-        .await;
-    server.tokens.ignore_purpose.store(true, Ordering::SeqCst);
-    server.tokens.set_rights(&[PoolRight::Serve]);
-    let ack = replica
+    // The mapping went away: the refresh is no relay credential any more.
+    server.tokens.set_relay_rights(&[PoolRight::Publish]);
+    let mut relay = Relay::join(server.addr, POOL_A, "relay-b", 100).await;
+    server.tokens.mapping_revoked.store(true, Ordering::SeqCst);
+    let ack = relay
         .send(ControlFrame::TokenRefresh(TokenRefresh {
-            token: format!("pool:{POOL_A}"),
+            token: format!("relay:{POOL_A}"),
+        }))
+        .await;
+    assert!(ack.rejected_reason.is_some(), "{ack:?}");
+    tokio::time::timeout(WAIT, relay.connection.closed())
+        .await
+        .expect("the revoked connection closes");
+    server.tokens.mapping_revoked.store(false, Ordering::SeqCst);
+
+    // Without purpose checks in the authenticator, the session's own checks revoke.
+    let mut relay = Relay::join(server.addr, POOL_A, "relay-c", 100).await;
+    server.tokens.ignore_purpose.store(true, Ordering::SeqCst);
+    server.tokens.set_relay_rights(&[]);
+    let ack = relay
+        .send(ControlFrame::TokenRefresh(TokenRefresh {
+            token: format!("relay:{POOL_A}"),
         }))
         .await;
     assert!(
@@ -2177,59 +2772,51 @@ async fn refresh_after_publish_is_revoked_ends_the_member() {
             .is_some_and(|reason| reason.contains("fewer rights")),
         "{ack:?}"
     );
-    server
-        .wait_for(MODEL, "the member stops publishing", |cluster| {
-            cluster.is_none()
-        })
-        .await;
-    tokio::time::timeout(WAIT, replica.connection.closed())
+    tokio::time::timeout(WAIT, relay.connection.closed())
         .await
-        .expect("the revoked tunnel closes once idle");
+        .expect("the revoked connection closes");
     server.shutdown();
 }
 
-// D-SG-08 (SRD DSC-07): two connections of one replica with the same incarnation
-// (a reconnect of the same process): both hellos are accepted, the later one wins, and the older tunnel
-// closes; concurrent hellos never refuse each other.
+// D-SG-08 (SRD DSC-07): two connections of one relay replica with the same incarnation (a
+// reconnect of the same process): both hellos are accepted, the later one wins, and the older
+// connection closes; concurrent hellos never refuse each other. The same holds for a proxy
+// replica's serving tunnels.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_incarnation_reconnect_supersedes_in_hello_order() {
+async fn same_incarnation_reconnect_supersedes_in_arrival_order() {
     let server = Server::start().await;
-    let mut old = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    old.update(vec![share(MODEL, 2, 2, 100.0)]).await;
-    let mut new = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    new.update(vec![share(MODEL, 6, 6, 100.0)]).await;
-    server
-        .wait_for(MODEL, "the newer share replaces the older", |cluster| {
-            cluster.is_some_and(|cluster| {
-                cluster.active_backend_count == 1 && cluster.stats.queue_size == 6
-            })
-        })
-        .await;
-    tokio::time::timeout(WAIT, old.connection.closed())
+    let (_relay, proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let again = Proxy::connect(server.addr, POOL_A, "p1", 100)
         .await
-        .expect("the older tunnel closes");
+        .unwrap();
+    tokio::time::timeout(WAIT, proxies[0].connection.closed())
+        .await
+        .expect("the older serving tunnel closes");
+    assert_eq!(server.state.pools().proxy_count(POOL_A), Some(1));
+    let routed = backends(&server, MODEL).await;
+    assert_eq!(routed.len(), 1);
+    assert_eq!(request_through(&server, &routed[0]).await, "replica:p1");
+    drop(again);
 
     for round in 0..30_u64 {
-        let token = format!("pool:{POOL_A}");
-        let mut replicas = Vec::new();
+        let mut relays = Vec::new();
         for _ in 0..3 {
-            replicas.push(
-                Replica::connect(server.addr, &token, "r2", 200 + round)
+            relays.push(
+                Relay::connect(server.addr, POOL_A, "relay-b", 200 + round)
                     .await
                     .unwrap(),
             );
         }
         let acks =
-            futures::future::join_all(replicas.iter_mut().map(|replica| replica.hello(&[MODEL])))
-                .await;
+            futures::future::join_all(relays.iter_mut().map(|relay| relay.hello(&[MODEL]))).await;
         for ack in &acks {
             assert_eq!(ack.rejected_reason, None, "round {round}: {acks:?}");
         }
         assert_eq!(server.state.pools().member_count(POOL_A), Some(2));
-        wait_until("all but one of the tunnels superseded", || {
-            replicas
+        wait_until("all but one of the connections superseded", || {
+            relays
                 .iter()
-                .filter(|replica| replica.connection.close_reason().is_none())
+                .filter(|relay| relay.connection.close_reason().is_none())
                 .count()
                 == 1
         })
@@ -2238,142 +2825,104 @@ async fn same_incarnation_reconnect_supersedes_in_hello_order() {
     server.shutdown();
 }
 
-// D-PRL-03 (SRD PRL-03): each entry replaces that model's state and an unlisted model keeps
-// its state; a later poolHello that no longer lists a model removes its share at once.
+// D-PRL-09 (SRD PRL-04), D-PRL-03 (SRD PRL-03): a proxy entry replaces the relay's entry for
+// that replica whole (a model it no longer lists is not offered on it); a later poolHello that
+// no longer lists a model removes it at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn replace_per_model_and_a_hello_that_drops_a_model() {
+async fn whole_entries_and_a_hello_that_drops_a_model() {
     let server = Server::start().await;
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .unwrap();
-    assert_eq!(replica.hello(&[MODEL, "n"]).await.rejected_reason, None);
-    replica
-        .update(vec![share(MODEL, 2, 2, 100.0), share("n", 3, 3, 100.0)])
+    assert_eq!(relay.hello(&[MODEL, "n"]).await.rejected_reason, None);
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    relay
+        .report(
+            "p1",
+            100,
+            vec![share(MODEL, 2, 2, 100.0), share("n", 3, 3, 100.0)],
+        )
         .await;
     server
-        .wait_for("n", "second model routable", |cluster| cluster.is_some())
+        .wait_for("n", "second model routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 3)
+        })
         .await;
-    replica.update(vec![share(MODEL, 7, 7, 100.0)]).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 7, 7, 100.0)])
+        .await;
     server
-        .wait_for(MODEL, "the listed model replaced", |cluster| {
+        .wait_for(MODEL, "the entry replaced", |cluster| {
             cluster.is_some_and(|cluster| cluster.stats.queue_size == 7)
         })
         .await;
-    assert_eq!(
-        server
-            .cluster("n")
-            .await
-            .map(|cluster| cluster.stats.queue_size),
-        Some(3),
-        "the unlisted model keeps its state"
-    );
-
-    assert_eq!(replica.hello(&[MODEL]).await.rejected_reason, None);
-    assert!(server.cluster("n").await.is_none(), "dropped at once");
-    assert!(backends(&server, "n").await.is_empty());
-    assert_eq!(
-        server
-            .cluster(MODEL)
-            .await
-            .map(|cluster| cluster.stats.queue_size),
-        Some(7)
-    );
-    server.shutdown();
-}
-
-// D-SG-21 (SRD RES-08, SVC-03): with a request in flight at shutdown, the tunnel closes with
-// StreamStopCode::GoAway at the goAway drain deadline, inside the process shutdown budget.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn go_away_closes_a_busy_tunnel_at_its_drain_deadline() {
-    let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
     server
-        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
+        .wait_for("n", "a model the whole entry no longer lists", |cluster| {
+            cluster.is_none()
+        })
         .await;
-    let backend = backends(&server, MODEL).await.remove(0);
-    let in_flight = backend
-        .registration
-        .tunnel_connections()
-        .connection_set()
-        .expect("tunnel installed")
-        .connection(0)
-        .in_flight()
-        .clone();
-    let proxy = server.proxy.clone();
-    let request = tokio::spawn(async move {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-request-id", HeaderValue::from_static("req-slow"));
-        headers.insert("x-model", HeaderValue::from_static(MODEL));
-        headers.insert("x-input-tokens", HeaderValue::from_static("1"));
-        let _ = proxy
-            .proxy_request_streaming(
-                &backend.registration,
-                Method::POST,
-                "/slow",
-                headers,
-                Body::empty(),
-            )
-            .await;
-    });
-    wait_until("request in flight", || {
-        in_flight.load(Ordering::Acquire) == 1
-    })
-    .await;
-
-    let shutdown_at = Instant::now();
-    server.shutdown();
-    assert!(matches!(replica.recv().await, ControlFrame::GoAway(_)));
-    let error = tokio::time::timeout(WAIT, replica.connection.closed())
-        .await
-        .expect("the busy tunnel closes at the drain deadline");
     assert!(
-        shutdown_at.elapsed() >= Duration::from_millis(450),
-        "the in-flight request kept the tunnel open until the deadline"
+        server
+            .state
+            .has_registered_model_for_target(&RoutingTargetKey::new(None, "n")),
+        "still announced: known, not routable"
     );
-    match error {
-        quinn::ConnectionError::ApplicationClosed(close) => {
-            assert_eq!(close.error_code, quinn::VarInt::from_u32(3));
-        }
-        other => panic!("expected an application close, got {other:?}"),
-    }
-    tokio::time::timeout(WAIT, server.tasks.wait())
-        .await
-        .expect("shutdown completes");
-    request.abort();
+
+    relay
+        .report(
+            "p1",
+            100,
+            vec![share(MODEL, 2, 2, 100.0), share("n", 3, 3, 100.0)],
+        )
+        .await;
+    server
+        .wait_for("n", "listed again", |cluster| cluster.is_some())
+        .await;
+    assert_eq!(relay.hello(&[MODEL]).await.rejected_reason, None);
+    server
+        .wait_for("n", "a model the hello drops goes at once", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    assert!(backends(&server, "n").await.is_empty());
+    assert!(server.cluster(MODEL).await.is_some());
+    server.shutdown();
 }
 
-fn over_long_state_update() -> Vec<u8> {
+fn over_long_pool_state() -> Vec<u8> {
     let mut message = capnp::message::Builder::new_default();
     let root =
         message.init_root::<stargate_protocol::pool_link_capnp::control_frame::Builder<'_>>();
-    let mut update = root.init_state_update();
-    update.set_revision(1_000);
-    update.init_models(stargate_protocol::control::MAX_MODELS_PER_FRAME as u32 + 1);
+    let mut state = root.init_pool_state();
+    state.set_revision(1_000);
+    state.init_proxies(stargate_protocol::control::MAX_PROXY_STATES_PER_FRAME as u32 + 1);
     capnp::serialize::write_message_to_words(&message)
 }
 
-// D-API-05 (SRD PRL-03), D-SG-17 (SRD SEC-L2-08): an over-size frame or a frame with an
-// over-long list ends the control stream; the member's routes go and the tunnel closes.
+// D-API-05 (SRD PRL-03), D-SG-17 (SRD SEC-L2-08): an over-size frame or a `poolState` with an
+// over-long list ends the control stream: the relay leaves and its connection closes; the
+// proxies' tunnels keep the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undecodable_frames_end_the_control_stream() {
     let server = Server::start().await;
+    let (_first, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
     // A segment table that claims about 320 KiB, over the 256 KiB cap.
     let oversize = vec![0, 0, 0, 0, 0x40, 0x9c, 0, 0];
-    for (replica_id, bytes) in [("r1", oversize), ("r2", over_long_state_update())] {
-        let mut replica = Replica::join(server.addr, POOL_A, replica_id, 100).await;
-        replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-        server
-            .wait_for(MODEL, "routable", |cluster| cluster.is_some())
-            .await;
-        let (send, _) = replica.control.as_mut().unwrap();
+    for (replica_id, bytes) in [("relay-b", oversize), ("relay-c", over_long_pool_state())] {
+        let mut relay = Relay::join(server.addr, POOL_A, replica_id, 100).await;
+        assert_eq!(server.state.pools().member_count(POOL_A), Some(2));
+        let (send, _) = relay.control.as_mut().unwrap();
         send.write_all(&bytes).await.unwrap();
-        tokio::time::timeout(WAIT, replica.connection.closed())
+        tokio::time::timeout(WAIT, relay.connection.closed())
             .await
-            .expect("the stream ends and the tunnel closes");
-        server
-            .wait_for(MODEL, "routes gone", |cluster| cluster.is_none())
-            .await;
+            .expect("the stream ends and the connection closes");
+        wait_until("the relay left", || {
+            server.state.pools().member_count(POOL_A) == Some(1)
+        })
+        .await;
     }
     assert_eq!(
         server.metric(
@@ -2382,47 +2931,67 @@ async fn undecodable_frames_end_the_control_stream() {
         ),
         2.0
     );
+    assert!(
+        server.cluster(MODEL).await.is_some(),
+        "the pool still serves"
+    );
     server.shutdown();
 }
 
 // D-SG-09 (SRD DSC-12), D-PRL-07 (SRD DSC-12): Stargate never routes to a pool whose backend
-// kind it does not know: the announcement is rejected, the pool has no route, and a later
-// announcement with a known kind on the same stream is accepted.
+// kind it does not know: the announcement is rejected, the pool is not in the view (its
+// proxies' tunnels are not routed), and a later announcement with a known kind on the same
+// stream is accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_with_an_unknown_backend_kind_is_never_routable() {
     let server = Server::start().await;
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 100)
         .await
         .expect("v2 handshake accepted");
-    let mut hello = replica.hello_frame(&[MODEL]);
+    let mut hello = relay.hello_frame(&[MODEL]);
     hello.backend_kind = "triton".to_string();
-    let ack = replica.send(ControlFrame::PoolHello(hello)).await;
+    let ack = relay.send(ControlFrame::PoolHello(hello)).await;
     let reason = ack
         .rejected_reason
         .expect("an unknown backend kind is rejected");
     assert!(reason.contains("unknown backend kind"), "{reason}");
-    // A state update from a replica that never became a member is rejected too.
-    let ack = replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    assert!(ack.rejected_reason.is_some(), "not a member: {ack:?}");
+    // A state frame from a relay that never became a member is rejected too.
+    let ack = relay
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("not a member")),
+        "{ack:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         server.cluster(MODEL).await.is_none(),
         "the pool has no route"
     );
+    assert_eq!(server.state.pools().proxy_count(POOL_A), None);
 
-    let ack = replica.hello(&[MODEL]).await;
+    let ack = relay.hello(&[MODEL]).await;
     assert_eq!(ack.rejected_reason, None, "a known kind is accepted");
-    replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
     server
         .wait_for(MODEL, "routable with a known kind", |cluster| {
-            cluster.is_some()
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 1)
         })
         .await;
     server.shutdown();
 }
 
-// D-SG-17 (SRD SEC-L2-08), D-API-04 (SRD PXY-01, SVC-04): a handshake larger than the 64 KiB cap is refused from its
-// segment table, before its body is read: the peer sends only the table, and the connection
-// still ends at once (without the cap Stargate would wait for the missing bytes).
+// D-SG-17 (SRD SEC-L2-08), D-API-04 (SRD PXY-01, SVC-04): a handshake larger than the 64 KiB
+// cap is refused from its segment table, before its body is read: the peer sends only the table,
+// and the connection still ends at once (without the cap Stargate would wait for the missing
+// bytes).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_oversize_handshake_is_refused_before_it_is_read() {
     let server = Server::start().await;
@@ -2464,9 +3033,9 @@ async fn an_oversize_handshake_is_refused_before_it_is_read() {
     server.shutdown();
 }
 
-// D-SG-30 (SRD PSA-13, MDL-06): a pool in its lease still uses the control stream, so the
-// registration stream is refused for it; a v1 tunnel never attaches to a control-stream
-// member's registration.
+// D-SG-30 (SRD PSA-13, MDL-06): a pool in its lease still uses the control-stream path, so the
+// registration stream is refused for it; a v1 tunnel never attaches to a proxy backend's
+// registration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_membership_path_holds_during_the_lease_and_for_tunnels() {
     let server = Server::start_with(PoolControlConfig {
@@ -2474,7 +3043,7 @@ async fn one_membership_path_holds_during_the_lease_and_for_tunnels() {
         ..test_config()
     })
     .await;
-    let replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
+    let (relay, proxies) = routable_pool(&server, POOL_A, &["r1"]).await;
     let (_endpoint, _connection, ack) = handshake(
         server.addr,
         &HandshakeRequest {
@@ -2484,12 +3053,16 @@ async fn one_membership_path_holds_during_the_lease_and_for_tunnels() {
         },
     )
     .await;
-    assert!(!ack.accepted, "a v1 tunnel cannot attach to a member");
+    assert!(
+        !ack.accepted,
+        "a v1 tunnel cannot attach to a proxy backend"
+    );
     assert!(ack.reason.contains("unauthorized"), "{}", ack.reason);
 
-    replica.close();
+    relay.close();
+    proxies[0].close();
     wait_until("lease running", || {
-        server.state.pools().member_count(POOL_A) == Some(0)
+        server.state.pools().lease_expires_at(POOL_A).is_some()
     })
     .await;
     let status = server
@@ -2508,11 +3081,11 @@ async fn one_membership_path_holds_during_the_lease_and_for_tunnels() {
     server.shutdown();
 }
 
-// D-SG-08 (SRD DSC-07): replicas of one pool must use the routing key its members use.
+// D-SG-08 (SRD DSC-07): relay replicas of one pool must use the routing key its members use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replica_with_another_routing_key_is_refused() {
+async fn a_relay_with_another_routing_key_is_refused() {
     let server = Server::start().await;
-    let mut first = Replica::connect(server.addr, &format!("pool:{POOL_A}#k1"), "r1", 1)
+    let mut first = Relay::connect_with(server.addr, &format!("relay:{POOL_A}#k1"), "r1", 1)
         .await
         .unwrap();
     let mut hello = first.hello_frame(&[MODEL]);
@@ -2524,7 +3097,7 @@ async fn a_replica_with_another_routing_key_is_refused() {
             .rejected_reason,
         None
     );
-    let mut second = Replica::connect(server.addr, &format!("pool:{POOL_A}#k2"), "r2", 1)
+    let mut second = Relay::connect_with(server.addr, &format!("relay:{POOL_A}#k2"), "r2", 1)
         .await
         .unwrap();
     let mut hello = second.hello_frame(&[MODEL]);
@@ -2536,87 +3109,98 @@ async fn a_replica_with_another_routing_key_is_refused() {
             .is_some_and(|reason| reason.contains("another routing key")),
         "{ack:?}"
     );
+    // A proxy bound to another routing key stays unattached.
+    let _proxy = Proxy::connect_with(server.addr, &format!("pool:{POOL_A}#k2"), "p1", 1)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(server.state.pools().proxy_count(POOL_A), Some(0));
     server.shutdown();
 }
 
-// D-SG-08 (SRD DSC-07): a lower incarnation stays refused after a withdraw, for a lease.
+// D-SG-08 (SRD DSC-07): a lower incarnation stays refused after a withdraw, for a lease, for a
+// relay replica and a proxy replica alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_incarnation_stays_refused_after_withdraw() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    let ack = replica
-        .send(ControlFrame::Withdraw(Withdraw {
-            reason: "declaration deleted".to_string(),
-            declaration_generation: None,
-        }))
-        .await;
-    assert_eq!(ack.rejected_reason, None);
-    let zombie = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 50).await;
-    assert!(
-        zombie
-            .as_ref()
-            .err()
-            .is_some_and(|reason| reason.contains("stale incarnation")),
-        "{:?}",
-        zombie.err()
-    );
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    assert_eq!(withdraw_at(&mut relay, None).await.rejected_reason, None);
+    for zombie in [
+        Relay::connect(server.addr, POOL_A, "relay-a", 50)
+            .await
+            .err(),
+        Proxy::connect(server.addr, POOL_A, "p1", 50).await.err(),
+    ] {
+        assert!(
+            zombie
+                .as_deref()
+                .is_some_and(|reason| reason.contains("stale incarnation")),
+            "{zombie:?}"
+        );
+    }
     server.shutdown();
 }
 
-// D-API-05 (SRD PRL-01): a session that sends no accepted poolHello within the connect timeout
-// is closed.
+// D-API-05 (SRD PRL-01): a relay session that sends no accepted poolHello within the connect
+// timeout is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_without_a_hello_is_closed() {
     let server = Server::start().await;
-    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 1)
+    let mut relay = Relay::connect(server.addr, POOL_A, "relay-a", 1)
         .await
         .unwrap();
-    let ack = replica.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let ack = relay.report("p1", 1, vec![share(MODEL, 1, 1, 100.0)]).await;
     assert!(ack.rejected_reason.is_some());
     let opened = Instant::now();
-    tokio::time::timeout(WAIT, replica.connection.closed())
+    tokio::time::timeout(WAIT, relay.connection.closed())
         .await
         .expect("closed without a hello");
     assert!(opened.elapsed() >= Duration::from_millis(500));
     server.shutdown();
 }
 
-// D-SG-07 (SRD SEL-04): regression for the freshness timer. A value goes stale while the session
-// is busy handling a revalidation tick (the authenticator holds the tick across the stale
-// instant). The session must still apply that transition when the tick ends: the share stops
-// being offered. Before the fix the next wake-up was computed from "now", which skipped a
-// transition that had passed during the tick, and the stale share stayed routable.
+// D-SG-07 (SRD SEL-04): regression for the freshness timer, now on the serving tunnel. A value
+// goes stale while the proxy's session is busy handling a revalidation tick (the authenticator
+// holds the tick across the stale instant). The session must still apply that transition when
+// the tick ends: the reported load gives way to unknown load. Computing the next wake-up from
+// "now" would skip a transition that passed during the tick.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_transition_during_a_revalidation_tick_is_applied() {
     let server = Server::start().await;
-    let mut replica = Replica::join(server.addr, POOL_A, "r1", 100).await;
-    replica.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    let (mut relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 2, 2, 100.0)])
+        .await;
     server
-        .wait_for(MODEL, "fresh share routable", |cluster| cluster.is_some())
+        .wait_for(MODEL, "fresh report routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 2)
+        })
         .await;
     let freshness = test_config().freshness;
-    // The next tick (every 20 ms) starts well before the share goes stale and ends after it.
+    // The next tick (every 20 ms) starts well before the entry goes stale and ends after it.
     let stall = freshness + Duration::from_millis(200);
-    *server.tokens.stall_next_revalidation.lock() = Some(stall);
+    *server.tokens.stall_next_proxy_revalidation.lock() = Some(stall);
     let stalled_at = Instant::now();
     server
-        .wait_for(MODEL, "the stale share stops being offered", |cluster| {
-            cluster.is_none()
-        })
+        .wait_for(
+            MODEL,
+            "the stale entry gives way to unknown load",
+            |cluster| cluster.is_some_and(|cluster| cluster.stats.queue_size == 0),
+        )
         .await;
     assert!(
         stalled_at.elapsed() >= Duration::from_millis(400),
         "the transition was applied after the tick, not before it"
     );
     assert!(
-        server.tokens.stall_next_revalidation.lock().is_none(),
+        server.tokens.stall_next_proxy_revalidation.lock().is_none(),
         "the stalled tick ran"
     );
     server.shutdown();
 }
 
-async fn withdraw_at(replica: &mut Replica, generation: Option<u64>) -> Ack {
-    replica
+async fn withdraw_at(relay: &mut Relay, generation: Option<u64>) -> Ack {
+    relay
         .send(ControlFrame::Withdraw(Withdraw {
             reason: "declaration deleted".to_string(),
             declaration_generation: generation,
@@ -2632,32 +3216,27 @@ fn refused_with(ack: &Ack, expected: &str) {
     );
 }
 
-/// A replica of `pool_id` announcing declaration generation `generation`.
+/// A relay replica of `pool_id` announcing declaration generation `generation`.
 async fn join_at(
     server: &Server,
     pool_id: &str,
     replica_id: &str,
     incarnation: u64,
     generation: Option<u64>,
-) -> Replica {
-    let mut replica = Replica::connect(
-        server.addr,
-        &format!("pool:{pool_id}"),
-        replica_id,
-        incarnation,
-    )
-    .await
-    .expect("v2 handshake accepted");
-    replica.generation = generation;
-    let ack = replica.hello(&[MODEL]).await;
+) -> Relay {
+    let mut relay = Relay::connect(server.addr, pool_id, replica_id, incarnation)
+        .await
+        .expect("v2 handshake accepted");
+    relay.generation = generation;
+    let ack = relay.hello(&[MODEL]).await;
     assert_eq!(ack.rejected_reason, None, "{replica_id} joins");
-    replica
+    relay
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07): the live-run scenario. In a two-replica
-// pool whose declaration (generation 7) is deleted, replica A withdraws; replica B has not seen
-// the deletion and keeps announcing generation 7, on its stream and on a new connection. The
-// tombstone refuses it every time and the pool never returns.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SG-08 (SRD DSC-07): the live-run scenario. In a pool with two
+// relay replicas whose declaration (generation 7) is deleted, relay A withdraws; relay B has not
+// seen the deletion and keeps announcing generation 7, on its stream and on a new connection.
+// The tombstone refuses it every time, the pool never returns, and its proxy is never routed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sibling_still_at_the_withdrawn_generation_cannot_bring_the_pool_back() {
     // A lease long enough that B's session outlives the loop below (a session that is not a
@@ -2669,20 +3248,21 @@ async fn a_sibling_still_at_the_withdrawn_generation_cannot_bring_the_pool_back(
     .await;
     let mut a = join_at(&server, POOL_A, "a", 100, Some(7)).await;
     let mut b = join_at(&server, POOL_A, "b", 100, Some(7)).await;
-    a.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    b.report("p1", 100, vec![share(MODEL, 1, 1, 100.0)]).await;
     server
-        .wait_for(MODEL, "both routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
-        })
+        .wait_for(MODEL, "routable", |cluster| cluster.is_some())
         .await;
 
     assert_eq!(withdraw_at(&mut a, Some(7)).await.rejected_reason, None);
     assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 1.0);
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(400) {
-        // B re-announces as its relay does after "not a member".
-        let ack = b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+        // B re-announces as the relay does after "not a member".
+        let ack = b.report("p1", 100, vec![share(MODEL, 1, 1, 100.0)]).await;
         assert!(ack.rejected_reason.is_some());
         refused_with(&b.hello(&[MODEL]).await, "pool withdrawn at generation 7");
         assert!(
@@ -2693,9 +3273,7 @@ async fn a_sibling_still_at_the_withdrawn_generation_cannot_bring_the_pool_back(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // B redials (same process) and announces 7 again: still refused.
-    let mut redialed = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "b", 100)
-        .await
-        .unwrap();
+    let mut redialed = Relay::connect(server.addr, POOL_A, "b", 100).await.unwrap();
     redialed.generation = Some(7);
     refused_with(
         &redialed.hello(&[MODEL]).await,
@@ -2713,9 +3291,9 @@ async fn a_sibling_still_at_the_withdrawn_generation_cannot_bring_the_pool_back(
 }
 
 // D-PRL-02 (SRD PRL-02, DSC-07): a recreated declaration (generation N+1) rejoins at once; the
-// registration stream stays fenced while the tombstone is held. Review design note 1: the
-// tombstone stays as a floor after the rejoin, so a sibling still at N is refused with the
-// `pool withdrawn` prefix for the rest of the hold.
+// registration stream stays fenced while the tombstone is held. The tombstone stays as a floor
+// after the rejoin, so a sibling still at N is refused with the `pool withdrawn` prefix for the
+// rest of the hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_higher_generation_rejoins_and_the_withdrawn_one_stays_fenced() {
     let server = Server::start_with(PoolControlConfig {
@@ -2751,7 +3329,11 @@ async fn a_higher_generation_rejoins_and_the_withdrawn_one_stays_fenced() {
 
     a.generation = Some(8);
     assert_eq!(a.hello(&[MODEL]).await.rejected_reason, None);
-    a.update(vec![share(MODEL, 2, 2, 100.0)]).await;
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    a.report("p1", 100, vec![share(MODEL, 2, 2, 100.0)]).await;
     server
         .wait_for(MODEL, "the recreated pool routable", |cluster| {
             cluster.is_some()
@@ -2768,9 +3350,7 @@ async fn a_higher_generation_rejoins_and_the_withdrawn_one_stays_fenced() {
             |reason| reason.starts_with(crate::routing_state::WITHDRAWN_REFUSAL_PREFIX)
         )
     );
-    let mut redialed = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "b", 100)
-        .await
-        .unwrap();
+    let mut redialed = Relay::connect(server.addr, POOL_A, "b", 100).await.unwrap();
     redialed.generation = Some(7);
     refused_with(
         &redialed.hello(&[MODEL]).await,
@@ -2784,10 +3364,10 @@ async fn a_higher_generation_rejoins_and_the_withdrawn_one_stays_fenced() {
     server.shutdown();
 }
 
-// D-SG-08 (SRD DSC-07, PRL-02), D-PRL-02 (SRD PRL-02, DSC-07): review finding 1. A and B are
-// members at generation 7, and the declaration is replaced by 8. A reads 8 first and
-// re-announces on its live stream; B then reads the deletion of 7 and withdraws it. Only B
-// leaves: A stays routable, the tombstone is still recorded at 7, and B stays fenced.
+// D-SG-08 (SRD DSC-07, PRL-02), D-PRL-02 (SRD PRL-02, DSC-07): A and B are members at generation
+// 7, and the declaration is replaced by 8. A reads 8 first and re-announces on its live stream;
+// B then reads the deletion of 7 and withdraws it. Only B leaves: the pool stays with A, its
+// proxy stays routed, the tombstone is still recorded at 7, and B stays fenced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_withdraw_keeps_members_announcing_a_newer_generation() {
     let server = Server::start_with(PoolControlConfig {
@@ -2797,13 +3377,10 @@ async fn a_stale_withdraw_keeps_members_announcing_a_newer_generation() {
     .await;
     let mut a = join_at(&server, POOL_A, "a", 100, Some(7)).await;
     let mut b = join_at(&server, POOL_A, "b", 100, Some(7)).await;
-    a.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
-    server
-        .wait_for(MODEL, "both routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 2)
-        })
-        .await;
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
 
     a.generation = Some(8);
     assert_eq!(a.hello(&[MODEL]).await.rejected_reason, None);
@@ -2812,41 +3389,41 @@ async fn a_stale_withdraw_keeps_members_announcing_a_newer_generation() {
     let pools = server.state.pools();
     assert!(pools.contains(POOL_A), "the pool stays with A");
     assert_eq!(pools.member_count(POOL_A), Some(1));
+    assert_eq!(
+        pools.proxy_count(POOL_A),
+        Some(1),
+        "its proxy stays attached"
+    );
     assert!(
         pools.is_tombstoned(POOL_A),
         "the tombstone is recorded at 7"
     );
     assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 1.0);
     assert_eq!(server.metric("pool_members", &[("pool_id", POOL_A)]), 1.0);
-    server
-        .wait_for(MODEL, "only A routable", |cluster| {
-            cluster.is_some_and(|cluster| cluster.active_backend_count == 1)
-        })
-        .await;
-    let routed: Vec<String> = backends(&server, MODEL)
-        .await
-        .into_iter()
-        .map(|backend| backend.inference_server_id)
-        .collect();
-    assert_eq!(routed, ["a"]);
     assert_eq!(
-        a.update(vec![share(MODEL, 2, 2, 100.0)])
+        a.report("p1", 100, vec![share(MODEL, 2, 2, 100.0)])
             .await
             .rejected_reason,
         None,
         "A is still a member"
     );
+    server
+        .wait_for(MODEL, "routed by A's report", |cluster| {
+            cluster.is_some_and(|cluster| cluster.stats.queue_size == 2)
+        })
+        .await;
 
-    let ack = b.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let ack = b.report("p1", 100, vec![share(MODEL, 1, 1, 100.0)]).await;
     assert!(ack.rejected_reason.is_some(), "B is no longer a member");
     refused_with(&b.hello(&[MODEL]).await, "pool withdrawn at generation 7");
     server.shutdown();
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-SEC-05 (SRD PSA-10): review finding 3. A withdraw from a
-// session that is not a member still fences this Stargate replica: it records the tombstone and
-// removes the leased pool. The pool is the session principal's (the frame names none), so other
-// pools are untouched, and the principal needs `publish`.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-SEC-05 (SRD PSA-10): a withdraw from a relay session that is
+// not a member still fences this Stargate replica: it records the tombstone and removes the
+// leased pool. The pool is the session principal's (the frame names none), so other pools are
+// untouched, and only a relay identity may send it: a proxy identity's control stream is refused
+// and fences nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdraw_from_a_session_that_is_not_a_member_fences_the_pool() {
     let server = Server::start_with(PoolControlConfig {
@@ -2863,10 +3440,8 @@ async fn a_withdraw_from_a_session_that_is_not_a_member_fences_the_pool() {
     })
     .await;
 
-    // A replica that redialed after its declaration was deleted sends no hello, only withdraw.
-    let mut redialed = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "b", 200)
-        .await
-        .unwrap();
+    // A relay that redialed after its declaration was deleted sends no hello, only withdraw.
+    let mut redialed = Relay::connect(server.addr, POOL_A, "b", 200).await.unwrap();
     assert_eq!(
         withdraw_at(&mut redialed, Some(3)).await.rejected_reason,
         None
@@ -2874,9 +3449,7 @@ async fn a_withdraw_from_a_session_that_is_not_a_member_fences_the_pool() {
     assert!(!pools.contains(POOL_A), "the leased pool leaves the view");
     assert!(pools.is_tombstoned(POOL_A));
     assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 1.0);
-    let mut sibling = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "c", 300)
-        .await
-        .unwrap();
+    let mut sibling = Relay::connect(server.addr, POOL_A, "c", 300).await.unwrap();
     sibling.generation = Some(3);
     refused_with(
         &sibling.hello(&[MODEL]).await,
@@ -2885,22 +3458,25 @@ async fn a_withdraw_from_a_session_that_is_not_a_member_fences_the_pool() {
     assert_eq!(pools.member_count(POOL_B), Some(1), "pool B is untouched");
     assert!(!pools.is_tombstoned(POOL_B));
 
-    // Without `publish`, a withdraw is refused and fences nothing.
-    let mut serve_only = Replica::connect(server.addr, &format!("serve-only:{POOL_C}"), "s", 1)
+    // A proxy identity's control stream is refused: its withdraw fences nothing.
+    let mut from_proxy = Relay::connect_with(server.addr, &format!("pool:{POOL_C}"), "s", 1)
         .await
         .expect("serving is authorized");
-    refused_with(
-        &withdraw_at(&mut serve_only, Some(9)).await,
-        "identity lacks the publish right",
+    let ack = withdraw_at(&mut from_proxy, Some(9)).await;
+    assert!(
+        ack.rejected_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(NOT_AUTHORIZED)),
+        "{ack:?}"
     );
     assert!(!pools.is_tombstoned(POOL_C));
     assert_eq!(server.metric("pool_withdraw_tombstones", &[]), 1.0);
     server.shutdown();
 }
 
-// D-PRL-02 (SRD PRL-02): review finding 4. A pool cycling between a recreated declaration and a
-// withdraw keeps one tombstone expiry task: each withdraw aborts the replaced tombstone's task,
-// so the number of server tasks does not grow with the cycles, and the gauge stays at one.
+// D-PRL-02 (SRD PRL-02): a pool cycling between a recreated declaration and a withdraw keeps one
+// tombstone expiry task: each withdraw aborts the replaced tombstone's task, so the number of
+// server tasks does not grow with the cycles, and the gauge stays at one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_withdraw_cycles_keep_one_expiry_task() {
     let server = Server::start_with(PoolControlConfig {
@@ -2925,8 +3501,9 @@ async fn repeated_withdraw_cycles_keep_one_expiry_task() {
     server.shutdown();
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): a declaration without a generation falls back to the replica
-// incarnation: a process that started before the withdrawal is refused, a newer one admitted.
+// D-PRL-02 (SRD PRL-02, DSC-07): a declaration without a generation falls back to the relay
+// replica's incarnation: a process that started before the withdrawal is refused, a newer one
+// admitted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_generations_processes_started_before_the_withdrawal_are_refused() {
     let server = Server::start().await;
@@ -2935,14 +3512,9 @@ async fn without_generations_processes_started_before_the_withdrawal_are_refused
     let mut a = join_at(&server, POOL_A, "a", started(now - 60_000), None).await;
     assert_eq!(withdraw_at(&mut a, None).await.rejected_reason, None);
 
-    let mut older = Replica::connect(
-        server.addr,
-        &format!("pool:{POOL_A}"),
-        "b",
-        started(now - 30_000),
-    )
-    .await
-    .unwrap();
+    let mut older = Relay::connect(server.addr, POOL_A, "b", started(now - 30_000))
+        .await
+        .unwrap();
     refused_with(
         &older.hello(&[MODEL]).await,
         "pool withdrawn without a generation after this replica started",
@@ -2952,16 +3524,17 @@ async fn without_generations_processes_started_before_the_withdrawal_are_refused
         1.0
     );
 
-    let mut newer = Replica::connect(
-        server.addr,
-        &format!("pool:{POOL_A}"),
-        "c",
-        started(now_unix_ms() + 1_000),
-    )
-    .await
-    .unwrap();
+    let mut newer = Relay::connect(server.addr, POOL_A, "c", started(now_unix_ms() + 1_000))
+        .await
+        .unwrap();
     assert_eq!(newer.hello(&[MODEL]).await.rejected_reason, None);
-    newer.update(vec![share(MODEL, 1, 1, 100.0)]).await;
+    let _proxy = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    server.wait_attached(POOL_A, 1).await;
+    newer
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
     server
         .wait_for(MODEL, "the newer process serves", |cluster| {
             cluster.is_some()

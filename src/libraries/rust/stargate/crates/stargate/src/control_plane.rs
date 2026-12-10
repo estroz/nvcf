@@ -51,6 +51,8 @@ mod replica_list;
 mod watch_access;
 mod watch_stargates;
 
+#[cfg(test)]
+pub(crate) use self::coverage::{CoverageTracker, SplitKind};
 pub use self::coverage::{DEFAULT_POOL_COVERAGE_GRACE, pool_split_grace};
 pub(crate) use self::replica_list::ListView;
 pub(crate) use self::replica_list::ReverseTunnelFacts;

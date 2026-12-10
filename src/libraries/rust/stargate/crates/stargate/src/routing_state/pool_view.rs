@@ -114,9 +114,11 @@ use super::pool_drains::{
     Contribution, DrainCounts, KnownPool, KnownPoolAttributes, PoolDrain, PoolReport,
 };
 use super::pool_tunnels::PoolTunnels;
+use super::relay_state::{Applied, ProxyBackend, Receipt, RelayReport};
 use super::view_age::ViewObservations;
 use crate::drains::{DrainSnapshot, Drains, EffectiveDrain, unix_now_ms};
 use crate::metrics::StargateMetrics;
+use stargate_protocol::control::PoolState;
 
 /// Most incarnations remembered per pool for replicas that are not members. Pod UIDs (replica
 /// IDs) change with every new pod, so without a bound the memory of a long-lived pool grows
@@ -128,57 +130,46 @@ pub(crate) const MAX_REMEMBERED_INCARNATIONS: usize = 1024;
 /// churn, not on the fleet.
 pub(crate) const MAX_REMEMBERED_POOLS: usize = 4096;
 
-/// Why a member's registration ended.
+/// Why a member's membership, or an attached proxy's registration, ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberEnd {
-    /// A newer control stream of the same replica, with the same or a higher incarnation, took
-    /// over (a restart, or a reconnect of the same process).
+    /// A newer connection of the same replica, with the same or a higher incarnation, took over
+    /// (a restart, or a reconnect of the same process).
     Superseded,
-    /// A replica of the pool sent `withdraw`.
+    /// A relay replica of the pool sent `withdraw`. For an attached proxy: its pool left the view
+    /// (withdrawn), so its tunnel is no longer routed until the pool is announced again.
     Withdrawn,
-    /// The member's own session ended: stream or connection closed, credential refused, or
-    /// Stargate shutting down.
+    /// The session ended: stream or connection closed, credential refused, or Stargate shutting
+    /// down.
     Left,
 }
 
-/// Routing state of one member, owned by its control-stream session.
-pub(crate) enum MemberSlot {
-    /// Admitted; the session is creating its registration.
+/// Routing state of one attached proxy replica, owned by its serving-tunnel session.
+pub(crate) enum ProxySlot {
+    /// Attached; the session is creating its registration.
     Pending,
-    /// The member's registration: one backend per announced model.
+    /// The proxy replica's registration: one backend per announced model.
     Active(RunningRegistration),
-    /// Ended; see [`PoolMember::end_reason`].
+    /// Ended; see [`PoolProxy::end_reason`].
     Ended,
 }
 
-/// One pool proxy replica holding an accepted control stream to this Stargate replica.
-///
-/// Its registration is in [`Self::slot`]. The owning session holds the slot's async lock while
-/// it applies state, and anyone ending the member takes the registration out under the same
-/// lock, so an update and an end never interleave (the registry panics on updates to an ended
-/// registration).
+// D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-PRL-09 (SRD PRL-01): a member is a relay replica.
+/// One pool relay replica holding an accepted control stream to this Stargate replica (wire
+/// protocol 4). It holds the pool's membership and lease and publishes the pool's state
+/// ([`RelayReport`], kept in the member table); it serves no requests, so it has no
+/// registration: the pool's proxy replicas are routed through their own tunnels ([`PoolProxy`]).
 pub(crate) struct PoolMember {
-    /// Authenticated pool ID (D-SEC-05).
+    /// Authenticated pool ID (D-SEC-05): the pool the relay identity publishes for.
     pub(crate) pool_id: String,
-    /// Replica ID from the handshake and `poolHello` (pod UID).
+    /// Replica ID from the handshake and `poolHello` (the relay pod's UID).
     pub(crate) replica_id: String,
     /// Incarnation from the handshake and `poolHello` (D-SG-08).
     pub(crate) incarnation: u64,
     session: u64,
-    slot: tokio::sync::Mutex<MemberSlot>,
     ended: CancellationToken,
     end_reason: Mutex<Option<MemberEnd>>,
-    /// The replica's reported running requests, summed over its models; [`UNKNOWN_IN_FLIGHT`]
-    /// when not known (D-SG-23 completion).
-    in_flight: AtomicU64,
-    /// The replica's reported input capacity per model, tokens per second (D-SG-23 impact).
-    capacity: Mutex<BTreeMap<String, f64>>,
-    /// The oldest value the replica's session holds per signal (D-API-06 view age).
-    observed: Mutex<ViewObservations>,
 }
-
-/// [`PoolMember::in_flight`] when the replica has no current report for every model.
-const UNKNOWN_IN_FLIGHT: u64 = u64::MAX;
 
 impl PoolMember {
     fn new(admission: &MemberAdmission<'_>, session: u64) -> Self {
@@ -187,7 +178,81 @@ impl PoolMember {
             replica_id: admission.replica_id.to_owned(),
             incarnation: admission.incarnation,
             session,
-            slot: tokio::sync::Mutex::new(MemberSlot::Pending),
+            ended: CancellationToken::new(),
+            end_reason: Mutex::new(None),
+        }
+    }
+
+    /// Cancelled once the member ended, by its own session or by another one.
+    pub(crate) fn ended(&self) -> &CancellationToken {
+        &self.ended
+    }
+
+    /// The first reason the member ended for; `None` while it is a member.
+    pub(crate) fn end_reason(&self) -> Option<MemberEnd> {
+        *self.end_reason.lock()
+    }
+
+    /// Marks the member ended; the first reason wins.
+    pub(crate) fn end(&self, reason: MemberEnd) {
+        self.end_reason.lock().get_or_insert(reason);
+        self.ended.cancel();
+    }
+}
+
+impl fmt::Debug for PoolMember {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PoolMember")
+            .field("pool_id", &self.pool_id)
+            .field("replica_id", &self.replica_id)
+            .field("incarnation", &self.incarnation)
+            .field("session", &self.session)
+            .field("end_reason", &self.end_reason())
+            .finish()
+    }
+}
+
+// D-PRL-09 (SRD PRL-04), D-SG-07 (SRD SEL-04, PRL-04): each proxy replica with a live serving
+// tunnel to an announced pool is one backend of the pool's cluster.
+/// One pool proxy replica whose serving tunnel is attached to its announced pool on this
+/// Stargate replica (wire protocol 4). Its tunnel renews the pool's lease (D-PRL-09, DSC-06).
+///
+/// Its registration is in [`Self::slot`]. The owning session holds the slot's async lock while
+/// it applies state, and anyone ending the proxy takes the registration out under the same lock,
+/// so an update and an end never interleave (the registry panics on updates to an ended
+/// registration).
+pub(crate) struct PoolProxy {
+    /// Authenticated pool ID (D-SEC-05).
+    pub(crate) pool_id: String,
+    /// Replica ID from the tunnel handshake (pod UID): the key of the relays' entries.
+    pub(crate) replica_id: String,
+    /// Incarnation from the tunnel handshake (D-SG-08).
+    pub(crate) incarnation: u64,
+    session: u64,
+    slot: tokio::sync::Mutex<ProxySlot>,
+    ended: CancellationToken,
+    end_reason: Mutex<Option<MemberEnd>>,
+    /// The replica's reported running requests, summed over its models; [`UNKNOWN_IN_FLIGHT`]
+    /// when not known (D-SG-23 completion).
+    in_flight: AtomicU64,
+    /// The replica's reported input capacity per model, tokens per second (D-SG-23 impact).
+    capacity: Mutex<BTreeMap<String, f64>>,
+    /// The oldest value used for the replica per signal (D-API-06 view age).
+    observed: Mutex<ViewObservations>,
+}
+
+/// [`PoolProxy::in_flight`] when the replica has no current report for every model.
+const UNKNOWN_IN_FLIGHT: u64 = u64::MAX;
+
+impl PoolProxy {
+    fn new(admission: &ProxyAdmission<'_>, session: u64) -> Self {
+        Self {
+            pool_id: admission.pool_id.to_owned(),
+            replica_id: admission.replica_id.to_owned(),
+            incarnation: admission.incarnation,
+            session,
+            slot: tokio::sync::Mutex::new(ProxySlot::Pending),
             ended: CancellationToken::new(),
             end_reason: Mutex::new(None),
             in_flight: AtomicU64::new(UNKNOWN_IN_FLIGHT),
@@ -240,38 +305,38 @@ impl PoolMember {
         }
     }
 
-    /// Locks the member's routing state.
-    pub(crate) async fn slot(&self) -> tokio::sync::MutexGuard<'_, MemberSlot> {
+    /// Locks the proxy replica's routing state.
+    pub(crate) async fn slot(&self) -> tokio::sync::MutexGuard<'_, ProxySlot> {
         self.slot.lock().await
     }
 
-    /// Cancelled once the member ended, by its own session or by another one.
+    /// Cancelled once the proxy's attachment ended, by its own session or by another one.
     pub(crate) fn ended(&self) -> &CancellationToken {
         &self.ended
     }
 
-    /// The first reason the member ended for; `None` while it is a member.
+    /// The first reason the attachment ended for; `None` while attached.
     pub(crate) fn end_reason(&self) -> Option<MemberEnd> {
         *self.end_reason.lock()
     }
 
-    /// Marks the member ended (the first reason wins) and takes its registration out, if it had
-    /// one, for the caller to end.
+    /// Marks the attachment ended (the first reason wins) and takes its registration out, if it
+    /// had one, for the caller to end.
     pub(super) async fn take(&self, reason: MemberEnd) -> Option<RunningRegistration> {
         let mut slot = self.slot.lock().await;
         self.end_reason.lock().get_or_insert(reason);
         self.ended.cancel();
-        match std::mem::replace(&mut *slot, MemberSlot::Ended) {
-            MemberSlot::Active(running) => Some(running),
-            MemberSlot::Pending | MemberSlot::Ended => None,
+        match std::mem::replace(&mut *slot, ProxySlot::Ended) {
+            ProxySlot::Active(running) => Some(running),
+            ProxySlot::Pending | ProxySlot::Ended => None,
         }
     }
 }
 
-impl fmt::Debug for PoolMember {
+impl fmt::Debug for PoolProxy {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("PoolMember")
+            .debug_struct("PoolProxy")
             .field("pool_id", &self.pool_id)
             .field("replica_id", &self.replica_id)
             .field("incarnation", &self.incarnation)
@@ -292,6 +357,40 @@ pub(crate) struct MemberAdmission<'a> {
     pub(crate) routing_key: Option<&'a str>,
     /// Generation of the declaration the replica announces (D-PRL-02); `None` when it has none.
     pub(crate) declaration_generation: Option<u64>,
+}
+
+/// A proxy replica's serving tunnel asking to attach to its pool, from its tunnel handshake.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProxyAdmission<'a> {
+    /// Authenticated pool ID (never taken from a frame, D-SEC-05).
+    pub(crate) pool_id: &'a str,
+    pub(crate) replica_id: &'a str,
+    pub(crate) incarnation: u64,
+    /// Routing key the connection is bound to.
+    pub(crate) routing_key: Option<&'a str>,
+}
+
+/// An accepted proxy attachment.
+pub(crate) struct AttachedProxy {
+    /// The attached proxy replica; its slot is [`ProxySlot::Pending`].
+    pub(crate) proxy: Arc<PoolProxy>,
+    /// The proxy replica's previous attachment (same replica ID, same or lower incarnation), for
+    /// the caller to end before creating the new registration.
+    pub(crate) superseded: Option<Arc<PoolProxy>>,
+    /// The pool's drain, updated whenever the pool view re-evaluates it to a new value.
+    pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
+    /// Changes whenever the pool's announced models or a relay report change: the backend's
+    /// routing state is to be computed again ([`PoolView::proxy_routing`]).
+    pub(crate) changes: watch::Receiver<u64>,
+}
+
+/// What a proxy replica's backend routes by, at one instant (D-PRL-09, D-PRL-04).
+pub(crate) struct ProxyRouting {
+    /// The pool's announced models (the relays' accepted announcements; the last ones while no
+    /// relay is a member).
+    pub(crate) models: BTreeSet<String>,
+    /// The relays' reports merged for this replica and tunnel.
+    pub(crate) backend: ProxyBackend,
 }
 
 /// What a member announced in its latest accepted `poolHello`, with its principal's
@@ -344,6 +443,10 @@ pub(crate) enum AdmitRefusal {
     WithdrawnAtGeneration { generation: u64 },
     #[error("pool withdrawn without a generation after this replica started")]
     WithdrawnAfterStart,
+    // D-PRL-09 (SRD PRL-01), decided 2026-12-10: a proxy's tunnel is routed only once the
+    // pool's relay announced it.
+    #[error("pool not announced by its relay")]
+    NotAnnounced,
 }
 
 /// The prefix of every refusal the withdrawal fence gives (D-PRL-02), on the control stream and
@@ -357,9 +460,10 @@ impl AdmitRefusal {
         match self {
             Self::WithdrawnAtGeneration { .. } => Some("generation"),
             Self::WithdrawnAfterStart => Some("incarnation"),
-            Self::StaleIncarnation { .. } | Self::RegistrationPath | Self::RoutingKeyConflict => {
-                None
-            }
+            Self::StaleIncarnation { .. }
+            | Self::RegistrationPath
+            | Self::RoutingKeyConflict
+            | Self::NotAnnounced => None,
         }
     }
 }
@@ -404,6 +508,9 @@ pub(crate) struct Withdrawn {
     /// The members the withdrawal ended (those announcing the withdrawn generation or lower, or
     /// none), for the caller to end.
     pub(crate) members: Vec<Arc<PoolMember>>,
+    /// The proxies attached to the pool when it left the view (no member remained), for the
+    /// caller to detach: their tunnels stay open, unrouted, until the pool is announced again.
+    pub(crate) proxies: Vec<Arc<PoolProxy>>,
     /// Members left in the pool: those announcing a higher generation. When none remain, the
     /// pool left the view.
     pub(crate) remaining: usize,
@@ -461,11 +568,21 @@ struct MemberRecord {
     /// Generation of the declaration this member announces, from its latest `poolHello`
     /// (D-PRL-02); `None` when it has none. A withdrawal ends the member only when it covers it.
     generation: Option<u64>,
+    /// The relay replica's latest report of the pool (D-PRL-09); empty when it joins.
+    report: RelayReport,
 }
 
 struct PoolEntry {
     routing_key: Option<String>,
+    /// Relay replicas holding an accepted control stream, by replica ID.
     members: HashMap<String, MemberRecord>,
+    /// Proxy replicas whose serving tunnel is attached, by replica ID.
+    proxies: HashMap<String, Arc<PoolProxy>>,
+    /// The last report of each relay replica whose control stream ended, kept while some of it
+    /// is fresh, so a relay outage lets the values age out (D-PRL-09) rather than drop them.
+    retired: HashMap<String, RelayReport>,
+    /// Bumped when the announced models or a relay report change (see [`AttachedProxy`]).
+    changes: watch::Sender<u64>,
     /// Highest incarnation seen per replica ID while the pool is in the view.
     incarnations: HashMap<String, u64>,
     lease: Option<(LeaseTicket, Instant)>,
@@ -485,6 +602,9 @@ impl PoolEntry {
         Self {
             routing_key: routing_key.map(ToOwned::to_owned),
             members: HashMap::new(),
+            proxies: HashMap::new(),
+            retired: HashMap::new(),
+            changes: watch::Sender::new(0),
             incarnations,
             lease: None,
             drain: watch::Sender::new(None),
@@ -550,10 +670,45 @@ impl PoolEntry {
         self.drain.borrow().is_some()
     }
 
+    // D-SG-23 (SRD MDL-20), D-PRL-09 (SRD PRL-01): a pool that only its proxies' tunnels hold (its
+    // relays are away) still serves its last announced models.
+    /// The models the pool serves for the drain gauges: its members' models; the last announced
+    /// ones while only attached proxies hold it; none while nothing holds it.
+    fn serving_models(&self) -> BTreeSet<String> {
+        if !self.members.is_empty() {
+            self.member_models()
+        } else if !self.proxies.is_empty() {
+            self.known.models.clone()
+        } else {
+            BTreeSet::new()
+        }
+    }
+
+    /// Whether relay members or attached proxies hold the pool (no lease runs).
+    fn is_held(&self) -> bool {
+        !self.members.is_empty() || !self.proxies.is_empty()
+    }
+
+    // D-PRL-09 (SRD PRL-04), D-SG-07 (SRD SEL-04): a departed relay's values age out.
+    /// Keeps `report`, of the relay replica `replica_id` that left, while some of it is fresh;
+    /// drops retired reports that are wholly stale.
+    fn retire_report(&mut self, replica_id: &str, report: RelayReport, now: Instant) {
+        self.retired.retain(|_, report| report.has_fresh(now));
+        if report.has_fresh(now) {
+            self.retired.insert(replica_id.to_owned(), report);
+        }
+    }
+
+    /// Tells the attached proxies' sessions to compute their routing state again.
+    fn changed(&self) {
+        self.changes
+            .send_modify(|version| *version = version.wrapping_add(1));
+    }
+
     /// What the pool counts for in the drain gauges now.
     fn current_contribution(&self) -> Contribution {
         Contribution {
-            models: self.member_models(),
+            models: self.serving_models(),
             draining: self.is_draining(),
         }
     }
@@ -571,10 +726,13 @@ impl PoolEntry {
         *highest = (*highest).max(incarnation);
         if self.incarnations.len() > MAX_REMEMBERED_INCARNATIONS {
             let members = &self.members;
+            let proxies = &self.proxies;
             if let Some(oldest) = self
                 .incarnations
                 .iter()
-                .filter(|(replica, _)| !members.contains_key(*replica))
+                .filter(|(replica, _)| {
+                    !members.contains_key(*replica) && !proxies.contains_key(*replica)
+                })
                 .min_by_key(|(_, incarnation)| **incarnation)
                 .map(|(replica, _)| replica.clone())
             {
@@ -740,6 +898,9 @@ pub(crate) struct PoolView {
     drains: Drains,
     /// Open serving tunnels per pool (D-DSC-05, D-API-06), apart from membership.
     tunnels: PoolTunnels,
+    /// Bumped whenever a pool enters the view, so serving tunnels waiting for their pool's
+    /// announcement try to attach again ([`Self::subscribe_announcements`]).
+    announced: watch::Sender<u64>,
 }
 
 impl fmt::Debug for PoolView {
@@ -995,14 +1156,27 @@ impl PoolView {
                 announced,
                 connected_stargates,
                 generation: admission.declaration_generation,
+                // D-PRL-03 (SRD PRL-03), Q-12: a new member starts without state; the session
+                // sets `joined` on the hello's ack so the relay sends its full state at once.
+                report: RelayReport::default(),
             },
         );
         let superseded = previous.map(|record| record.member);
+        // The relay sends its full state on `joined`; a report kept from its previous stream
+        // would only be older.
+        pool.retired.remove(admission.replica_id);
+        pool.retired.retain(|_, report| report.has_fresh(now));
         pool.remember_incarnation(admission.replica_id, admission.incarnation);
         pool.learn_models();
+        pool.changed();
         let members = pool.members.len();
         self.publish_members(admission.pool_id, Some(pool));
         self.refresh_drain(&mut table, admission.pool_id);
+        if joined {
+            // D-PRL-09 (SRD PRL-01): serving tunnels waiting for this pool's announcement attach.
+            self.announced
+                .send_modify(|version| *version = version.wrapping_add(1));
+        }
         let drain = table
             .pools
             .get(admission.pool_id)
@@ -1038,10 +1212,12 @@ impl PoolView {
         record.announced = true;
         record.connected_stargates = announcement.connected_stargates;
         record.generation = announcement.declaration_generation;
+        record.report.retain_models(&record.models);
         pool.known.cluster_id = announcement.cluster_id;
         pool.known.region = announcement.region;
         pool.known.announced = true;
         pool.learn_models();
+        pool.changed();
         self.publish_members(&member.pool_id, Some(pool));
         self.refresh_drain(&mut table, &member.pool_id);
         Some(table.pools.get(&member.pool_id)?.drain.borrow().clone())
@@ -1074,10 +1250,153 @@ impl PoolView {
         }
         record.models.clone_from(models);
         record.announced = true;
+        record.report.retain_models(models);
         pool.known.region = region.to_owned();
         pool.learn_models();
+        pool.changed();
         self.refresh_drain(&mut table, &member.pool_id);
         true
+    }
+
+    // D-PRL-09 (SRD PRL-03, PRL-04, PRL-07), D-PRL-04 (SRD PRL-04): a relay member's `poolState`.
+    /// Applies `frame` to `member`'s report (D-PRL-09 rules in [`RelayReport::apply`]), with
+    /// its accepted models, and tells the attached proxies' sessions. Returns what was ignored,
+    /// or `None` when `member` is no longer current.
+    pub(crate) fn apply_pool_state(
+        &self,
+        member: &PoolMember,
+        frame: &PoolState,
+        receipt: Receipt,
+        freshness: Duration,
+    ) -> Option<Applied> {
+        let mut table = self.table.lock();
+        let pool = table.pools.get_mut(&member.pool_id)?;
+        let record = pool
+            .members
+            .get_mut(&member.replica_id)
+            .filter(|record| record.member.session == member.session)?;
+        let applied = record
+            .report
+            .apply(frame, &record.models, receipt, freshness);
+        pool.changed();
+        Some(applied)
+    }
+
+    // D-PRL-09 (SRD PRL-01), decided 2026-12-10: tunnels of an unannounced pool wait here.
+    /// Changes whenever a pool enters the view; a serving tunnel whose pool is not announced
+    /// waits on it and then tries [`Self::attach_proxy`] again.
+    pub(crate) fn subscribe_announcements(&self) -> watch::Receiver<u64> {
+        self.announced.subscribe()
+    }
+
+    // D-PRL-09 (SRD PRL-01, PRL-04), D-SG-08 (SRD DSC-06, DSC-07): a proxy replica's tunnel
+    // joins its announced pool's backends and renews its lease; D-SG-19 (SRD SEL-13).
+    /// Attaches a proxy replica's serving tunnel to its pool.
+    ///
+    /// Refused when the pool is not in the view (never announced by a relay, withdrawn, or its
+    /// lease expired: [`AdmitRefusal::NotAnnounced`]), when the view has seen a higher
+    /// incarnation of the replica (also within one lease after the pool left the view), and when
+    /// the tunnel is bound to another routing key than the pool's. A same-or-higher incarnation
+    /// of an attached replica supersedes it (returned for the caller to end). Attaching cancels a
+    /// running lease: live tunnels hold the pool. Callers hold [`Self::lock_admission`] for the
+    /// replica.
+    pub(crate) fn attach_proxy(
+        &self,
+        admission: ProxyAdmission<'_>,
+    ) -> Result<AttachedProxy, AdmitRefusal> {
+        let now = Instant::now();
+        let mut table = self.table.lock();
+        if !table.pools.contains_key(admission.pool_id) {
+            return Err(AdmitRefusal::NotAnnounced);
+        }
+        if let Some(highest) =
+            table.highest_incarnation(admission.pool_id, admission.replica_id, now)
+            && highest > admission.incarnation
+        {
+            return Err(AdmitRefusal::StaleIncarnation { highest });
+        }
+        let session = self.next_id();
+        let pool = table
+            .pools
+            .get_mut(admission.pool_id)
+            .expect("checked above");
+        if pool.routing_key.as_deref() != admission.routing_key {
+            return Err(AdmitRefusal::RoutingKeyConflict);
+        }
+        pool.lease = None;
+        let proxy = Arc::new(PoolProxy::new(&admission, session));
+        let superseded = pool
+            .proxies
+            .insert(admission.replica_id.to_owned(), proxy.clone());
+        pool.remember_incarnation(admission.replica_id, admission.incarnation);
+        let attached = AttachedProxy {
+            proxy,
+            superseded,
+            drain: pool.drain.subscribe(),
+            changes: pool.changes.subscribe(),
+        };
+        // D-SG-23 (SRD MDL-20): a pool held only by its proxies counts as serving.
+        self.refresh_drain(&mut table, admission.pool_id);
+        Ok(attached)
+    }
+
+    // D-PRL-04 (SRD PRL-04), D-PRL-09 (SRD PRL-04, PRL-07): the newest fresh relay entry for the
+    // replica, joined with its live tunnel.
+    /// What `proxy`'s backend routes by at `now`: the pool's announced models and the relays'
+    /// reports merged for its replica ID and its tunnel's incarnation. `None` when `proxy` is
+    /// no longer attached.
+    pub(crate) fn proxy_routing(&self, proxy: &PoolProxy, now: Instant) -> Option<ProxyRouting> {
+        let table = self.table.lock();
+        let pool = table.pools.get(&proxy.pool_id)?;
+        pool.proxies
+            .get(&proxy.replica_id)
+            .filter(|current| current.session == proxy.session)?;
+        let backend = ProxyBackend::merge(
+            pool.members
+                .values()
+                .map(|record| &record.report)
+                .chain(pool.retired.values()),
+            &proxy.replica_id,
+            proxy.incarnation,
+            now,
+        );
+        Some(ProxyRouting {
+            models: pool.known.models.clone(),
+            backend,
+        })
+    }
+
+    // D-SG-08 (SRD DSC-06, DSC-07): the lease starts when the last relay member and the last
+    // proxy tunnel are gone.
+    /// Detaches `proxy` if it is still attached. When nothing else holds the pool (no relay
+    /// member, no other proxy), the lease of `lease` starts and its ticket is returned.
+    pub(crate) fn release_proxy(&self, proxy: &PoolProxy, lease: Duration) -> Released {
+        let mut table = self.table.lock();
+        let Some(pool) = table.pools.get_mut(&proxy.pool_id) else {
+            return Released::default();
+        };
+        let current = pool
+            .proxies
+            .get(&proxy.replica_id)
+            .is_some_and(|current| current.session == proxy.session);
+        if !current {
+            return Released {
+                lease: None,
+                members: pool.members.len(),
+            };
+        }
+        pool.proxies.remove(&proxy.replica_id);
+        let lease = (!pool.is_held()).then(|| {
+            let ticket = LeaseTicket(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
+            pool.lease = Some((ticket, Instant::now() + lease));
+            ticket
+        });
+        let released = Released {
+            lease,
+            members: pool.members.len(),
+        };
+        self.refresh_drain(&mut table, &proxy.pool_id);
+        released
     }
 
     // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05): every known pool with its attributes,
@@ -1110,21 +1429,24 @@ impl PoolView {
                     let mut members_by_model: BTreeMap<String, usize> = BTreeMap::new();
                     let mut view = ViewObservations::default();
                     let mut view_missing = [0usize; 2];
+                    // D-API-06 (SRD OBS-05): relay members announcing each model.
                     for record in pool.members.values() {
-                        for (model, tps) in record.member.capacity() {
-                            *capacity.entry(model).or_default() += tps;
-                        }
-                        // D-API-06 (SRD OBS-05): members per model, and the pool's oldest value
-                        // per signal.
                         for model in &record.models {
                             *members_by_model.entry(model.clone()).or_default() += 1;
                         }
-                        // D-OBS-04 (SRD SLO-05): a member or model without a value is counted,
+                    }
+                    // D-SG-23 (SRD MDL-20), D-PRL-09 (SRD PRL-04): capacity and view age come
+                    // from the proxy replicas routed here, each counted once.
+                    for proxy in pool.proxies.values() {
+                        for (model, tps) in proxy.capacity() {
+                            *capacity.entry(model).or_default() += tps;
+                        }
+                        // D-OBS-04 (SRD SLO-05): a proxy or model without a value is counted,
                         // so the age of the values held does not hide it.
-                        let observed = record.member.observed();
+                        let observed = proxy.observed();
                         for (sum, missing) in view_missing
                             .iter_mut()
-                            .zip(observed.missing(record.models.len()))
+                            .zip(observed.missing(pool.known.models.len()))
                         {
                             *sum += missing;
                         }
@@ -1135,12 +1457,12 @@ impl PoolView {
                         in_view: true,
                         known: KnownPoolAttributes::from(&pool.known),
                         members: pool.members.len(),
+                        proxies: pool.proxies.len(),
                         drain: pool.drain.borrow().clone(),
-                        // D-SG-23 (SRD SLO-07): saturating, and unknown when any member's
-                        // count is.
-                        in_flight: pool.members.values().try_fold(0u64, |sum, record| {
-                            record
-                                .member
+                        // D-SG-23 (SRD SLO-07): saturating, and unknown when any attached
+                        // proxy's count is.
+                        in_flight: pool.proxies.values().try_fold(0u64, |sum, proxy| {
+                            proxy
                                 .in_flight()
                                 .map(|in_flight| sum.saturating_add(in_flight))
                         }),
@@ -1171,6 +1493,7 @@ impl PoolView {
                 pool_id,
                 in_view: false,
                 members: 0,
+                proxies: 0,
                 drain,
                 in_flight: Some(0),
                 capacity_input_tps: BTreeMap::new(),
@@ -1219,9 +1542,11 @@ impl PoolView {
             .collect()
     }
 
-    // D-SG-08 (SRD DSC-06, DSC-07): the lease starts when the last member leaves.
-    /// Removes `member` if it is still current. When it was the pool's last member, the lease
-    /// of `lease` starts and its ticket is returned.
+    // D-SG-08 (SRD DSC-06, DSC-07), D-PRL-09 (SRD PRL-01): the lease starts when the last relay
+    // member leaves and no proxy tunnel holds the pool.
+    /// Removes `member` if it is still current. When nothing holds the pool any more (no relay
+    /// member, no attached proxy), the lease of `lease` starts and its ticket is returned. The
+    /// member's report goes with it, so attached proxies compute their routing again.
     pub(crate) fn release(&self, member: &PoolMember, lease: Duration) -> Released {
         let mut table = self.table.lock();
         let Some(pool) = table.pools.get_mut(&member.pool_id) else {
@@ -1238,9 +1563,12 @@ impl PoolView {
             };
         }
         let now = Instant::now();
-        pool.members.remove(&member.replica_id);
+        if let Some(record) = pool.members.remove(&member.replica_id) {
+            pool.retire_report(&member.replica_id, record.report, now);
+        }
         pool.learn_models();
-        let lease = pool.members.is_empty().then(|| {
+        pool.changed();
+        let lease = (!pool.is_held()).then(|| {
             let ticket = LeaseTicket(self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
             pool.lease = Some((ticket, now + lease));
             ticket
@@ -1266,7 +1594,7 @@ impl PoolView {
     ) -> bool {
         let mut table = self.table.lock();
         let expired = table.pools.get(pool_id).is_some_and(|pool| {
-            pool.members.is_empty() && pool.lease.is_some_and(|(current, _)| current == ticket)
+            !pool.is_held() && pool.lease.is_some_and(|(current, _)| current == ticket)
         });
         if expired {
             table.remove(pool_id, remember_for, Instant::now(), true);
@@ -1321,14 +1649,20 @@ impl PoolView {
             }
             None => (Vec::new(), 0),
         };
+        let mut proxies = Vec::new();
         if remaining == 0 {
             // A withdrawn pool's declaration is gone: its attributes are not remembered.
-            if table.remove(pool_id, remember_for, now, false).is_some() {
+            // D-PRL-09 (SRD PRL-01): its proxies' tunnels stay open but are no longer routed.
+            if let Some(mut pool) = table.remove(pool_id, remember_for, now, false) {
+                proxies.extend(pool.proxies.drain().map(|(_, proxy)| proxy));
                 self.publish_members(pool_id, None);
             }
             self.publish_drain_gauges(&table);
         } else if let Some(pool) = table.pools.get_mut(pool_id) {
+            // The withdrawn declaration's reports go with it; the remaining members report.
+            pool.retired.clear();
             pool.learn_models();
+            pool.changed();
             self.publish_members(pool_id, Some(pool));
             self.refresh_drain(&mut table, pool_id);
         }
@@ -1346,6 +1680,7 @@ impl PoolView {
         self.publish_tombstones(&table);
         Withdrawn {
             members,
+            proxies,
             remaining,
             tombstone: ticket,
             generation,
@@ -1429,6 +1764,26 @@ impl PoolView {
         Ok(begin())
     }
 
+    /// Attaches a proxy replica of `pool_id` (incarnation 1, the pool's routing key), for tests
+    /// of what attached proxies report.
+    #[cfg(test)]
+    pub(crate) fn attach_test_proxy(&self, pool_id: &str, replica_id: &str) -> Arc<PoolProxy> {
+        let routing_key = self
+            .table
+            .lock()
+            .pools
+            .get(pool_id)
+            .and_then(|pool| pool.routing_key.clone());
+        self.attach_proxy(ProxyAdmission {
+            pool_id,
+            replica_id,
+            incarnation: 1,
+            routing_key: routing_key.as_deref(),
+        })
+        .expect("the pool is in the view")
+        .proxy
+    }
+
     /// Whether `pool_id` holds a live withdrawal tombstone.
     #[cfg(test)]
     pub(crate) fn is_tombstoned(&self, pool_id: &str) -> bool {
@@ -1454,8 +1809,18 @@ impl PoolView {
             .map(|pool| pool.members.len())
     }
 
-    /// When the running lease of `pool_id` ends; `None` when the pool has members or is not in
-    /// the view.
+    /// Proxy replicas attached to `pool_id`; `None` when the pool is not in the view.
+    #[cfg(test)]
+    pub(crate) fn proxy_count(&self, pool_id: &str) -> Option<usize> {
+        self.table
+            .lock()
+            .pools
+            .get(pool_id)
+            .map(|pool| pool.proxies.len())
+    }
+
+    /// When the running lease of `pool_id` ends; `None` when the pool is held or is not in the
+    /// view.
     #[cfg(test)]
     pub(crate) fn lease_expires_at(&self, pool_id: &str) -> Option<Instant> {
         self.table
@@ -2127,6 +2492,10 @@ mod tests {
         announce_models(&view, &p.member, "c1", &["m", "n"]);
         announce_models(&view, &p2.member, "c1", &["m"]);
         announce_models(&view, &q.member, "c2", &["m"]);
+        // D-PRL-09 (SRD PRL-04): in-flight counts come from the attached proxy replicas.
+        let pa = view.attach_test_proxy("p", "pa");
+        let pb = view.attach_test_proxy("p", "pb");
+        let qa = view.attach_test_proxy("q", "qa");
         assert_eq!(gauge("l2_pools_draining"), Some(0.0));
 
         drains.apply_read(
@@ -2153,25 +2522,137 @@ mod tests {
         assert_eq!(gauge("l2_pools_draining"), Some(2.0));
 
         // Untrusted counts: the sum saturates instead of overflowing.
-        p.member.set_in_flight(Some(u64::MAX - 1));
-        p2.member.set_in_flight(Some(u64::MAX - 1));
+        pa.set_in_flight(Some(u64::MAX - 1));
+        pb.set_in_flight(Some(u64::MAX - 1));
         let reports = view.pool_reports();
         assert_eq!(reports.len(), 2);
         assert_eq!(reports[0].pool_id, "p");
+        assert_eq!((reports[0].members, reports[0].proxies), (2, 2));
         assert_eq!(reports[0].in_flight, Some(u64::MAX));
         assert_eq!(reports[1].in_flight, None, "q never reported");
 
-        // q's only member leaves: it still drains (memberless) but no longer serves m.
+        // q's only proxy and member leave: it still drains (memberless) but no longer serves m.
+        assert!(view.release_proxy(&qa, LEASE).lease.is_none());
         view.release(&q.member, LEASE);
         assert_eq!(view.models_without_capacity(), ["m", "n"], "p still drains");
         assert_eq!(gauge("l2_pools_draining"), Some(2.0));
         let reports = view.pool_reports();
-        assert_eq!(reports[1].members, 0);
+        assert_eq!((reports[1].members, reports[1].proxies), (0, 0));
+        assert_eq!(reports[1].in_flight, Some(0), "no proxy, nothing in flight");
+    }
+
+    // D-PRL-09 (SRD PRL-01, PRL-04), D-SG-08 (SRD DSC-06, DSC-07): the lease is held by the relay
+    // members and the attached proxies' tunnels. A relay outage alone keeps the pool, which still
+    // serves its last announced models; the lease starts only when the last tunnel goes too.
+    #[test]
+    fn proxy_tunnels_hold_the_lease_through_a_relay_outage() {
+        let (view, _drains) = view_with_drains(None, &[]);
         assert_eq!(
-            reports[1].in_flight,
-            Some(0),
-            "no member, nothing in flight"
+            view.attach_proxy(ProxyAdmission {
+                pool_id: "p",
+                replica_id: "px",
+                incarnation: 1,
+                routing_key: None,
+            })
+            .err(),
+            Some(AdmitRefusal::NotAnnounced),
+            "a pool is routable only after its relay's announcement"
         );
+        let relay = view.admit(admission("p", "relay-a", 1), |_| false).unwrap();
+        announce_models(&view, &relay.member, "c1", &["m"]);
+        let proxy = view.attach_test_proxy("p", "px");
+        assert!(
+            view.release(&relay.member, LEASE).lease.is_none(),
+            "the tunnel holds it"
+        );
+        assert!(view.contains("p"));
+        assert_eq!(view.lease_expires_at("p"), None);
+        assert!(view.models_without_capacity().is_empty());
+        assert_eq!(
+            view.table.lock().pools["p"].serving_models(),
+            BTreeSet::from(["m".to_owned()]),
+            "the last announced models"
+        );
+        let routing = view
+            .proxy_routing(&proxy, Instant::now())
+            .expect("attached");
+        assert_eq!(routing.models, BTreeSet::from(["m".to_owned()]));
+        assert!(
+            !routing.backend.is_reported(),
+            "no relay report: unknown load"
+        );
+
+        // A newer process of the replica supersedes the tunnel; an older one is refused.
+        let newer = view
+            .attach_proxy(ProxyAdmission {
+                pool_id: "p",
+                replica_id: "px",
+                incarnation: 2,
+                routing_key: None,
+            })
+            .unwrap();
+        assert!(
+            newer
+                .superseded
+                .is_some_and(|old| Arc::ptr_eq(&old, &proxy))
+        );
+        assert!(view.proxy_routing(&proxy, Instant::now()).is_none());
+        assert!(matches!(
+            view.attach_proxy(ProxyAdmission {
+                pool_id: "p",
+                replica_id: "px",
+                incarnation: 1,
+                routing_key: None,
+            }),
+            Err(AdmitRefusal::StaleIncarnation { highest: 2 })
+        ));
+        assert!(
+            view.release_proxy(&proxy, LEASE).lease.is_none(),
+            "not current"
+        );
+        let ticket = view
+            .release_proxy(&newer.proxy, LEASE)
+            .lease
+            .expect("the last holder");
+        assert!(view.expire_lease("p", ticket, LEASE));
+        assert!(!view.contains("p"));
+    }
+
+    // D-PRL-09 (SRD PRL-01), D-PRL-02 (SRD PRL-02, DSC-07): a withdrawal that removes the pool
+    // detaches its proxies; their tunnels attach again only when a relay announces the pool.
+    #[test]
+    fn a_withdrawal_detaches_the_pools_proxies() {
+        let (view, _drains) = view_with_drains(None, &[]);
+        let relay = view
+            .admit(announcing("relay-a", 1, Some(3)), |_| false)
+            .unwrap();
+        announce_models(&view, &relay.member, "c1", &["m"]);
+        let proxy = view.attach_test_proxy("p", "px");
+        let withdrawn = view.withdraw("p", LEASE, fence(Some(3)));
+        assert_eq!(withdrawn.proxies.len(), 1);
+        assert!(Arc::ptr_eq(&withdrawn.proxies[0], &proxy));
+        assert!(!view.contains("p"));
+        assert!(view.proxy_routing(&proxy, Instant::now()).is_none());
+        assert!(matches!(
+            view.attach_proxy(ProxyAdmission {
+                pool_id: "p",
+                replica_id: "px",
+                incarnation: 1,
+                routing_key: None,
+            }),
+            Err(AdmitRefusal::NotAnnounced)
+        ));
+        let mut announcements = view.subscribe_announcements();
+        announcements.borrow_and_update();
+        let again = view
+            .admit(announcing("relay-a", 2, Some(4)), |_| false)
+            .unwrap();
+        assert!(again.joined);
+        assert!(
+            announcements.has_changed().unwrap(),
+            "waiting tunnels learn of it"
+        );
+        view.attach_test_proxy("p", "px");
     }
 
     // D-SG-23 (SRD MDL-07): with drains off, the view does no drain work at all.

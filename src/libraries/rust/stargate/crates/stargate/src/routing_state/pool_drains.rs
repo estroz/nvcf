@@ -206,20 +206,23 @@ pub(crate) struct PoolReport {
     /// left the view and is only remembered.
     pub(crate) in_view: bool,
     pub(crate) known: KnownPoolAttributes,
+    /// Relay replicas holding an accepted control stream here (D-PRL-09).
     pub(crate) members: usize,
+    /// Proxy replicas whose serving tunnel is attached here (D-PRL-09).
+    pub(crate) proxies: usize,
     pub(crate) drain: Option<PoolDrain>,
-    /// The members' running requests, summed (saturating); `None` when a member's count is
-    /// not known.
+    /// The attached proxies' running requests, summed (saturating); `None` when a proxy's count
+    /// is not known.
     pub(crate) in_flight: Option<u64>,
-    /// Per model, the members' reported input capacity, tokens per second, summed.
+    /// Per model, the attached proxies' reported input capacity, tokens per second, summed.
     pub(crate) capacity_input_tps: BTreeMap<String, f64>,
-    /// Per model, the members announcing it (D-API-06).
+    /// Per model, the relay members announcing it (D-API-06).
     pub(crate) members_by_model: BTreeMap<String, usize>,
-    /// The oldest value held per signal over the members (D-API-06, D-OBS-04); none for a
-    /// remembered pool.
+    /// The oldest value held per signal over the attached proxies (D-API-06, D-OBS-04); none
+    /// for a remembered pool.
     pub(crate) view: super::view_age::ViewObservations,
-    /// Per signal (`view_age::VIEW_SIGNALS` order), the member and announced-model pairs that
-    /// hold no value.
+    /// Per signal (`view_age::VIEW_SIGNALS` order), the attached proxy and announced-model pairs
+    /// that hold no value.
     pub(crate) view_missing: [usize; 2],
 }
 

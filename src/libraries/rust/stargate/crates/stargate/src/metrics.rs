@@ -31,16 +31,20 @@ use tracing::{error, info};
 
 pub const DEFAULT_PREFIX: &str = "stargate_";
 
-/// `frame` label values of `pool_control_frames_total` for frames a pool proxy sends.
-const POOL_CONTROL_FRAMES: [&str; 6] = [
+/// `frame` label values of `pool_control_frames_total` for frames a pool relay sends
+/// (`state_update` is protocols 2 and 3 only and always rejected), and `control_stream` for a
+/// control stream a pool proxy's serve-only tunnel opened (always rejected, wire protocol 4).
+const POOL_CONTROL_FRAMES: [&str; 8] = [
     "pool_hello",
+    "pool_state",
     "state_update",
     "withdraw",
     "token_refresh",
     "unexpected",
     "undecodable",
+    "control_stream",
 ];
-/// `result` label values of `pool_control_frames_total` for proxy frames.
+/// `result` label values of `pool_control_frames_total` for relay frames.
 const POOL_CONTROL_RESULTS: [&str; 4] = ["applied", "stale", "rejected", "error"];
 /// `reason` label values of `pool_withdraw_refusals_total`: a `poolHello` at or below the
 /// withdrawn generation (or without one after a withdrawal with one); a `poolHello` without a

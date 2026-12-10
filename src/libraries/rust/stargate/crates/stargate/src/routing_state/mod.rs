@@ -32,6 +32,7 @@ mod pool_drains;
 mod pool_tunnels;
 mod pool_view;
 mod registration;
+mod relay_state;
 mod reservations;
 mod snapshots;
 mod view_age;
@@ -44,16 +45,19 @@ pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_drains::{PoolDrain, PoolReport};
 pub(crate) use pool_view::{
     AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
-    MemberAnnouncement, MemberEnd, MemberSlot, PoolMember, PoolView, RegistrationBlock,
-    TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
+    MemberAnnouncement, MemberEnd, PoolMember, PoolProxy, PoolView, ProxyAdmission, ProxySlot,
+    RegistrationBlock, TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]
 pub(crate) use registration::test_registration_generation;
 pub(crate) use registration::{RegistrationGeneration, RunningRegistration};
+pub(crate) use relay_state::{BackendIdentity, Receipt, unix_ms};
 pub(crate) use reservations::RoutingReservation;
 pub use reservations::apply_reservation;
-pub(crate) use view_age::{Observation, VIEW_SIGNALS, ViewObservations};
+pub(crate) use view_age::VIEW_SIGNALS;
+#[cfg(test)]
+pub(crate) use view_age::{Observation, ViewObservations};
 
 #[cfg(test)]
 use snapshots::RoutingTargetState;
@@ -62,7 +66,8 @@ use snapshots::RoutingTargetState;
 pub struct StargateState {
     registrations: registration::RegistrationRegistry,
     routing: clusters::RoutingLifecycle,
-    /// Pools that are members through control streams (D-SG-08).
+    /// Pools that are members through their relays' control streams, and the proxy tunnels
+    /// attached to them (D-SG-08, D-PRL-09).
     pools: PoolView,
     /// The replica's drain set (D-SG-23); disabled unless the runtime configures a source.
     drains: Drains,
@@ -166,7 +171,7 @@ impl StargateState {
 
     // D-SG-08 (SRD DSC-06, DSC-07, PRL-02), D-SG-30 (SRD PSA-13): admission of a control-stream
     // member; the registration-path check runs under the pool view's lock.
-    /// Admits a pool proxy replica as a member of its pool. See [`PoolView::admit`].
+    /// Admits a pool relay replica as a member of its pool. See [`PoolView::admit`].
     pub(crate) fn admit_pool_member(
         &self,
         admission: MemberAdmission<'_>,
@@ -185,8 +190,11 @@ impl StargateState {
             .has_pool_source(pool_id, registration::RegistrationSource::Registration)
     }
 
-    /// Begins the registration of an admitted control-stream member: one backend for the
-    /// replica in the cluster `identity.cluster_id` (the pool ID).
+    // D-PRL-09 (SRD PRL-04), D-SG-07 (SRD PRL-04): one backend per proxy replica, in the pool's
+    // cluster.
+    /// Begins the registration of an attached proxy replica (the control-stream path: its pool
+    /// was announced by a relay's control stream): one backend for the replica in the cluster
+    /// `identity.cluster_id` (the pool ID).
     pub(crate) fn begin_control_stream_registration(
         &self,
         identity: &RegistrationIdentity,
@@ -195,15 +203,15 @@ impl StargateState {
             .begin_registration(identity, registration::RegistrationSource::ControlStream)
     }
 
-    /// Ends `member` for `reason` and removes its routes. Returns its registration generation,
-    /// for the caller to retire its tunnel; `None` when the member had no registration (it was
-    /// still pending or had already ended).
-    pub(crate) async fn end_pool_member(
+    /// Ends `proxy`'s attachment for `reason` and removes its routes. Returns its registration
+    /// generation, for the caller to retire its tunnel; `None` when it had no registration (it
+    /// was still pending or had already ended).
+    pub(crate) async fn end_pool_proxy(
         &self,
-        member: &PoolMember,
+        proxy: &PoolProxy,
         reason: MemberEnd,
     ) -> Option<Arc<RegistrationGeneration>> {
-        let running = member.take(reason).await?;
+        let running = proxy.take(reason).await?;
         let generation = running.generation();
         self.end_registration(running).await;
         Some(generation)

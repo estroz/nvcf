@@ -2526,6 +2526,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "pylon-relay"
+version = "0.15.2"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "dynamo-pool-link",
+ "futures",
+ "k8s-openapi",
+ "kube",
+ "prometheus",
+ "pylon-lib",
+ "quinn",
+ "rcgen",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stargate-proto",
+ "stargate-runtime",
+ "stargate-tls",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

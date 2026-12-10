@@ -163,6 +163,8 @@ define_stargate_metrics! {
         pool_coverage_stargates("pool_coverage_stargates", "Distinct Stargate replicas a pool's members report being connected to", ["pool_id"]);
         // D-DSC-05 (SRD DSC-05, OBS-11): listed replicas a pool has not reached within the grace.
         pool_coverage_missing_stargates("pool_coverage_missing_stargates", "Listed Stargate replicas a pool with a member here has not reached for longer than the coverage grace", ["pool_id"]);
+        // D-DSC-05 (SRD DSC-05, OBS-11): announcement and serving tunnels disagree past the grace.
+        pool_coverage_split("pool_coverage_split", "1 while a pool's announcement and its serving tunnels on this replica have disagreed for longer than the coverage grace, by kind: announcement_without_tunnels or tunnels_without_announcement", ["pool_id", "kind"]);
         // D-DSC-01 (SRD DSC-01): open WatchStargates streams by list view.
         watch_stargates_active_streams("watch_stargates_active_streams", "Open WatchStargates streams, by list view", ["view"]);
         // D-DSC-04 (SRD DSC-09): remote region sources serving their last known list.
@@ -376,6 +378,20 @@ impl StargateMetrics {
         self.pool_coverage_missing_stargates
             .with_label_values(&[pool_id])
             .set(missing.try_into().unwrap_or(i64::MAX));
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): a reported split of a pool's announcement and tunnels.
+    pub(crate) fn set_pool_coverage_split(&self, pool_id: &str, kind: &str) {
+        self.pool_coverage_split
+            .with_label_values(&[pool_id, kind])
+            .set(1);
+    }
+
+    /// Drops a split's series once it cleared.
+    pub(crate) fn remove_pool_coverage_split(&self, pool_id: &str, kind: &str) {
+        let _ = self
+            .pool_coverage_split
+            .remove_label_values(&[pool_id, kind]);
     }
 
     /// Drops a pool's coverage series once it has no member here.

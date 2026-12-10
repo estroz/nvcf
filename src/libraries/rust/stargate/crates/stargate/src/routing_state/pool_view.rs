@@ -113,6 +113,7 @@ use super::RunningRegistration;
 use super::pool_drains::{
     Contribution, DrainCounts, KnownPool, KnownPoolAttributes, PoolDrain, PoolReport,
 };
+use super::pool_tunnels::PoolTunnels;
 use crate::drains::{DrainSnapshot, Drains, EffectiveDrain, unix_now_ms};
 use crate::metrics::StargateMetrics;
 
@@ -698,6 +699,8 @@ impl PoolTable {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CoverageReportInput {
     pub(crate) pool_id: String,
+    /// Members of the pool here: replicas whose announcement (`poolHello`) was accepted.
+    pub(crate) members: usize,
     /// Union of the members' `connectedStargates`.
     pub(crate) reached: BTreeSet<String>,
     /// A member's report holds the wire's limit of IDs (pool-link
@@ -720,6 +723,8 @@ pub(crate) struct PoolView {
     metrics: Option<Arc<StargateMetrics>>,
     /// The replica's drain set (D-SG-23); disabled unless the state is built with one.
     drains: Drains,
+    /// Open serving tunnels per pool (D-DSC-05, D-API-06), apart from membership.
+    tunnels: PoolTunnels,
 }
 
 impl fmt::Debug for PoolView {
@@ -780,6 +785,13 @@ impl PoolView {
     /// Uses `drains` as the replica's drain set.
     pub(super) fn set_drains(&mut self, drains: Drains) {
         self.drains = drains;
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11), D-API-06 (SRD OBS-05): serving tunnels, apart from
+    // membership.
+    /// The pools' open serving tunnels on this replica.
+    pub(crate) fn tunnels(&self) -> &PoolTunnels {
+        &self.tunnels
     }
 
     // D-SG-23 (SRD MDL-07, MDL-20, SLO-07): after any change of a pool's members, models or
@@ -1141,6 +1153,7 @@ impl PoolView {
             .filter(|(_, pool)| !pool.members.is_empty())
             .map(|(pool_id, pool)| CoverageReportInput {
                 pool_id: pool_id.clone(),
+                members: pool.members.len(),
                 reached: pool
                     .members
                     .values()

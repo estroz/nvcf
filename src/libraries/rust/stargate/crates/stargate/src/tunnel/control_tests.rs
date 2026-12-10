@@ -1084,6 +1084,41 @@ async fn lease_outlives_the_last_control_stream_then_expires() {
     server.shutdown();
 }
 
+// D-DSC-05 (SRD DSC-05, OBS-11): a v2 tunnel counts as one of its pool's serving tunnels from
+// the handshake, before any announcement, until it closes; a tunnel whose hello never comes is
+// closed after the connect timeout and stops counting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v2_tunnel_counts_for_its_pool_while_open() {
+    let server = Server::start().await;
+    let tunnels = server.state.pools().tunnels().clone();
+    let mut replica = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r1", 100)
+        .await
+        .expect("v2 handshake accepted");
+    wait_until("the tunnel counts", || tunnels.count(POOL_A) == 1).await;
+    assert_eq!(
+        server.state.pools().member_count(POOL_A),
+        None,
+        "a tunnel without an announcement"
+    );
+    let ack = replica.hello(&[MODEL]).await;
+    assert_eq!(ack.rejected_reason, None);
+    assert_eq!(server.state.pools().member_count(POOL_A), Some(1));
+    assert_eq!(tunnels.count(POOL_A), 1, "one tunnel, now announced");
+
+    replica.close();
+    wait_until("the closed tunnel stops counting", || {
+        tunnels.count(POOL_A) == 0
+    })
+    .await;
+
+    let _silent = Replica::connect(server.addr, &format!("pool:{POOL_A}"), "r2", 100)
+        .await
+        .expect("v2 handshake accepted");
+    wait_until("the silent tunnel counts", || tunnels.count(POOL_A) == 1).await;
+    wait_until("closed without a hello", || tunnels.count(POOL_A) == 0).await;
+    server.shutdown();
+}
+
 // D-SG-08 (SRD DSC-07), D-PRL-02 (SRD PRL-02): withdraw ends the pool's membership at once,
 // every replica included, with no lease; the withdrawn declaration stays fenced, and a replica
 // rejoins only with a new hello for a newer declaration.

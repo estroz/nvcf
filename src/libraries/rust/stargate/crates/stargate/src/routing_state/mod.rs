@@ -29,6 +29,7 @@ mod cluster_snapshots;
 mod clusters;
 mod keys;
 mod pool_drains;
+mod pool_tunnels;
 mod pool_view;
 mod registration;
 mod reservations;

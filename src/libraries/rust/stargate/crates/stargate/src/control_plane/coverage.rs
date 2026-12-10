@@ -46,8 +46,31 @@
 //! replica newly listed, a pool newly joined, or a report that dropped a replica. A
 //! connectedStargates report changes only with a new `poolHello`, so a pool proxy must send
 //! one when its set of connections changes (docs/pool-control-stream.md, step 6).
+//!
+//! # Announcement and tunnels
+//!
+//! The same evaluation compares, per pool, its announcement here (control-stream members in
+//! the pool view) with its open serving tunnels here (`routing_state::PoolTunnels`). Once one
+//! side has been present without the other for longer than the same grace, the pool is reported
+//! (SDD D-DSC-05: "an announcement with no tunnels and tunnels with no announcement"):
+//!
+//! - `announcement_without_tunnels`: members, but no serving tunnel, so no request can reach the
+//!   pool from this replica (for example the relay reaches it and the proxies do not);
+//! - `tunnels_without_announcement`: serving tunnels, but no member, so the pool is not routable
+//!   here (for example the proxies reach it and the relay does not, or its hello is refused).
+//!
+//! Each is the gauge `pool_coverage_split{pool_id, kind}` (1 while reported, removed when it
+//! clears), a `warn` log when it is first reported and an `info` log when it clears, and
+//! `/debug/state` `replica_discovery.coverage.splits` (also while still within the grace).
+//!
+//! Design note (D-DSC-05): while a pool proxy's serving tunnel also carries its control stream
+//! (protocols 2 and 3), a member always has a tunnel, and a tunnel without an announcement is
+//! closed when no `poolHello` is accepted within the connect timeout (or one lease after a
+//! withdrawal), so both reports need a fault that outlasts the grace (for example a proxy that
+//! keeps redialing with a refused hello). They become the main split signal once proxies' tunnels
+//! and the relay's control connections are separate (protocol 4).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,11 +115,48 @@ pub(crate) struct PoolCoverage {
     pub(crate) truncated: bool,
 }
 
+/// How a pool's announcement and its serving tunnels disagree on this replica (D-DSC-05).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SplitKind {
+    /// Members (an accepted announcement), but no open serving tunnel.
+    AnnouncementWithoutTunnels,
+    /// Open serving tunnels, but no member.
+    TunnelsWithoutAnnouncement,
+}
+
+impl SplitKind {
+    /// The `kind` label of `pool_coverage_split`.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::AnnouncementWithoutTunnels => "announcement_without_tunnels",
+            Self::TunnelsWithoutAnnouncement => "tunnels_without_announcement",
+        }
+    }
+}
+
+/// One pool whose announcement and serving tunnels disagree here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PoolSplit {
+    pub(crate) pool_id: String,
+    pub(crate) kind: SplitKind,
+    /// Members of the pool here.
+    pub(crate) members: usize,
+    /// Open serving tunnels of the pool here.
+    pub(crate) tunnels: usize,
+    /// How long the disagreement has lasted, milliseconds.
+    pub(crate) for_ms: u64,
+    /// Longer than the grace: reported in the gauge and the log.
+    pub(crate) reported: bool,
+}
+
 /// The latest coverage evaluation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct CoverageReport {
     pub(crate) grace_ms: u64,
     pub(crate) pools: Vec<PoolCoverage>,
+    /// Pools whose announcement and serving tunnels disagree, by pool ID and kind.
+    pub(crate) splits: Vec<PoolSplit>,
 }
 
 /// Tracks since when each pool misses each listed replica. Time is passed in, so tests drive
@@ -105,6 +165,8 @@ pub(crate) struct CoverageReport {
 pub(crate) struct CoverageTracker {
     grace: Duration,
     missing_since: HashMap<String, HashMap<String, Instant>>,
+    /// Since when each pool's announcement and tunnels disagree, by kind.
+    split_since: HashMap<(String, SplitKind), Instant>,
 }
 
 impl CoverageTracker {
@@ -112,7 +174,60 @@ impl CoverageTracker {
         Self {
             grace,
             missing_since: HashMap::new(),
+            split_since: HashMap::new(),
         }
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): an announcement with no tunnels, tunnels with no
+    // announcement.
+    /// Compares, at `now`, each pool's members here (`pools`, the pools with at least one) with
+    /// its open serving tunnels here (`tunnels`, by pool ID). A pool with members and no tunnel,
+    /// or tunnels and no member, is listed, and marked reported once that has lasted longer than
+    /// the grace. Sorted by pool ID, then kind.
+    pub(crate) fn evaluate_splits(
+        &mut self,
+        now: Instant,
+        pools: &[CoverageReportInput],
+        tunnels: &BTreeMap<String, usize>,
+    ) -> Vec<PoolSplit> {
+        let members: BTreeMap<&str, usize> = pools
+            .iter()
+            .map(|pool| (pool.pool_id.as_str(), pool.members))
+            .collect();
+        let pool_ids: BTreeSet<&str> = members
+            .keys()
+            .copied()
+            .chain(tunnels.keys().map(String::as_str))
+            .collect();
+        let mut splits = Vec::new();
+        for pool_id in pool_ids {
+            let members = members.get(pool_id).copied().unwrap_or(0);
+            let tunnels = tunnels.get(pool_id).copied().unwrap_or(0);
+            let kind = match (members > 0, tunnels > 0) {
+                (true, false) => SplitKind::AnnouncementWithoutTunnels,
+                (false, true) => SplitKind::TunnelsWithoutAnnouncement,
+                _ => continue,
+            };
+            let since = *self
+                .split_since
+                .entry((pool_id.to_owned(), kind))
+                .or_insert(now);
+            let lasted = now.saturating_duration_since(since);
+            splits.push(PoolSplit {
+                pool_id: pool_id.to_owned(),
+                kind,
+                members,
+                tunnels,
+                for_ms: millis(lasted),
+                reported: lasted > self.grace,
+            });
+        }
+        self.split_since.retain(|(pool_id, kind), _| {
+            splits
+                .iter()
+                .any(|split| split.pool_id == *pool_id && split.kind == *kind)
+        });
+        splits
     }
 
     // D-DSC-05 (SRD DSC-05, OBS-11): compare each pool's reports with the list.
@@ -134,11 +249,13 @@ impl CoverageTracker {
         let mut report = CoverageReport {
             grace_ms: millis(self.grace),
             pools: Vec::with_capacity(pools.len()),
+            splits: Vec::new(),
         };
         for CoverageReportInput {
             pool_id,
             reached: reported,
             truncated,
+            ..
         } in pools
         {
             if *truncated {
@@ -183,12 +300,21 @@ impl CoverageTracker {
     }
 }
 
+/// Whether `report` reports `pool_id`'s split of `kind`.
+fn is_reported(report: &CoverageReport, pool_id: &str, kind: SplitKind) -> bool {
+    report
+        .splits
+        .iter()
+        .any(|split| split.reported && split.pool_id == pool_id && split.kind == kind)
+}
+
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Publishes a report: per-pool gauges (set, and removed for pools that left), the shared
-/// report for `/debug/state`, and a log line when a pool's missing set changes.
+/// report for `/debug/state`, and a log line when a pool's missing set or a reported split
+/// changes.
 fn publish(
     report: CoverageReport,
     previous: &CoverageReport,
@@ -206,6 +332,41 @@ fn publish(
         {
             metrics.remove_pool_coverage_missing_stargates(&gone.pool_id);
         }
+        // D-DSC-05 (SRD OBS-11): a split's series exists while it is reported.
+        for split in report.splits.iter().filter(|split| split.reported) {
+            metrics.set_pool_coverage_split(&split.pool_id, split.kind.label());
+        }
+        for cleared in previous
+            .splits
+            .iter()
+            .filter(|old| old.reported && !is_reported(&report, &old.pool_id, old.kind))
+        {
+            metrics.remove_pool_coverage_split(&cleared.pool_id, cleared.kind.label());
+        }
+    }
+    for split in report.splits.iter().filter(|split| split.reported) {
+        if !is_reported(previous, &split.pool_id, split.kind) {
+            warn!(
+                pool_id = %split.pool_id,
+                kind = split.kind.label(),
+                members = split.members,
+                tunnels = split.tunnels,
+                grace_ms = report.grace_ms,
+                "pool's announcement and serving tunnels disagree on this replica for longer \
+                 than the coverage grace"
+            );
+        }
+    }
+    for cleared in previous
+        .splits
+        .iter()
+        .filter(|old| old.reported && !is_reported(&report, &old.pool_id, old.kind))
+    {
+        info!(
+            pool_id = %cleared.pool_id,
+            kind = cleared.kind.label(),
+            "pool's announcement and serving tunnels agree on this replica again"
+        );
     }
     for pool in &report.pools {
         let ids = |pool: &PoolCoverage| -> Vec<String> {
@@ -264,9 +425,11 @@ pub(crate) async fn run_coverage(
             )
         };
         let pools = state.pools().coverage_reports();
+        let tunnels = state.pools().tunnels().snapshot();
         // Tokio's clock, so paused-time tests control the grace.
         let now = tokio::time::Instant::now().into_std();
-        let report = tracker.evaluate(now, &self_id, &listed, &pools);
+        let mut report = tracker.evaluate(now, &self_id, &listed, &pools);
+        report.splits = tracker.evaluate_splits(now, &pools, &tunnels);
         publish(report.clone(), &previous, metrics.as_deref(), &shared);
         previous = report;
     }
@@ -285,6 +448,7 @@ mod tests {
     fn input(pool_id: &str, reached: &[&str]) -> CoverageReportInput {
         CoverageReportInput {
             pool_id: pool_id.to_owned(),
+            members: 1,
             reached: set(reached),
             truncated: false,
         }
@@ -478,6 +642,7 @@ mod tests {
                     .collect(),
                 truncated: false,
             }],
+            splits: Vec::new(),
         };
         let gauge = |metrics: &StargateMetrics| {
             metrics
@@ -512,5 +677,184 @@ mod tests {
             gauge(&metrics).is_empty(),
             "the departed pool's series is removed"
         );
+    }
+
+    fn split_gauges(metrics: &StargateMetrics) -> Vec<(String, String, f64)> {
+        metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .filter(|family| family.name() == "stargate_pool_coverage_split")
+            .flat_map(|family| family.get_metric().to_vec())
+            .map(|metric| {
+                let label = |name: &str| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .find(|label| label.name() == name)
+                        .map(|label| label.value().to_owned())
+                        .unwrap_or_default()
+                };
+                (label("pool_id"), label("kind"), metric.get_gauge().value())
+            })
+            .collect()
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): members without a tunnel and tunnels without a member are
+    // listed at once and reported only after the grace; a pool with both, or neither, is not
+    // listed; a split that resolves starts its grace over.
+    #[test]
+    fn splits_compare_announcements_with_tunnels() {
+        let mut tracker = CoverageTracker::new(GRACE);
+        let t0 = Instant::now();
+        let pools = vec![input("c/ns/announced", &[]), input("c/ns/both", &[])];
+        let tunnels = BTreeMap::from([("c/ns/both".to_owned(), 2), ("c/ns/tunnels".to_owned(), 1)]);
+        let splits = tracker.evaluate_splits(t0, &pools, &tunnels);
+        let kinds: Vec<(&str, SplitKind, bool)> = splits
+            .iter()
+            .map(|split| (split.pool_id.as_str(), split.kind, split.reported))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                (
+                    "c/ns/announced",
+                    SplitKind::AnnouncementWithoutTunnels,
+                    false
+                ),
+                ("c/ns/tunnels", SplitKind::TunnelsWithoutAnnouncement, false),
+            ]
+        );
+        assert_eq!((splits[0].members, splits[0].tunnels), (1, 0));
+        assert_eq!((splits[1].members, splits[1].tunnels), (0, 1));
+
+        let splits = tracker.evaluate_splits(t0 + GRACE, &pools, &tunnels);
+        assert!(
+            splits.iter().all(|split| !split.reported),
+            "exactly the grace is not longer than it"
+        );
+        let later = t0 + GRACE + Duration::from_millis(1);
+        let splits = tracker.evaluate_splits(later, &pools, &tunnels);
+        assert!(splits.iter().all(|split| split.reported));
+        assert_eq!(splits[0].for_ms, 30_001);
+
+        // The announced pool's tunnel arrives; the tunnels' pool announces: both resolve.
+        let pools = vec![
+            input("c/ns/announced", &[]),
+            input("c/ns/both", &[]),
+            input("c/ns/tunnels", &[]),
+        ];
+        let all = BTreeMap::from([
+            ("c/ns/announced".to_owned(), 1),
+            ("c/ns/both".to_owned(), 2),
+            ("c/ns/tunnels".to_owned(), 1),
+        ]);
+        assert!(tracker.evaluate_splits(later, &pools, &all).is_empty());
+        assert!(tracker.split_since.is_empty());
+        // The tunnel goes again: a fresh grace.
+        let splits = tracker.evaluate_splits(later + GRACE, &pools, &tunnels);
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].kind, SplitKind::AnnouncementWithoutTunnels);
+        assert!(!splits[0].reported);
+    }
+
+    // D-DSC-05 (SRD OBS-11): a reported split has a series (1) until it clears; one still
+    // within the grace has none.
+    #[test]
+    fn publish_follows_reported_splits() {
+        let metrics = StargateMetrics::new().unwrap();
+        let shared = Mutex::new(CoverageReport::default());
+        let split = |reported: bool| PoolSplit {
+            pool_id: "c/ns/pool".to_owned(),
+            kind: SplitKind::TunnelsWithoutAnnouncement,
+            members: 0,
+            tunnels: 1,
+            for_ms: if reported { 31_000 } else { 1_000 },
+            reported,
+        };
+        let report = |splits: Vec<PoolSplit>| CoverageReport {
+            grace_ms: 30_000,
+            pools: Vec::new(),
+            splits,
+        };
+        let pending = report(vec![split(false)]);
+        publish(
+            pending.clone(),
+            &CoverageReport::default(),
+            Some(&metrics),
+            &shared,
+        );
+        assert!(split_gauges(&metrics).is_empty(), "within the grace");
+        assert_eq!(shared.lock().splits.len(), 1, "but shown in /debug/state");
+        let reported = report(vec![split(true)]);
+        publish(reported.clone(), &pending, Some(&metrics), &shared);
+        assert_eq!(
+            split_gauges(&metrics),
+            [(
+                "c/ns/pool".to_owned(),
+                "tunnels_without_announcement".to_owned(),
+                1.0
+            )]
+        );
+        publish(report(Vec::new()), &reported, Some(&metrics), &shared);
+        assert!(split_gauges(&metrics).is_empty(), "cleared");
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11): the task reads the pool view's tunnels: a tunnel whose pool
+    // never announces is reported after the grace, and clears when the pool joins.
+    #[tokio::test(start_paused = true)]
+    async fn coverage_task_reports_tunnels_without_announcement() {
+        use crate::routing_state::{MemberAdmission, MemberAnnouncement};
+
+        let metrics = StargateMetrics::new().unwrap();
+        let state = Arc::new(StargateState::new_with_metrics(metrics.clone()));
+        let list = super::super::ReplicaListHandle::for_test("sg-0", &["sg-0"]);
+        let shared = Arc::new(Mutex::new(CoverageReport::default()));
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(run_coverage(
+            state.clone(),
+            list.subscribe(),
+            GRACE,
+            Some(metrics.clone()),
+            shared.clone(),
+            stop.clone(),
+        ));
+        let tunnel = state.pools().tunnels().track("c/ns/pool");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(shared.lock().splits.len(), 1);
+        assert!(split_gauges(&metrics).is_empty(), "within the grace");
+        tokio::time::sleep(GRACE).await;
+        assert!(shared.lock().splits[0].reported);
+        assert_eq!(split_gauges(&metrics).len(), 1);
+
+        let admitted = state
+            .pools()
+            .admit(
+                MemberAdmission {
+                    pool_id: "c/ns/pool",
+                    replica_id: "r-1",
+                    incarnation: 1,
+                    routing_key: None,
+                    declaration_generation: None,
+                },
+                |_| false,
+            )
+            .unwrap();
+        state
+            .pools()
+            .announce(&admitted.member, MemberAnnouncement::default());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(shared.lock().splits.is_empty(), "announced, with a tunnel");
+        assert!(split_gauges(&metrics).is_empty());
+
+        drop(tunnel);
+        tokio::time::sleep(GRACE + Duration::from_secs(2)).await;
+        let splits = shared.lock().splits.clone();
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].kind, SplitKind::AnnouncementWithoutTunnels);
+        assert!(splits[0].reported);
+
+        stop.cancel();
+        task.await.unwrap();
     }
 }

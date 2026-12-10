@@ -23,6 +23,8 @@
 //!   raw QUIC get the v2 ack (selected version, Stargate ID, lease and heartbeat) and then run the
 //!   pool control stream (`control`, D-API-05). They need no registration: membership comes from
 //!   the control stream. A v2 handshake without a pool identity, or over HTTP/3, is served as v1.
+//! - The v2 tunnel counts as one of its pool's serving tunnels while its session runs
+//!   (`routing_state::PoolTunnels`; SDD 3.7, D-DSC-05; SRD DSC-05, OBS-11).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -299,6 +301,9 @@ async fn accept_v2_handshake(
         protocol_version,
         "reverse tunnel v2 established; awaiting its control stream"
     );
+    // D-DSC-05 (SRD DSC-05, OBS-11): the serving tunnel counts for its pool while it is open,
+    // announced or not, so coverage can report tunnels without an announcement.
+    let _tunnel = dispatch.state.pools().tunnels().track(&pool.pool_id);
     dispatch
         .control_sessions
         .track_future(run_control_session(

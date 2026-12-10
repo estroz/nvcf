@@ -585,7 +585,9 @@ struct Args {
     )]
     max_unauthenticated_watches: Option<usize>,
     /// How long a listed Stargate replica may stay unreached by a pool with a control-stream
-    /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s).
+    /// member here before it is reported as a coverage gap, and how long a pool's announcement
+    /// and its serving tunnels here may disagree before that is reported (SDD D-DSC-05,
+    /// Proposed 30 s).
     #[arg(
         long,
         default_value_t = stargate::replica_discovery::DEFAULT_POOL_COVERAGE_GRACE.as_millis() as u64,

@@ -103,7 +103,7 @@ func TestTransportStepFeedCertificateMissing(t *testing.T) {
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "FeedCertificateMissing",
 		`Secret "pylon-llama-l2-feed-tls" (keys tls.crt and tls.key, a certificate for pylon-llama.models.svc issued by the CA in the feed CA bundle) does not exist; `+
-			"the platform or cert-manager provides it, and the transport and relay Deployments are not created or updated until it exists")
+			"the platform or cert-manager provides it, and neither Deployment is created until it exists")
 	f.notFound(&appsv1.Deployment{}, "pylon-llama")
 	f.notFound(&appsv1.Deployment{}, "pylon-llama-l2-relay")
 	events := f.events()
@@ -115,6 +115,77 @@ func TestTransportStepFeedCertificateMissing(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
 	f.relayDeployment()
 	f.deployment()
+}
+
+// D-PXY-15 (SRD PXY-07): a pool wired before keeps L2Accepted True when its feed
+// certificate goes missing, the message names the Secret and what the Pylons do,
+// status.l2 records the grace, and after it the Pylons are rendered without the
+// feed so no pod waits for the Secret; they roll again when it returns.
+func TestTransportStepFeedCertificateLostAfterWiring(t *testing.T) {
+	f := newFixture(t, withObjects(withoutReadyTransport(healthyObjects())...))
+	f.mustReconcile()
+	require.True(t, f.endpoint().Status.L2.FeedCertificate)
+	f.events()
+	require.NoError(t, f.client.Delete(context.Background(), feedSecret()))
+
+	lost := f.now
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	got := f.endpoint().Status.L2
+	assert.True(t, got.FeedCertificate, "the pods keep their feed within the grace")
+	require.NotNil(t, got.FeedCertificateMissingSince)
+	assert.True(t, got.FeedCertificateMissingSince.Time.Equal(lost.Add(time.Second)))
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
+		`; the feed certificate Secret "pylon-llama-l2-feed-tls" does not exist (missing since `+lost.Add(time.Second).UTC().Format(time.RFC3339)+
+			`): the Pylons keep their accounting feed until `+lost.Add(time.Second+transport.FeedCertificateGrace).UTC().Format(time.RFC3339))
+	assert.Equal(t, transport.Deployment(inferenceEndpoint(1), testConfig(), 1).Spec.Template, f.deployment().Spec.Template)
+
+	// After the grace: rendered without the feed, still accepted.
+	f.now = lost.Add(time.Second + transport.FeedCertificateGrace)
+	f.mustReconcile()
+	got = f.endpoint().Status.L2
+	assert.False(t, got.FeedCertificate)
+	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "Accepted", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message,
+		`the Pylons run without their accounting feed (degraded: the relay publishes no pool totals) until it exists, and roll again then`)
+	assert.Equal(t, transport.DeploymentWithFeed(inferenceEndpoint(1), testConfig(), 1, false).Spec.Template, f.deployment().Spec.Template)
+	for _, v := range f.deployment().Spec.Template.Spec.Volumes {
+		assert.Nil(t, v.Secret, "no pod waits for the Secret")
+	}
+	assert.Empty(t, conditionEvents(f.events(), "FeedCertificateMissing"), "never refused")
+
+	// The Secret returns: the feed is back, one more roll.
+	require.NoError(t, f.client.Create(context.Background(), feedSecret()))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	got = f.endpoint().Status.L2
+	assert.True(t, got.FeedCertificate)
+	assert.Nil(t, got.FeedCertificateMissingSince)
+	assert.NotContains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "feed certificate Secret")
+	assert.Equal(t, transport.Deployment(inferenceEndpoint(1), testConfig(), 1).Spec.Template, f.deployment().Spec.Template)
+}
+
+// D-PXY-15: both CA bundles are watched, so a source created after the endpoint,
+// or rotated, is picked up at once.
+func TestEndpointsForBothCAs(t *testing.T) {
+	cfg := testConfig()
+	cfg.L2.FeedCAConfigMap = "feed-ca"
+	assert.Equal(t, []string{testCAConfigMap, "feed-ca"}, caNames(cfg))
+	cfg.L2.FeedCAConfigMap = testCAConfigMap
+	assert.Equal(t, []string{testCAConfigMap}, caNames(cfg), "one ConfigMap, one name")
+	cfg.L2.CAConfigMap = ""
+	assert.Equal(t, []string{testCAConfigMap}, caNames(cfg))
+
+	f := newFixture(t, withObjects(endpointNamed("models", "a", "svc")))
+	step := &transportStep{reconciler: transport.New(f.client, testConfig()), reader: f.client}
+	mapCA := step.endpointsForCA(testCAConfigMap, "feed-ca")
+	cm := func(name string) client.Object {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: operatorNamespace, Name: name}}
+	}
+	assert.Equal(t, requests("models/a"), mapCA(context.Background(), cm("feed-ca")))
+	assert.Equal(t, requests("models/a"), mapCA(context.Background(), cm(testCAConfigMap)))
+	assert.Nil(t, mapCA(context.Background(), cm("other")))
 }
 
 // withoutRelay drops the pre-made relay Deployment, so the step creates it.
@@ -212,7 +283,7 @@ func TestRemovalFeedBindingDeleteFails(t *testing.T) {
 	require.NoError(t, err, "the first reconcile removes pool.json and waits for a read")
 	f.now = deletedAt.Add(2 * time.Second)
 	_, err = f.reconcile()
-	require.ErrorContains(t, err, `deleting ClusterRoleBinding "pylon-l2-feed-models-pylon-llama": forbidden`)
+	require.ErrorContains(t, err, `deleting ClusterRoleBinding "`+transport.FeedClusterRoleBindingName(inferenceEndpoint(1))+`": forbidden`)
 	assert.False(t, f.gone(), "the finalizer is held before the bound")
 
 	f.now = deletedAt.Add(2 * time.Minute)
@@ -221,7 +292,7 @@ func TestRemovalFeedBindingDeleteFails(t *testing.T) {
 	assert.True(t, f.feedBindingExists())
 	events := f.events()
 	require.Len(t, conditionEvents(events, "FeedBindingNotDeleted"), 1)
-	assert.Contains(t, strings.Join(events, "\n"), `Warning FeedBindingNotDeleted Could not delete ClusterRoleBinding "pylon-l2-feed-models-pylon-llama" within 2m0s of the deletion: `)
+	assert.Contains(t, strings.Join(events, "\n"), `Warning FeedBindingNotDeleted Could not delete ClusterRoleBinding "`+transport.FeedClusterRoleBindingName(inferenceEndpoint(1))+`" within 2m0s of the deletion: `)
 }
 
 // D-DEP-14 (SRD MDL-18): the feed's objects are watched, so drift and the

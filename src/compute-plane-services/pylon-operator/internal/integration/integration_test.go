@@ -650,11 +650,13 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 	assert.Equal(t, int32(4434), pylonService.Spec.Ports[0].Port)
 	assert.Equal(t, corev1.ProtocolUDP, pylonService.Spec.Ports[0].Protocol)
 	feedBinding := &rbacv1.ClusterRoleBinding{}
-	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Name: "pylon-l2-feed-" + ns + "-pylon-llama"}, feedBinding))
+	require.NoError(t, k8sClient.Get(ctx, client.ObjectKey{Name: transport.FeedClusterRoleBindingName(ep)}, feedBinding))
 	assert.Empty(t, feedBinding.OwnerReferences)
 	assert.Equal(t, "system:auth-delegator", feedBinding.RoleRef.Name)
 	assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: "pylon-llama", Namespace: ns}}, feedBinding.Subjects)
 	assert.Equal(t, string(ep.UID), feedBinding.Annotations["l2.nvidia.com/owner-uid"])
+	assert.Equal(t, ns, feedBinding.Annotations["l2.nvidia.com/owner-namespace"])
+	assert.Equal(t, "llama", feedBinding.Annotations["l2.nvidia.com/owner-name"])
 	assert.Equal(t, fmt.Sprintf(`{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",`+
 		`"models":[{"name":"meta/llama-3.1-8b-instruct"}],"generation":%d}`+"\n", generation),
 		decl.Data[l2.DeclarationKey])
@@ -806,7 +808,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		var n int32
 		for _, e := range events.Items {
 			switch e.Reason {
-			case "NotMember", "Pending", "RelayPodsNotRunning", "NotRoutable":
+			case "NotMember", "Pending", "NoReplicas", "NotRoutable":
 				if e.InvolvedObject.Name == ep.Name && e.Type == corev1.EventTypeWarning {
 					n += e.Count
 				}
@@ -899,7 +901,7 @@ func TestControllerReconcilesThroughWatches(t *testing.T) {
 		assert.Equal(c, corev1.EventTypeNormal, reasons["HealthProbeSucceeded"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonGPUProductChanged])
 		assert.Equal(c, corev1.EventTypeNormal, reasons["FeaturesDropped"])
-		assert.NotContains(c, reasons, "RelayPodsNotRunning", "no Warning while the first pods start")
+		assert.NotContains(c, reasons, "NoReplicas", "no Warning while the first pods start")
 		assert.Equal(c, corev1.EventTypeNormal, reasons["Member"])
 		assert.Equal(c, corev1.EventTypeWarning, reasons["NoReadyEndpoints"])
 		assert.Equal(c, corev1.EventTypeNormal, reasons[controller.EventReasonPoolWithdrawing])
@@ -1323,4 +1325,34 @@ func assertCondition(c *assert.CollectT, ep *pylonv1alpha1.InferenceEndpoint, t 
 	}
 	assert.Equal(c, status, cond.Status, "condition %s status", t)
 	assert.Equal(c, reason, cond.Reason, "condition %s reason", t)
+}
+
+// D-DEP-14 (SRD MDL-18): an InferenceEndpoint name may be up to 253 characters.
+// The API server validates label values, so every object the operator writes for
+// a long-named endpoint, the cluster-scoped feed binding included, must carry
+// valid ones: the unit tests' fake client does not check them.
+func TestLongEndpointName(t *testing.T) {
+	requireEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ns := createNamespace(t, "tenant-a").Name
+	operatorNS := createNamespace(t, "").Name
+	createCASource(t, operatorNS)
+	backend := newBackend(t)
+	pylon := newPylonMetrics(t, "")
+	startOperator(ctx, t, testConfig(ns, operatorNS), backend.URL, pylon.URL)
+
+	ep := newEndpoint(ns, strings.Repeat("l", 70))
+	require.NoError(t, k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: transport.FeedCertificateSecretName(ep), Namespace: ns}}))
+	require.NoError(t, k8sClient.Create(ctx, ep))
+	waitFor(t, ep, "accepted", func(c *assert.CollectT, got *pylonv1alpha1.InferenceEndpoint) {
+		assertCondition(c, got, pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, string(pylonv1alpha1.L2AcceptedReasonAccepted))
+	})
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		binding := &rbacv1.ClusterRoleBinding{}
+		if assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Name: transport.FeedClusterRoleBindingName(ep)}, binding)) {
+			assert.Equal(c, ep.Name, binding.Annotations["l2.nvidia.com/owner-name"])
+		}
+		assert.NoError(c, k8sClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: transport.RelayName(ep)}, &appsv1.Deployment{}))
+	}, waitTimeout, pollInterval)
 }

@@ -139,6 +139,7 @@ func TestParseAllFlags(t *testing.T) {
 		"--l2-tls-insecure",
 		"--l2-feed-tls-insecure",
 		"--l2-feed-network-policy",
+		"--l2-feed-listen=[::]:4434",
 		"--l2-production-config-check=false",
 		"--l2-input-tps-capacity=2200.5",
 		"--l2-allowed-features=stateful_responses,kv_aware_selection",
@@ -166,6 +167,7 @@ func TestParseAllFlags(t *testing.T) {
 			TLSInsecure:       true,
 			FeedTLSInsecure:   true,
 			FeedNetworkPolicy: true,
+			FeedListen:        "[::]:4434",
 			InputTPSCapacity:  2200.5,
 			AllowedFeatures:   []string{"kv_aware_selection", "stateful_responses"},
 			RemovalTimeout:    30 * time.Second,
@@ -282,6 +284,13 @@ func TestValidate(t *testing.T) {
 			name: "the feed CA may be the L2 CA",
 			args: []string{"--l2-feed-ca-configmap=l2-ca"},
 		},
+		{
+			name:    "feed listen on another port",
+			args:    []string{"--l2-feed-listen=[::]:9000"},
+			wantErr: []string{`--l2-feed-listen "[::]:9000" must be 4434 or a socket address whose port is 4434`},
+		},
+		{name: "feed listen on the default port", args: []string{"--l2-feed-listen=4434"}},
+		{name: "feed listen IPv6", args: []string{"--l2-feed-listen=[::]:4434"}},
 		{
 			// D-PRL-09 (SRD PRL-01): the relay dials one fixed replica or follows the list.
 			name: "more than one fixed seed",
@@ -484,4 +493,11 @@ func TestFlagValueStrings(t *testing.T) {
 	assert.Equal(t, "0", nilInt.String())
 	v := int32Value(3)
 	assert.Equal(t, "3", v.String())
+}
+
+func TestFeedListenAddress(t *testing.T) {
+	l := L2Config{}
+	assert.Equal(t, "4434", l.FeedListenAddress(), "Pylon binds 0.0.0.0 by default")
+	l.FeedListen = "[::]:4434"
+	assert.Equal(t, "[::]:4434", l.FeedListenAddress())
 }

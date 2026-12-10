@@ -143,10 +143,11 @@ func TestTransportStepRendersThePool(t *testing.T) {
 	assert.True(t, got.DeclaredAt.Time.Equal(f.now), "the first declaration")
 	got.DeclaredAt = nil
 	assert.Equal(t, pylonv1alpha1.L2Status{
-		PoolID:     "spark-berlin/models/pylon-llama",
-		RoutingKey: testRoutingKey,
-		Generation: testGeneration,
-		Features:   []string{l2.FeatureKVAwareSelection},
+		PoolID:          "spark-berlin/models/pylon-llama",
+		RoutingKey:      testRoutingKey,
+		Generation:      testGeneration,
+		FeedCertificate: true,
+		Features:        []string{l2.FeatureKVAwareSelection},
 	}, *got)
 	ready, ok := f.transportReplicasReady("models/llama")
 	require.True(t, ok)
@@ -245,7 +246,7 @@ func TestTransportStepCAMissing(t *testing.T) {
 	f.mustReconcile()
 	f.notFound(&appsv1.Deployment{}, "pylon-llama")
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "CABundleMissing", msg)
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "RelayPodsNotRunning", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NoReplicas", "")
 	assert.Contains(t, f.events(), "Warning CABundleMissing L2Accepted is False: "+msg)
 	for _, e := range f.events() {
 		assert.NotContains(t, e, "MIIB")

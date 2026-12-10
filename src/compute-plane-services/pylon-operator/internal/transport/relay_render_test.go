@@ -18,12 +18,14 @@ limitations under the License.
 package transport
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -66,9 +68,13 @@ func TestRelayNames(t *testing.T) {
 	assert.Equal(t, "pylon-llama", ServiceName(ep), "the Service is the Pylons' DNS name on the feed certificate")
 	assert.Equal(t, "pylon-llama-l2-feed-tls", FeedCertificateSecretName(ep))
 	assert.Equal(t, "pylon-llama-l2-feed", FeedNetworkPolicyName(ep))
-	assert.Equal(t, "pylon-l2-feed-models-pylon-llama", FeedClusterRoleBindingName(ep), "the namespace is in the cluster-scoped name")
+	assert.Regexp(t, `^pylon-l2-feed-[0-9a-f]{20}$`, FeedClusterRoleBindingName(ep), "a hash of namespace/name")
 	other := endpointNamed("other", testName, "u2")
 	assert.NotEqual(t, FeedClusterRoleBindingName(ep), FeedClusterRoleBindingName(other), "same name, other namespace")
+	// A join of the two names is ambiguous; the hash of the pair is not.
+	assert.NotEqual(t,
+		FeedClusterRoleBindingName(endpointNamed("a", "b-pylon-c", "u1")),
+		FeedClusterRoleBindingName(endpointNamed("a-pylon-b", "c", "u2")))
 	// No Pylon selector may take a relay pod for a Pylon.
 	assert.NotEqual(t, PodLabels(ep), RelayPodLabels(ep))
 	for k, v := range PodLabels(ep) {
@@ -274,7 +280,7 @@ func TestRelayEnvFollowsThePlatform(t *testing.T) {
 // Pylon's feed and production settings, and the session header only when set.
 func TestPylonEnv(t *testing.T) {
 	ep, cfg := endpoint(), testConfig()
-	got := env(Env(ep, cfg))
+	got := env(Env(ep, cfg, true))
 	assert.Equal(t, map[string]string{
 		"POD_UID":                       "",
 		"PYLON_L2_FEED_LISTEN":          "4434",
@@ -283,16 +289,66 @@ func TestPylonEnv(t *testing.T) {
 		"PYLON_L2_FEED_RELAY_ACCOUNT":   "models/pylon-llama-l2-relay",
 		"PYLON_PRODUCTION_CONFIG_CHECK": "true",
 	}, got, "no session header unless the owner declares one")
-	assert.Equal(t, "metadata.uid", Env(ep, cfg)[0].ValueFrom.FieldRef.FieldPath, "the replica ID is the pod UID")
+	assert.Equal(t, "metadata.uid", Env(ep, cfg, true)[0].ValueFrom.FieldRef.FieldPath, "the replica ID is the pod UID")
 
 	ep.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: "X-Session-Id"}
-	assert.Equal(t, "x-session-id", env(Env(ep, cfg))["PYLON_L2_SESSION_HEADER"], "lower case, as Pylon reads it")
+	assert.Equal(t, "x-session-id", env(Env(ep, cfg, true))["PYLON_L2_SESSION_HEADER"], "lower case, as Pylon reads it")
 
 	ep.Spec.L2.SessionHeader = "authorization"
-	assert.NotContains(t, env(Env(ep, cfg)), "PYLON_L2_SESSION_HEADER", "a name Pylon refuses is never rendered (the declaration is refused first)")
+	assert.NotContains(t, env(Env(ep, cfg, true)), "PYLON_L2_SESSION_HEADER", "a name Pylon refuses is never rendered (the declaration is refused first)")
 
 	cfg.L2.ProductionConfigCheck = false
-	assert.NotContains(t, env(Env(ep, cfg)), "PYLON_PRODUCTION_CONFIG_CHECK")
+	assert.NotContains(t, env(Env(ep, cfg, true)), "PYLON_PRODUCTION_CONFIG_CHECK")
+
+	// IPv6-only clusters bind the feed on [::].
+	cfg.L2.FeedListen = "[::]:4434"
+	assert.Equal(t, "[::]:4434", env(Env(ep, cfg, true))["PYLON_L2_FEED_LISTEN"])
+
+	ep.Spec.L2.SessionHeader = "x-session-id"
+	// D-PXY-15: without the feed (its Secret is missing for a pool wired before)
+	// the pods carry none of its settings, and nothing else changes.
+	withFeed, without := Env(ep, cfg, true), Env(ep, cfg, false)
+	assert.Equal(t, []string{"POD_UID", "PYLON_L2_SESSION_HEADER"}, func() []string {
+		var names []string
+		for _, v := range without {
+			if v.Name == "POD_UID" || v.Name == "PYLON_L2_SESSION_HEADER" {
+				names = append(names, v.Name)
+			}
+		}
+		return names
+	}())
+	assert.Len(t, withFeed, len(without)+4)
+	for _, v := range without {
+		assert.NotContains(t, v.Name, "PYLON_L2_FEED")
+	}
+}
+
+// D-PXY-15 (SRD PXY-07): a Pylon rendered without the feed has no feed
+// environment, port, volume or mount, so it never waits for the Secret.
+func TestDeploymentWithoutFeed(t *testing.T) {
+	ep, cfg := endpoint(), testConfig()
+	with := DeploymentWithFeed(ep, cfg, 1, true)
+	without := DeploymentWithFeed(ep, cfg, 1, false)
+	assert.Equal(t, Deployment(ep, cfg, 1), with)
+	assert.NotEqual(t, with.Spec.Template.Annotations[SpecHashAnnotation], without.Spec.Template.Annotations[SpecHashAnnotation], "rolls when the feed goes")
+	spec := without.Spec.Template.Spec
+	for _, v := range spec.Volumes {
+		assert.NotEqual(t, "l2-feed-tls", v.Name)
+		assert.Nil(t, v.Secret, "no Secret volume: nothing to wait for")
+	}
+	c := spec.Containers[0]
+	for _, m := range c.VolumeMounts {
+		assert.NotEqual(t, "l2-feed-tls", m.Name)
+	}
+	assert.Equal(t, []corev1.ContainerPort{{Name: "metrics", ContainerPort: 9089, Protocol: corev1.ProtocolTCP}}, c.Ports)
+	assert.Equal(t, []string{"POD_UID", "PYLON_PRODUCTION_CONFIG_CHECK"}, func() []string {
+		var names []string
+		for _, v := range c.Env {
+			names = append(names, v.Name)
+		}
+		return names
+	}())
+	assert.Equal(t, with.Spec.Template.Spec.Containers[0].Args, c.Args, "arguments do not change")
 }
 
 // D-PXY-15 (SRD PXY-07, PRL-07): the Service is the relay's roster and lists
@@ -303,8 +359,8 @@ func TestService(t *testing.T) {
 	assert.Equal(t, "pylon-llama", svc.Name)
 	assert.Equal(t, PodLabels(ep), svc.Spec.Selector, "selects the Pylons, not the relay")
 	assert.Equal(t, []corev1.ServicePort{{
-		Name: "l2-feed", Protocol: corev1.ProtocolUDP, Port: 4434, TargetPort: intstr.FromString("l2-feed"),
-	}}, svc.Spec.Ports)
+		Name: "l2-feed", Protocol: corev1.ProtocolUDP, Port: 4434, TargetPort: intstr.FromInt32(4434),
+	}}, svc.Spec.Ports, "a numeric target: a pod without the feed has no named port, and must stay in the roster")
 	assert.True(t, metav1.IsControlledBy(svc, ep))
 	assert.Equal(t, objectLabels(ep), svc.Labels)
 }
@@ -336,12 +392,12 @@ func TestFeedClusterRoleBinding(t *testing.T) {
 	crb := FeedClusterRoleBinding(ep)
 	assert.Empty(t, crb.OwnerReferences, "a namespaced owner cannot own a cluster-scoped object")
 	assert.Empty(t, crb.Namespace)
+	assert.Equal(t, map[string]string{"app.kubernetes.io/managed-by": "pylon-operator"}, crb.Labels)
 	assert.Equal(t, map[string]string{
-		"app.kubernetes.io/managed-by":  "pylon-operator",
 		"l2.nvidia.com/owner-name":      "llama",
 		"l2.nvidia.com/owner-namespace": testNamespace,
-	}, crb.Labels)
-	assert.Equal(t, map[string]string{"l2.nvidia.com/owner-uid": string(testUID)}, crb.Annotations)
+		"l2.nvidia.com/owner-uid":       string(testUID),
+	}, crb.Annotations)
 	assert.Equal(t, rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "system:auth-delegator"}, crb.RoleRef)
 	assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Name: "pylon-llama", Namespace: testNamespace}}, crb.Subjects,
 		"the Pylons' account, which TokenReviews the relay's token")
@@ -366,4 +422,33 @@ func TestFeedNetworkPolicy(t *testing.T) {
 	require.Len(t, np.Spec.Ingress, 1, "no catch-all rule")
 	require.Len(t, np.Spec.Ingress[0].From, 1, "no rule without a source")
 	assert.True(t, metav1.IsControlledBy(np, ep))
+}
+
+// D-DEP-14 (SRD MDL-18): an InferenceEndpoint name may be up to 253 characters,
+// and a label value at most 63; every label and name the operator writes for a
+// long-named endpoint is valid, the cluster-scoped binding included.
+func TestLongEndpointNamesStayValid(t *testing.T) {
+	for _, name := range []string{strings.Repeat("a", 70), strings.Repeat("b", 253), strings.Repeat("c", 30) + "." + strings.Repeat("d", 40)} {
+		ep := endpointNamed(testNamespace, name, testUID)
+		objs := []metav1.Object{
+			Service(ep), RelayServiceAccount(ep), RelayRole(ep), RelayRoleBinding(ep), FeedNetworkPolicy(ep),
+			FeedClusterRoleBinding(ep), RelayDeployment(ep, testConfig(), 2), Deployment(ep, testConfig(), 1), ServiceAccount(ep),
+		}
+		for _, obj := range objs {
+			for k, v := range obj.GetLabels() {
+				assert.Empty(t, validation.IsQualifiedName(k), "%T label key %s", obj, k)
+				assert.Empty(t, validation.IsValidLabelValue(v), "%T label %s=%q (%d)", obj, k, v, len(v))
+			}
+			assert.Empty(t, validation.IsDNS1123Subdomain(obj.GetName()), "%T name %s", obj, obj.GetName())
+		}
+		for _, labels := range []map[string]string{PodLabels(ep), RelayPodLabels(ep)} {
+			for k, v := range labels {
+				assert.Empty(t, validation.IsValidLabelValue(v), "%s=%q", k, v)
+			}
+		}
+		assert.Empty(t, validation.IsDNS1123Label(ServiceName(ep)), "the Service is a DNS label")
+		crb := FeedClusterRoleBinding(ep)
+		assert.Equal(t, name, crb.Annotations[AnnotationOwnerName], "the full name is in an annotation")
+		assert.True(t, isFeedBindingOf(crb, ep))
+	}
 }

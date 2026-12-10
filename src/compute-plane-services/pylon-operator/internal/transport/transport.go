@@ -135,6 +135,19 @@ type State struct {
 	// ScaledDown is true when this reconcile scaled the transport or the
 	// relay to zero.
 	ScaledDown bool
+	// FeedChecked is true when this reconcile looked for the feed certificate
+	// Secret. The fields below are meaningful only then.
+	FeedChecked bool
+	// FeedSecretMissing is true when the Secret does not exist.
+	FeedSecretMissing bool
+	// FeedCertificate is true when the transport pods are rendered with their
+	// feed settings: the Secret exists, or has been missing for less than
+	// FeedCertificateGrace. It is status.l2.feedCertificate.
+	FeedCertificate bool
+	// FeedMissingSince is when the Secret was first found missing while the
+	// pods were rendered with the feed (status.l2.feedCertificateMissingSince);
+	// zero while it exists, or when the pods had no feed.
+	FeedMissingSince time.Time
 	// RetryAfter asks for the next reconcile this soon: an object of the
 	// pool was created a moment ago, by this endpoint's previous reconcile or
 	// by another endpoint's, and the cache has not seen it yet.
@@ -210,6 +223,15 @@ type Reconciler struct {
 	// L2 CA, created a moment ago, from a foreign object. Nil uses the
 	// client.
 	APIReader client.Reader
+	// Now is the clock of the feed certificate's grace. Nil is time.Now.
+	Now func() time.Time
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
 }
 
 // New returns a Reconciler. In the operator c reads through the manager's
@@ -247,7 +269,9 @@ func (r *Reconciler) Config() config.Config {
 // rendered pool in place first (RemoveDeclaration, with withdrawing set until
 // the relay pods have left), and existing Deployments are then scaled to zero
 // together: the relay stops after its pool left L2, never before (D-DEP-13).
-// On a Problem neither Deployment is created or updated, except that they are
+// The Pylons are rendered with their feed while the feed certificate Secret
+// exists (checkFeedCertificate decides; a pool never wired without it is a
+// Problem, and one wired before keeps serving without the feed). On a Problem neither Deployment is created or updated, except that they are
 // still scaled to zero.
 func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered, withdrawing bool) (State, error) {
 	mismatch := scaledToZero(ep)
@@ -279,10 +303,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 	if decl != nil {
 		st.Generation = decl.Declaration.Generation
 	}
-	out, err := r.render(ctx, ep, decl)
+	var fs feedState
+	out, err := r.render(ctx, ep, decl, existing != nil || existingRelay != nil, &fs)
 	if err != nil {
 		return st, err
 	}
+	st.FeedChecked, st.FeedSecretMissing, st.FeedCertificate, st.FeedMissingSince = fs.checked, fs.checked && !fs.exists, fs.render, fs.missingSince
 	st.DeclarationWritten = out.wrote
 	if out.retry {
 		st.RetryAfter = RetryDelay
@@ -304,6 +330,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 		return st, nil
 	}
 
+	// The Pylons carry their feed while the Secret exists (or just went
+	// missing), and start without it otherwise.
+	desired = DeploymentWithFeed(ep, r.config, replicas, fs.render)
 	pylon, err := r.converge(ctx, ep, desired, existing)
 	st.ReadyReplicas, st.DesiredReplicas, st.RetryAfter = pylon.ready, pylon.desired, max(st.RetryAfter, pylon.retryAfter)
 	if err != nil || pylon.problem != nil {
@@ -423,7 +452,7 @@ type step func() (problem *Problem, retry bool, err error)
 
 // render writes the pool's objects, in the order Reconcile documents. It
 // writes nothing without a declaration and stops at the first Problem.
-func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (rendered, error) {
+func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered, wired bool, fs *feedState) (rendered, error) {
 	var out rendered
 	if decl == nil {
 		return out, nil
@@ -446,7 +475,7 @@ func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndp
 		func() (*Problem, bool, error) { return r.ensureRelayRoleBinding(ctx, ep) },
 		func() (*Problem, bool, error) { return r.ensureFeedBinding(ctx, ep) },
 		func() (*Problem, bool, error) { return r.ensureFeedNetworkPolicy(ctx, ep) },
-		func() (*Problem, bool, error) { return r.checkFeedCertificate(ctx, ep) },
+		func() (*Problem, bool, error) { return r.checkFeedCertificate(ctx, ep, wired, fs) },
 	)
 	for _, s := range steps {
 		problem, retry, err := s()

@@ -20,6 +20,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -178,6 +179,19 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		status.Features = append([]string(nil), decl.Declaration.Features...)
 		status.WithdrawnAt = nil
 	}
+	if decl != nil && st.FeedChecked {
+		// D-PXY-15: what the pods are rendered with, kept in status so the
+		// two-minute grace survives a restart of the operator.
+		status.FeedCertificate = st.FeedCertificate
+		status.FeedCertificateMissingSince = nil
+		if !st.FeedMissingSince.IsZero() {
+			at := metav1.NewTime(st.FeedMissingSince.Truncate(time.Second))
+			status.FeedCertificateMissingSince = &at
+		}
+		if st.FeedCertificate && st.FeedSecretMissing {
+			rc.RequeueAfter(st.FeedMissingSince.Add(transport.FeedCertificateGrace).Sub(rc.Now()))
+		}
+	}
 	if status.DeclaredAt != nil && decl != nil && status.Generation == decl.Declaration.Generation {
 		// Also with a Problem, while the generation on record is the one
 		// rendered: when it was declared.
@@ -190,9 +204,9 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	case st.Problem != nil:
 		rc.SetL2Accepted(metav1.ConditionFalse, st.Problem.Reason, st.Problem.Message)
 	case len(decl.Dropped) > 0:
-		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonFeaturesDropped, acceptedMessage(ep, status, decl))
+		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonFeaturesDropped, acceptedMessage(ep, status, decl)+feedNote(ep, st, rc.Now()))
 	default:
-		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonAccepted, acceptedMessage(ep, status, decl))
+		rc.SetL2Accepted(metav1.ConditionTrue, pylonv1alpha1.L2AcceptedReasonAccepted, acceptedMessage(ep, status, decl)+feedNote(ep, st, rc.Now()))
 	}
 	if w != nil {
 		w.report(rc, st, s.membership)
@@ -211,6 +225,27 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		}
 	}
 	return nil
+}
+
+// D-PXY-15 (SRD PXY-07): a pool wired before keeps L2Accepted True when its
+// feed certificate goes missing, and the message says what the pods do.
+//
+// feedNote is the sentence that names the missing feed certificate Secret: while
+// the Pylons still have their feed (within the grace) when they will be rendered
+// without it; after that, that they run without it. Empty while the Secret
+// exists.
+func feedNote(ep *pylonv1alpha1.InferenceEndpoint, st transport.State, now time.Time) string {
+	if !st.FeedChecked || !st.FeedSecretMissing {
+		return ""
+	}
+	secret := transport.FeedCertificateSecretName(ep)
+	if st.FeedCertificate {
+		return fmt.Sprintf("; the feed certificate Secret %q does not exist (missing since %s): the Pylons keep their accounting feed until %s, "+
+			"then restart without it (degraded: the relay publishes no pool totals) until it exists",
+			secret, st.FeedMissingSince.UTC().Format(time.RFC3339), st.FeedMissingSince.Add(transport.FeedCertificateGrace).UTC().Format(time.RFC3339))
+	}
+	return fmt.Sprintf("; the feed certificate Secret %q does not exist: the Pylons run without their accounting feed (degraded: the relay publishes no pool totals) "+
+		"until it exists, and roll again then", secret)
 }
 
 // D-DEP-03 (SRD MDL-01): a generation the operator did not write is never
@@ -422,20 +457,20 @@ func (s *transportStep) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(s.endpointOfFeedSecret), builder.OnlyMetadata).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(s.endpointsInNamespace),
 			builder.OnlyMetadata, builder.WithPredicates(RoutingKeyLabelChanged()))
-	if cfg.L2.CAConfigMap != "" {
-		b.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(s.endpointsForCA(cfg.L2.CAConfigMap)))
+	if names := caNames(cfg); len(names) > 0 {
+		b.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(s.endpointsForCA(names...)))
 	}
 	return nil
 }
 
 // endpointOfBinding maps the feed ClusterRoleBinding to its endpoint, by the
-// owner labels the operator wrote on it.
+// owner annotations the operator wrote on it.
 func (s *transportStep) endpointOfBinding(_ context.Context, obj client.Object) []reconcile.Request {
-	l := obj.GetLabels()
-	if l[config.ManagedByLabel] != config.ManagedBy || l[transport.LabelOwnerName] == "" || l[transport.LabelOwnerNamespace] == "" {
+	a := obj.GetAnnotations()
+	if obj.GetLabels()[config.ManagedByLabel] != config.ManagedBy || a[transport.AnnotationOwnerName] == "" || a[transport.AnnotationOwnerNamespace] == "" {
 		return nil
 	}
-	return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: l[transport.LabelOwnerNamespace], Name: l[transport.LabelOwnerName]}}}
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: a[transport.AnnotationOwnerNamespace], Name: a[transport.AnnotationOwnerName]}}}
 }
 
 // endpointOfFeedSecret maps a Secret named like a feed certificate
@@ -460,14 +495,26 @@ func (s *transportStep) endpointsInNamespace(ctx context.Context, obj client.Obj
 	return s.listEndpoints(ctx, client.InNamespace(obj.GetName()))
 }
 
-// endpointsForCA maps the ConfigMap called name to InferenceEndpoints: a
+// caNames are the CA bundle ConfigMaps the pools use: the L2 CA and the feed CA,
+// once each.
+func caNames(cfg config.Config) []string {
+	var names []string
+	for _, name := range []string{cfg.L2.CAConfigMap, cfg.L2.FeedCAConfigMap} {
+		if name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// endpointsForCA maps a ConfigMap with one of the names to InferenceEndpoints: a
 // change of the source in the operator namespace requeues every endpoint, and
 // a change of a copy the operator manages requeues the endpoints in the
 // copy's namespace, which restore it.
-func (s *transportStep) endpointsForCA(name string) handler.MapFunc {
+func (s *transportStep) endpointsForCA(names ...string) handler.MapFunc {
 	operatorNamespace := s.reconciler.Config().OperatorNamespace
 	return func(ctx context.Context, obj client.Object) []reconcile.Request {
-		if obj.GetName() != name {
+		if !slices.Contains(names, obj.GetName()) {
 			return nil
 		}
 		switch {

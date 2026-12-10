@@ -79,6 +79,10 @@ l2:
   # Skip verification of the Pylons' feed certificates in the relay. Local k3d
   # clusters only; set it or feedCAConfigMap. Passed as --l2-feed-tls-insecure.
   feedTLSInsecure: false
+  # The Pylons' accounting-feed bind (PYLON_L2_FEED_LISTEN): 4434, or a socket
+  # address whose port is 4434, such as "[::]:4434" on an IPv6-only cluster.
+  # Empty binds 4434 on 0.0.0.0. Passed as --l2-feed-listen.
+  feedListen: ""
   # Render, for every pool, a NetworkPolicy that admits UDP 4434 to the Pylons
   # only from the relay pods. Off by default: a policy that selects the Pylons
   # isolates all their ingress, so turn it on only where the platform already

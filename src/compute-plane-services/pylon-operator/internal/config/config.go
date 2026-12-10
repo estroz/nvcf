@@ -184,6 +184,10 @@ type L2Config struct {
 	// certificates (L2_RELAY_FEED_INSECURE). Local clusters only; exclusive
 	// with FeedCAConfigMap.
 	FeedTLSInsecure bool
+	// FeedListen is the Pylons' feed bind (PYLON_L2_FEED_LISTEN): a port, or a
+	// socket address such as [::]:4434 on an IPv6-only cluster, whose port is
+	// 4434. Empty binds 4434 on 0.0.0.0 (Pylon's default host).
+	FeedListen string
 	// FeedNetworkPolicy renders the NetworkPolicy that admits UDP 4434 to the
 	// Pylons only from the relay pods (defence in depth, D-PXY-15). Off by
 	// default: a policy that selects the Pylons isolates all their ingress, so
@@ -227,6 +231,7 @@ func (c *Config) BindFlags(fs *flag.FlagSet) {
 	fs.StringVar(&c.L2.CAConfigMap, "l2-ca-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the L2 CA bundle that signs Stargate's certificates. Set it or --l2-tls-insecure.")
 	fs.StringVar(&c.L2.FeedCAConfigMap, "l2-feed-ca-configmap", "", "ConfigMap in the operator namespace whose ca.crt key is the CA bundle that signs the Pylons' accounting-feed certificates (the Secrets pylon-<name>-l2-feed-tls). The pool relay verifies the feed with it. Set it or --l2-feed-tls-insecure.")
 	fs.BoolVar(&c.L2.FeedTLSInsecure, "l2-feed-tls-insecure", false, "Run pool relays with L2_RELAY_FEED_INSECURE, which skips verification of the Pylons' feed certificates. For local k3d clusters only; set it or --l2-feed-ca-configmap.")
+	fs.StringVar(&c.L2.FeedListen, "l2-feed-listen", "", "The Pylons' accounting-feed bind (PYLON_L2_FEED_LISTEN): 4434, or a socket address whose port is 4434, such as [::]:4434 on an IPv6-only cluster. Empty binds 4434 on 0.0.0.0.")
 	fs.BoolVar(&c.L2.FeedNetworkPolicy, "l2-feed-network-policy", false, "Render, for every pool, a NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods. A policy that selects the Pylons isolates all their ingress, so enable it only where the platform already allows their other ingress (the metrics scraper, anything else that reaches them); the operator renders no catch-all rule. Defence in depth: the feed is protected by TLS and a TokenReview check.")
 	fs.BoolVar(&c.L2.ProductionConfigCheck, "l2-production-config-check", true, "Set PYLON_PRODUCTION_CONFIG_CHECK and L2_RELAY_PRODUCTION_CONFIG_CHECK on the pool's pods, so they refuse insecure settings at startup. Turn it off for local k3d clusters that use --l2-tls-insecure, --l2-feed-tls-insecure or a plaintext seed.")
 	fs.Float64Var(&c.L2.InputTPSCapacity, "l2-input-tps-capacity", DefaultInputTPSCapacity, "Default input tokens per second of a pool replica, passed to Pylon as --initial-input-tps.")
@@ -336,6 +341,9 @@ func (l *L2Config) validate() []error {
 			errs = append(errs, fmt.Errorf("--l2-ca-configmap %q is not a ConfigMap name: %s", l.CAConfigMap, strings.Join(msgs, "; ")))
 		}
 	}
+	if listen := l.FeedListen; listen != "" && listen != "4434" && !strings.HasSuffix(listen, ":4434") {
+		errs = append(errs, fmt.Errorf("--l2-feed-listen %q must be 4434 or a socket address whose port is 4434, such as [::]:4434", listen))
+	}
 	// D-PXY-15 (SRD PXY-07): the relay's trust in the feed is explicit too.
 	switch {
 	case l.FeedCAConfigMap == "" && !l.FeedTLSInsecure:
@@ -416,6 +424,15 @@ func validateSeed(seed string) error {
 		}
 	}
 	return nil
+}
+
+// FeedListenAddress is the value of PYLON_L2_FEED_LISTEN: FeedListen, or the
+// port 4434 when it is unset.
+func (l *L2Config) FeedListenAddress() string {
+	if l.FeedListen == "" {
+		return "4434"
+	}
+	return l.FeedListen
 }
 
 // PylonSeeds are the --l2-seed values of every transport pod: Seeds, with

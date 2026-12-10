@@ -76,6 +76,9 @@ spec:
             {{- if .Values.l2.feedTLSInsecure }}
             - "--l2-feed-tls-insecure"
             {{- end }}
+            {{- with .Values.l2.feedListen }}
+            - {{ printf "--l2-feed-listen=%s" . | quote }}
+            {{- end }}
             {{- if .Values.l2.feedNetworkPolicy }}
             - "--l2-feed-network-policy"
             {{- end }}

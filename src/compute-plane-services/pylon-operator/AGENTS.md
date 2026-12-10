@@ -261,7 +261,7 @@ directives here.
   then releases the finalizer. A binding that cannot be deleted holds the
   finalizer until the bound, then the Warning `FeedBindingNotDeleted`; the
   binding is inert without the ServiceAccount and the next endpoint of that
-  name and namespace takes it over (labels and owner UID annotation). The
+  name and namespace takes it over (owner annotations). The
   relay stops after its pool left L2, never before: it carries the
   withdrawal, so the finalizer waits for its pods, and owner references remove
   both Deployments afterwards. The bound runs from
@@ -292,13 +292,16 @@ endpoint as controller unless noted: ServiceAccount `pylon-<name>` (token
 mounted: Pylon calls TokenReview as it), ServiceAccount
 `pylon-<name>-l2-relay`, the declaration ConfigMap, the CA copies (the L2 CA
 and the feed CA, one copy when they are one ConfigMap), Service `pylon-<name>`
-(UDP 4434 only, selects the Pylons: the relay's roster and the feed
-certificate's DNS name), Role and RoleBinding `pylon-<name>-l2-relay`
-(EndpointSlices get/list/watch), the feed's ClusterRoleBinding
-`pylon-l2-feed-<namespace>-pylon-<name>` to `system:auth-delegator` (no owner
-reference: labels `l2.nvidia.com/owner-name` and `-namespace`, annotation
-`l2.nvidia.com/owner-uid`; one a different endpoint of the same name left is
-taken over, one the operator did not write is an `ObjectConflict`), the feed
+(UDP 4434 only, numeric target port so a pod without the feed stays in the
+roster; selects the Pylons: the relay's roster and the feed certificate's DNS
+name), Role and RoleBinding `pylon-<name>-l2-relay` (EndpointSlices
+get/list/watch; the operator may not delete a RoleBinding, so one with another
+roleRef is an `ObjectConflict`), the feed's ClusterRoleBinding
+`pylon-l2-feed-<hash of namespace/name>` to `system:auth-delegator` (no owner
+reference: annotations `l2.nvidia.com/owner-name`, `-namespace` and `-uid`, never
+labels, since an endpoint name may be 253 characters and a label value 63; one a
+different endpoint of the same name left is taken over, one the operator did not
+write is an `ObjectConflict`), the feed
 NetworkPolicy when `--l2-feed-network-policy` is on (UDP 4434 from the relay
 pods only and no catch-all rule: a policy that selects the Pylons isolates all
 their ingress, so the platform must already allow the rest; with it off an
@@ -310,17 +313,27 @@ never an object another owner controls).
 
 - The feed certificate Secret `pylon-<name>-l2-feed-tls` (`tls.crt`,
   `tls.key`) is a prerequisite the platform or cert-manager provides (the
-  operator has no cert-manager dependency). A metadata-only read; missing:
-  `L2Accepted` False `FeedCertificateMissing`, and neither Deployment is
-  created or updated (scaling to zero still works). A wired pool keeps its last
-  rendering, so no new pod of a changed template waits in `ContainerCreating`
-  for the Secret, and it is rendered again when the Secret appears (a metadata
-  watch on Secrets wakes the endpoint). A Secret deleted after the pods were
-  created still leaves new pods of the unchanged template waiting: the
-  condition names it.
+  operator has no cert-manager dependency). A metadata-only read
+  (`checkFeedCertificate`); a pod never waits for it. An endpoint never wired
+  (no Deployment of it exists) is refused while it is missing: `L2Accepted`
+  False `FeedCertificateMissing`, nothing created. A wired pool stays accepted
+  (the Dynamo operator's rule; `feedNote` names the Secret in the L2Accepted
+  message): `status.l2.feedCertificate` says the pods are rendered with their
+  feed, `feedCertificateMissingSince` starts `transport.FeedCertificateGrace`
+  (2 minutes, so a brief loss rolls nothing); after it the Pylons are rendered
+  without the feed (`DeploymentWithFeed(..., false)`: no feed env, port, Secret
+  volume or mount), so a replaced pod starts and serves, degraded (the relay
+  publishes no pool totals; the Service targets the numeric port, so the pod
+  stays in the roster), and they roll again when the Secret returns (a metadata
+  watch on Secrets wakes the endpoint). A pool wired by an operator before the
+  feed has no feed in its pods and no status, so it is rendered without at
+  once. Within the grace a replacement pod of the unchanged template still
+  waits for the Secret. Pylon loads the certificate once at startup: a renewal
+  needs a restart of the Pylons (not done by the operator).
 - The Pylons' environment (`transport.Env`): `POD_UID`, `PYLON_L2_FEED_LISTEN`,
   the certificate and key paths, `PYLON_L2_FEED_RELAY_ACCOUNT`
-  (`<namespace>/pylon-<name>-l2-relay`), `PYLON_L2_SESSION_HEADER` when set and
+  (`<namespace>/pylon-<name>-l2-relay`; the bind is `--l2-feed-listen`, for
+  example `[::]:4434` on IPv6-only clusters), `PYLON_L2_SESSION_HEADER` when set and
   valid, and `PYLON_PRODUCTION_CONFIG_CHECK=true` unless
   `--l2-production-config-check=false`. Port 4434/UDP (`l2-feed`), the Secret
   mounted read-only with mode 0440 and the pod's fsGroup.
@@ -340,9 +353,16 @@ never an object another owner controls).
   when a development setting (`--l2-tls-insecure`, `--l2-feed-tls-insecure`, a
   plaintext seed) is set with it on: false is for k3d.
 - RBAC (`config/rbac/role.yaml`, regenerated; the chart's copy via
-  `make sync-crd`): Services, Roles, RoleBindings, ClusterRoleBindings,
-  NetworkPolicies, Secrets (get/list/watch, metadata only) and `bind` on the
-  ClusterRole `system:auth-delegator` only.
+  `make sync-crd`): Services, Roles and RoleBindings (no delete),
+  ClusterRoleBindings, NetworkPolicies, Secrets (get/list/watch, metadata only)
+  and `bind` on the ClusterRole `system:auth-delegator` only. Known broad grants
+  for a POC, to narrow in productization (names are per endpoint, so no
+  resourceNames): Secrets get/list/watch in every namespace (RBAC cannot limit
+  a verb to metadata, so the operator could read any Secret's data; the Dynamo
+  operator's role has the same grant; namespace-scoped Roles would narrow it),
+  delete and patch on all ClusterRoleBindings and delete on all NetworkPolicies
+  (the operator touches only its own; a ValidatingAdmissionPolicy could enforce
+  it), and `system:auth-delegator` also holds `subjectaccessreviews`.
 
 ## Membership observer
 
@@ -405,7 +425,7 @@ Reasons, in order (the order both operators share, SDD D-DEP-12):
   True `Member` when any relay pod is known to be a member of any Stargate
   replica, also while `Ready` is False (the relay announces the pool whatever
   the engine does; Stargate never routes to a Pylon without a tunnel; the
-  message reports the feed's coverage); else `RelayPodsNotRunning` when no relay
+  message reports the feed's coverage); else `NoReplicas` when no relay
   pod runs; else Unknown `MetricsUnavailable` while a running pod's membership
   is unknown; else `NotMember` when a pod reports a configuration refusal
   (`not_authorized`, `routing_key_conflict`, `invalid_announcement`,
@@ -417,7 +437,7 @@ Reasons, in order (the order both operators share, SDD D-DEP-12):
   counted: it has a deletionTimestamp and drains). While no running relay pod
   exports the series (it does not run `pylon-relay`, as the relay registers them
   as it starts), Unknown `Pending` for the same grace, then False
-  `ProxyNotStarted`. While the relay pods track no Stargate replica, or every
+  `ProxyNotRunning`. While the relay pods track no Stargate replica, or every
   one is still joining (`Snapshot.Dialing`): Unknown `Pending` for the grace,
   then False `NotMember` with a Warning, naming the seed the relay dials
   (`transport.State.Seed`) and Stargate's QUIC ingress to check. The grace
@@ -431,7 +451,9 @@ Reasons, in order (the order both operators share, SDD D-DEP-12):
   pool emits no Warning, and every Pending is bounded once a start is known.
   `WaitingForUpstream` and `TransportPodsNotRunning` are gone: a backend outage
   no longer keeps the relay from joining (`Ready` reports it), and the reason for
-  no pod is `RelayPodsNotRunning` (the Dynamo operator's `NoReplicas`).
+  no pod is `NoReplicas`, the Dynamo operator's name, as is `ProxyNotRunning`
+  (this operator reads `Pending` for the grace first; the Dynamo operator says it
+  at once).
 - `L2Coverage`: True `AllStargates` when one known relay pod is a member of
   every Stargate replica it tracks and of at least as many as its replica list
   names; Unknown `Pending` while `L2Routable` is Unknown `Pending`, or no

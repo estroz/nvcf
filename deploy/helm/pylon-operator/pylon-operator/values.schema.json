@@ -175,6 +175,12 @@
                     "description": "Skip verification of the Pylons' feed certificates in the relay. Local k3d clusters only",
                     "default": false
                 },
+                "feedListen": {
+                    "type": "string",
+                    "description": "The Pylons' feed bind: 4434, or a socket address whose port is 4434, such as [::]:4434",
+                    "pattern": "^$|^4434$|^.+:4434$",
+                    "default": ""
+                },
                 "feedNetworkPolicy": {
                     "type": "boolean",
                     "description": "Render a NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods; the platform must already allow their other ingress",

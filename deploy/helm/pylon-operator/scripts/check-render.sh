@@ -188,6 +188,10 @@ has_arg "${default_args}" "--l2-feed-ca-configmap=$(yq -r '.l2.feedCAConfigMap' 
 has_arg "${default_args}" "--l2-production-config-check=true" || fail "the pods' production check must be on by default"
 ! has_arg "${default_args}" "--l2-feed-tls-insecure" || fail "default must verify the Pylons' feed certificates"
 ! has_arg "${default_args}" "--l2-feed-network-policy" || fail "the feed NetworkPolicy must be off by default"
+! has_arg_prefix "${default_args}" "--l2-feed-listen" || fail "the feed binds 0.0.0.0:4434 by default"
+assert_render_fails "'/l2/feedListen': '[::]:9000' does not match pattern" \
+  --values "${ci_values}" \
+  --set-string l2.feedListen='[::]:9000'
 has_arg "${default_args}" "--l2-input-tps-capacity=100" || fail "missing --l2-input-tps-capacity=100"
 has_arg "${default_args}" "--l2-removal-timeout=2m" || fail "missing --l2-removal-timeout=2m"
 ! has_arg_prefix "${default_args}" "--l2-seeds" || fail "default must not render fixed seeds"
@@ -258,7 +262,7 @@ rule_verbs() {  # rule_verbs <resource>
 [ "$(rule_verbs secrets)" = '["get","list","watch"]' ] || fail "Secret verbs (metadata reads): $(rule_verbs secrets)"
 [ "$(rule_verbs services)" = '["create","get","list","patch","watch"]' ] || fail "Service verbs (the Pylon Service): $(rule_verbs services)"
 [ "$(rule_verbs roles)" = '["create","get","list","patch","watch"]' ] || fail "Role verbs (the relay's): $(rule_verbs roles)"
-[ "$(rule_verbs rolebindings)" = '["create","delete","get","list","patch","watch"]' ] || fail "RoleBinding verbs: $(rule_verbs rolebindings)"
+[ "$(rule_verbs rolebindings)" = '["create","get","list","patch","watch"]' ] || fail "RoleBinding verbs (no delete): $(rule_verbs rolebindings)"
 [ "$(rule_verbs clusterrolebindings)" = '["create","delete","get","list","patch","watch"]' ] || fail "ClusterRoleBinding verbs (the feed's, deleted by the finalizer flow): $(rule_verbs clusterrolebindings)"
 [ "$(rule_verbs networkpolicies)" = '["create","delete","get","list","patch","watch"]' ] || fail "NetworkPolicy verbs: $(rule_verbs networkpolicies)"
 bind_rule="$(yq ea -o=json -I=0 '[select(.kind == "ClusterRole") | .rules[] | select(.resources[] == "clusterroles")] | .[0] | [.resourceNames, .verbs]' "${default_manifest}")"
@@ -318,6 +322,7 @@ render "${tuned_manifest}" \
   --set 'l2.allowedFeatures={kv_aware_selection,stateful_responses}' \
   --set l2.removalTimeout=30s \
   --set l2.feedNetworkPolicy=true \
+  --set-string l2.feedListen='[::]:4434' \
   --set probeInterval=30s \
   --set scrapeInterval=15s \
   --set maxConcurrentReconciles=2 \
@@ -334,6 +339,7 @@ has_arg "${tuned_args}" "--l2-input-tps-capacity=2.5" || fail "l2.inputTPSCapaci
 has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_responses" || fail "l2.allowedFeatures must render a comma list"
 has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"
 has_arg "${tuned_args}" "--l2-feed-network-policy" || fail "l2.feedNetworkPolicy must reach --l2-feed-network-policy"
+printf '%s\n' "${tuned_args}" | grep -qxF -- '--l2-feed-listen=[::]:4434' || fail "l2.feedListen must reach --l2-feed-listen"
 has_arg "${tuned_args}" "--probe-interval=30s" || fail "probeInterval must reach --probe-interval"
 has_arg "${tuned_args}" "--scrape-interval=15s" || fail "scrapeInterval must reach --scrape-interval"
 has_arg "${tuned_args}" "--max-concurrent-reconciles=2" || fail "maxConcurrentReconciles must reach --max-concurrent-reconciles"

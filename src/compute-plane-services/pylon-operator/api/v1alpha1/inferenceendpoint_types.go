@@ -57,7 +57,9 @@ type ServiceReference struct {
 type HealthCheck struct {
 	// Path is the HTTP path probed on service.port, for example
 	// /v1/health/ready. Pylon and the router probe the same path.
-	// +kubebuilder:validation:Pattern=`^/`
+	// The path may not contain a comma: the pool relay takes the health paths
+	// as a comma-separated list (L2_RELAY_ENGINE_HEALTH_PATHS).
+	// +kubebuilder:validation:Pattern=`^/[^,]*$`
 	// +required
 	Path string `json:"path"`
 }
@@ -226,6 +228,25 @@ type L2Status struct {
 	// after it makes L2Routable False with reason DeclarationNotApplied.
 	// +optional
 	DeclaredAt *metav1.Time `json:"declaredAt,omitempty"`
+
+	// FeedCertificate is true while the pods are rendered with their
+	// accounting-feed settings (D-PXY-15): the Secret
+	// pylon-<name>-l2-feed-tls existed at the operator's last read, or went
+	// missing less than two minutes ago. A pool wired before is never left
+	// with pods that wait for a Secret that is missing: once the Secret has been
+	// missing for two minutes the pods are rendered without the feed (they
+	// start and keep serving, degraded: the relay publishes no pool totals) and
+	// roll again when the Secret exists. A pool never wired is refused
+	// (L2Accepted False, reason FeedCertificateMissing) instead.
+	// +optional
+	FeedCertificate bool `json:"feedCertificate,omitempty"`
+
+	// FeedCertificateMissingSince is when the operator first found the feed
+	// certificate Secret missing, in whole seconds, while its pods were
+	// rendered with the feed. It starts the two-minute grace; absent while the
+	// Secret exists.
+	// +optional
+	FeedCertificateMissingSince *metav1.Time `json:"feedCertificateMissingSince,omitempty"`
 
 	// Features are the features the declaration announces: supported by the
 	// backend kind, allowed by the platform and requested in spec.l2.

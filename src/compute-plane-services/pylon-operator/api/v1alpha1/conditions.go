@@ -105,9 +105,12 @@ const (
 	L2AcceptedReasonCABundleMissing L2AcceptedReason = "CABundleMissing"
 	// L2AcceptedReasonFeedCertificateMissing: the Secret pylon-<name>-l2-feed-tls
 	// (keys tls.crt and tls.key, a certificate for pylon-<name>.<namespace>.svc
-	// from the feed CA) does not exist. The platform or cert-manager provides
-	// it; the operator never creates it. The transport and relay Deployments
-	// are not created or updated until it exists.
+	// from the feed CA) does not exist, and the pool was never wired. The
+	// platform or cert-manager provides it; the operator never creates it.
+	// Neither Deployment is created until it exists. For a pool already wired
+	// L2Accepted stays True and its message names the Secret (the Pylons run
+	// without their feed after a grace, see status.l2.feedCertificate), as in
+	// the Dynamo operator.
 	L2AcceptedReasonFeedCertificateMissing L2AcceptedReason = "FeedCertificateMissing"
 	// L2AcceptedReasonWithdrawing: the endpoint is being deleted; pool.json
 	// is removed and the operator waits for the pool to leave L2.
@@ -135,16 +138,18 @@ const (
 	// L2RoutableReasonScaledToZero: the transport is scaled to zero because
 	// of a model name mismatch. NotAccepted ranks above it.
 	L2RoutableReasonScaledToZero L2RoutableReason = "ScaledToZero"
-	// L2RoutableReasonRelayPodsNotRunning: no relay pod runs, for example
-	// after an image pull failure or a crash loop, so nothing announces the
-	// pool. (The Dynamo operator calls it NoReplicas.)
-	L2RoutableReasonRelayPodsNotRunning L2RoutableReason = "RelayPodsNotRunning"
-	// L2RoutableReasonProxyNotStarted: no running relay pod exports the
+	// L2RoutableReasonNoReplicas: no relay pod runs, for example after an
+	// image pull failure or a crash loop, so nothing announces the pool. The
+	// Dynamo operator's reason for the same state (this replaces
+	// TransportPodsNotRunning).
+	L2RoutableReasonNoReplicas L2RoutableReason = "NoReplicas"
+	// L2RoutableReasonProxyNotRunning: no running relay pod exports the
 	// l2_relay_* series three minutes after the pool could start: the relay
 	// container does not run pylon-relay (the Pylon image lacks it), or it
-	// does not serve its metrics. (The Dynamo operator reports
-	// ProxyNotRunning at once.)
-	L2RoutableReasonProxyNotStarted L2RoutableReason = "ProxyNotStarted"
+	// does not serve its metrics. The Dynamo operator's reason for the same
+	// state, which it reports at once; this operator reads Pending for the
+	// three minutes first (this replaces ProxyNotStarted).
+	L2RoutableReasonProxyNotRunning L2RoutableReason = "ProxyNotRunning"
 	// L2RoutableReasonPending: always status Unknown, never False: the relay
 	// pods report no Stargate replica yet, or every one they track is still
 	// joining, for at most three minutes from the later of the generation's

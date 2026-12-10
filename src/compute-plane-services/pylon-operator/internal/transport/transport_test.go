@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
@@ -80,6 +81,8 @@ type fixture struct {
 	mu     sync.Mutex
 	writes []string
 	logs   strings.Builder
+	// clock is the reconciler's clock (the feed certificate's grace).
+	clock time.Time
 	// fail injects an error for an operation ("get", "create", "update",
 	// "patch", "delete") on an object kind in a namespace; nil passes
 	// through.
@@ -142,7 +145,9 @@ func newBareFixture(t *testing.T, cfg config.Config, objs ...client.Object) *fix
 			},
 		}).
 		Build()
+	f.clock = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	f.r = New(f.client, cfg)
+	f.r.Now = func() time.Time { return f.clock }
 	return f
 }
 
@@ -305,6 +310,8 @@ func TestReconcileCreatesThePool(t *testing.T) {
 		Seed:                 "the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed)",
 		DesiredReplicas:      1,
 		RelayDesiredReplicas: 2,
+		FeedChecked:          true,
+		FeedCertificate:      true,
 		Generation:           decl.Declaration.Generation,
 		DeclarationWritten:   true,
 	}, st)
@@ -316,7 +323,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 		"create Service models/pylon-llama",
 		"create Role models/pylon-llama-l2-relay",
 		"create RoleBinding models/pylon-llama-l2-relay",
-		"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
+		"create ClusterRoleBinding /" + FeedClusterRoleBindingName(endpoint()),
 		"create Deployment models/pylon-llama",
 		"create Deployment models/pylon-llama-l2-relay",
 	}, f.takeWrites(), "identity, declaration, CA, roster and grants exist before the pods that need them; no NetworkPolicy unless the platform turns it on")
@@ -329,7 +336,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 	assert.Equal(t, Service(ep).Spec, svc.Spec)
 	assert.True(t, metav1.IsControlledBy(svc, ep))
 	crb := &rbacv1.ClusterRoleBinding{}
-	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Name: "pylon-l2-feed-models-pylon-llama"}, crb))
+	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Name: FeedClusterRoleBindingName(ep)}, crb))
 	assert.Equal(t, FeedClusterRoleBinding(ep).Subjects, crb.Subjects)
 	assert.Empty(t, crb.OwnerReferences)
 	assert.Equal(t, string(testUID), crb.Annotations[AnnotationOwnerUID])
@@ -809,7 +816,7 @@ func TestReconcileCA(t *testing.T) {
 			"create Service models/pylon-llama",
 			"create Role models/pylon-llama-l2-relay",
 			"create RoleBinding models/pylon-llama-l2-relay",
-			"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
+			"create ClusterRoleBinding /" + FeedClusterRoleBindingName(endpoint()),
 			"create Deployment models/pylon-llama",
 			"create Deployment models/pylon-llama-l2-relay",
 		}, f.takeWrites())
@@ -845,7 +852,7 @@ func TestReconcileCA(t *testing.T) {
 			"create Service models/pylon-llama",
 			"create Role models/pylon-llama-l2-relay",
 			"create RoleBinding models/pylon-llama-l2-relay",
-			"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
+			"create ClusterRoleBinding /" + FeedClusterRoleBindingName(endpoint()),
 			"create Deployment models/pylon-llama",
 			"create Deployment models/pylon-llama-l2-relay",
 		}, f.takeWrites())
@@ -1253,7 +1260,7 @@ func TestReconcileReplacesDeploymentWithOtherSelector(t *testing.T) {
 		"create Service models/pylon-llama",
 		"create Role models/pylon-llama-l2-relay",
 		"create RoleBinding models/pylon-llama-l2-relay",
-		"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
+		"create ClusterRoleBinding /" + FeedClusterRoleBindingName(endpoint()),
 		"delete Deployment models/pylon-llama",
 		"create Deployment models/pylon-llama-l2-relay",
 	}, f.takeWrites(), "the relay does not wait for the transport's replacement")

@@ -80,7 +80,9 @@ spec:
                     description: |-
                       Path is the HTTP path probed on service.port, for example
                       /v1/health/ready. Pylon and the router probe the same path.
-                    pattern: ^/
+                      The path may not contain a comma: the pool relay takes the health paths
+                      as a comma-separated list (L2_RELAY_ENGINE_HEALTH_PATHS).
+                    pattern: ^/[^,]*$
                     type: string
                 required:
                 - path
@@ -286,6 +288,26 @@ spec:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
+                  feedCertificate:
+                    description: |-
+                      FeedCertificate is true while the pods are rendered with their
+                      accounting-feed settings (D-PXY-15): the Secret
+                      pylon-<name>-l2-feed-tls existed at the operator's last read, or went
+                      missing less than two minutes ago. A pool wired before is never left
+                      with pods that wait for a Secret that is missing: once the Secret has been
+                      missing for two minutes the pods are rendered without the feed (they
+                      start and keep serving, degraded: the relay publishes no pool totals) and
+                      roll again when the Secret exists. A pool never wired is refused
+                      (L2Accepted False, reason FeedCertificateMissing) instead.
+                    type: boolean
+                  feedCertificateMissingSince:
+                    description: |-
+                      FeedCertificateMissingSince is when the operator first found the feed
+                      certificate Secret missing, in whole seconds, while its pods were
+                      rendered with the feed. It starts the two-minute grace; absent while the
+                      Secret exists.
+                    format: date-time
+                    type: string
                   generation:
                     description: |-
                       Generation is the generation the operator last declared, in Unix

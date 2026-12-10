@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -47,61 +48,154 @@ func (f *fixture) missing(obj client.Object, namespace, name string) {
 	assert.True(f.t, apierrors.IsNotFound(err), "%T %s/%s must not exist: %v", obj, namespace, name, err)
 }
 
+// applyFeedStatus plays the controller: it records what Reconcile decided about
+// the feed in the endpoint's status, as the transport step does.
+func applyFeedStatus(ep *pylonv1alpha1.InferenceEndpoint, st State) {
+	if ep.Status.L2 == nil {
+		ep.Status.L2 = &pylonv1alpha1.L2Status{}
+	}
+	if !st.FeedChecked {
+		return
+	}
+	ep.Status.L2.FeedCertificate = st.FeedCertificate
+	ep.Status.L2.FeedCertificateMissingSince = nil
+	if !st.FeedMissingSince.IsZero() {
+		at := metav1.NewTime(st.FeedMissingSince)
+		ep.Status.L2.FeedCertificateMissingSince = &at
+	}
+}
+
 // D-PXY-15 (SRD PXY-07), D-SEC-03 (SRD PSA-02): the feed certificate is a
-// prerequisite the platform provides. Without it neither Deployment is
-// created, and a pool wired before keeps its last rendering (a new pod from a
-// changed template would wait in ContainerCreating for a Secret that is not
-// there), is still scaled to zero when it must be, and is rendered again when
-// the Secret appears.
+// prerequisite the platform provides, and a pod never waits for it. A pool
+// never wired without it is refused and nothing is created. A pool wired before
+// keeps its feed for a short grace (a brief loss rolls nothing), then its pods
+// are rendered without the feed: they start and serve, degraded, instead of
+// waiting in ContainerCreating, and roll again when the Secret returns.
 func TestReconcileFeedCertificateMissing(t *testing.T) {
-	t.Run("never created without the Secret", func(t *testing.T) {
+	t.Run("never wired: refused, nothing created", func(t *testing.T) {
 		f := newBareFixture(t, testConfig(), caSource())
 		ep := endpoint()
 		st := f.reconcile(ep)
 		require.NotNil(t, st.Problem)
 		assert.Equal(t, pylonv1alpha1.L2AcceptedReasonFeedCertificateMissing, st.Problem.Reason)
 		assert.Equal(t, `Secret "pylon-llama-l2-feed-tls" (keys tls.crt and tls.key, a certificate for pylon-llama.models.svc issued by the CA in the feed CA bundle) does not exist; `+
-			"the platform or cert-manager provides it, and the transport and relay Deployments are not created or updated until it exists", st.Problem.Message)
+			"the platform or cert-manager provides it, and neither Deployment is created until it exists", st.Problem.Message)
 		f.noDeployment(ep)
 		f.missing(&appsv1.Deployment{}, testNamespace, RelayName(ep))
 		// What the platform needs to issue and wire the certificate exists.
 		assert.Equal(t, "pylon-llama", f.mustService(ep).Name)
 		_, negative := st.FastNegative()
 		assert.False(t, negative, "not a fast negative: L2Accepted reports it")
+		assert.False(t, st.FeedCertificate)
 
-		// The Secret arrives: the next reconcile creates both Deployments.
+		// The Secret arrives: the next reconcile creates both Deployments, with the feed.
 		require.NoError(t, f.client.Create(context.Background(), feedSecret(ep)))
 		f.takeWrites()
 		st = f.reconcile(ep)
 		assert.Nil(t, st.Problem)
+		assert.True(t, st.FeedCertificate)
 		assert.Equal(t, []string{"create Deployment models/pylon-llama", "create Deployment models/pylon-llama-l2-relay"}, f.takeWrites())
+		assert.Equal(t, Deployment(ep, testConfig(), 1).Spec, f.deployment(ep).Spec)
 	})
 
-	t.Run("a wired pool keeps its last rendering", func(t *testing.T) {
+	t.Run("wired: a brief loss rolls nothing, a lasting one renders the pods without the feed", func(t *testing.T) {
 		f := newFixture(t, testConfig(), caSource())
 		ep := endpoint()
-		f.reconcile(ep)
+		st := f.reconcile(ep)
+		require.True(t, st.FeedCertificate)
+		applyFeedStatus(ep, st)
 		f.setReadyReplicas(ep, 1)
-		pylonBefore, relayBefore := f.deployment(ep).Spec.Template, f.relayDeployment(ep).Spec.Template
+		relayBefore := f.relayDeployment(ep).Spec.Template
 		require.NoError(t, f.client.Delete(context.Background(), feedSecret(ep)))
 		f.takeWrites()
 
-		ep.Spec.Health.Path = "/other"
-		st := f.reconcile(ep)
-		require.NotNil(t, st.Problem)
-		assert.Equal(t, pylonv1alpha1.L2AcceptedReasonFeedCertificateMissing, st.Problem.Reason)
-		assert.Empty(t, f.takeWrites(), "no Deployment is updated, so no new pod can wait for the missing Secret")
-		assert.Equal(t, pylonBefore, f.deployment(ep).Spec.Template)
+		// Inside the grace: no Problem, the pods keep their feed, nothing is written.
+		lost := f.clock
+		st = f.reconcile(ep)
+		assert.Nil(t, st.Problem, "the pool is accepted")
+		assert.True(t, st.FeedChecked)
+		assert.True(t, st.FeedSecretMissing)
+		assert.True(t, st.FeedCertificate, "within the grace")
+		assert.True(t, st.FeedMissingSince.Equal(lost))
+		assert.Empty(t, f.takeWrites())
+		applyFeedStatus(ep, st)
+		f.clock = f.clock.Add(FeedCertificateGrace - time.Second)
+		st = f.reconcile(ep)
+		assert.True(t, st.FeedCertificate)
+		assert.True(t, st.FeedMissingSince.Equal(lost), "from status: the grace does not restart")
+		assert.Empty(t, f.takeWrites())
+
+		// The grace is over: the pods are rendered without the feed (one roll).
+		f.clock = f.clock.Add(time.Second)
+		st = f.reconcile(ep)
+		assert.Nil(t, st.Problem)
+		assert.False(t, st.FeedCertificate)
+		assert.True(t, st.FeedSecretMissing)
+		assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites(), "only the Pylons roll")
+		got := f.deployment(ep)
+		assert.Equal(t, DeploymentWithFeed(ep, testConfig(), 1, false).Spec.Template, got.Spec.Template)
+		for _, v := range got.Spec.Template.Spec.Volumes {
+			assert.Nil(t, v.Secret, "no pod waits for the missing Secret")
+		}
 		assert.Equal(t, relayBefore, f.relayDeployment(ep).Spec.Template)
-		assert.Equal(t, int32(1), st.DesiredReplicas)
 		assert.Equal(t, int32(1), st.ReadyReplicas)
-		assert.Equal(t, RelayReplicas, st.RelayDesiredReplicas)
+		applyFeedStatus(ep, st)
+		st = f.reconcile(ep)
+		assert.False(t, st.FeedCertificate)
+		assert.True(t, st.FeedMissingSince.IsZero())
+		assert.Empty(t, f.takeWrites(), "converged, degraded")
 
 		// Still scaled to zero when the model does not match.
 		setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
 		f.reconcile(ep)
 		assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
 		assert.Equal(t, int32(0), *f.relayDeployment(ep).Spec.Replicas)
+		setReady(ep, metav1.ConditionTrue, pylonv1alpha1.ReadyReasonHealthProbeSucceeded)
+		f.reconcile(ep)
+
+		// The Secret returns: the pods roll once more, with the feed.
+		require.NoError(t, f.client.Create(context.Background(), feedSecret(ep)))
+		f.takeWrites()
+		st = f.reconcile(ep)
+		assert.True(t, st.FeedCertificate)
+		assert.False(t, st.FeedSecretMissing)
+		assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+		assert.Equal(t, Deployment(ep, testConfig(), 1).Spec.Template, f.deployment(ep).Spec.Template)
+	})
+
+	t.Run("a brief loss that ends inside the grace rolls nothing", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		ep := endpoint()
+		st := f.reconcile(ep)
+		applyFeedStatus(ep, st)
+		require.NoError(t, f.client.Delete(context.Background(), feedSecret(ep)))
+		st = f.reconcile(ep)
+		applyFeedStatus(ep, st)
+		require.NoError(t, f.client.Create(context.Background(), feedSecret(ep)))
+		f.takeWrites()
+		f.clock = f.clock.Add(time.Minute)
+		st = f.reconcile(ep)
+		assert.True(t, st.FeedCertificate)
+		assert.False(t, st.FeedSecretMissing)
+		assert.True(t, st.FeedMissingSince.IsZero())
+		assert.Empty(t, f.takeWrites(), "no roll, either way")
+	})
+
+	t.Run("wired before the feed existed: rendered without it at once", func(t *testing.T) {
+		f := newFixture(t, testConfig(), caSource())
+		ep := endpoint()
+		st := f.reconcile(ep)
+		require.True(t, st.FeedCertificate)
+		// An operator from before the feed: the status knows nothing of it, and the
+		// Secret is not there.
+		ep.Status.L2 = &pylonv1alpha1.L2Status{}
+		require.NoError(t, f.client.Delete(context.Background(), feedSecret(ep)))
+		f.takeWrites()
+		st = f.reconcile(ep)
+		assert.Nil(t, st.Problem, "wired: not refused")
+		assert.False(t, st.FeedCertificate, "no grace: its pods have no feed to keep")
+		assert.True(t, st.FeedSecretMissing)
+		assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
 	})
 
 	t.Run("a read error is an error", func(t *testing.T) {
@@ -166,19 +260,19 @@ func TestReconcileRelayObjectConflicts(t *testing.T) {
 		{
 			name: "a ClusterRoleBinding the operator did not write",
 			object: &rbacv1.ClusterRoleBinding{
-				ObjectMeta: metav1.ObjectMeta{Name: "pylon-l2-feed-models-pylon-llama"},
+				ObjectMeta: metav1.ObjectMeta{Name: FeedClusterRoleBindingName(endpoint())},
 				RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "cluster-admin"},
 			},
-			wantMsg: `ClusterRoleBinding "pylon-l2-feed-models-pylon-llama" exists and was not written by this operator for this InferenceEndpoint's name and namespace`,
+			wantMsg: `exists and was not written by this operator for this InferenceEndpoint's name and namespace`,
 		},
 		{
-			name: "a ClusterRoleBinding of another endpoint's labels",
+			name: "a ClusterRoleBinding of another endpoint's name",
 			object: func() client.Object {
 				b := FeedClusterRoleBinding(endpoint())
-				b.Labels[LabelOwnerName] = "someone-else"
+				b.Annotations[AnnotationOwnerName] = "someone-else"
 				return b
 			}(),
-			wantMsg: `ClusterRoleBinding "pylon-l2-feed-models-pylon-llama" exists and was not written by this operator`,
+			wantMsg: `exists and was not written by this operator`,
 		},
 	}
 	for _, tt := range tests {
@@ -205,7 +299,7 @@ func TestReconcileRelayObjectConflicts(t *testing.T) {
 // owner UID is replaced; one with another roleRef is replaced; subject drift
 // is restored; nothing is written once it is right.
 func TestReconcileFeedBinding(t *testing.T) {
-	crbKey := client.ObjectKey{Name: "pylon-l2-feed-models-pylon-llama"}
+	crbKey := client.ObjectKey{Name: FeedClusterRoleBindingName(endpoint())}
 	get := func(f *fixture) *rbacv1.ClusterRoleBinding {
 		crb := &rbacv1.ClusterRoleBinding{}
 		require.NoError(t, f.client.Get(context.Background(), crbKey, crb))
@@ -218,7 +312,7 @@ func TestReconcileFeedBinding(t *testing.T) {
 		st := f.reconcile(endpoint())
 		assert.Nil(t, st.Problem)
 		assert.Equal(t, string(testUID), get(f).Annotations[AnnotationOwnerUID], "replaced, not adopted as it was")
-		assert.Contains(t, f.takeWrites(), "patch ClusterRoleBinding /pylon-l2-feed-models-pylon-llama")
+		assert.Contains(t, f.takeWrites(), "patch ClusterRoleBinding /"+FeedClusterRoleBindingName(endpoint()))
 		f.reconcile(endpoint())
 		assert.Empty(t, f.takeWrites())
 	})
@@ -244,7 +338,7 @@ func TestReconcileFeedBinding(t *testing.T) {
 		f.takeWrites()
 		st := f.reconcile(ep)
 		assert.Equal(t, RetryDelay, st.RetryAfter, "created again by the next reconcile")
-		assert.Contains(t, f.takeWrites(), "delete ClusterRoleBinding /pylon-l2-feed-models-pylon-llama")
+		assert.Contains(t, f.takeWrites(), "delete ClusterRoleBinding /"+FeedClusterRoleBindingName(endpoint()))
 		f.reconcile(ep)
 		assert.Equal(t, AuthDelegatorClusterRole, get(f).RoleRef.Name)
 	})
@@ -291,7 +385,7 @@ func TestDeleteFeedBinding(t *testing.T) {
 			}
 			return nil
 		}
-		require.ErrorContains(t, f.r.DeleteFeedBinding(f.ctx(), ep), `deleting ClusterRoleBinding "pylon-l2-feed-models-pylon-llama": forbidden`)
+		require.ErrorContains(t, f.r.DeleteFeedBinding(f.ctx(), ep), `deleting ClusterRoleBinding "`+FeedClusterRoleBindingName(endpoint())+`": forbidden`)
 	})
 }
 
@@ -421,4 +515,29 @@ func TestReconcileSeparateFeedCA(t *testing.T) {
 	assert.Equal(t, pylonv1alpha1.L2AcceptedReasonCABundleMissing, st.Problem.Reason)
 	assert.Contains(t, st.Problem.Message, "feed CA ConfigMap pylon-operator/feed-ca not found")
 	assert.NotContains(t, st.Problem.Message, "L2 CA")
+}
+
+// D-DEP-14 (SRD MDL-18): the operator may not delete a RoleBinding, so a
+// binding of the endpoint with another roleRef (immutable) is reported, and
+// restored once it is deleted.
+func TestRelayRoleBindingWithAnotherRoleRef(t *testing.T) {
+	f := newFixture(t, testConfig(), caSource())
+	ep := endpoint()
+	f.reconcile(ep)
+	rb := &rbacv1.RoleBinding{}
+	require.NoError(t, f.get(rb, testNamespace, RelayName(ep)))
+	require.NoError(t, f.client.Delete(context.Background(), rb))
+	wrong := RelayRoleBinding(ep)
+	wrong.RoleRef.Name = "admin"
+	require.NoError(t, f.client.Create(context.Background(), wrong))
+	f.takeWrites()
+	st := f.reconcile(ep)
+	require.NotNil(t, st.Problem)
+	assert.Equal(t, pylonv1alpha1.L2AcceptedReasonObjectConflict, st.Problem.Reason)
+	assert.Contains(t, st.Problem.Message, "has another roleRef, which cannot be changed; delete it")
+	assert.Empty(t, f.takeWrites(), "never deleted by the operator")
+	require.NoError(t, f.client.Delete(context.Background(), wrong))
+	assert.Nil(t, f.reconcile(ep).Problem)
+	require.NoError(t, f.get(rb, testNamespace, RelayName(ep)))
+	assert.Equal(t, RelayRoleBinding(ep).RoleRef, rb.RoleRef)
 }

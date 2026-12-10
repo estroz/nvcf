@@ -89,13 +89,13 @@ func TestRoutable(t *testing.T) {
 		{
 			name: "no relay pod runs",
 			snap: snapshot(Pod{Name: "a"}),
-			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonRelayPodsNotRunning,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonNoReplicas,
 				`Relay Deployment "pylon-llama-l2-relay" has no running pods (2 desired), so nothing announces the pool; check its pods and events`),
 		},
 		{
 			name: "no pod at all",
 			snap: Snapshot{},
-			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonRelayPodsNotRunning,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonNoReplicas,
 				`Relay Deployment "pylon-llama-l2-relay" has no running pods (2 desired), so nothing announces the pool; check its pods and events`),
 		},
 		{
@@ -251,7 +251,7 @@ func TestRoutableDialing(t *testing.T) {
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): a relay pod that exports no l2_relay_* series
-// is not a Stargate problem: Pending for the grace, then ProxyNotStarted
+// is not a Stargate problem: Pending for the grace, then ProxyNotRunning
 // naming the image.
 func TestRoutableNoSeries(t *testing.T) {
 	bare := relay("a", Sample{})
@@ -262,7 +262,7 @@ func TestRoutableNoSeries(t *testing.T) {
 	assert.Contains(t, pending.Message, "No relay pod exports the l2_relay_* series yet")
 	failed := Routable(snapshot(bare), state, declaredAt.Add(NotAppliedGrace))
 	assert.Equal(t, metav1.ConditionFalse, failed.Status)
-	assert.Equal(t, pylonv1alpha1.L2RoutableReasonProxyNotStarted, failed.Reason)
+	assert.Equal(t, pylonv1alpha1.L2RoutableReasonProxyNotRunning, failed.Reason)
 	assert.Contains(t, failed.Message, `runs "pylon-relay", but serves no relay metrics on port 8080`)
 	assert.Contains(t, failed.Message, "the Pylon image contains pylon-relay")
 

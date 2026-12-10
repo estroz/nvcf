@@ -265,6 +265,7 @@ func newFixture(t *testing.T, opts ...fixtureOption) *fixture {
 		}
 	}
 	t2 := transport.New(c, cfg)
+	t2.Now = func() time.Time { return f.now }
 	steps := DefaultSteps(c, p, &gpu.Resolver{Reader: c}, t2, m)
 	if o.steps != nil {
 		steps = o.steps(c, p)
@@ -613,7 +614,7 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	f.mustReconcile()
 	events = f.events()
 	require.Len(t, events, 2)
-	assert.True(t, strings.HasPrefix(events[0], "Warning RelayPodsNotRunning L2Routable is False"), events[0])
+	assert.True(t, strings.HasPrefix(events[0], "Warning NoReplicas L2Routable is False"), events[0])
 	assert.True(t, strings.HasPrefix(events[1], "Warning NotRoutable L2Coverage is False"), events[1])
 	assert.Equal(t, int32(2), patches.Load())
 
@@ -644,7 +645,7 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[0], "Warning ModelNameMismatch"), events[0])
 	assert.True(t, strings.HasPrefix(events[1], "Warning ScaledToZero L2Routable is False"), events[1])
 	assert.True(t, strings.HasPrefix(events[2], "Warning HealthProbeFailed"), events[2])
-	assert.True(t, strings.HasPrefix(events[3], "Warning RelayPodsNotRunning L2Routable is False"), events[3])
+	assert.True(t, strings.HasPrefix(events[3], "Warning NoReplicas L2Routable is False"), events[3])
 }
 
 func TestReconcileUpdatesObservedGeneration(t *testing.T) {

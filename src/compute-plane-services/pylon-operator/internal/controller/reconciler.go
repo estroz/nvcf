@@ -106,6 +106,17 @@ func NewReconciler(o Options) *Reconciler {
 // see that the feed certificate exists) and needs no serviceaccounts/token,
 // since the pool token is a projected volume.
 //
+// Known broad grants, to narrow in productization (names are per endpoint, so
+// resourceNames is not possible): get, list and watch on Secrets in every
+// namespace (RBAC cannot limit a verb to metadata; the cache holds only
+// metadata, the existence of one named Secret per endpoint is the only use,
+// like the Dynamo operator's role; namespace-scoped Roles would narrow it);
+// delete and patch on ClusterRoleBindings and delete on NetworkPolicies, of
+// which the operator touches only its own (managed-by label and owner
+// annotations; a ValidatingAdmissionPolicy could enforce it). `bind` is
+// limited to ClusterRole system:auth-delegator, which also holds
+// subjectaccessreviews that Pylon does not need.
+//
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/status,verbs=get;patch
 // +kubebuilder:rbac:groups=pylon.nvidia.com,resources=inferenceendpoints/finalizers,verbs=update
@@ -121,7 +132,7 @@ func NewReconciler(o Options) *Reconciler {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles,verbs=get;list;watch;create;patch
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterrolebindings,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames="system:auth-delegator"
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete

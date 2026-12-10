@@ -142,6 +142,7 @@ checks types, names, the seed formats and the durations.
 | `l2.caConfigMap` | `""` | Existing ConfigMap in the release namespace whose `ca.crt` key holds the L2 CA bundle. `--l2-ca-configmap`. |
 | `l2.feedCAConfigMap` | `""` | Existing ConfigMap in the release namespace whose `ca.crt` key holds the CA bundle that signs the Pylons' feed certificates. The relay verifies the feed with it. May be the same ConfigMap as `l2.caConfigMap`. Exactly one of this and `l2.feedTLSInsecure`. `--l2-feed-ca-configmap`. |
 | `l2.feedTLSInsecure` | `false` | The relay skips verification of the Pylons' feed certificates. Local k3d clusters only. `--l2-feed-tls-insecure`. |
+| `l2.feedListen` | `""` | The Pylons' feed bind (`PYLON_L2_FEED_LISTEN`): `4434`, or a socket address whose port is 4434, such as `[::]:4434` on an IPv6-only cluster. Empty binds 4434 on `0.0.0.0`. `--l2-feed-listen`. |
 | `l2.feedNetworkPolicy` | `false` | Render, for every pool, a NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods. A policy that selects the Pylons isolates all their ingress, and the operator renders no catch-all rule, so turn it on only where the platform already allows their other ingress (the metrics scraper on 9089, anything else that reaches them). The feed is protected by TLS and a TokenReview check; the policy is defence in depth. `--l2-feed-network-policy`. |
 | `l2.productionConfigCheck` | `true` | Make the Pylons and the relay refuse insecure settings at startup (`PYLON_PRODUCTION_CONFIG_CHECK`, `L2_RELAY_PRODUCTION_CONFIG_CHECK`): a plaintext `http://` seed, `l2.tlsInsecure`, `l2.feedTLSInsecure`. Rendering fails when it is on and one of them is set. Turn it off for local k3d clusters. `--l2-production-config-check`. |
 | `l2.inputTPSCapacity` | `100` | Default input tokens per second of a pool replica, passed to Pylon as `--initial-input-tps`. `--l2-input-tps-capacity`. |
@@ -219,12 +220,19 @@ Owners write only the `InferenceEndpoint`, with an optional `spec.l2`
    `l2.feedCAConfigMap` (copied next to every pool like the L2 CA; it may be the
    same ConfigMap). The platform or cert-manager issues, in every pool
    namespace, the Secret `pylon-<endpoint>-l2-feed-tls` (`tls.crt`, `tls.key`)
-   for the DNS name `pylon-<endpoint>.<namespace>.svc`. While the Secret does
-   not exist, the endpoint reports `L2Accepted=False` with reason
-   `FeedCertificateMissing` and neither Deployment is created or updated. A
-   pool wired before keeps its last rendering (so no new pod waits in
-   `ContainerCreating` for the missing Secret), and is rendered again once the
-   Secret exists. The operator reads Secrets as metadata only, to see that it
+   for the DNS name `pylon-<endpoint>.<namespace>.svc`. A pod never waits for
+   that Secret. An endpoint never wired is refused while it does not exist
+   (`L2Accepted=False`, reason `FeedCertificateMissing`; neither Deployment is
+   created). For a pool already wired, `L2Accepted` stays True and its message
+   names the Secret: the Pylons keep their feed for two minutes (a brief loss
+   rolls nothing; `status.l2.feedCertificate` and `feedCertificateMissingSince`
+   record it), then are rendered without the feed (no feed environment, port,
+   volume or mount), so a replaced pod starts and keeps serving, degraded: the
+   relay publishes no pool totals. They roll again, with the feed, when the
+   Secret exists. Pylon loads the certificate and key once, at startup, so a
+   cert-manager renewal of the Secret needs the Pylons restarted (until then
+   they serve the old certificate, which the relay stops accepting once it
+   expires). The operator reads Secrets as metadata only, to see that it
    exists. With `l2.feedNetworkPolicy` the operator also renders the
    NetworkPolicy that limits the feed port to the relay pods. The platform
    must then already allow the Pylons' other ingress; egress policies (the relay
@@ -267,9 +275,10 @@ The ClusterRole is bound cluster-wide even when `watchNamespaces` is set,
 because Nodes and Namespaces are cluster-scoped and the generated role has no
 namespace split. It covers exactly what the operator renders: ServiceAccounts
 (create, patch), Services (create, patch), ConfigMaps (create, update),
-Deployments (create, patch, delete), Roles and RoleBindings (the relay's),
-NetworkPolicies (the feed's), ClusterRoleBindings (the feed's grant to
-`system:auth-delegator`, deleted by the finalizer flow) and the `patch` of
+Deployments (create, patch, delete), Roles and RoleBindings (create, patch: the
+relay's; never delete), NetworkPolicies (the feed's; create, patch, delete),
+ClusterRoleBindings (the feed's grant to `system:auth-delegator`; create, patch,
+delete by the finalizer flow) and the `patch` of
 InferenceEndpoints that adds and removes the finalizer. The `bind` verb is
 granted on the ClusterRole `system:auth-delegator` only, so the operator can
 create that one binding and no other. It reads ReplicaSets to count only the
@@ -279,6 +288,19 @@ content, and needs no `serviceaccounts/token` because the pool token is a
 projected volume. The operator caches only the Deployments, ReplicaSets, Pods,
 ServiceAccounts, Roles, RoleBindings, ClusterRoleBindings, NetworkPolicies
 and ConfigMaps it labels, plus the ConfigMaps of its own namespace.
+
+Known broad grants, to narrow in productization (RBAC cannot restrict them by
+name, since names are per endpoint): `get`, `list` and `watch` on Secrets in
+every namespace, because RBAC cannot limit a verb to a Secret's metadata, so the
+operator could read any Secret's data (it requests metadata only, its cache
+holds only metadata, and its one use is the existence of one named Secret per
+endpoint; the Dynamo operator's role has the same grant; namespace-scoped Roles
+would narrow it); `delete` and `patch` on ClusterRoleBindings and `delete` on
+NetworkPolicies in every namespace, of which the operator touches only its own
+(the managed-by label and owner annotations; a ValidatingAdmissionPolicy could
+enforce it); and `bind` on `system:auth-delegator`, which also holds
+`subjectaccessreviews`, which Pylon does not need (a ClusterRole with
+`tokenreviews` only would be narrower).
 
 ## Status
 
@@ -306,11 +328,13 @@ relay pods on 8080, for example through a NetworkPolicy.
 
 `L2Routable` takes the first reason that applies: `NotAccepted` (the
 declaration is refused, from the refusal on), `PoolWithdrawnByStargate`,
-`Member`, `RelayPodsNotRunning`, `MetricsUnavailable`, `NotMember` for a
-configuration refusal, `DeclarationNotApplied` and `Pending`, `ProxyNotStarted`,
-then `NotMember`. `RelayPodsNotRunning` replaces `TransportPodsNotRunning`, and
-`WaitingForUpstream` is gone: a backend outage no longer keeps the relay from
-joining.
+`Member`, `NoReplicas`, `MetricsUnavailable`, `NotMember` for a
+configuration refusal, `DeclarationNotApplied` and `Pending`, `ProxyNotRunning`,
+then `NotMember`. The names are the Dynamo operator's: `NoReplicas` replaces
+`TransportPodsNotRunning`, and `ProxyNotRunning` replaces `ProxyNotStarted`
+(this operator reads `Pending` for three minutes before it says so; the Dynamo
+operator says so at once). `WaitingForUpstream` is gone: a backend outage no
+longer keeps the relay from joining. The other names already agree.
 
 A refused announcement shows Stargate's refusal code (`not_authorized`,
 `routing_key_conflict`, `stale_incarnation`, `registration_conflict`,
@@ -340,7 +364,7 @@ of the generation's declaration and the earliest start of a relay pod, then
 seed the relay dials (`l2.discoverySeed` or `l2.seeds`) and Stargate's QUIC
 ingress to check. A relay container that serves metrics without the `l2_relay_*`
 series runs another binary (the Pylon image lacks `pylon-relay`): `Pending` for
-the same three minutes, then `ProxyNotStarted`, never blamed on Stargate. While
+the same three minutes, then `ProxyNotRunning`, never blamed on Stargate. While
 the declaration is refused (`L2Accepted` `False`, for example without the
 routing key label), during the withdrawal and after it, `L2Routable` reads
 `False` (`NotAccepted`) and `L2Coverage` `False` (`NotRoutable`), whatever the
@@ -429,9 +453,15 @@ each `pylon-<endpoint>-l2-relay` identity (`publish`, `publishes_for`) in
 Stargate's issuer registry and narrow the Pylons' to `serve`; create the feed CA
 ConfigMap and set `l2.feedCAConfigMap`; and provide the Secret
 `pylon-<endpoint>-l2-feed-tls` in every pool namespace. Until the Secret exists
-an existing pool keeps its last rendering and reports
-`L2Accepted=False/FeedCertificateMissing`. The Pylon image must contain
-`pylon-relay`. Metrics series `pylon_l2_withdrawn*` are gone from the Pylons:
+an existing pool is rendered without the feed (it keeps serving, degraded: the
+relay publishes no pool totals) and `L2Accepted` stays True with a message
+naming the Secret; a new endpoint is refused (`FeedCertificateMissing`). Two
+more changes can stop an old setup: `l2.productionConfigCheck` defaults to true,
+so an install with `l2.tlsInsecure`, `l2.feedTLSInsecure` or an `http://` seed
+now fails at template time (set it false for a local cluster), and `l2.seeds`
+accepts one entry (the relay dials one fixed replica or follows the list): an
+operator started with two or more `--l2-seeds` exits at startup. The Pylon image
+must contain `pylon-relay`. Metrics series `pylon_l2_withdrawn*` are gone from the Pylons:
 the relay exports `l2_relay_withdrawn*`.
 
 ### Transport grace period
@@ -459,8 +489,9 @@ With both in place the rollout is hitless: the readiness probe keeps the old
 transport pod until the new one has joined Stargate.
 
 The operator no longer writes or reads the replicated cluster credential
-Secrets; it reads Secrets as metadata only, for the feed certificate. Each copy is owned by the endpoints of
-its namespace and is garbage-collected with the last of them. To remove them
+Secrets; it reads Secrets as metadata only, for the feed certificate.
+
+Each replicated credential Secret copy is owned by the endpoints of its namespace and is garbage-collected with the last of them. To remove them
 at once, run this one-off command, with the credential Secret name the old
 release used (`<release>-cluster-credential` by default):
 

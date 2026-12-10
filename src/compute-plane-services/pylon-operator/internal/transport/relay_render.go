@@ -18,6 +18,8 @@ limitations under the License.
 package transport
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path"
 	"strconv"
 	"strings"
@@ -86,13 +88,14 @@ const (
 	// SubjectAccessReview.
 	AuthDelegatorClusterRole = "system:auth-delegator"
 
-	// Labels on the ClusterRoleBinding, which cannot carry an owner reference:
-	// which InferenceEndpoint it belongs to. AnnotationOwnerUID is that
-	// endpoint's UID, so a binding left by an earlier endpoint of the same
-	// name is replaced, never adopted silently.
-	LabelOwnerName = "l2.nvidia.com/owner-name"
-	// LabelOwnerNamespace is the owning endpoint's namespace.
-	LabelOwnerNamespace = "l2.nvidia.com/owner-namespace"
+	// Annotations on the ClusterRoleBinding, which cannot carry an owner
+	// reference: which InferenceEndpoint it belongs to (annotations, not labels:
+	// an endpoint name may be longer than a label value may be).
+	// AnnotationOwnerUID is that endpoint's UID, so a binding left by an
+	// earlier endpoint of the same name is replaced, never adopted silently.
+	AnnotationOwnerName = "l2.nvidia.com/owner-name"
+	// AnnotationOwnerNamespace is the owning endpoint's namespace.
+	AnnotationOwnerNamespace = "l2.nvidia.com/owner-namespace"
 	// AnnotationOwnerUID is the owning endpoint's UID.
 	AnnotationOwnerUID = "l2.nvidia.com/owner-uid"
 
@@ -171,11 +174,13 @@ func FeedNetworkPolicyName(ep *pylonv1alpha1.InferenceEndpoint) string {
 }
 
 // FeedClusterRoleBindingName is the ClusterRoleBinding that grants the Pylons'
-// ServiceAccount TokenReview: pylon-l2-feed-<namespace>-<ServiceAccountName>.
-// It is cluster-scoped, so it carries no owner reference; the finalizer flow
-// deletes it (D-DEP-13).
+// ServiceAccount TokenReview: pylon-l2-feed-<hash>, the hash being of
+// <namespace>/<endpoint name> (a join of the two names is ambiguous across
+// namespaces, and an endpoint name may be long). It is cluster-scoped, so it
+// carries no owner reference; the finalizer flow deletes it (D-DEP-13).
 func FeedClusterRoleBindingName(ep *pylonv1alpha1.InferenceEndpoint) string {
-	return feedBindingPrefix + ep.Namespace + "-" + ServiceAccountName(ep)
+	sum := sha256.Sum256([]byte(ep.Namespace + "/" + ep.Name))
+	return feedBindingPrefix + hex.EncodeToString(sum[:10])
 }
 
 // RelayPodLabels are the labels of the relay pods of ep, the relay
@@ -227,10 +232,13 @@ func Service(ep *pylonv1alpha1.InferenceEndpoint) *corev1.Service {
 			Type:     corev1.ServiceTypeClusterIP,
 			Selector: PodLabels(ep),
 			Ports: []corev1.ServicePort{{
-				Name:       FeedPortName,
-				Protocol:   corev1.ProtocolUDP,
-				Port:       FeedPort,
-				TargetPort: intstr.FromString(FeedPortName),
+				Name:     FeedPortName,
+				Protocol: corev1.ProtocolUDP,
+				Port:     FeedPort,
+				// A number, not the container port's name: a pod rendered without
+				// the feed (see DeploymentWithFeed) has no such port, and a named
+				// target would take it out of the relay's roster.
+				TargetPort: intstr.FromInt32(FeedPort),
 			}},
 		},
 	}
@@ -272,18 +280,18 @@ func RelayRoleBinding(ep *pylonv1alpha1.InferenceEndpoint) *rbacv1.RoleBinding {
 //
 // FeedClusterRoleBinding renders the ClusterRoleBinding of the Pylons'
 // ServiceAccount to system:auth-delegator. It is cluster-scoped, so it has no
-// owner reference: it carries the endpoint's name and namespace as labels and
-// its UID as an annotation, and the finalizer flow deletes it (D-DEP-13).
+// owner reference: it carries the endpoint's namespace, name and UID as
+// annotations, and the finalizer flow deletes it (D-DEP-13).
 func FeedClusterRoleBinding(ep *pylonv1alpha1.InferenceEndpoint) *rbacv1.ClusterRoleBinding {
 	return &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: FeedClusterRoleBindingName(ep),
-			Labels: map[string]string{
-				config.ManagedByLabel: config.ManagedBy,
-				LabelOwnerName:        ep.Name,
-				LabelOwnerNamespace:   ep.Namespace,
+			Name:   FeedClusterRoleBindingName(ep),
+			Labels: map[string]string{config.ManagedByLabel: config.ManagedBy},
+			Annotations: map[string]string{
+				AnnotationOwnerName:      ep.Name,
+				AnnotationOwnerNamespace: ep.Namespace,
+				AnnotationOwnerUID:       string(ep.UID),
 			},
-			Annotations: map[string]string{AnnotationOwnerUID: string(ep.UID)},
 		},
 		Subjects: []rbacv1.Subject{{
 			Kind:      rbacv1.ServiceAccountKind,

@@ -665,7 +665,7 @@ func graceStart(pods []Pod, st transport.State) (since time.Time, ok bool) {
 //   - Member when any pod is known to be a member of any Stargate replica,
 //     whatever the backend does (Ready False with L2Routable True is the
 //     shape of a backend outage);
-//   - RelayPodsNotRunning when no relay pod runs;
+//   - NoReplicas when no relay pod runs;
 //   - Unknown with MetricsUnavailable while a running pod's membership is
 //     unknown, since that pod may be the member;
 //   - NotMember when a pod reports a configuration refusal
@@ -675,7 +675,7 @@ func graceStart(pods []Pod, st transport.State) (since time.Time, ok bool) {
 //     NotAppliedGrace after it was declared (st.DeclaredAt; without a bound
 //     while that is unknown), then False with DeclarationNotApplied;
 //   - Unknown with Pending until NotAppliedGrace after graceStart while no
-//     pod exports the l2_relay_* series, then False with ProxyNotStarted
+//     pod exports the l2_relay_* series, then False with ProxyNotRunning
 //     (the container does not run pylon-relay);
 //   - Unknown with Pending until NotAppliedGrace after graceStart while the
 //     pods track no Stargate replica, or every one is still joining
@@ -727,7 +727,7 @@ func Routable(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alph
 	case s.Running() == 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonRelayPodsNotRunning,
+			Reason: pylonv1alpha1.L2RoutableReasonNoReplicas,
 			Message: fmt.Sprintf("Relay Deployment %q has no running pods (%d desired), so nothing announces the pool; check its pods and events",
 				st.RelayDeploymentName, st.RelayDesiredReplicas),
 		}
@@ -777,7 +777,7 @@ func Routable(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alph
 //
 // noSeries is L2Routable while no running relay pod exports the l2_relay_*
 // series (every running pod's reading is known): Unknown with Pending until
-// NotAppliedGrace after graceStart, then False with ProxyNotStarted. The relay
+// NotAppliedGrace after graceStart, then False with ProxyNotRunning. The relay
 // registers its series as it starts, so a pod that serves metrics without
 // them runs another binary: the Pylon image lacks pylon-relay.
 func noSeries(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
@@ -789,11 +789,11 @@ func noSeries(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alph
 	until := since.Add(NotAppliedGrace)
 	if now.Before(until) {
 		return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if none does by %s",
-			waiting, pylonv1alpha1.L2RoutableReasonProxyNotStarted, until.UTC().Format(time.RFC3339)))
+			waiting, pylonv1alpha1.L2RoutableReasonProxyNotRunning, until.UTC().Format(time.RFC3339)))
 	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
-		Reason: pylonv1alpha1.L2RoutableReasonProxyNotStarted,
+		Reason: pylonv1alpha1.L2RoutableReasonProxyNotRunning,
 		Message: fmt.Sprintf("No relay pod exports the l2_relay_* series %s after %s: the relay container runs %q, but serves no relay metrics on port %d. "+
 			"Check that the Pylon image contains %s and the relay pods' logs",
 			NotAppliedGrace, since.UTC().Format(time.RFC3339), transport.RelayCommand, transport.RelayHTTPPort, transport.RelayCommand),

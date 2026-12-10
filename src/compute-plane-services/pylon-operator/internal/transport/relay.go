@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -134,17 +135,15 @@ func (r *Reconciler) ensureRelayRole(ctx context.Context, ep *pylonv1alpha1.Infe
 }
 
 // ensureRelayRoleBinding creates the relay's RoleBinding, or restores its
-// subjects. Its roleRef is immutable: a binding that names another Role is
-// deleted and created by the next reconcile.
+// subjects. Its roleRef is immutable and the operator may not delete a
+// RoleBinding (least privilege, D-DEP-14): a binding of the endpoint that names
+// another Role is a Problem, whose message says to delete it.
 func (r *Reconciler) ensureRelayRoleBinding(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (*Problem, bool, error) {
 	desired := RelayRoleBinding(ep)
 	existing := &rbacv1.RoleBinding{}
 	if err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing); err == nil &&
 		metav1.IsControlledBy(existing, ep) && existing.RoleRef != desired.RoleRef {
-		if err := r.client.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
-			return nil, false, fmt.Errorf("deleting RoleBinding %q to change its roleRef: %w", desired.Name, err)
-		}
-		return nil, true, nil
+		return conflict("RoleBinding", desired.Name, "has another roleRef, which cannot be changed; delete it and the operator creates it again"), false, nil
 	}
 	return ensureOwned(ctx, r, ep, "RoleBinding", desired, func() *rbacv1.RoleBinding { return &rbacv1.RoleBinding{} },
 		func(existing, desired *rbacv1.RoleBinding) bool {
@@ -184,30 +183,78 @@ func (r *Reconciler) ensureFeedNetworkPolicy(ctx context.Context, ep *pylonv1alp
 		})
 }
 
+// FeedCertificateGrace is how long a feed certificate Secret may be missing,
+// for a pool whose pods are rendered with their feed, before the pods are
+// rendered without it. A brief loss (a cert-manager Certificate recreated, a
+// manual replace) then rolls nothing, twice.
+const FeedCertificateGrace = 2 * time.Minute
+
+// feedState is what Reconcile decided about the accounting feed.
+type feedState struct {
+	// checked is true when the Secret was looked for in this reconcile.
+	checked bool
+	// exists is true when the Secret exists.
+	exists bool
+	// render is true when the pods are rendered with their feed settings.
+	render bool
+	// missingSince is when the Secret was first found missing while the pods
+	// were rendered with the feed; zero while it exists, or when the pods were
+	// never rendered with it.
+	missingSince time.Time
+}
+
 // D-PXY-15 (SRD PXY-07), D-SEC-03 (SRD PSA-02): the feed certificate is a
-// prerequisite the platform provides.
+// prerequisite the platform provides, and a pod never waits for it.
 //
-// checkFeedCertificate returns the FeedCertificateMissing Problem while the
-// Secret pylon-<name>-l2-feed-tls does not exist, from a metadata-only read
-// (the operator never reads the certificate or the key). The transport and
-// relay Deployments are then neither created nor updated: a pod that mounts a
-// missing Secret never starts. A Secret that appears later wakes the endpoint
-// through the controller's metadata watch on Secrets.
-func (r *Reconciler) checkFeedCertificate(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (*Problem, bool, error) {
+// checkFeedCertificate looks for the Secret pylon-<name>-l2-feed-tls from a
+// metadata-only read (the operator never reads the certificate or the key),
+// and decides how the pods are rendered, recording it in fs:
+//   - it exists: the pods are rendered with their feed;
+//   - it is missing and the pool was never wired (no Deployment of the
+//     endpoint exists): the FeedCertificateMissing Problem, and nothing is
+//     created;
+//   - it is missing and the pool is wired: the pods keep their feed for
+//     FeedCertificateGrace after it was first found missing (status.l2.feedCertificate
+//     and feedCertificateMissingSince, so a brief loss rolls nothing), then
+//     they are rendered without it. They start and keep serving without a
+//     feed (degraded: the relay publishes no pool totals) instead of waiting
+//     in ContainerCreating for a Secret that is not there, and roll again when
+//     the Secret exists. A pool wired by an operator before the feed has no
+//     feed in its pods, so it is rendered without at once.
+//
+// A Secret that appears later wakes the endpoint through the controller's
+// metadata watch on Secrets.
+func (r *Reconciler) checkFeedCertificate(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, wired bool, fs *feedState) (*Problem, bool, error) {
 	secret := &metav1.PartialObjectMetadata{}
 	secret.SetGroupVersionKind(corev1.SchemeGroupVersion.WithKind("Secret"))
 	err := r.client.Get(ctx, client.ObjectKey{Namespace: ep.Namespace, Name: FeedCertificateSecretName(ep)}, secret)
 	switch {
-	case apierrors.IsNotFound(err):
+	case err == nil:
+		*fs = feedState{checked: true, exists: true, render: true}
+		return nil, false, nil
+	case !apierrors.IsNotFound(err):
+		return nil, false, fmt.Errorf("reading the feed certificate Secret %q: %w", FeedCertificateSecretName(ep), err)
+	}
+	fs.checked = true
+	if !wired {
 		return &Problem{
 			Reason: pylonv1alpha1.L2AcceptedReasonFeedCertificateMissing,
 			Message: fmt.Sprintf("Secret %q (keys %s and %s, a certificate for %s.%s.svc issued by the CA in the feed CA bundle) does not exist; "+
-				"the platform or cert-manager provides it, and the transport and relay Deployments are not created or updated until it exists",
+				"the platform or cert-manager provides it, and neither Deployment is created until it exists",
 				FeedCertificateSecretName(ep), FeedCertFile, FeedKeyFile, ServiceName(ep), ep.Namespace),
 		}, false, nil
-	case err != nil:
-		return nil, false, fmt.Errorf("reading the feed certificate Secret %q: %w", FeedCertificateSecretName(ep), err)
 	}
+	status := ep.Status.L2
+	if status == nil || !status.FeedCertificate {
+		// The pods have no feed: nothing to keep.
+		return nil, false, nil
+	}
+	now := r.now()
+	fs.missingSince = now.Truncate(time.Second)
+	if status.FeedCertificateMissingSince != nil {
+		fs.missingSince = status.FeedCertificateMissingSince.Time
+	}
+	fs.render = now.Before(fs.missingSince.Add(FeedCertificateGrace))
 	return nil, false, nil
 }
 
@@ -215,8 +262,8 @@ func (r *Reconciler) checkFeedCertificate(ctx context.Context, ep *pylonv1alpha1
 // operator wrote for an endpoint of ep's name and namespace, whichever
 // endpoint (UID) it was written for.
 func isFeedBindingOf(b *rbacv1.ClusterRoleBinding, ep *pylonv1alpha1.InferenceEndpoint) bool {
-	l := b.GetLabels()
-	return l[config.ManagedByLabel] == config.ManagedBy && l[LabelOwnerName] == ep.Name && l[LabelOwnerNamespace] == ep.Namespace
+	a := b.GetAnnotations()
+	return b.GetLabels()[config.ManagedByLabel] == config.ManagedBy && a[AnnotationOwnerName] == ep.Name && a[AnnotationOwnerNamespace] == ep.Namespace
 }
 
 // D-PXY-15 (SRD PXY-07), D-SEC-03 (SRD PSA-02), D-DEP-14 (SRD MDL-18): the
@@ -270,7 +317,7 @@ func (r *Reconciler) ensureFeedBinding(ctx context.Context, ep *pylonv1alpha1.In
 	if updated.Annotations == nil {
 		updated.Annotations = map[string]string{}
 	}
-	updated.Annotations[AnnotationOwnerUID] = string(ep.UID)
+	maps.Copy(updated.Annotations, desired.Annotations)
 	if err := r.client.Patch(ctx, updated, client.MergeFrom(existing)); err != nil {
 		return nil, false, fmt.Errorf("updating ClusterRoleBinding %q: %w", desired.Name, err)
 	}

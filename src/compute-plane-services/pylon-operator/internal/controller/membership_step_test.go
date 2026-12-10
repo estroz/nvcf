@@ -375,7 +375,7 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 // D-DEP-12 (SRD MDL-16, OBS-11): a relay container that serves metrics without
 // the l2_relay_* series does not run pylon-relay. That is no Stargate problem:
 // Pending for three minutes after the generation was declared, then
-// ProxyNotStarted with one Warning, never NotMember. Read through the real
+// ProxyNotRunning with one Warning, never NotMember. Read through the real
 // scrape.
 func TestRelayWithoutSeries(t *testing.T) {
 	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
@@ -387,20 +387,20 @@ func TestRelayWithoutSeries(t *testing.T) {
 	f.now = declaredAt.Add(RedeclarationGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		"No relay pod exports the l2_relay_* series yet. L2Routable is False with reason ProxyNotStarted if none does by "+
+		"No relay pod exports the l2_relay_* series yet. L2Routable is False with reason ProxyNotRunning if none does by "+
 			declaredAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
-	assert.Empty(t, conditionEvents(f.events(), "NotMember", "ProxyNotStarted"))
+	assert.Empty(t, conditionEvents(f.events(), "NotMember", "ProxyNotRunning"))
 
 	f.now = declaredAt.Add(membership.NotAppliedGrace)
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ProxyNotStarted", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ProxyNotRunning", "")
 	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, `runs "pylon-relay", but serves no relay metrics on port 8080`)
-	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason ProxyNotStarted")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason ProxyNotRunning")
 	f.now = f.now.Add(time.Hour)
 	f.mustReconcile()
 	events := f.events()
-	assert.Len(t, conditionEvents(events, "ProxyNotStarted"), 1)
+	assert.Len(t, conditionEvents(events, "ProxyNotRunning"), 1)
 	assert.Empty(t, conditionEvents(events, "NotMember"), "never blamed on Stargate")
 
 	// The right image rolls out and the relay joins.
@@ -500,7 +500,7 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	declaredAt := f.endpoint().Status.L2.DeclaredAt
 	require.NotNil(t, declaredAt)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		fmt.Sprintf("The pool was declared at generation %d at %s; the relay pods have not rejoined in the latest read (RelayPodsNotRunning: "+
+		fmt.Sprintf("The pool was declared at generation %d at %s; the relay pods have not rejoined in the latest read (NoReplicas: "+
 			"Relay Deployment \"pylon-llama-l2-relay\" has no running pods (2 desired), so nothing announces the pool; check its pods and events). "+
 			"L2Routable reports what the pods show once a read shows a member, at the latest at %s",
 			testGeneration, declaredAt.UTC().Format(time.RFC3339), declaredAt.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
@@ -509,7 +509,7 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	f.now = f.now.Add(RedeclarationGrace - time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
-	assert.Empty(t, conditionEvents(f.events(), "RelayPodsNotRunning", "NotRoutable", "Pending"), "no Warning while the first pods start")
+	assert.Empty(t, conditionEvents(f.events(), "NoReplicas", "NotRoutable", "Pending"), "no Warning while the first pods start")
 
 	// A member ends it: True, with a Normal event.
 	m.set(members(map[string]bool{"sg-0": true}))
@@ -533,8 +533,8 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	h.mustReconcile()
 	h.now = h.now.Add(RedeclarationGrace)
 	h.mustReconcile()
-	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "RelayPodsNotRunning", "")
-	assert.Len(t, conditionEvents(h.events(), "RelayPodsNotRunning"), 1)
+	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NoReplicas", "")
+	assert.Len(t, conditionEvents(h.events(), "NoReplicas"), 1)
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): with a Problem (here the L2 CA missing)
@@ -677,7 +677,7 @@ func TestMembershipStepIgnoresPodsOutsideTheRelay(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
 	f.now = f.now.Add(RedeclarationGrace)
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "RelayPodsNotRunning", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NoReplicas", "")
 	assert.Empty(t, f.endpoint().Status.L2.Replicas)
 }
 

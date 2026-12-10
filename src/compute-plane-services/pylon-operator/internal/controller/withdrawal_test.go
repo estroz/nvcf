@@ -744,12 +744,12 @@ func TestRedeclarationIsPending(t *testing.T) {
 		f.now = f.now.Add(time.Second)
 		assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
-		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "the relay pods have not rejoined in the latest read (RelayPodsNotRunning: ")
+		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "the relay pods have not rejoined in the latest read (NoReplicas: ")
 		m.set(withdrawn("", 0))
 		f.now = f.now.Add(time.Second)
 		f.mustReconcile()
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
-		assert.Empty(t, conditionEvents(f.events(), "RelayPodsNotRunning", "Pending", "NotMember", "NotRoutable"), "no Warning in the window")
+		assert.Empty(t, conditionEvents(f.events(), "NoReplicas", "Pending", "NotMember", "NotRoutable"), "no Warning in the window")
 
 		// A member: reported at once, and the window ends.
 		m.set(withdrawn("", 0, "sg-0"))

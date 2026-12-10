@@ -55,6 +55,10 @@ MDL-07, MDL-20, SLO-07, PSA-02, PSA-06, PSA-08 to PSA-11, OBS-11.
   (one membership path per pool), `PoolDrainDeadline`
 - Wire types: pool-link `wire::control` and `wire::protocol` (re-exported by
   `stargate-protocol`), `state::PoolShare`, `names`
+- Tests: `tunnel/control_tests.rs` (in-test relay and proxies on the wire
+  types), `tests/suite/pool_relay.rs` (pool-link's relay, feed and tunnel
+  client), `tests/suite/pylon_pool_path.rs` (real Pylon and the Pylon relay,
+  [Pylon pool path](pylon-pool-path.md), [Pylon relay](pylon-relay.md))
 
 ## Identities
 

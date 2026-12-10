@@ -457,6 +457,6 @@ The relay's Deployment, ServiceAccount, Role and settings are on
 - Several engine endpoints per Pylon (Pylon never picks a replica, D-PXY-08).
 - HTTP/3 and WebTransport, which stay on the legacy path.
 - Bazel: pool-link is a Cargo path dependency in this POC.
-- `crates/stargate/tests/suite/pylon_pool_path.rs` (real Stargate against real
-  Pylon) still drives the removed relay role; it moves to the Pylon relay with
-  Stargate's protocol 4 work.
+- Bazel: `crates/stargate/tests/suite/pylon_pool_path.rs` (real Stargate, real
+  Pylon and the Pylon relay, end to end on protocol 4) runs under Cargo only;
+  `pylon-relay` is a Cargo dev-dependency of the stargate crate.

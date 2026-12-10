@@ -3129,7 +3129,7 @@ async fn closed_direct_quic_connection_recovers_on_hot_path() {
     finish_stargate(handle).await;
 }
 
-// D-SG-17 (SRD PER-10, OVL-06): a request whose body exceeds the per-request buffer cap is
+// D-SG-17 (SRD PER-10): a request whose body exceeds the per-request buffer cap is
 // refused with 413 before any pool is asked.
 #[tokio::test]
 async fn replay_body_over_limit_returns_413() {
@@ -3156,7 +3156,7 @@ async fn replay_body_over_limit_returns_413() {
     fixture.shutdown().await;
 }
 
-// D-SG-17 (SRD PER-10, OVL-06): a chunked body that outgrows the per-request buffer cap is
+// D-SG-17 (SRD PER-10): a chunked body that outgrows the per-request buffer cap is
 // dropped from the buffer, so a retry that needs it ends in 413.
 #[tokio::test]
 async fn chunked_replay_overflow_records_413_request_metric() {
@@ -4440,7 +4440,7 @@ async fn decision_routes_enforce_required_headers_without_upstream_call() {
     fixture.shutdown().await;
 }
 
-// D-SG-17 (SRD PER-10, OVL-06): a declared body over the default 64 MiB cap gets 413 before
+// D-SG-17 (SRD PER-10): a declared body over the default 64 MiB cap gets 413 before
 // any body byte is read, on the decision routes.
 #[tokio::test]
 async fn decision_routes_reject_content_length_over_replay_limit_with_413() {

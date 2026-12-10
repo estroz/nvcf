@@ -2385,7 +2385,7 @@ async fn a_pool_with_an_unknown_backend_kind_is_never_routable() {
     server.shutdown();
 }
 
-// D-SG-17 (SRD SEC-L2-08), D-API-04: a handshake larger than the 64 KiB cap is refused from its
+// D-SG-17 (SRD SEC-L2-08), D-API-04 (SRD PXY-01, SVC-04): a handshake larger than the 64 KiB cap is refused from its
 // segment table, before its body is read: the peer sends only the table, and the connection
 // still ends at once (without the cap Stargate would wait for the missing bytes).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

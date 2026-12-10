@@ -127,7 +127,7 @@ pub(in crate::http_proxy) enum ReplayReadiness {
 }
 
 impl ReplayableRequestBody {
-    // D-SG-17 (SRD PER-10, OVL-06): a body that declares more than `max_bytes` (the 64 MiB
+    // D-SG-17 (SRD PER-10): a body that declares more than `max_bytes` (the 64 MiB
     // `max_replay_body_bytes` by default, above the gateways' 50 MiB) is refused with `413`
     // before any byte is read. A chunked body is not refused here: it streams, and its replay
     // buffer is dropped when it passes `max_bytes` (`ReplayBufferState::append`), so memory per
@@ -423,7 +423,7 @@ impl ReplayBufferState {
             {
                 tail.extend_from_slice(chunk);
             }
-            // D-SG-17 (SRD PER-10, OVL-06): past `max_bytes` the buffered bytes are freed and the
+            // D-SG-17 (SRD PER-10): past `max_bytes` the buffered bytes are freed and the
             // request can no longer be replayed (a retry then ends in `413`).
             ReplayBufferState::Buffering { .. } => *self = ReplayBufferState::PayloadTooLarge,
             ReplayBufferState::Complete { .. } => {
@@ -518,7 +518,7 @@ mod tests {
         assert_eq!(replayed_again_bytes, Bytes::from_static(b"complete"));
     }
 
-    // D-SG-17 (SRD PER-10, OVL-06): past the cap the buffered bytes are freed and the buffer
+    // D-SG-17 (SRD PER-10): past the cap the buffered bytes are freed and the buffer
     // stays unusable, so memory per request is bounded.
     #[tokio::test]
     async fn streamed_replay_overflow_releases_buffer_and_stays_terminal() {
@@ -571,7 +571,7 @@ mod tests {
         );
     }
 
-    // D-SG-17 (SRD PER-10, OVL-06): a declared length over the cap is refused with 413.
+    // D-SG-17 (SRD PER-10): a declared length over the cap is refused with 413.
     #[test]
     fn replay_body_rejects_content_length_above_limit() {
         let mut headers = HeaderMap::new();

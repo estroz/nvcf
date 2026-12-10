@@ -94,6 +94,9 @@ pub(super) fn input_work_admission_rejection_reason(
     }
 }
 
+// D-SG-16 (SRD OVL-01): the other local capacity refusal: with `max_input_work_seconds` set, a
+// request whose input-work estimate exceeds it is refused before any load policy runs (any
+// algorithm), with the same 503 `overloaded_error`, whatever its wait budget.
 pub(super) fn input_work_admission_rejection_response(
     metrics: &StargateMetrics,
     target: &RoutingTargetKey,

@@ -163,7 +163,7 @@ Optional trusted headers:
 | Header | Meaning |
 | --- | --- |
 | `x-routing-key` | Authenticated routing scope. Omit for unscoped. |
-| `x-routing-scope` | Routing scope of the caller's account, for example `ec` or `global`. With `--enforce-routing-scope`, Stargate routes every attempt only to pools whose cluster serves that scope (issuer registry `scopes`); absent means `ec`. Read only with `--require-upstream-auth`. See [Pool and upstream authentication](pool-authentication.md#routing-scope). |
+| `x-routing-scope` | Routing scope of the caller's account, for example `ec` or `global`. With `--enforce-routing-scope`, Stargate routes every attempt only to pools whose cluster serves that scope (issuer registry `scopes`); absent, or sent more than once, means `ec`. Set it, do not append it. Read only with `--require-upstream-auth`. See [Pool and upstream authentication](pool-authentication.md#routing-scope). |
 | `x-routing-method` | Request-scoped load-balancer override, only for methods allowed by Stargate config, optionally with expression parameters. See [routing expressions](load-balancer-configuration.md#routing-expressions). |
 | `x-cache-affinity-key` | Opaque cache/prefix identity. Required by some LB configs. |
 | `x-priority` | Unsigned priority rank; lower is more urgent. Omit when no priority is resolved. |
@@ -334,7 +334,12 @@ than the last. When that wait ends, Stargate returns `504` and drops the tunnel
 stream. Pylon then cancels the engine request, as it does when the caller
 disconnects; it also cancels at the deadline Stargate sends in
 `x-stargate-deadline-ms` on its own, so the engine request ends even if the
-stream stop is lost.
+stream stop is lost. Pylon answers that case, and a request whose deadline has
+already passed on arrival (its clock may run ahead of Stargate's), with a
+retryable `504` refusal (`queue_deadline`), so Stargate can still try another
+pool within its own deadline; Pylon counts these in
+`pylon_retryable_responses_total{reason="queue_deadline"}`. A stream that
+cannot even be opened before the deadline is answered `504` too.
 This works over raw QUIC tunnels, direct or through `stargate-k8s-router`, and
 over direct WebTransport tunnels. After the engine returns headers, Pylon waits
 up to `--pylon-first-output-timeout-ms` (default 300000) for the first streamed

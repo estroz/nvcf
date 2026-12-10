@@ -341,13 +341,21 @@ included, is limited to the pools in the request's routing scope:
 
 - The request's scope is the gateway's `x-routing-scope` (trimmed,
   lowercased), read only from a request that passed upstream authentication.
-  Without it the scope is `ec`, the most restrictive, counted in
-  `<prefix>routing_scope_defaulted_total`.
+  Without it the scope is `ec`, the most restrictive. A header sent more than
+  once, or a blank or non-ASCII value, also means `ec`: Stargate never picks
+  one of several values. Defaults are counted in
+  `<prefix>routing_scope_defaulted_total{reason}` (`absent`, `untrusted`,
+  `unusable`, `repeated`).
 - A pool is in scope `s` when its cluster's registry entry sets the attribute
-  `s` to `"true"` (names and value compared without case). The cluster is the
+  `s` to `"true"` (names and value compared without case; an entry that names
+  `s` in several cases must set every one to `"true"`). The cluster is the
   first segment of the pool ID. A pool without a pool ID (legacy worker-token
   registration) is in no scope. The registry is read on every attempt, so a
   reload applies at once.
+- With no registry cluster serving any scope, every request would be refused.
+  `--production-config-check` then refuses to start; without it Stargate logs
+  an error at startup (and when a routing attempt first sees such a registry
+  revision) and exports `<prefix>routing_scope_clusters` as 0.
 - When the model has pools but none is in scope, the request is refused with
   `404 no_eligible_candidates`, as for an unknown model, and counted in
   `<prefix>routing_scope_refusals_total`. A retry or a last-pool hint never
@@ -385,7 +393,8 @@ labels.
 - `--worker-auth-endpoint` is not `https://` (D-SEC-08 requires verified TLS);
 - any registry JWKS URL is not `https` (also enforced on every reload);
 - `--require-upstream-auth` is not set;
-- `--enforce-routing-scope` is not set;
+- `--enforce-routing-scope` is not set, or it is set and no registry cluster
+  serves a routing scope (checked after the registry loads);
 - `--quic-insecure` is set;
 - the reverse tunnel listener has no `--tls-cert-path` (self-signed
   certificate);

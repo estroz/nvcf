@@ -2192,6 +2192,9 @@ async fn assert_missing_model_rejected(
 
 // D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): the required inputs (request ID, model, input
 // tokens) are enforced on every supported endpoint.
+// D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): `x-model` is the only required header (400 without
+// it); a request without `x-request-id` or `x-input-tokens` is served with Stargate's defaults (a
+// UUIDv7, and an estimate from the body length). Both used to be 400.
 #[tokio::test]
 async fn supported_endpoint_required_proxy_headers_are_enforced() {
     let mut fixture = ProxyFixture::start("test-sg-required-headers").await;
@@ -2239,11 +2242,18 @@ async fn supported_endpoint_required_proxy_headers_are_enforced() {
                 .send()
                 .await
                 .expect("required header request failed");
+            let expected = if missing_header == "x-model" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
             assert_eq!(
                 resp.status(),
-                StatusCode::BAD_REQUEST,
-                "{endpoint} missing {missing_header} should return 400"
+                expected,
+                "{endpoint} missing {missing_header}"
             );
+            assert!(resp.headers().contains_key("x-request-id"));
+            let _ = resp.bytes().await;
         }
     }
 
@@ -3856,7 +3866,8 @@ async fn pulsar_missing_input_tokens_header_returns_400() {
         .await;
 }
 
-// D-SG-03 (SRD ING-09): the first-byte deadline (`--quic-request-timeout-ms`) answers 504.
+// D-SG-03 (SRD ING-09): the first-byte deadline (here `--quic-request-timeout-ms`, without a
+// header or model default) answers 504.
 // D-SG-05 (SRD ING-10): the timed-out attempt is abandoned and the engine request cancelled
 // within the slow engine's remaining time (about 600 ms here).
 #[tokio::test]
@@ -4404,11 +4415,14 @@ async fn exercise_decision_route_contract(
     backend.task.abort();
 }
 
+// D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): on the decision routes too, only a missing
+// `x-model` is refused before the upstream; without `x-input-tokens` or `x-request-id` the request
+// is served with Stargate's defaults.
 #[tokio::test]
 async fn decision_routes_enforce_required_headers_without_upstream_call() {
     let mut fixture = ProxyFixture::start("test-sg-decision-headers").await;
     for (path, model) in DECISION_ROUTES {
-        let backend = start_decision_backend(path).await;
+        let mut backend = start_decision_backend(path).await;
         register_http_backend(
             &mut fixture,
             &format!("decision-headers-{}", &path[4..]),
@@ -4436,21 +4450,30 @@ async fn decision_routes_enforce_required_headers_without_upstream_call() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "{path} without {missing}"
-            );
-            assert_eq!(
-                response_header(&response, "x-stargate-error-code"),
-                Some("invalid_request"),
-                "{path} without {missing}"
-            );
+            if missing == "x-model" {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{path} without {missing}"
+                );
+                assert_eq!(
+                    response_header(&response, "x-stargate-error-code"),
+                    Some("invalid_request"),
+                    "{path} without {missing}"
+                );
+            } else {
+                assert!(
+                    response.status().is_success(),
+                    "{path} without {missing}: {}",
+                    response.status()
+                );
+                backend.captures.recv().await.unwrap();
+            }
         }
         assert_eq!(
             backend.hits.load(Ordering::SeqCst),
-            0,
-            "{path}: upstream must not run when a required header is missing"
+            2,
+            "{path}: upstream runs only for the requests with a model"
         );
         backend.task.abort();
     }

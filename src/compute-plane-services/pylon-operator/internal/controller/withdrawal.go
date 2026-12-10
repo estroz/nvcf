@@ -25,11 +25,10 @@ import (
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/membership"
-	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
 // withdrawal is the progress of a pool's withdrawal, from the latest
-// membership snapshot of its transport pods.
+// membership snapshot of its relay pods, which carry it (D-PRL-09).
 type withdrawal struct {
 	snap membership.Snapshot
 	// generation is the generation being withdrawn; 0 when unknown.
@@ -37,18 +36,19 @@ type withdrawal struct {
 	// fresh is true when the snapshot's read began after the withdrawal
 	// did; an older one proves nothing.
 	fresh bool
-	// notLeft are the running pods scraped in this read that have not left
-	// the pool (membership.Sample.Left).
+	// notLeft are the running relay pods scraped in this read that have not
+	// left the pool (membership.Sample.Left).
 	notLeft []string
-	// members are the Stargate replicas some pod is still a member of.
-	members []string
+	// members is the largest number of Stargate replicas that count a relay
+	// pod a member (the relay does not name them).
+	members int
 	// unscraped is the number of running pods whose metrics this read could
 	// not get; each may not have left.
 	unscraped int
 }
 
 // D-DEP-13 (SRD MDL-17, PRL-02): a pool is withdrawn when every running
-// transport pod is known, from a read after the withdrawal began, to have
+// relay pod is known, from a read after the withdrawal began, to have
 // left it: withdrawn at the generation being withdrawn, or never declared,
 // where it exports the withdrawal gauges; a member of no Stargate replica
 // where it does not.
@@ -73,13 +73,13 @@ func freshAfter(t time.Time) time.Time {
 	return t.Truncate(time.Second).Add(time.Second)
 }
 
-// readWithdrawal takes the latest snapshot of ep's transport pods for the
+// readWithdrawal takes the latest snapshot of ep's relay pods for the
 // withdrawal of generation, whose reads count from start. It never waits on
 // the network. A read begun before pool.json was removed never reaches it:
 // the removal invalidates the endpoint's snapshot just before its update
 // (MembershipReader.Invalidate).
 func readWithdrawal(ctx context.Context, reader MembershipReader, ep *pylonv1alpha1.InferenceEndpoint, start time.Time, interval time.Duration, generation int64) withdrawal {
-	snap, at, ok := reader.Latest(ctx, endpointKey(ep), transportTarget(ep, transport.DeploymentName(ep), transport.PodLabels(ep)), interval)
+	snap, at, ok := reader.Latest(ctx, endpointKey(ep), relayTarget(ep), interval)
 	w := withdrawal{snap: snap, generation: generation, fresh: ok && !at.Before(start)}
 	if w.fresh {
 		w.notLeft, w.members, w.unscraped = snap.NotLeft(generation), snap.Members(), snap.Unscraped()
@@ -91,11 +91,11 @@ func readWithdrawal(ctx context.Context, reader MembershipReader, ep *pylonv1alp
 // names its start.
 func (w withdrawal) progress(since string) string {
 	if !w.fresh {
-		return "no read of the transport pods' metrics has completed since " + since
+		return "no read of the relay pods' metrics has completed since " + since
 	}
-	return fmt.Sprintf("%d of %d running transport pods have not left the pool withdrawn at generation %d (members of %d Stargate replicas), "+
+	return fmt.Sprintf("%d of %d running relay pods have not left the pool withdrawn at generation %d (the best is a member of %d Stargate replicas), "+
 		"and the metrics of %d running pods could not be read",
-		len(w.notLeft), w.snap.Running(), w.generation, len(w.members), w.unscraped)
+		len(w.notLeft), w.snap.Running(), w.generation, w.members, w.unscraped)
 }
 
 // requeue is the delay to the next look at a withdrawal that ends at

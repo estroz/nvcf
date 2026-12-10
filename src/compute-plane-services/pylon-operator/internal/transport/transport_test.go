@@ -39,6 +39,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -84,7 +86,21 @@ type fixture struct {
 	fail func(op, kind, namespace string) error
 }
 
+// feedSecret is the feed certificate Secret of an endpoint, a prerequisite the
+// platform provides.
+func feedSecret(ep *pylonv1alpha1.InferenceEndpoint) *corev1.Secret {
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ep.Namespace, Name: FeedCertificateSecretName(ep)}}
+}
+
+// newFixture returns a fixture with objs and the feed certificate Secrets of the
+// test endpoints "llama" and "mistral"; newBareFixture has none.
 func newFixture(t *testing.T, cfg config.Config, objs ...client.Object) *fixture {
+	t.Helper()
+	secrets := []client.Object{feedSecret(endpoint()), feedSecret(endpointNamed(testNamespace, "mistral", "uid-mistral"))}
+	return newBareFixture(t, cfg, append(secrets, objs...)...)
+}
+
+func newBareFixture(t *testing.T, cfg config.Config, objs ...client.Object) *fixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
@@ -138,6 +154,16 @@ func kindOf(obj client.Object) string {
 		return "ServiceAccount"
 	case *corev1.ConfigMap:
 		return "ConfigMap"
+	case *corev1.Service:
+		return "Service"
+	case *rbacv1.Role:
+		return "Role"
+	case *rbacv1.RoleBinding:
+		return "RoleBinding"
+	case *rbacv1.ClusterRoleBinding:
+		return "ClusterRoleBinding"
+	case *networkingv1.NetworkPolicy:
+		return "NetworkPolicy"
 	}
 	return fmt.Sprintf("%T", obj)
 }
@@ -215,6 +241,13 @@ func (f *fixture) deployment(ep *pylonv1alpha1.InferenceEndpoint) *appsv1.Deploy
 	return d
 }
 
+func (f *fixture) relayDeployment(ep *pylonv1alpha1.InferenceEndpoint) *appsv1.Deployment {
+	f.t.Helper()
+	d := &appsv1.Deployment{}
+	require.NoError(f.t, f.client.Get(context.Background(), client.ObjectKey{Namespace: ep.Namespace, Name: RelayName(ep)}, d))
+	return d
+}
+
 func (f *fixture) noDeployment(ep *pylonv1alpha1.InferenceEndpoint) {
 	f.t.Helper()
 	err := f.client.Get(context.Background(), client.ObjectKey{Namespace: ep.Namespace, Name: DeploymentName(ep)}, &appsv1.Deployment{})
@@ -265,19 +298,41 @@ func TestReconcileCreatesThePool(t *testing.T) {
 
 	st := f.reconcileWith(ep, decl)
 	assert.Equal(t, State{
-		DeploymentName:     "pylon-llama",
-		PodLabels:          map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
-		Seed:               "the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed)",
-		DesiredReplicas:    1,
-		Generation:         decl.Declaration.Generation,
-		DeclarationWritten: true,
+		DeploymentName:       "pylon-llama",
+		PodLabels:            map[string]string{NameLabel: "pylon", EndpointLabel: "llama"},
+		RelayDeploymentName:  "pylon-llama-l2-relay",
+		RelayPodLabels:       map[string]string{NameLabel: "pylon-relay", EndpointLabel: "llama"},
+		Seed:                 "the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed)",
+		DesiredReplicas:      1,
+		RelayDesiredReplicas: 2,
+		Generation:           decl.Declaration.Generation,
+		DeclarationWritten:   true,
 	}, st)
 	assert.Equal(t, []string{
 		"create ServiceAccount models/pylon-llama",
+		"create ServiceAccount models/pylon-llama-l2-relay",
 		"create ConfigMap models/pylon-llama-l2",
 		"create ConfigMap models/l2-ca",
+		"create Service models/pylon-llama",
+		"create Role models/pylon-llama-l2-relay",
+		"create RoleBinding models/pylon-llama-l2-relay",
+		"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
 		"create Deployment models/pylon-llama",
-	}, f.takeWrites(), "identity, declaration and CA exist before the pods that mount them")
+		"create Deployment models/pylon-llama-l2-relay",
+	}, f.takeWrites(), "identity, declaration, CA, roster and grants exist before the pods that need them; no NetworkPolicy unless the platform turns it on")
+
+	relay := f.relayDeployment(ep)
+	assert.Equal(t, RelayDeployment(ep, testConfig(), 2).Spec, relay.Spec)
+	assert.True(t, metav1.IsControlledBy(relay, ep))
+	svc := &corev1.Service{}
+	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Namespace: testNamespace, Name: "pylon-llama"}, svc))
+	assert.Equal(t, Service(ep).Spec, svc.Spec)
+	assert.True(t, metav1.IsControlledBy(svc, ep))
+	crb := &rbacv1.ClusterRoleBinding{}
+	require.NoError(t, f.client.Get(context.Background(), client.ObjectKey{Name: "pylon-l2-feed-models-pylon-llama"}, crb))
+	assert.Equal(t, FeedClusterRoleBinding(ep).Subjects, crb.Subjects)
+	assert.Empty(t, crb.OwnerReferences)
+	assert.Equal(t, string(testUID), crb.Annotations[AnnotationOwnerUID])
 
 	want := Deployment(ep, testConfig(), 1)
 	got := f.deployment(ep)
@@ -286,7 +341,7 @@ func TestReconcileCreatesThePool(t *testing.T) {
 	assert.Equal(t, want.Spec, got.Spec)
 
 	sa := f.serviceAccount(ep)
-	assert.Equal(t, ptr.To(false), sa.AutomountServiceAccountToken)
+	assert.Equal(t, ptr.To(true), sa.AutomountServiceAccountToken)
 	assert.Equal(t, objectLabels(ep), sa.Labels)
 	assert.True(t, metav1.IsControlledBy(sa, ep))
 
@@ -366,44 +421,60 @@ func TestReconcileTuningRewritesOnlyTheDeclaration(t *testing.T) {
 	}
 }
 
+// D-DEP-11 (SRD MDL-15): what rolls the Pylons, and whether it rolls the relay
+// too: the relay's environment carries the engine, the seed, the trust and
+// the image, not the Pylons' capacity or session header.
 func TestReconcileRollsOnRelevantChange(t *testing.T) {
 	tests := []struct {
-		name     string
-		mutate   func(*pylonv1alpha1.InferenceEndpoint, *config.Config)
-		wantArgs []string
+		name       string
+		mutate     func(*pylonv1alpha1.InferenceEndpoint, *config.Config)
+		wantArgs   []string
+		relayRolls bool
 	}{
 		{
-			name:     "service",
-			mutate:   func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Service.Name = "llama-v2" },
-			wantArgs: []string{"--upstream-http-base-url=http://llama-v2.models.svc.cluster.local:8000"},
+			name:       "service",
+			mutate:     func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Service.Name = "llama-v2" },
+			wantArgs:   []string{"--upstream-http-base-url=http://llama-v2.models.svc.cluster.local:8000"},
+			relayRolls: true,
 		},
 		{
-			name:     "port",
-			mutate:   func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Service.Port = 8080 },
-			wantArgs: []string{"--upstream-http-base-url=http://llama-nim.models.svc.cluster.local:8080"},
+			name:       "port",
+			mutate:     func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Service.Port = 8080 },
+			wantArgs:   []string{"--upstream-http-base-url=http://llama-nim.models.svc.cluster.local:8080"},
+			relayRolls: true,
 		},
 		{
-			name:     "health path",
-			mutate:   func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Health.Path = "/health" },
-			wantArgs: []string{"--upstream-health-path=/health"},
+			name:       "health path",
+			mutate:     func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) { ep.Spec.Health.Path = "/health" },
+			wantArgs:   []string{"--upstream-health-path=/health"},
+			relayRolls: true,
 		},
 		{
 			name: "image",
 			mutate: func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) {
 				c.PylonImage = "nvcr.io/nvidia/pylon:0.16.0"
 			},
+			relayRolls: true,
 		},
 		{
 			name: "seeds",
 			mutate: func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) {
 				c.L2.DiscoverySeed, c.L2.Seeds = "", []string{"stargate:50072=stargate"}
 			},
-			wantArgs: []string{"--l2-seed=stargate:50072=stargate"},
+			wantArgs:   []string{"--l2-seed=stargate:50072=stargate"},
+			relayRolls: true,
 		},
 		{
 			name:     "capacity",
 			mutate:   func(_ *pylonv1alpha1.InferenceEndpoint, c *config.Config) { c.L2.InputTPSCapacity = 1000 },
 			wantArgs: []string{"--initial-input-tps=1000"},
+		},
+		{
+			// D-PXY-08 (SRD PXY-14): a Pylon setting; the relay never reads it.
+			name: "session header",
+			mutate: func(ep *pylonv1alpha1.InferenceEndpoint, _ *config.Config) {
+				ep.Spec.L2 = &pylonv1alpha1.L2Spec{SessionHeader: "x-session-id"}
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -420,9 +491,14 @@ func TestReconcileRollsOnRelevantChange(t *testing.T) {
 			f.r = New(f.client, cfg)
 			st := f.reconcile(ep)
 
-			assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+			wantWrites := []string{"patch Deployment models/pylon-llama"}
+			if tt.relayRolls {
+				wantWrites = append(wantWrites, "patch Deployment models/pylon-llama-l2-relay")
+			}
+			assert.Equal(t, wantWrites, f.takeWrites())
 			d := f.deployment(ep)
 			assert.NotEqual(t, before, d.Spec.Template.Annotations[SpecHashAnnotation], "rolled")
+			assert.Equal(t, RelayDeployment(ep, cfg, RelayReplicas).Spec.Template, f.relayDeployment(ep).Spec.Template)
 			assert.Equal(t, Deployment(ep, cfg, 1).Spec.Template, d.Spec.Template)
 			for _, a := range tt.wantArgs {
 				assert.Contains(t, d.Spec.Template.Spec.Containers[0].Args, a)
@@ -502,17 +578,19 @@ func TestReconcileScalesToZeroOnModelNameMismatch(t *testing.T) {
 	setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
 	f.takeWrites()
 	st := f.reconcile(ep)
-	assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+	assert.Equal(t, []string{"patch Deployment models/pylon-llama", "patch Deployment models/pylon-llama-l2-relay"}, f.takeWrites(), "the relay stops with the transport")
 	assert.True(t, st.ScaledToZero)
 	assert.Equal(t, int32(0), st.DesiredReplicas)
+	assert.Equal(t, int32(0), st.RelayDesiredReplicas)
 	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
+	assert.Equal(t, int32(0), *f.relayDeployment(ep).Spec.Replicas)
 	assert.Equal(t, hash, f.deployment(ep).Spec.Template.Annotations[SpecHashAnnotation])
 	assert.Contains(t, f.configMap(testNamespace, "pylon-llama-l2").Data, l2.DeclarationKey)
 	verdict, ok := st.FastNegative()
 	require.True(t, ok)
 	assert.Equal(t, FastNegative{
 		Reason:  pylonv1alpha1.L2RoutableReasonScaledToZero,
-		Message: `Transport Deployment "pylon-llama" is scaled to zero while Ready is False with reason ModelNameMismatch`,
+		Message: `Transport Deployment "pylon-llama" and relay Deployment "pylon-llama-l2-relay" are scaled to zero while Ready is False with reason ModelNameMismatch`,
 	}, verdict)
 
 	// Still mismatched: nothing to write.
@@ -531,6 +609,7 @@ func TestReconcileScalesToZeroOnModelNameMismatch(t *testing.T) {
 		st = f.reconcile(ep)
 		assert.False(t, st.ScaledToZero, reason)
 		assert.Equal(t, int32(2), *f.deployment(ep).Spec.Replicas, reason)
+		assert.Equal(t, RelayReplicas, *f.relayDeployment(ep).Spec.Replicas, reason)
 		assert.Equal(t, hash, f.deployment(ep).Spec.Template.Annotations[SpecHashAnnotation], reason)
 		_, ok = st.FastNegative()
 		assert.False(t, ok, reason)
@@ -543,6 +622,7 @@ func TestReconcileCreatesScaledToZero(t *testing.T) {
 	setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
 	st := f.reconcile(ep)
 	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
+	assert.Equal(t, int32(0), *f.relayDeployment(ep).Spec.Replicas)
 	assert.True(t, st.ScaledToZero)
 }
 
@@ -561,11 +641,12 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, FastNegative{
 		Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
-		Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero",
+		Message: "L2Accepted is False, so the pool is not declared and the relay and the transport are scaled to zero",
 	}, verdict)
 
 	// Rendered, then refused (the routing key label was removed). While the
-	// pool is withdrawn the transport keeps running and nothing is written.
+	// pool is withdrawn the relay, which carries the withdrawal, and the
+	// transport keep running and nothing is written.
 	f.reconcile(ep)
 	f.setReadyReplicas(ep, 1)
 	before := f.configMap(testNamespace, "pylon-llama-l2").Data
@@ -573,6 +654,8 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	st = f.reconcileWithdrawing(ep)
 	assert.Empty(t, f.takeWrites())
 	assert.Equal(t, int32(1), *f.deployment(ep).Spec.Replicas)
+	assert.Equal(t, RelayReplicas, *f.relayDeployment(ep).Spec.Replicas, "D-DEP-13: the relay stays until its pool left L2")
+	assert.Equal(t, RelayReplicas, st.RelayDesiredReplicas)
 	assert.True(t, st.NotAccepted)
 	assert.True(t, st.Withdrawing)
 	assert.False(t, st.ScaledDown)
@@ -582,8 +665,9 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 
 	// Withdrawn: scaled to zero once; the declaration is the caller's.
 	st = f.reconcileWith(ep, nil)
-	assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+	assert.Equal(t, []string{"patch Deployment models/pylon-llama", "patch Deployment models/pylon-llama-l2-relay"}, f.takeWrites(), "both are scaled to zero together")
 	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
+	assert.Equal(t, int32(0), *f.relayDeployment(ep).Spec.Replicas)
 	assert.Equal(t, int32(1), st.ReadyReplicas)
 	assert.True(t, st.ScaledDown)
 	assert.False(t, st.Withdrawing)
@@ -609,7 +693,7 @@ func TestReconcileWithoutDeclaration(t *testing.T) {
 	setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
 	f.takeWrites()
 	st = f.reconcileWithdrawing(ep)
-	assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+	assert.Equal(t, []string{"patch Deployment models/pylon-llama", "patch Deployment models/pylon-llama-l2-relay"}, f.takeWrites())
 	assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
 	assert.False(t, st.Withdrawing)
 	assert.True(t, st.ScaledToZero)
@@ -709,7 +793,7 @@ func TestReconcileCA(t *testing.T) {
 		require.NotNil(t, st.Problem)
 		assert.Equal(t, Problem{
 			Reason:  pylonv1alpha1.L2AcceptedReasonCABundleMissing,
-			Message: "L2 CA ConfigMap pylon-operator/l2-ca not found; the transport Deployment is not created or updated until it exists",
+			Message: "L2 and feed CA ConfigMap pylon-operator/l2-ca not found; the transport and relay Deployments are not created or updated until it exists",
 		}, *st.Problem)
 		f.noDeployment(ep)
 		_, ok := st.FastNegative()
@@ -720,7 +804,15 @@ func TestReconcileCA(t *testing.T) {
 		f.takeWrites()
 		st = f.reconcile(ep)
 		assert.Nil(t, st.Problem)
-		assert.Equal(t, []string{"create ConfigMap models/l2-ca", "create Deployment models/pylon-llama"}, f.takeWrites())
+		assert.Equal(t, []string{
+			"create ConfigMap models/l2-ca",
+			"create Service models/pylon-llama",
+			"create Role models/pylon-llama-l2-relay",
+			"create RoleBinding models/pylon-llama-l2-relay",
+			"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
+			"create Deployment models/pylon-llama",
+			"create Deployment models/pylon-llama-l2-relay",
+		}, f.takeWrites())
 	})
 
 	t.Run("no ca.crt key", func(t *testing.T) {
@@ -729,7 +821,7 @@ func TestReconcileCA(t *testing.T) {
 		f := newFixture(t, testConfig(), cm)
 		st := f.reconcile(endpoint())
 		require.NotNil(t, st.Problem)
-		assert.Equal(t, "L2 CA ConfigMap pylon-operator/l2-ca has no ca.crt key; the transport Deployment is not created or updated until it exists", st.Problem.Message)
+		assert.Equal(t, "L2 and feed CA ConfigMap pylon-operator/l2-ca has no ca.crt key; the transport and relay Deployments are not created or updated until it exists", st.Problem.Message)
 	})
 
 	t.Run("ca.crt as binary data", func(t *testing.T) {
@@ -743,12 +835,19 @@ func TestReconcileCA(t *testing.T) {
 	t.Run("insecure needs none", func(t *testing.T) {
 		cfg := testConfig()
 		cfg.L2.CAConfigMap, cfg.L2.TLSInsecure = "", true
+		cfg.L2.FeedCAConfigMap, cfg.L2.FeedTLSInsecure = "", true
 		f := newFixture(t, cfg)
 		assert.Nil(t, f.reconcile(endpoint()).Problem)
 		assert.Equal(t, []string{
 			"create ServiceAccount models/pylon-llama",
+			"create ServiceAccount models/pylon-llama-l2-relay",
 			"create ConfigMap models/pylon-llama-l2",
+			"create Service models/pylon-llama",
+			"create Role models/pylon-llama-l2-relay",
+			"create RoleBinding models/pylon-llama-l2-relay",
+			"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
 			"create Deployment models/pylon-llama",
+			"create Deployment models/pylon-llama-l2-relay",
 		}, f.takeWrites())
 	})
 
@@ -790,6 +889,7 @@ func TestReconcileCA(t *testing.T) {
 	t.Run("in the operator namespace the source is mounted", func(t *testing.T) {
 		f := newFixture(t, testConfig(), caSource())
 		ep := endpointNamed(operatorNamespace, testName, testUID)
+		require.NoError(t, f.client.Create(context.Background(), feedSecret(ep)))
 		assert.Nil(t, f.reconcile(ep).Problem)
 		assert.NotContains(t, f.takeWrites(), "create ConfigMap pylon-operator/l2-ca")
 		assert.Empty(t, f.configMap(operatorNamespace, testCAConfigMap).OwnerReferences)
@@ -815,7 +915,7 @@ func TestReconcileCA(t *testing.T) {
 
 		setReady(ep, metav1.ConditionFalse, pylonv1alpha1.ReadyReasonModelNameMismatch)
 		st = f.reconcile(ep)
-		assert.Equal(t, []string{"patch Deployment models/pylon-llama"}, f.takeWrites())
+		assert.Equal(t, []string{"patch Deployment models/pylon-llama", "patch Deployment models/pylon-llama-l2-relay"}, f.takeWrites())
 		assert.Equal(t, int32(0), *f.deployment(ep).Spec.Replicas)
 		assert.Equal(t, int32(0), st.DesiredReplicas)
 	})
@@ -1128,7 +1228,7 @@ func TestReconcileRestoresDrift(t *testing.T) {
 	sa = f.serviceAccount(ep)
 	assert.Equal(t, "a", sa.Labels["team"], "foreign labels stay")
 	assert.Equal(t, config.ManagedBy, sa.Labels[config.ManagedByLabel])
-	assert.Equal(t, ptr.To(false), sa.AutomountServiceAccountToken)
+	assert.Equal(t, ptr.To(true), sa.AutomountServiceAccountToken)
 	assert.Equal(t, map[string]string{l2.DeclarationKey: want}, f.configMap(testNamespace, "pylon-llama-l2").Data)
 	got := f.deployment(ep).Labels
 	assert.Equal(t, "a", got["team"])
@@ -1147,10 +1247,16 @@ func TestReconcileReplacesDeploymentWithOtherSelector(t *testing.T) {
 	st := f.reconcile(ep)
 	assert.Equal(t, []string{
 		"create ServiceAccount models/pylon-llama",
+		"create ServiceAccount models/pylon-llama-l2-relay",
 		"create ConfigMap models/pylon-llama-l2",
 		"create ConfigMap models/l2-ca",
+		"create Service models/pylon-llama",
+		"create Role models/pylon-llama-l2-relay",
+		"create RoleBinding models/pylon-llama-l2-relay",
+		"create ClusterRoleBinding /pylon-l2-feed-models-pylon-llama",
 		"delete Deployment models/pylon-llama",
-	}, f.takeWrites())
+		"create Deployment models/pylon-llama-l2-relay",
+	}, f.takeWrites(), "the relay does not wait for the transport's replacement")
 	assert.Equal(t, int32(0), st.ReadyReplicas)
 	f.noDeployment(ep)
 
@@ -1172,7 +1278,7 @@ func TestReconcileErrors(t *testing.T) {
 		{name: "read Deployment", op: "get", kind: "Deployment", wantErr: `reading Deployment "pylon-llama": apiserver says no`},
 		{name: "read ServiceAccount", op: "get", kind: "ServiceAccount", wantErr: `reading ServiceAccount "pylon-llama": apiserver says no`},
 		{name: "read declaration", op: "get", kind: "Declaration", wantErr: `reading ConfigMap "pylon-llama-l2": apiserver says no`},
-		{name: "read CA source", op: "get", kind: "ConfigMap", namespace: operatorNamespace, wantErr: "reading L2 CA ConfigMap pylon-operator/l2-ca: apiserver says no"},
+		{name: "read CA source", op: "get", kind: "ConfigMap", namespace: operatorNamespace, wantErr: "reading L2 and feed CA ConfigMap pylon-operator/l2-ca: apiserver says no"},
 		{name: "read CA replica", op: "get", kind: "ConfigMap", namespace: testNamespace, wantErr: "reading ConfigMap models/l2-ca: apiserver says no"},
 		{name: "create ServiceAccount", op: "create", kind: "ServiceAccount", wantErr: `creating ServiceAccount "pylon-llama": apiserver says no`},
 		{name: "create declaration", op: "create", kind: "Declaration", wantErr: `creating ConfigMap "pylon-llama-l2": apiserver says no`},
@@ -1331,29 +1437,29 @@ func TestFastNegative(t *testing.T) {
 		{
 			name:  "not accepted",
 			state: State{DeploymentName: "d", NotAccepted: true},
-			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero"},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the relay and the transport are scaled to zero"},
 		},
 		{
 			name:  "not accepted while withdrawing, whatever the pods report",
 			state: State{DeploymentName: "d", NotAccepted: true, Withdrawing: true, DesiredReplicas: 1},
 			want: &FastNegative{
 				Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
-				Message: "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
-					"as L2Accepted describes, then it is scaled to zero",
+				Message: "L2Accepted is False, so the pool is not declared; the relay and the transport keep running while the relay pods leave the pool, " +
+					"as L2Accepted describes, then both are scaled to zero",
 			},
 		},
 		{
 			name:  "scaled to zero",
-			state: State{DeploymentName: "d", ScaledToZero: true},
+			state: State{DeploymentName: "d", RelayDeploymentName: "r", ScaledToZero: true},
 			want: &FastNegative{
 				Reason:  pylonv1alpha1.L2RoutableReasonScaledToZero,
-				Message: `Transport Deployment "d" is scaled to zero while Ready is False with reason ModelNameMismatch`,
+				Message: `Transport Deployment "d" and relay Deployment "r" are scaled to zero while Ready is False with reason ModelNameMismatch`,
 			},
 		},
 		{
 			name:  "not accepted comes first",
 			state: State{DeploymentName: "d", ScaledToZero: true, NotAccepted: true},
-			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero"},
+			want:  &FastNegative{Reason: pylonv1alpha1.L2RoutableReasonNotAccepted, Message: "L2Accepted is False, so the pool is not declared and the relay and the transport are scaled to zero"},
 		},
 	}
 	for _, tt := range tests {

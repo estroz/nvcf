@@ -34,6 +34,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -205,7 +207,7 @@ func (s *transportStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		case w.fresh:
 			// The pods withdrawing: what the latest read after the removal
 			// shows, as on deletion.
-			status.Stargates, status.Replicas = int32(len(w.members)), w.snap.Replicas()
+			status.Stargates, status.Replicas = int32(w.members), w.snap.Replicas()
 		}
 	}
 	return nil
@@ -297,7 +299,7 @@ func (s *transportStep) withdraw(ctx context.Context, rc *ReconcileContext, curr
 		case prior.Declared:
 			w.removed = true
 			rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawing,
-				"Removed %s from ConfigMap %q: %s; waiting until every transport pod has left the pool, at the latest until %s, then scaling the transport to zero",
+				"Removed %s from ConfigMap %q: %s; waiting until every relay pod has left the pool, at the latest until %s, then scaling the relay and the transport to zero",
 				l2.DeclarationKey, transport.DeclarationConfigMapName(ep), refusal.Reason, w.deadline.UTC().Format(time.RFC3339))
 		}
 	}
@@ -314,10 +316,10 @@ func (w *inPlaceWithdrawal) describe(rc *ReconcileContext, st transport.State) s
 	}
 	cm := transport.DeclarationConfigMapName(rc.Endpoint)
 	if st.Withdrawing {
-		return fmt.Sprintf("; the pool is withdrawn in place since %s (%s removed from ConfigMap %q) and the transport keeps running until every pod has left it, at the latest until %s: %s",
+		return fmt.Sprintf("; the pool is withdrawn in place since %s (%s removed from ConfigMap %q) and the relay and the transport keep running until every relay pod has left it, at the latest until %s: %s",
 			w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm, w.deadline.UTC().Format(time.RFC3339), w.progress(sinceWithdrawal))
 	}
-	return fmt.Sprintf("; the pool was withdrawn in place at %s (%s removed from ConfigMap %q) and the transport is scaled to zero",
+	return fmt.Sprintf("; the pool was withdrawn in place at %s (%s removed from ConfigMap %q) and the relay and the transport are scaled to zero",
 		w.start.UTC().Format(time.RFC3339), l2.DeclarationKey, cm)
 }
 
@@ -333,24 +335,24 @@ func (w *inPlaceWithdrawal) report(rc *ReconcileContext, st transport.State, rea
 	}
 	if w.notRemoved != nil {
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolDeclarationNotRemoved,
-			"Could not remove %s from ConfigMap %q within %s of the withdrawal: %v; scaled the transport Deployment %q to zero, "+
+			"Could not remove %s from ConfigMap %q within %s of the withdrawal: %v; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
 				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			l2.DeclarationKey, transport.DeclarationConfigMapName(rc.Endpoint), rc.Config.L2.RemovalTimeout, w.notRemoved, st.DeploymentName)
+			l2.DeclarationKey, transport.DeclarationConfigMapName(rc.Endpoint), rc.Config.L2.RemovalTimeout, w.notRemoved, st.DeploymentName, st.RelayDeploymentName)
 	}
 	switch {
 	case w.settled():
 		rc.Event(corev1.EventTypeNormal, EventReasonPoolWithdrawn,
-			"Every transport pod has left the pool; scaled the transport Deployment %q to zero", st.DeploymentName)
+			"Every relay pod has left the pool; scaled the transport Deployment %q and the relay Deployment %q to zero", st.DeploymentName, st.RelayDeploymentName)
 	case !w.fresh:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"No read of the transport pods' membership completed within %s of the withdrawal; scaled the transport Deployment %q to zero, "+
-				"so the pool leaves L2 when the pods stop and Stargate's lease expires", rc.Config.L2.RemovalTimeout, st.DeploymentName)
+			"No read of the relay pods' membership completed within %s of the withdrawal; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
+				"so the pool leaves L2 when the pods stop and Stargate's lease expires", rc.Config.L2.RemovalTimeout, st.DeploymentName, st.RelayDeploymentName)
 	default:
 		rc.Event(corev1.EventTypeWarning, EventReasonPoolWithdrawalTimedOut,
-			"%s after the withdrawal, %d running transport pods had not left the pool withdrawn at generation %d (members of %d Stargate replicas) "+
-				"and the metrics of %d running pods could not be read; scaled the transport Deployment %q to zero, "+
+			"%s after the withdrawal, %d running relay pods had not left the pool withdrawn at generation %d (the best is a member of %d Stargate replicas) "+
+				"and the metrics of %d running pods could not be read; scaled the transport Deployment %q and the relay Deployment %q to zero, "+
 				"so the pool leaves L2 when the pods stop and Stargate's lease expires",
-			rc.Config.L2.RemovalTimeout, len(w.notLeft), w.generation, len(w.members), w.unscraped, st.DeploymentName)
+			rc.Config.L2.RemovalTimeout, len(w.notLeft), w.generation, w.members, w.unscraped, st.DeploymentName, st.RelayDeploymentName)
 	}
 }
 
@@ -407,12 +409,50 @@ func (s *transportStep) SetupWithManager(_ context.Context, _ ctrl.Manager, b *b
 	b.Owns(&appsv1.Deployment{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.Service{}).
+		Owns(&rbacv1.Role{}).
+		Owns(&rbacv1.RoleBinding{}).
+		Owns(&networkingv1.NetworkPolicy{}).
+		// D-PXY-15, D-DEP-14: the feed's ClusterRoleBinding has no owner
+		// reference, so its drift is mapped through its owner labels.
+		Watches(&rbacv1.ClusterRoleBinding{}, handler.EnqueueRequestsFromMapFunc(s.endpointOfBinding)).
+		// The feed certificate Secret is a prerequisite the platform
+		// provides: when it appears the endpoint is reconciled at once.
+		// Metadata only; the operator never reads a Secret's content.
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(s.endpointOfFeedSecret), builder.OnlyMetadata).
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(s.endpointsInNamespace),
 			builder.OnlyMetadata, builder.WithPredicates(RoutingKeyLabelChanged()))
 	if cfg.L2.CAConfigMap != "" {
 		b.Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(s.endpointsForCA(cfg.L2.CAConfigMap)))
 	}
 	return nil
+}
+
+// endpointOfBinding maps the feed ClusterRoleBinding to its endpoint, by the
+// owner labels the operator wrote on it.
+func (s *transportStep) endpointOfBinding(_ context.Context, obj client.Object) []reconcile.Request {
+	l := obj.GetLabels()
+	if l[config.ManagedByLabel] != config.ManagedBy || l[transport.LabelOwnerName] == "" || l[transport.LabelOwnerNamespace] == "" {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: l[transport.LabelOwnerNamespace], Name: l[transport.LabelOwnerName]}}}
+}
+
+// endpointOfFeedSecret maps a Secret named like a feed certificate
+// (pylon-<name>-l2-feed-tls) to the endpoints of its namespace whose feed
+// certificate it is.
+func (s *transportStep) endpointOfFeedSecret(ctx context.Context, obj client.Object) []reconcile.Request {
+	if !strings.HasSuffix(obj.GetName(), transport.FeedCertificateSecretSuffix) {
+		return nil
+	}
+	var out []reconcile.Request
+	for _, req := range s.listEndpoints(ctx, client.InNamespace(obj.GetNamespace())) {
+		ep := &pylonv1alpha1.InferenceEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}}
+		if transport.FeedCertificateSecretName(ep) == obj.GetName() {
+			out = append(out, req)
+		}
+	}
+	return out
 }
 
 // endpointsInNamespace maps a Namespace to the InferenceEndpoints in it.

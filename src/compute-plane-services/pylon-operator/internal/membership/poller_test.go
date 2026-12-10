@@ -69,7 +69,7 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.waiting.Add(1)
 	select {
 	case <-g.open:
-		_, _ = w.Write([]byte("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n"))
+		_, _ = w.Write([]byte(relayText(1, nil)))
 	case <-r.Context().Done():
 	}
 }
@@ -116,7 +116,7 @@ func startPoller(t *testing.T, p *Poller) {
 // in the background and its completion is notified.
 func TestPollerReadsInTheBackground(t *testing.T) {
 	g := newGate(t)
-	o := newObserverWith(t, g, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	o := newObserverWith(t, g, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
 	c := newClock().observe(o)
 	n := newNotified()
 	p := NewPoller(o)
@@ -167,7 +167,7 @@ func TestPollerReadsInTheBackground(t *testing.T) {
 // MaxInFlight bounds the reads across endpoints.
 func TestPollerBoundsReadsInFlight(t *testing.T) {
 	g := newGate(t)
-	o := newObserverWith(t, g, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	o := newObserverWith(t, g, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
 	n := newNotified()
 	p := NewPoller(o)
 	p.MaxInFlight = 1
@@ -193,14 +193,14 @@ func TestPollerFailuresAndForget(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, clientgoscheme.AddToScheme(scheme))
 	var failing atomic.Bool
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...).
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...).
 		WithInterceptorFuncs(interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*appsv1.ReplicaSetList); ok && failing.Load() {
 				return fmt.Errorf("cache not synced")
 			}
 			return c.List(ctx, list, opts...)
 		}}).Build()
-	pylons := newFakePylons(t)
+	pylons := newFakeRelays(t)
 	pylons.expose("pylon-llama-a", map[string]bool{"sg-0": true})
 	o := New(c, nil)
 	o.MetricsURL = func(pod *corev1.Pod) string { return pylons.URL + "/" + pod.Name }
@@ -243,10 +243,10 @@ func TestPollerFailuresAndForget(t *testing.T) {
 // Reads run before the manager starts the Poller too, and with a zero
 // MaxInFlight the default bound applies.
 func TestPollerWithoutStart(t *testing.T) {
-	pylons := newFakePylons(t)
+	pylons := newFakeRelays(t)
 	pylons.expose("pylon-llama-a", map[string]bool{"sg-0": true})
 	n := newNotified()
-	p := &Poller{Observer: newObserver(t, pylons, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...), Notify: n.notify}
+	p := &Poller{Observer: newObserver(t, pylons, nil, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...), Notify: n.notify}
 	_, _, _ = p.Latest(context.Background(), llamaKey, target, time.Second)
 	assert.Equal(t, llamaKey, n.next(t))
 	snap, _, ok := p.Latest(context.Background(), llamaKey, target, time.Minute)
@@ -258,10 +258,10 @@ func TestPollerWithoutStart(t *testing.T) {
 // counts: the snapshot is gone, a read running at the call is discarded, and
 // the next Latest starts a new read at once.
 func TestPollerInvalidate(t *testing.T) {
-	pylons := newFakePylons(t)
+	pylons := newFakeRelays(t)
 	pylons.expose("pylon-llama-a", map[string]bool{"sg-0": true})
 	n := newNotified()
-	p := NewPoller(newObserver(t, pylons, nil, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
+	p := NewPoller(newObserver(t, pylons, nil, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
 	p.Notify = n.notify
 	startPoller(t, p)
 	p.Invalidate(llamaKey) // nothing known yet: no-op
@@ -280,7 +280,7 @@ func TestPollerInvalidate(t *testing.T) {
 
 	// A read running at the call is discarded.
 	g := newGate(t)
-	p2 := NewPoller(newObserverWith(t, g, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
+	p2 := NewPoller(newObserverWith(t, g, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...))
 	n2 := newNotified()
 	p2.Notify = n2.notify
 	startPoller(t, p2)
@@ -306,7 +306,7 @@ func TestPollerInvalidate(t *testing.T) {
 }
 
 func TestPollerSync(t *testing.T) {
-	p := NewPoller(newObserver(t, newFakePylons(t), nil, transportObjects()...))
+	p := NewPoller(newObserver(t, newFakeRelays(t), nil, relayObjects()...))
 	p.Sync = true
 	clk := newClock().observe(p.Observer)
 	snap, at, ok := p.Latest(context.Background(), llamaKey, target, time.Minute)
@@ -333,7 +333,7 @@ func TestPollerSync(t *testing.T) {
 // bound is dropped.
 func TestPollerStop(t *testing.T) {
 	g := newGate(t)
-	o := newObserverWith(t, g, transportObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
+	o := newObserverWith(t, g, relayObjects(pod("pylon-llama-a", corev1.PodRunning, "10.0.0.1"))...)
 	p := NewPoller(o)
 	p.MaxInFlight = 1
 	ctx, cancel := context.WithCancel(context.Background())

@@ -26,9 +26,13 @@ limitations under the License.
 //
 // Implements:
 //   - SDD 5, D-DEP-08 (SRD MDL-12, MDL-13, UC-2, UC-4): the owner writes only
-//     spec.l2.features and spec.l2.weight. The routing key comes from the
-//     namespace label l2.nvidia.com/routing-key; without it no pool is
-//     rendered (NoRoutingKey).
+//     spec.l2.features, spec.l2.weight and spec.l2.sessionHeader. The routing
+//     key comes from the namespace label l2.nvidia.com/routing-key; without
+//     it no pool is rendered (NoRoutingKey).
+//   - SDD 3.5, D-PXY-08 (SRD PXY-14): the session header is not in the
+//     declaration (see the design note below); RenderAt only checks it, so a
+//     name Pylon would refuse at startup refuses the declaration instead of
+//     crash-looping the transport (SessionHeader).
 //   - SDD 5, D-DEP-03 (SRD MDL-01, SVC-06) and SDD 3.6, D-PRL-02 (SRD PRL-02,
 //     DSC-07): the declaration's generation is the time of the pool's first
 //     declaration in Unix milliseconds, never below the endpoint's creation
@@ -55,6 +59,14 @@ limitations under the License.
 // Design note: D-DEP-16 asks for what the platform allows "for the model";
 // the allow-list here is one list for every endpoint the operator serves.
 // A per-model allow-list would be a map in the same configuration.
+//
+// Design note (D-PXY-08): the SDD names session_header a declaration field.
+// pool-link's declaration format refuses unknown keys, the Dynamo operator
+// writes the same format, and only Pylon reads the header (it is announced
+// to nobody), so the operator renders it as Pylon's PYLON_L2_SESSION_HEADER
+// instead, as pylon-lib's l2/session.rs documents. Changing it rolls the
+// transport pods, where a declaration field would reach them through the
+// file watch (D-DEP-11).
 //
 // Design note: the declaration carries no desired state. Drains are managed
 // top-down by Stargate (SDD D-SG-23), which holds the drain state and enforces
@@ -350,7 +362,7 @@ func PoolID(clusterID, namespace, serviceAccount string) string {
 // (no pool is rendered, D-DEP-08), and with InvalidDeclaration when the
 // declaration would break a rule pool-link's reader enforces: a blank model
 // name, no generation, a weight outside 0 to 100, or more than
-// MaxDeclarationBytes. Its generation is CreationGeneration; the operator
+// MaxDeclarationBytes; or a session header Pylon would refuse. Its generation is CreationGeneration; the operator
 // renders with RenderAt and NextGeneration.
 func Render(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]string, allowed []string) (*Rendered, *Refusal) {
 	generation, err := CreationGeneration(ep)
@@ -384,6 +396,11 @@ func RenderAt(ep *pylonv1alpha1.InferenceEndpoint, namespaceLabels map[string]st
 	var requested []string
 	var weight *int32
 	if ep.Spec.L2 != nil {
+		// D-PXY-08 (SRD PXY-14): checked here, rendered into the pod by the
+		// transport package.
+		if _, err := SessionHeader(ep.Spec.L2.SessionHeader); err != nil {
+			return invalid("spec.l2.sessionHeader: %v", err)
+		}
 		requested = ep.Spec.L2.Features
 		if w := ep.Spec.L2.Weight; w != nil {
 			if *w < 0 || *w > 100 {

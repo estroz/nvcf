@@ -7,6 +7,7 @@ go_library(
     name = "l2",
     srcs = [
         "l2.go",
+        "session.go",
     ],
     importpath = "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/l2",
     visibility = ["//src/compute-plane-services/pylon-operator:__subpackages__"],
@@ -26,6 +27,7 @@ go_test(
     srcs = [
         "l2_test.go",
         "poollink_conformance_test.go",
+        "session_test.go",
     ],
     embed = [":l2"],
     deps = [

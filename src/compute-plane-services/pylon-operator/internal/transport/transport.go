@@ -18,23 +18,42 @@ limitations under the License.
 // Package transport renders and reconciles the L2 pool of an
 // InferenceEndpoint in the endpoint's namespace: the pool's ServiceAccount
 // pylon-<name>, its declaration ConfigMap pylon-<name>-l2 holding pool.json,
-// a copy of the L2 CA ConfigMap from the operator namespace, and the Pylon
-// transport Deployment pylon-<name> that runs Pylon on the L2 pool path in
-// front of the endpoint's Service. The endpoint controls every object but
-// the CA copy, so deleting it garbage-collects them.
+// copies of the L2 CA and feed CA ConfigMaps from the operator namespace, the
+// Pylon transport Deployment pylon-<name> that runs Pylon on the L2 pool path
+// in front of the endpoint's Service, and the pool's separate relay
+// (SDD 3.6, D-PRL-09): the Deployment pylon-<name>-l2-relay with its
+// ServiceAccount, Role and RoleBinding, the Pylon Service pylon-<name> that
+// is the relay's roster, and the accounting feed's access control (the
+// NetworkPolicy and the ClusterRoleBinding to system:auth-delegator, D-PXY-15).
+// The endpoint controls every object but the CA copies and the
+// ClusterRoleBinding, so deleting it garbage-collects them; DeleteFeedBinding
+// removes the binding, which has no owner reference (D-DEP-13).
 //
 // Implements SDD 5:
 //   - D-DEP-09 (SRD MDL-01, MDL-14, MDL-19, PSA-08, PXY-03): the pool path
 //     only, with one ServiceAccount and a projected token (audience
 //     stargate) per pool, the declaration ConfigMap, the seed and the CA.
 //     The static cluster token and the gRPC registration of the pre-L2
-//     transport are gone.
+//     transport are gone. Pylon's replica ID is the pod UID, and Pylon serves
+//     the accounting feed (port 4434/UDP, a certificate from the Secret
+//     pylon-<name>-l2-feed-tls, a prerequisite the platform provides:
+//     FeedCertificateMissing), with the relay as the one identity allowed to
+//     read it.
+//   - D-DEP-09 applying D-DEP-10 (SRD MDL-01, MDL-14, PSA-08), D-PRL-09 (SRD
+//     PRL-01, PRL-03), D-PXY-15 (SRD PXY-07): the separate relay (relay_render.go)
+//     announces the pool and holds its lease; the Pylon Service lists the feed
+//     port, so its EndpointSlices are the relay's roster of Pylons.
 //   - D-DEP-11 (SRD MDL-15, BKD-07): the declaration is mounted without
 //     subPath and is not part of the pod template, so tuning never rolls
 //     the pods.
 //   - D-DEP-13 (SRD MDL-17, PRL-02): RemoveDeclaration removes pool.json
 //     from the ConfigMap and keeps the ConfigMap; a refused pool keeps its
-//     transport running (withdrawing) until the pods have withdrawn.
+//     relay (which carries the withdrawal) and its transport running
+//     (withdrawing) until the relay pods have withdrawn. The relay stops after
+//     its pool left L2, never before: both Deployments are scaled to zero
+//     together once the withdrawal settled, and on deletion owner references
+//     remove them once the finalizer is released; the feed's
+//     ClusterRoleBinding goes before that (DeleteFeedBinding).
 //   - D-DEP-14 (SRD MDL-18, SVC-04, SVC-06): idempotent writes, only to
 //     objects that carry the managed-by label and the endpoint's owner
 //     reference; a same-named object that does not is reported, never
@@ -69,7 +88,7 @@ import (
 // Problem is why the transport step could not render the pool. It sets
 // L2Accepted to False with Reason.
 type Problem struct {
-	// Reason is ObjectConflict or CABundleMissing.
+	// Reason is ObjectConflict, CABundleMissing or FeedCertificateMissing.
 	Reason pylonv1alpha1.L2AcceptedReason
 	// Message names the object at fault.
 	Message string
@@ -89,8 +108,19 @@ type State struct {
 	DesiredReplicas int32
 	// ReadyReplicas is status.readyReplicas of the Deployment as read at the
 	// start of this reconcile, before any update. A transport pod is ready
-	// once it joined a Stargate replica. Zero when no Deployment exists.
+	// once its tunnel first connected to a Stargate replica. Zero when no
+	// Deployment exists.
 	ReadyReplicas int32
+	// RelayDeploymentName names the pool relay's Deployment, whether or not
+	// it exists. The membership observer reads its pods: membership is the
+	// relay's (D-PRL-09, D-DEP-12).
+	RelayDeploymentName string
+	// RelayPodLabels select the relay pods in the endpoint's namespace.
+	RelayPodLabels map[string]string
+	// RelayDesiredReplicas and RelayReadyReplicas are DesiredReplicas and
+	// ReadyReplicas of the relay Deployment. A relay pod is ready once a
+	// Stargate replica counted it a member.
+	RelayDesiredReplicas, RelayReadyReplicas int32
 	// ScaledToZero is true while Ready is False with reason
 	// ModelNameMismatch.
 	ScaledToZero bool
@@ -98,11 +128,12 @@ type State struct {
 	// are written and an existing transport is scaled to zero, unless
 	// Withdrawing. L2Routable is then NotAccepted (FastNegative).
 	NotAccepted bool
-	// Withdrawing is true while a pool withdrawn in place keeps its
-	// transport running, so its pods can withdraw before it is scaled to
-	// zero.
+	// Withdrawing is true while a pool withdrawn in place keeps its relay
+	// and its transport running, so the relay pods can withdraw before both
+	// are scaled to zero.
 	Withdrawing bool
-	// ScaledDown is true when this reconcile scaled the transport to zero.
+	// ScaledDown is true when this reconcile scaled the transport or the
+	// relay to zero.
 	ScaledDown bool
 	// RetryAfter asks for the next reconcile this soon: an object of the
 	// pool was created a moment ago, by this endpoint's previous reconcile or
@@ -114,11 +145,6 @@ type State struct {
 	// DeclaredAt is when the current generation was declared
 	// (status.l2.declaredAt); zero when unknown. The transport step sets it.
 	DeclaredAt time.Time
-	// ReadySince is when Ready last became True; zero while it is not True
-	// or unknown. The membership step sets it: Pylon starts its pool proxy
-	// only once the backend answers, so it bounds ProxyNotStarted; once a
-	// proxy runs, the proxy's own start counts instead.
-	ReadySince time.Time
 	// Seed names the Stargate replicas the transport pods dial, for
 	// condition messages: the discovery seed or the fixed replicas.
 	Seed string
@@ -157,19 +183,19 @@ func (s State) FastNegative() (verdict FastNegative, ok bool) {
 	case s.NotAccepted && s.Withdrawing:
 		return FastNegative{
 			Reason: pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False, so the pool is not declared; the transport keeps running while its pods leave the pool, " +
-				"as L2Accepted describes, then it is scaled to zero",
+			Message: "L2Accepted is False, so the pool is not declared; the relay and the transport keep running while the relay pods leave the pool, " +
+				"as L2Accepted describes, then both are scaled to zero",
 		}, true
 	case s.NotAccepted:
 		return FastNegative{
 			Reason:  pylonv1alpha1.L2RoutableReasonNotAccepted,
-			Message: "L2Accepted is False, so the pool is not declared and the transport is scaled to zero",
+			Message: "L2Accepted is False, so the pool is not declared and the relay and the transport are scaled to zero",
 		}, true
 	case s.ScaledToZero:
 		return FastNegative{
 			Reason: pylonv1alpha1.L2RoutableReasonScaledToZero,
-			Message: fmt.Sprintf("Transport Deployment %q is scaled to zero while Ready is False with reason %s",
-				s.DeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
+			Message: fmt.Sprintf("Transport Deployment %q and relay Deployment %q are scaled to zero while Ready is False with reason %s",
+				s.DeploymentName, s.RelayDeploymentName, pylonv1alpha1.ReadyReasonModelNameMismatch),
 		}, true
 	}
 	return FastNegative{}, false
@@ -208,38 +234,46 @@ func (r *Reconciler) Config() config.Config {
 // the reconcile's working copy: the Ready condition is the one computed
 // earlier in the same reconcile. decl is the rendered declaration, or nil
 // when it was refused. withdrawing, with no declaration, keeps a running
-// transport from being scaled to zero while the pool is withdrawn in place;
-// it never scales one up.
+// relay and transport from being scaled to zero while the pool is withdrawn
+// in place; it never scales either up.
 //
-// The objects are written in order: ServiceAccount, declaration ConfigMap,
-// L2 CA copy, Deployment, so a new pod always finds its identity and
-// declaration. The Deployment is created before the backend exists, since
-// Pylon waits for the upstream. With no declaration nothing is created; the
-// caller withdraws a rendered pool in place first (RemoveDeclaration, with
-// withdrawing set until no pod is a member), and an existing Deployment is
-// then scaled to zero. On a Problem the Deployment is neither created nor
-// updated, except that it is still scaled to zero.
+// The objects are written in order: the Pylons' ServiceAccount, the relay's,
+// the declaration ConfigMap, the CA copies, the Pylon Service, the relay's Role
+// and RoleBinding, the feed's ClusterRoleBinding and NetworkPolicy, then the
+// feed certificate is checked, then the Deployments (the transport, then the
+// relay), so a new pod always finds its identity, declaration and grants. The
+// Deployments are created before the backend exists, since Pylon waits for the
+// upstream. With no declaration nothing is created; the caller withdraws a
+// rendered pool in place first (RemoveDeclaration, with withdrawing set until
+// the relay pods have left), and existing Deployments are then scaled to zero
+// together: the relay stops after its pool left L2, never before (D-DEP-13).
+// On a Problem neither Deployment is created or updated, except that they are
+// still scaled to zero.
 func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered, withdrawing bool) (State, error) {
 	mismatch := scaledToZero(ep)
 	holding := decl == nil && withdrawing && !mismatch
-	replicas := r.config.TransportReplicas
+	replicas, relayReplicas := r.config.TransportReplicas, RelayReplicas
 	if mismatch || (decl == nil && !holding) {
-		replicas = 0
+		replicas, relayReplicas = 0, 0
 	}
 	desired := Deployment(ep, r.config, replicas)
-	st := State{DeploymentName: desired.Name, PodLabels: PodLabels(ep), ScaledToZero: mismatch, NotAccepted: decl == nil, Seed: seed(r.config)}
+	desiredRelay := RelayDeployment(ep, r.config, relayReplicas)
+	st := State{
+		DeploymentName: desired.Name, PodLabels: PodLabels(ep),
+		RelayDeploymentName: desiredRelay.Name, RelayPodLabels: RelayPodLabels(ep),
+		ScaledToZero: mismatch, NotAccepted: decl == nil, Seed: seed(r.config),
+	}
 	ctx = log.IntoContext(ctx, log.FromContext(ctx).WithValues("deployment", desired.Name))
 
-	existing := &appsv1.Deployment{}
-	if err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return st, fmt.Errorf("reading Deployment %q: %w", desired.Name, err)
-		}
-		existing = nil
+	existing, problem, err := r.controlled(ctx, ep, desired)
+	if err != nil || problem != nil {
+		st.Problem = problem
+		return st, err
 	}
-	if existing != nil && !metav1.IsControlledBy(existing, ep) {
-		st.Problem = notControlled("Deployment", existing, ep)
-		return st, nil
+	existingRelay, problem, err := r.controlled(ctx, ep, desiredRelay)
+	if err != nil || problem != nil {
+		st.Problem = problem
+		return st, err
 	}
 
 	if decl != nil {
@@ -255,25 +289,91 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 	}
 	if decl == nil || out.problem != nil {
 		st.Problem = out.problem
-		if existing != nil {
-			st.ReadyReplicas = existing.Status.ReadyReplicas
-			st.DesiredReplicas = ptr.Deref(existing.Spec.Replicas, 1)
-			if replicas == 0 && st.DesiredReplicas != 0 {
-				// Scaling down needs no other object, and neither a wrong
-				// model nor a refused declaration may be served.
-				scaledDown := existing.DeepCopy()
-				scaledDown.Spec.Replicas = ptr.To[int32](0)
-				if err := r.patch(ctx, existing, scaledDown); err != nil {
-					return st, err
-				}
-				log.FromContext(ctx).Info("Scaled the transport Deployment to zero", "modelNameMismatch", mismatch, "declared", decl != nil)
-				st.DesiredReplicas, st.ScaledDown = 0, true
-			}
-			st.Withdrawing = holding && st.DesiredReplicas > 0
+		pylon, err := r.scaleDown(ctx, existing, replicas == 0, mismatch, decl != nil)
+		if err != nil {
+			return st, err
 		}
+		relay, err := r.scaleDown(ctx, existingRelay, relayReplicas == 0, mismatch, decl != nil)
+		if err != nil {
+			return st, err
+		}
+		st.ReadyReplicas, st.DesiredReplicas = pylon.ready, pylon.desired
+		st.RelayReadyReplicas, st.RelayDesiredReplicas = relay.ready, relay.desired
+		st.ScaledDown = pylon.scaledDown || relay.scaledDown
+		st.Withdrawing = holding && (st.DesiredReplicas > 0 || st.RelayDesiredReplicas > 0)
 		return st, nil
 	}
 
+	pylon, err := r.converge(ctx, ep, desired, existing)
+	st.ReadyReplicas, st.DesiredReplicas, st.RetryAfter = pylon.ready, pylon.desired, max(st.RetryAfter, pylon.retryAfter)
+	if err != nil || pylon.problem != nil {
+		st.Problem = pylon.problem
+		return st, err
+	}
+	relay, err := r.converge(ctx, ep, desiredRelay, existingRelay)
+	st.RelayReadyReplicas, st.RelayDesiredReplicas, st.RetryAfter = relay.ready, relay.desired, max(st.RetryAfter, relay.retryAfter)
+	st.Problem = relay.problem
+	return st, err
+}
+
+// controlled reads the Deployment named like desired. It is nil when none
+// exists, and a Problem when one exists that ep does not control.
+func (r *Reconciler) controlled(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired *appsv1.Deployment) (*appsv1.Deployment, *Problem, error) {
+	existing := &appsv1.Deployment{}
+	if err := r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("reading Deployment %q: %w", desired.Name, err)
+	}
+	if !metav1.IsControlledBy(existing, ep) {
+		return nil, notControlled("Deployment", existing, ep), nil
+	}
+	return existing, nil, nil
+}
+
+// deploymentState is what one Deployment looks like after a reconcile step.
+type deploymentState struct {
+	// ready is status.readyReplicas as read at the start of the reconcile.
+	ready int32
+	// desired is spec.replicas afterwards; 0 without a Deployment.
+	desired int32
+	// scaledDown is true when this step scaled the Deployment to zero.
+	scaledDown bool
+	// problem is why the Deployment could not be written.
+	problem *Problem
+	// retryAfter asks for a reconcile soon: the Deployment was created a
+	// moment ago and the cache has not seen it.
+	retryAfter time.Duration
+}
+
+// scaleDown reports existing, and scales it to zero when zero is set and it
+// has replicas: neither a wrong model nor a refused declaration may be served,
+// and scaling down needs no other object. declared and mismatch are for the
+// log.
+func (r *Reconciler) scaleDown(ctx context.Context, existing *appsv1.Deployment, zero, mismatch, declared bool) (deploymentState, error) {
+	if existing == nil {
+		return deploymentState{}, nil
+	}
+	state := deploymentState{ready: existing.Status.ReadyReplicas, desired: ptr.Deref(existing.Spec.Replicas, 1)}
+	if !zero || state.desired == 0 {
+		return state, nil
+	}
+	scaledDown := existing.DeepCopy()
+	scaledDown.Spec.Replicas = ptr.To[int32](0)
+	if err := r.patch(ctx, existing, scaledDown); err != nil {
+		return state, err
+	}
+	log.FromContext(ctx).Info("Scaled the Deployment to zero", "deployment", existing.Name, "modelNameMismatch", mismatch, "declared", declared)
+	state.desired, state.scaledDown = 0, true
+	return state, nil
+}
+
+// converge creates desired, or brings existing up to date with it. A
+// Deployment whose selector differs is deleted (the selector is immutable)
+// and created again by the reconcile its deletion triggers.
+func (r *Reconciler) converge(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired, existing *appsv1.Deployment) (deploymentState, error) {
+	state := deploymentState{desired: *desired.Spec.Replicas}
 	if existing == nil {
 		if err := r.client.Create(ctx, desired); err != nil {
 			if apierrors.IsAlreadyExists(err) {
@@ -281,32 +381,29 @@ func (r *Reconciler) Reconcile(ctx context.Context, ep *pylonv1alpha1.InferenceE
 				problem, retry, err := r.createdMeanwhile(ctx, "Deployment", client.ObjectKeyFromObject(desired), live,
 					func() bool { return metav1.IsControlledBy(live, ep) },
 					func() *Problem { return notControlled("Deployment", live, ep) })
+				state.desired, state.problem = 0, problem
 				if retry {
-					st.RetryAfter = RetryDelay
+					state.retryAfter = RetryDelay
 				}
-				st.Problem = problem
-				return st, err
+				return state, err
 			}
-			return st, fmt.Errorf("creating Deployment %q: %w", desired.Name, err)
+			return state, fmt.Errorf("creating Deployment %q: %w", desired.Name, err)
 		}
-		log.FromContext(ctx).Info("Created the transport Deployment", "replicas", replicas)
-		st.DesiredReplicas = replicas
-		return st, nil
+		log.FromContext(ctx).Info("Created the Deployment", "deployment", desired.Name, "replicas", *desired.Spec.Replicas)
+		return state, nil
 	}
-
-	st.ReadyReplicas = existing.Status.ReadyReplicas
-	st.DesiredReplicas = replicas
+	state.ready = existing.Status.ReadyReplicas
 	if !equality.Semantic.DeepEqual(existing.Spec.Selector, desired.Spec.Selector) {
 		// The selector is immutable, so the Deployment is replaced. Its
 		// deletion requeues the endpoint through the owner watch.
 		if err := r.client.Delete(ctx, existing, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
-			return st, fmt.Errorf("deleting Deployment %q to change its selector: %w", desired.Name, err)
+			return state, fmt.Errorf("deleting Deployment %q to change its selector: %w", desired.Name, err)
 		}
-		log.FromContext(ctx).Info("Deleted the transport Deployment to change its selector")
-		st.ReadyReplicas = 0
-		return st, nil
+		log.FromContext(ctx).Info("Deleted the Deployment to change its selector", "deployment", desired.Name)
+		state.ready = 0
+		return state, nil
 	}
-	return st, r.update(ctx, existing, desired)
+	return state, r.update(ctx, existing, desired)
 }
 
 // rendered is the outcome of render.
@@ -314,35 +411,52 @@ type rendered struct {
 	// problem stops the rendering.
 	problem *Problem
 	// retry: an object was created a moment ago and the cache has not seen
-	// it; it exists, so the transport is rendered anyway.
+	// it; it exists, so the pool is rendered anyway.
 	retry bool
 	// wrote: pool.json was written.
 	wrote bool
 }
 
-// render writes the ServiceAccount, the declaration and the CA copy. It
+// step is one object of render: it returns a Problem that stops the
+// rendering, whether an object was created a moment ago, and an error.
+type step func() (problem *Problem, retry bool, err error)
+
+// render writes the pool's objects, in the order Reconcile documents. It
 // writes nothing without a declaration and stops at the first Problem.
 func (r *Reconciler) render(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, decl *l2.Rendered) (rendered, error) {
 	var out rendered
 	if decl == nil {
 		return out, nil
 	}
-	problem, retry, err := r.ensureServiceAccount(ctx, ep)
-	if problem != nil || err != nil {
-		return rendered{problem: problem}, err
+	steps := []step{
+		func() (*Problem, bool, error) { return r.ensureServiceAccount(ctx, ep, ServiceAccount(ep)) },
+		func() (*Problem, bool, error) { return r.ensureServiceAccount(ctx, ep, RelayServiceAccount(ep)) },
+		func() (*Problem, bool, error) {
+			problem, retry, wrote, err := r.ensureDeclaration(ctx, ep, decl.JSON)
+			out.wrote = out.wrote || wrote
+			return problem, retry, err
+		},
 	}
-	out.retry = retry
-	problem, retry, out.wrote, err = r.ensureDeclaration(ctx, ep, decl.JSON)
-	if problem != nil || err != nil {
-		return rendered{problem: problem, wrote: out.wrote}, err
+	for _, ca := range r.caBundles() {
+		steps = append(steps, func() (*Problem, bool, error) { return r.replicateCA(ctx, ep, ca) })
 	}
-	out.retry = out.retry || retry
-	if r.config.L2.CAConfigMap == "" {
-		return out, nil
+	steps = append(steps,
+		func() (*Problem, bool, error) { return r.ensureService(ctx, ep) },
+		func() (*Problem, bool, error) { return r.ensureRelayRole(ctx, ep) },
+		func() (*Problem, bool, error) { return r.ensureRelayRoleBinding(ctx, ep) },
+		func() (*Problem, bool, error) { return r.ensureFeedBinding(ctx, ep) },
+		func() (*Problem, bool, error) { return r.ensureFeedNetworkPolicy(ctx, ep) },
+		func() (*Problem, bool, error) { return r.checkFeedCertificate(ctx, ep) },
+	)
+	for _, s := range steps {
+		problem, retry, err := s()
+		out.retry = out.retry || retry
+		if problem != nil || err != nil {
+			out.problem = problem
+			return out, err
+		}
 	}
-	problem, retry, err = r.replicateCA(ctx, ep)
-	out.problem, out.retry = problem, out.retry || retry
-	return out, err
+	return out, nil
 }
 
 // conflict is the Problem of an object the pool needs whose name is taken.
@@ -371,13 +485,13 @@ func notControlled(kind string, obj metav1.Object, ep *pylonv1alpha1.InferenceEn
 // D-DEP-09 (SRD PSA-08), D-DEP-14 (SRD MDL-18): the pool's identity, owned by
 // the endpoint.
 //
-// ensureServiceAccount creates the pool's ServiceAccount, or restores the
-// operator's labels and automount setting on it. A same-named account the
+// ensureServiceAccount creates desired, the Pylons' or the relay's
+// ServiceAccount, or restores the operator's labels and automount setting on
+// it. A same-named account the
 // endpoint does not control is a Problem: adopting it would give another
 // owner's identity to this pool. One the endpoint created a moment ago,
 // which the cache has not seen, is retried (createdMeanwhile).
-func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (problem *Problem, retry bool, err error) {
-	desired := ServiceAccount(ep)
+func (r *Reconciler) ensureServiceAccount(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired *corev1.ServiceAccount) (problem *Problem, retry bool, err error) {
 	existing := &corev1.ServiceAccount{}
 	err = r.client.Get(ctx, client.ObjectKeyFromObject(desired), existing)
 	switch {

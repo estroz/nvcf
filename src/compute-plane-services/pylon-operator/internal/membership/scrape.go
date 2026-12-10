@@ -26,7 +26,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"sort"
 
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
@@ -36,47 +35,39 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
 )
 
-// The Pylon series the observer reads, from pylon-lib's l2/metrics.rs and
-// stats/metrics.rs on the pool path (docs/pylon-pool-path.md, Readiness).
-// Pylon's tests pin them; renamed series are not tolerated.
+// The relay series the observer reads: the pool relay's l2_relay_* collector
+// (pool-link relay::metrics, shared with the Dynamo relay and exported by
+// pylon-relay on its HTTP port; src/libraries/rust/stargate/docs/pylon-relay.md
+// lists them). Membership is the relay's (D-PRL-09, D-DEP-12): the Pylons'
+// pylon_l2_stargate_member series now report tunnel connectivity only and are
+// no longer read.
 //
-// Compatibility kept: two shapes are read alike. Pylon before the refusal
-// codes exports MemberSeries with the stargate label only, and JoinedSeries.
-// Pylon with them adds the refusal label to MemberSeries, ReplicasSeries,
-// WithdrawnSeries and a WithdrawnGenerationSeries where 0 means none (the
-// intermediate Pylon that exported WithdrawnGenerationSeries alone, with -1
-// for none, reads as the older shape).
+// Compatibility kept: the operator reads exactly these series and labels, the
+// Dynamo operator reads the same ones, and a Prometheus text exposition is
+// parsed alike in both shapes of ReplicasSeries (one series per state, or one
+// not_member series per refusal code).
 const (
-	// MemberSeries is 1 while the Stargate replica named by StargateLabel
-	// counts this Pylon replica a member, else 0. The series exists while
-	// the relay role knows the Stargate replica, member or not; in the newer
-	// shape RefusalLabel carries the refusal code of a not-member answer.
-	MemberSeries = "pylon_l2_stargate_member"
-	// JoinedSeries is 1 once this Pylon replica was first a member of a
-	// Stargate replica.
-	JoinedSeries = "pylon_l2_joined"
-	// ReplicasSeries counts the Stargate replicas by StateLabel (joining,
-	// member, not_member, unresponsive) and RefusalLabel.
-	ReplicasSeries = "pylon_l2_stargate_replicas"
+	// ReplicasSeries is a gauge per StateLabel (joining, member, not_member,
+	// unresponsive) and RefusalLabel: the Stargate replicas by what they make
+	// of this relay replica. The relay counts the replicas without naming
+	// them.
+	ReplicasSeries = "l2_relay_stargate_replicas"
 	// WithdrawnSeries is 1 for why the pool is withdrawn on this replica
 	// (CauseLabel), 0 for the other causes, all 0 while it is announced.
-	WithdrawnSeries = "pylon_l2_withdrawn"
+	WithdrawnSeries = "l2_relay_withdrawn"
 	// WithdrawnGenerationSeries is the generation the pool is withdrawn at,
 	// in Unix milliseconds; 0 while announced, or withdrawn without one.
-	WithdrawnGenerationSeries = "pylon_l2_withdrawn_generation"
-	// StargateLabel names the Stargate replica of MemberSeries, for example
-	// region-a/stargate-0.
-	StargateLabel = "stargate"
-	// SeedStatusKey is the StargateLabel value under which pool-link
-	// reports the replica-list seed refusing the pool's credential while no
-	// replica is listed (pool-link discovery::SEED_STATUS_KEY). It is not a
-	// Stargate replica: a Stargate ID has no space.
-	SeedStatusKey = "replica-list seed"
+	WithdrawnGenerationSeries = "l2_relay_withdrawn_generation"
+	// ListedSeries is the number of Stargate replicas in the replica list the
+	// relay follows; present only with a discovery seed.
+	ListedSeries = "l2_relay_discovery_listed_replicas"
+	// ProxiesSeries is the feed's coverage by StateLabel: expected (the
+	// roster), connected and fresh Pylons.
+	ProxiesSeries = "l2_relay_proxies"
 	// RefusalLabel is the refusal code of a not-member answer; empty
 	// otherwise.
 	RefusalLabel = "refusal"
-	// StateLabel is a Stargate replica's view of the Pylon replica in
-	// ReplicasSeries.
+	// StateLabel is the state of ReplicasSeries and ProxiesSeries.
 	StateLabel = "state"
 	// CauseLabel is the withdrawal cause in WithdrawnSeries.
 	CauseLabel = "cause"
@@ -103,8 +94,8 @@ var configurationRefusals = map[string]struct{}{
 }
 
 // refusalCodes are the codes kept as they are; any other value (a later
-// Pylon, or a tenant's image) counts as RefusalOther, so a pod cannot grow
-// the status messages.
+// relay build, or a tenant's image) counts as RefusalOther, so a pod cannot
+// grow the status messages.
 var refusalCodes = map[string]struct{}{
 	RefusalPoolWithdrawn: {}, RefusalNotAuthorized: {}, RefusalRoutingKeyConflict: {}, RefusalStaleIncarnation: {},
 	RefusalRegistrationConflict: {}, RefusalInvalidAnnouncement: {}, RefusalOther: {},
@@ -124,19 +115,19 @@ const (
 	WithdrawalUndeclared = "undeclared"
 )
 
-// maxCount caps a count read from ReplicasSeries; the tenant's image serves
-// the metrics.
+// maxCount caps a count read from a series; the image that serves the metrics
+// may be the tenant's.
 const maxCount = 1 << 20
 
 const (
-	// maxBodyBytes caps how much of a metrics response is read. One Pylon
-	// exposes about 50 to 80 KiB at most.
+	// maxBodyBytes caps how much of a metrics response is read. One relay
+	// exposes a few tens of KiB.
 	maxBodyBytes = 4 << 20
 	// acceptHeader asks for the Prometheus text format that Parse reads.
 	acceptHeader = "text/plain; version=0.0.4"
 )
 
-// Withdrawal is what a pod's withdrawal gauges report.
+// Withdrawal is what a relay pod's withdrawal gauges report.
 type Withdrawal struct {
 	// Cause is WithdrawalDeleted, WithdrawalRefused or WithdrawalUndeclared;
 	// empty while the pool is announced on the pod.
@@ -146,57 +137,69 @@ type Withdrawal struct {
 	Generation int64
 }
 
-// Sample is what one scrape of a transport pod reports.
+// Feed is the relay's view of the Pylons' accounting feed (ProxiesSeries).
+type Feed struct {
+	// Expected is the Pylons in the roster, Connected those with an open
+	// feed connection and Fresh those whose report is fresh.
+	Expected, Connected, Fresh int64
+}
+
+// Sample is what one scrape of a relay pod reports. Each count is a number
+// of Stargate replicas.
 type Sample struct {
-	// Stargates maps each Stargate replica the pod reports to whether that
-	// replica counts the pod a member.
-	Stargates map[string]bool
-	// Refusals maps each Stargate replica that does not count the pod a
-	// member, and says why, to its refusal code. Nil from a Pylon without
-	// RefusalLabel.
-	Refusals map[string]string
-	// SeedRefusal is the refusal code of the replica-list seed while it
-	// refuses the pool's credential and no replica is listed
-	// (SeedStatusKey); empty otherwise. The seed is not in Stargates or
-	// Refusals, so it never counts as a Stargate replica.
-	SeedRefusal string
-	// Joined is true once the pod was first a member of a Stargate replica.
-	Joined bool
-	// Proxy is false when the pod exports no L2 series: its pool path has
-	// not started, or the body is not Pylon's.
-	Proxy bool
-	// Joining and Unresponsive count the Stargate replicas in those states
-	// (ReplicasSeries); 0 from a Pylon without it.
-	Joining, Unresponsive int64
-	// Aggregate is true when the pod exports ReplicasSeries.
-	Aggregate bool
-	// Withdrawal is the pod's withdrawal; nil from a Pylon without
-	// WithdrawnSeries.
+	// Relay is false when the pod exports no L2 series: it does not run
+	// pylon-relay (an image without it), or serves other metrics.
+	Relay bool
+	// Joining: poolHello sent, not answered yet.
+	Joining int64
+	// Member: Stargate accepted the announcement and routes to this relay.
+	Member int64
+	// NotMember: refused, the control stream ended, or pool withdrawn.
+	NotMember int64
+	// Unresponsive: Stargate stopped answering control frames.
+	Unresponsive int64
+	// Refusals counts the NotMember Stargate replicas by refusal code, only
+	// the codes with a non-zero count; nil when there are none.
+	Refusals map[string]int64
+	// Listed is the size of the replica list; nil with a single-replica seed.
+	Listed *int64
+	// Withdrawal is the pod's withdrawal; nil from a relay without the
+	// withdrawal gauges.
 	Withdrawal *Withdrawal
+	// Feed is the feed's coverage; nil from a relay without ProxiesSeries.
+	Feed *Feed
 }
 
-// MemberOf returns the Stargate replicas that count the pod a member, sorted.
-func (s Sample) MemberOf() []string {
-	var out []string
-	for id, member := range s.Stargates {
-		if member {
-			out = append(out, id)
-		}
+// Tracked is the number of Stargate replicas the relay pod tracks.
+func (s Sample) Tracked() int64 { return s.Joining + s.Member + s.NotMember + s.Unresponsive }
+
+// listsReplicas reports whether the relay pod dials Stargate replicas: a
+// single-replica seed (no list), or a non-empty replica list. With an empty
+// list its only tracked entry may be the list seed's credential refusal
+// (pool-link's replica-list seed status), which is no Stargate replica.
+func (s Sample) listsReplicas() bool { return s.Listed == nil || *s.Listed > 0 }
+
+// covers reports whether the relay pod is a member of every Stargate replica
+// it tracks, and of at least as many as the replica list names.
+func (s Sample) covers() bool {
+	if s.Member == 0 || s.Member < s.Tracked() || !s.listsReplicas() {
+		return false
 	}
-	sort.Strings(out)
-	return out
+	return s.Listed == nil || s.Member >= *s.Listed
 }
 
-// D-DEP-13 (SRD MDL-17, PRL-02): a pod has applied the withdrawal of a
+// D-DEP-13 (SRD MDL-17, PRL-02): a relay pod has applied the withdrawal of a
 // generation, read from its withdrawal gauges where it exports them.
 //
-// Left reports whether the pod has left the pool withdrawn at generation. A
-// pod without a pool proxy has left. With the withdrawal gauges it has left
-// when it withdrew the pool at exactly generation, because it read the
-// declaration's deletion (deleted) or because a Stargate replica refused it
-// as withdrawn at generation (refused), or when it never had a declaration
-// (undeclared: it announced nothing). Without them (an older Pylon) it has
-// left when it is a member of no Stargate replica.
+// Left reports whether the relay pod has left the pool withdrawn at
+// generation. A pod without relay series has left. With the withdrawal
+// gauges it has left when it withdrew the pool at exactly generation, because
+// it read the declaration's deletion (deleted) or because a Stargate replica
+// refused it as withdrawn at generation (refused), or when it never had a
+// declaration (undeclared: it announced nothing). Without them (a relay from
+// before them) it has left when it is a member of no Stargate replica and
+// none counts it joining or unresponsive: a joining replica may still accept
+// it, and an unresponsive one may answer again.
 //
 // Design note (D-DEP-13): a refused withdrawal at generation counts like a
 // deleted one: Stargate refuses with pool withdrawn only while it holds a
@@ -207,10 +210,10 @@ func (s Sample) MemberOf() []string {
 // one at an unknown generation (0).
 func (s Sample) Left(generation int64) bool {
 	switch {
-	case !s.Proxy:
+	case !s.Relay:
 		return true
 	case s.Withdrawal == nil:
-		return len(s.MemberOf()) == 0
+		return s.Member == 0 && s.Joining == 0 && s.Unresponsive == 0
 	}
 	switch s.Withdrawal.Cause {
 	case WithdrawalDeleted, WithdrawalRefused:
@@ -222,69 +225,61 @@ func (s Sample) Left(generation int64) bool {
 }
 
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): membership, refusal codes and the
-// withdrawal, from Pylon's pool-path series in both shapes.
+// withdrawal, from the relay's series.
 //
-// Parse reads a Prometheus text exposition and extracts the L2 series.
-// Every other family is ignored, and so is a member series without a
-// stargate label. A refusal code outside pool-link's set counts as other;
-// unknown states and causes are ignored, and an unknown cause means not
-// withdrawn.
+// Parse reads a Prometheus text exposition and extracts the L2 series. Every
+// other family is ignored. The samples of one state are summed, so both shapes
+// of ReplicasSeries read alike; a refusal code outside pool-link's set counts
+// as other; unknown states and causes are ignored, and an unknown cause means
+// not withdrawn. A body without the L2 series yields Relay false and no
+// error; one without WithdrawnSeries yields a nil Withdrawal.
 func Parse(r io.Reader) (Sample, error) {
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(r)
 	if err != nil {
 		return Sample{}, err
 	}
-	s := Sample{Stargates: map[string]bool{}}
-	for _, name := range []string{MemberSeries, JoinedSeries, ReplicasSeries, WithdrawnSeries, WithdrawnGenerationSeries} {
+	var s Sample
+	for _, name := range []string{ReplicasSeries, WithdrawnSeries, WithdrawnGenerationSeries} {
 		if families[name] != nil {
-			s.Proxy = true
-		}
-	}
-	if mf := families[MemberSeries]; mf != nil {
-		refusals := map[string]string{}
-		for _, m := range mf.GetMetric() {
-			id := label(m, StargateLabel)
-			v, ok := value(m)
-			if !ok || id == "" {
-				continue
-			}
-			if id == SeedStatusKey {
-				if code := label(m, RefusalLabel); code != "" {
-					s.SeedRefusal = refusalCode(code)
-				}
-				continue
-			}
-			s.Stargates[id] = s.Stargates[id] || v > 0
-			if code := label(m, RefusalLabel); code != "" && v <= 0 {
-				refusals[id] = refusalCode(code)
-			}
-		}
-		for id, code := range refusals {
-			if s.Stargates[id] {
-				continue
-			}
-			if s.Refusals == nil {
-				s.Refusals = map[string]string{}
-			}
-			s.Refusals[id] = code
-		}
-	}
-	if mf := families[JoinedSeries]; mf != nil {
-		for _, m := range mf.GetMetric() {
-			if v, ok := value(m); ok && v > 0 {
-				s.Joined = true
-			}
+			s.Relay = true
 		}
 	}
 	if mf := families[ReplicasSeries]; mf != nil {
-		s.Aggregate = true
 		for _, m := range mf.GetMetric() {
+			n := count(m)
 			switch label(m, StateLabel) {
 			case "joining":
-				s.Joining += count(m)
+				s.Joining += n
+			case "member":
+				s.Member += n
+			case "not_member":
+				s.NotMember += n
+				if code := label(m, RefusalLabel); code != "" && n > 0 {
+					if s.Refusals == nil {
+						s.Refusals = map[string]int64{}
+					}
+					s.Refusals[refusalCode(code)] += n
+				}
 			case "unresponsive":
-				s.Unresponsive += count(m)
+				s.Unresponsive += n
+			}
+		}
+	}
+	if mf := families[ListedSeries]; mf != nil && len(mf.GetMetric()) > 0 {
+		n := count(mf.GetMetric()[0])
+		s.Listed = &n
+	}
+	if mf := families[ProxiesSeries]; mf != nil {
+		s.Feed = &Feed{}
+		for _, m := range mf.GetMetric() {
+			switch label(m, StateLabel) {
+			case "expected":
+				s.Feed.Expected += count(m)
+			case "connected":
+				s.Feed.Connected += count(m)
+			case "fresh":
+				s.Feed.Fresh += count(m)
 			}
 		}
 	}

@@ -36,7 +36,7 @@ import (
 )
 
 // notCreatedSuffix ends the message of a missing CA source.
-const notCreatedSuffix = "; the transport Deployment is not created or updated until it exists"
+const notCreatedSuffix = "; the transport and relay Deployments are not created or updated until it exists"
 
 // RetryDelay is how soon an endpoint is reconciled again after an object of
 // its pool was found created a moment ago, invisible to the cache (by its
@@ -44,30 +44,60 @@ const notCreatedSuffix = "; the transport Deployment is not created or updated u
 // after another reconcile updated the shared L2 CA copy at the same time.
 const RetryDelay = time.Second
 
-// D-DEP-09 (SRD MDL-14, PSA-08), D-DEP-08 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02, PSA-01):
-// the L2 CA is platform configuration, copied next to every pool.
+// caBundle is a CA bundle ConfigMap of the operator namespace that is copied
+// into every pool namespace.
+type caBundle struct {
+	// name is the ConfigMap's name, which the copy keeps.
+	name string
+	// what names the bundle in messages: "L2 CA", "feed CA", or "L2 and feed CA"
+	// when one ConfigMap serves both.
+	what string
+}
+
+// caBundles are the CA ConfigMaps the pool's pods mount, each once: the L2 CA
+// (Pylon's --tls-cert-path, and the relay's L2_RELAY_STARGATE_CA) and the feed
+// CA (the relay's L2_RELAY_FEED_CA). Both may be one ConfigMap.
+func (r *Reconciler) caBundles() []caBundle {
+	l2CA, feedCA := r.config.L2.CAConfigMap, r.config.L2.FeedCAConfigMap
+	var out []caBundle
+	switch {
+	case l2CA != "" && l2CA == feedCA:
+		out = append(out, caBundle{name: l2CA, what: "L2 and feed CA"})
+	default:
+		if l2CA != "" {
+			out = append(out, caBundle{name: l2CA, what: "L2 CA"})
+		}
+		if feedCA != "" {
+			out = append(out, caBundle{name: feedCA, what: "feed CA"})
+		}
+	}
+	return out
+}
+
+// D-DEP-09 (SRD MDL-14, PSA-08), D-DEP-08 (SRD MDL-13), D-SEC-02 (SRD SEC-L2-02, PSA-01),
+// D-PXY-15 (SRD PXY-07): the L2 CA and the feed CA are platform configuration,
+// copied next to every pool.
 //
-// replicateCA copies the L2 CA ConfigMap from the operator namespace into the
-// endpoint's namespace, where the transport pods mount it. It returns a
-// Problem when the source or its ca.crt key is missing or the copy's name is
-// taken, and retry when another endpoint's reconcile wrote the copy at the
-// same time.
-func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint) (problem *Problem, retry bool, err error) {
-	key := client.ObjectKey{Namespace: r.config.OperatorNamespace, Name: r.config.L2.CAConfigMap}
+// replicateCA copies the CA ConfigMap ca from the operator namespace into the
+// endpoint's namespace, where the pods mount it. It returns a Problem when the
+// source or its ca.crt key is missing or the copy's name is taken, and retry
+// when another endpoint's reconcile wrote the copy at the same time.
+func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, ca caBundle) (problem *Problem, retry bool, err error) {
+	key := client.ObjectKey{Namespace: r.config.OperatorNamespace, Name: ca.name}
 	src := &corev1.ConfigMap{}
 	if err := r.client.Get(ctx, key, src); err != nil {
 		if apierrors.IsNotFound(err) {
 			return &Problem{
 				Reason:  pylonv1alpha1.L2AcceptedReasonCABundleMissing,
-				Message: fmt.Sprintf("L2 CA ConfigMap %s not found%s", key, notCreatedSuffix),
+				Message: fmt.Sprintf("%s ConfigMap %s not found%s", ca.what, key, notCreatedSuffix),
 			}, false, nil
 		}
-		return nil, false, fmt.Errorf("reading L2 CA ConfigMap %s: %w", key, err)
+		return nil, false, fmt.Errorf("reading %s ConfigMap %s: %w", ca.what, key, err)
 	}
 	if src.Data[CAKey] == "" && len(src.BinaryData[CAKey]) == 0 {
 		return &Problem{
 			Reason:  pylonv1alpha1.L2AcceptedReasonCABundleMissing,
-			Message: fmt.Sprintf("L2 CA ConfigMap %s has no %s key%s", key, CAKey, notCreatedSuffix),
+			Message: fmt.Sprintf("%s ConfigMap %s has no %s key%s", ca.what, key, CAKey, notCreatedSuffix),
 		}, false, nil
 	}
 	if ep.Namespace == key.Namespace {
@@ -79,7 +109,7 @@ func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.Inferenc
 		Data:       maps.Clone(src.Data),
 		BinaryData: maps.Clone(src.BinaryData),
 	}
-	return r.ensureReplica(ctx, ep, replica, src)
+	return r.ensureReplica(ctx, ep, replica, src, ca.what)
 }
 
 // D-DEP-14 (SRD MDL-18, SVC-04): idempotent writes to a copy shared by the
@@ -93,7 +123,7 @@ func (r *Reconciler) replicateCA(ctx context.Context, ep *pylonv1alpha1.Inferenc
 // once (--max-concurrent-reconciles), so a create can find the copy another
 // endpoint created a moment ago, and an update can conflict with that
 // endpoint's: either is retried after RetryDelay, not reported.
-func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired, src *corev1.ConfigMap) (problem *Problem, retry bool, err error) {
+func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.InferenceEndpoint, desired, src *corev1.ConfigMap, what string) (problem *Problem, retry bool, err error) {
 	key := client.ObjectKeyFromObject(desired)
 	logger := log.FromContext(ctx).WithValues("replica", key.String())
 	existing := &corev1.ConfigMap{}
@@ -110,7 +140,7 @@ func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.Infere
 			}
 			return nil, false, fmt.Errorf("creating ConfigMap %s: %w", key, err)
 		}
-		logger.Info("Replicated the L2 CA from the operator namespace")
+		logger.Info("Replicated the CA from the operator namespace", "bundle", what)
 		return nil, false, nil
 	case err != nil:
 		return nil, false, fmt.Errorf("reading ConfigMap %s: %w", key, err)
@@ -131,12 +161,12 @@ func (r *Reconciler) ensureReplica(ctx context.Context, ep *pylonv1alpha1.Infere
 	}
 	if err := r.client.Update(ctx, existing); err != nil {
 		if apierrors.IsConflict(err) {
-			logger.V(1).Info("Another reconcile updated the L2 CA replica first; retrying")
+			logger.V(1).Info("Another reconcile updated the CA replica first; retrying", "bundle", what)
 			return nil, true, nil
 		}
 		return nil, false, fmt.Errorf("updating ConfigMap %s: %w", key, err)
 	}
-	logger.Info("Updated the L2 CA replica", "dataChanged", dataChanged, "ownerAdded", ownerAdded)
+	logger.Info("Updated the CA replica", "bundle", what, "dataChanged", dataChanged, "ownerAdded", ownerAdded)
 	return nil, false, nil
 }
 

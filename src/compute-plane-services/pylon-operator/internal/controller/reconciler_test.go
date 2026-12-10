@@ -85,11 +85,13 @@ func testConfig() config.Config {
 		ScrapeInterval:                         scrapeInterval,
 		OperatorNamespace:                      operatorNamespace,
 		L2: config.L2Config{
-			DiscoverySeed:    "https://stargate.l2.example:443",
-			CAConfigMap:      testCAConfigMap,
-			InputTPSCapacity: config.DefaultInputTPSCapacity,
-			AllowedFeatures:  []string{l2.FeatureKVAwareSelection},
-			RemovalTimeout:   config.DefaultRemovalTimeout,
+			DiscoverySeed:         "https://stargate.l2.example:443",
+			CAConfigMap:           testCAConfigMap,
+			FeedCAConfigMap:       testCAConfigMap,
+			ProductionConfigCheck: true,
+			InputTPSCapacity:      config.DefaultInputTPSCapacity,
+			AllowedFeatures:       []string{l2.FeatureKVAwareSelection},
+			RemovalTimeout:        config.DefaultRemovalTimeout,
 		},
 	}
 }
@@ -132,7 +134,7 @@ func (b *fakeBackend) setModels(ids ...string) {
 	b.models.Store(&body)
 }
 
-// fakePylon serves one Pylon exposition for every transport pod.
+// fakePylon serves one relay exposition for every relay pod.
 type fakePylon struct {
 	*httptest.Server
 	body    atomic.Pointer[string]
@@ -418,6 +420,23 @@ func readyTransport() *appsv1.Deployment {
 	return d
 }
 
+// relayUID is the UID of readyRelay.
+const relayUID = types.UID("uid-relay")
+
+// readyRelay is the endpoint's pool relay Deployment with two ready pods.
+func readyRelay() *appsv1.Deployment {
+	d := transport.RelayDeployment(inferenceEndpoint(1), testConfig(), transport.RelayReplicas)
+	d.UID = relayUID
+	d.Status.Replicas, d.Status.ReadyReplicas = transport.RelayReplicas, transport.RelayReplicas
+	return d
+}
+
+// feedSecret is the feed certificate Secret of the test endpoint, a
+// prerequisite the platform provides.
+func feedSecret() *corev1.Secret {
+	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: transport.FeedCertificateSecretName(inferenceEndpoint(1))}}
+}
+
 func healthyObjects() []client.Object {
 	return []client.Object{
 		inferenceEndpoint(1),
@@ -426,6 +445,8 @@ func healthyObjects() []client.Object {
 		endpointSlice(testNamespace, "llama-nim-abc", testService, "spark-1", true),
 		node("spark-1", testGPU),
 		readyTransport(),
+		readyRelay(),
+		feedSecret(),
 	}
 }
 
@@ -446,7 +467,7 @@ func TestReconcileReadyReasons(t *testing.T) {
 	}{
 		{
 			name:        "service not found",
-			objects:     []client.Object{inferenceEndpoint(1), namespace(testNamespace, testRoutingKey), readyTransport()},
+			objects:     []client.Object{inferenceEndpoint(1), namespace(testNamespace, testRoutingKey), readyTransport(), feedSecret()},
 			wantStatus:  metav1.ConditionFalse,
 			wantReason:  pylonv1alpha1.ReadyReasonServiceNotFound,
 			wantMessage: `Service "llama-nim" not found in namespace "models"`,
@@ -465,6 +486,7 @@ func TestReconcileReadyReasons(t *testing.T) {
 				endpointSlice(testNamespace, "llama-nim-abc", testService, "spark-1", false),
 				node("spark-1", testGPU),
 				readyTransport(),
+				feedSecret(),
 			},
 			wantStatus:  metav1.ConditionFalse,
 			wantReason:  pylonv1alpha1.ReadyReasonNoReadyEndpoints,
@@ -586,12 +608,12 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[1], "Normal Accepted L2Accepted is True"), events[1])
 	assert.Equal(t, int32(1), patches.Load())
 
-	// The first declaration's window passes with no transport pod running.
+	// The first declaration's window passes with no relay pod running.
 	f.now = f.now.Add(RedeclarationGrace)
 	f.mustReconcile()
 	events = f.events()
 	require.Len(t, events, 2)
-	assert.True(t, strings.HasPrefix(events[0], "Warning TransportPodsNotRunning L2Routable is False"), events[0])
+	assert.True(t, strings.HasPrefix(events[0], "Warning RelayPodsNotRunning L2Routable is False"), events[0])
 	assert.True(t, strings.HasPrefix(events[1], "Warning NotRoutable L2Coverage is False"), events[1])
 	assert.Equal(t, int32(2), patches.Load())
 
@@ -622,7 +644,7 @@ func TestReconcileEmitsEventsOnTransitionsOnly(t *testing.T) {
 	assert.True(t, strings.HasPrefix(events[0], "Warning ModelNameMismatch"), events[0])
 	assert.True(t, strings.HasPrefix(events[1], "Warning ScaledToZero L2Routable is False"), events[1])
 	assert.True(t, strings.HasPrefix(events[2], "Warning HealthProbeFailed"), events[2])
-	assert.True(t, strings.HasPrefix(events[3], "Warning TransportPodsNotRunning L2Routable is False"), events[3])
+	assert.True(t, strings.HasPrefix(events[3], "Warning RelayPodsNotRunning L2Routable is False"), events[3])
 }
 
 func TestReconcileUpdatesObservedGeneration(t *testing.T) {

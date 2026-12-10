@@ -18,7 +18,7 @@ limitations under the License.
 // Command pylon-operator reconciles InferenceEndpoint objects: it probes the
 // backend Service, resolves the GPU type, renders each endpoint's L2 pool
 // (ServiceAccount, declaration ConfigMap and a Pylon transport Deployment on
-// the pool path) and reports status from the transport pods' membership.
+// the pool path) and reports status from its pool relay's membership metrics.
 package main
 
 import (
@@ -71,6 +71,10 @@ func main() {
 		"l2DiscoverySeed", cfg.L2.DiscoverySeed,
 		"l2Seeds", cfg.L2.Seeds,
 		"l2TLSInsecure", cfg.L2.TLSInsecure,
+		"l2FeedCAConfigMap", cfg.L2.FeedCAConfigMap,
+		"l2FeedTLSInsecure", cfg.L2.FeedTLSInsecure,
+		"l2FeedNetworkPolicy", cfg.L2.FeedNetworkPolicy,
+		"l2ProductionConfigCheck", cfg.L2.ProductionConfigCheck,
 		"l2AllowedFeatures", cfg.L2.AllowedFeatures)...)
 
 	if err := run(ctrl.SetupSignalHandler(), cfg); err != nil {

@@ -41,11 +41,11 @@ import (
 // read is still running. The read's completion enqueues the endpoint too.
 const firstReadRequeue = time.Second
 
-// MembershipReader gives the L2 membership of an endpoint's transport pods
-// from their Pylon metrics without waiting on the network.
+// MembershipReader gives the L2 membership of an endpoint's relay pods from
+// their l2_relay_* metrics without waiting on the network.
 // membership.Poller implements it; tests use a fake metrics source.
 type MembershipReader interface {
-	// Latest returns the latest completed snapshot of key's transport t and
+	// Latest returns the latest completed snapshot of key's relay t and
 	// when its read began; ok is false before the first. It starts a new
 	// read in the background when the last began maxAge ago or longer.
 	Latest(ctx context.Context, key types.NamespacedName, t membership.Target, maxAge time.Duration) (snap membership.Snapshot, at time.Time, ok bool)
@@ -61,7 +61,8 @@ type MembershipReader interface {
 }
 
 // membershipStep is the membership observer: L2Routable, L2Coverage and the
-// membership part of status.l2 from the transport pods' metrics.
+// membership part of status.l2 from the relay pods' metrics (D-PRL-09:
+// membership is the relay's).
 type membershipStep struct {
 	reader         MembershipReader
 	redeclarations *redeclarations
@@ -70,11 +71,11 @@ type membershipStep struct {
 func (s *membershipStep) Name() string { return StepMembership }
 
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable and L2Coverage from
-// pylon_l2_stargate_member and the withdrawal gauges, refreshed every scrape
-// interval.
+// the relay's l2_relay_stargate_replicas and withdrawal gauges, refreshed
+// every scrape interval.
 //
 // Run leaves both conditions to a fast negative of the transport step.
-// Otherwise it takes the latest snapshot of the transport pods and asks for
+// Otherwise it takes the latest snapshot of the relay pods and asks for
 // the next reconcile within the scrape interval, with jitter, so status
 // follows membership while the endpoint exists. Refusal codes the pods
 // report are named in L2Routable and, while it is True, in L2Accepted.
@@ -84,11 +85,14 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return nil
 	}
 	ep := rc.Endpoint
-	st := transport.State{DeploymentName: transport.DeploymentName(ep), PodLabels: transport.PodLabels(ep)}
+	st := transport.State{
+		DeploymentName: transport.DeploymentName(ep), PodLabels: transport.PodLabels(ep),
+		RelayDeploymentName: transport.RelayName(ep), RelayPodLabels: transport.RelayPodLabels(ep),
+	}
 	if rc.Transport != nil {
 		st = *rc.Transport
 	}
-	snap, _, ok := s.reader.Latest(ctx, endpointKey(ep), transportTarget(ep, st.DeploymentName, st.PodLabels), rc.Config.ScrapeInterval)
+	snap, _, ok := s.reader.Latest(ctx, endpointKey(ep), relayTarget(ep), rc.Config.ScrapeInterval)
 	var window redeclared
 	inWindow := false
 	if s.redeclarations != nil {
@@ -96,17 +100,12 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 	}
 	if !ok {
 		if inWindow && !meta.IsStatusConditionTrue(ep.Status.Conditions, string(pylonv1alpha1.ConditionL2Routable)) {
-			pending(rc, window, "no read of the transport pods' metrics has completed since then")
+			pending(rc, window, "no read of the relay pods' metrics has completed since then")
 		}
 		rc.RequeueAfter(firstReadRequeue)
 		return nil
 	}
-	readyCondition := meta.FindStatusCondition(ep.Status.Conditions, string(pylonv1alpha1.ConditionReady))
-	ready := readyCondition != nil && readyCondition.Status == metav1.ConditionTrue
-	if ready {
-		st.ReadySince = readyCondition.LastTransitionTime.Time
-	}
-	routable := membership.Routable(snap, ready, st, rc.Now())
+	routable := membership.Routable(snap, st, rc.Now())
 	if inWindow {
 		switch {
 		case routable.Status == metav1.ConditionTrue, snap.ConfigurationRefused():
@@ -116,7 +115,7 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			s.redeclarations.close(ep.UID)
 		case routable.Status == metav1.ConditionUnknown, routable.Reason == pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate:
 		default:
-			pending(rc, window, fmt.Sprintf("the transport pods have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message))
+			pending(rc, window, fmt.Sprintf("the relay pods have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message))
 			s.setCounts(ep, snap)
 			rc.RequeueAfter(min(s.reader.NextScrape(rc.Config.ScrapeInterval), window.at.Add(RedeclarationGrace).Sub(rc.Now())))
 			return nil
@@ -142,7 +141,7 @@ func (s *membershipStep) setCounts(ep *pylonv1alpha1.InferenceEndpoint, snap mem
 	if ep.Status.L2 == nil {
 		ep.Status.L2 = &pylonv1alpha1.L2Status{}
 	}
-	ep.Status.L2.Stargates = int32(len(snap.Members()))
+	ep.Status.L2.Stargates = int32(snap.Members())
 	ep.Status.L2.Replicas = snap.Replicas()
 }
 
@@ -165,7 +164,7 @@ func pending(rc *ReconcileContext, w redeclared, why string) {
 }
 
 // SetupWithManager runs a membership.Poller with the manager and enqueues an
-// endpoint whenever a read of its transport completes.
+// endpoint whenever a read of its relay completes.
 func (s *membershipStep) SetupWithManager(_ context.Context, mgr ctrl.Manager, b *builder.Builder) error {
 	p, ok := s.reader.(*membership.Poller)
 	if !ok {
@@ -201,13 +200,13 @@ func endpointKey(ep *pylonv1alpha1.InferenceEndpoint) types.NamespacedName {
 	return types.NamespacedName{Namespace: ep.Namespace, Name: ep.Name}
 }
 
-// transportTarget names ep's transport for the membership observer: only pods
-// of the Deployment that ep controls are observed.
-func transportTarget(ep *pylonv1alpha1.InferenceEndpoint, deployment string, podLabels map[string]string) membership.Target {
+// relayTarget names ep's relay for the membership observer: only pods of the
+// Deployment that ep controls are observed.
+func relayTarget(ep *pylonv1alpha1.InferenceEndpoint) membership.Target {
 	return membership.Target{
 		Namespace:      ep.Namespace,
-		DeploymentName: deployment,
-		PodLabels:      podLabels,
+		DeploymentName: transport.RelayName(ep),
+		PodLabels:      transport.RelayPodLabels(ep),
 		OwnerUID:       ep.UID,
 	}
 }

@@ -29,16 +29,17 @@ const (
 	// owner's resource.
 
 	// ConditionL2Accepted is True when the pool declaration is valid and
-	// rendered: the ServiceAccount, the declaration ConfigMap and the
-	// transport Deployment are in place. Its message names every requested
-	// feature that the pool does not announce.
+	// rendered: the ServiceAccounts, the declaration ConfigMap, the feed
+	// objects and the transport and relay Deployments are in place. Its
+	// message names every requested feature that the pool does not announce.
 	ConditionL2Accepted ConditionType = "L2Accepted"
-	// ConditionL2Routable is True when at least one transport pod is a member
-	// of at least one Stargate replica, read from Pylon's
-	// pylon_l2_stargate_member metric.
+	// ConditionL2Routable is True when at least one relay pod is a member of
+	// at least one Stargate replica, read from the relay pods'
+	// l2_relay_stargate_replicas metric (D-PRL-09: announcement and
+	// membership are the relay's).
 	ConditionL2Routable ConditionType = "L2Routable"
-	// ConditionL2Coverage is True when every Stargate replica the transport
-	// pods report counts at least one of them a member.
+	// ConditionL2Coverage is True when one relay pod is a member of every
+	// Stargate replica it tracks.
 	ConditionL2Coverage ConditionType = "L2Coverage"
 )
 
@@ -98,10 +99,16 @@ const (
 	// L2AcceptedReasonObjectConflict: an object the pool needs exists under
 	// the same name but is not the operator's.
 	L2AcceptedReasonObjectConflict L2AcceptedReason = "ObjectConflict"
-	// L2AcceptedReasonCABundleMissing: the L2 CA ConfigMap is missing from
-	// the operator namespace or has no ca.crt key, so the transport
-	// Deployment is not created or updated.
+	// L2AcceptedReasonCABundleMissing: the L2 CA ConfigMap or the feed CA
+	// ConfigMap is missing from the operator namespace or has no ca.crt key,
+	// so the transport and relay Deployments are not created or updated.
 	L2AcceptedReasonCABundleMissing L2AcceptedReason = "CABundleMissing"
+	// L2AcceptedReasonFeedCertificateMissing: the Secret pylon-<name>-l2-feed-tls
+	// (keys tls.crt and tls.key, a certificate for pylon-<name>.<namespace>.svc
+	// from the feed CA) does not exist. The platform or cert-manager provides
+	// it; the operator never creates it. The transport and relay Deployments
+	// are not created or updated until it exists.
+	L2AcceptedReasonFeedCertificateMissing L2AcceptedReason = "FeedCertificateMissing"
 	// L2AcceptedReasonWithdrawing: the endpoint is being deleted; pool.json
 	// is removed and the operator waits for the pool to leave L2.
 	L2AcceptedReasonWithdrawing L2AcceptedReason = "Withdrawing"
@@ -111,10 +118,10 @@ const (
 type L2RoutableReason string
 
 const (
-	// L2RoutableReasonMember: at least one transport pod is a member of at
-	// least one Stargate replica.
+	// L2RoutableReasonMember: at least one relay pod is a member of at least
+	// one Stargate replica.
 	L2RoutableReasonMember L2RoutableReason = "Member"
-	// L2RoutableReasonPoolWithdrawnByStargate: a running transport pod
+	// L2RoutableReasonPoolWithdrawnByStargate: a running relay pod
 	// withdrew the pool because a Stargate replica refused the declared
 	// generation as withdrawn (it holds a withdrawal of it). No pod rejoins
 	// until a higher generation is declared; the operator reports it and
@@ -128,40 +135,37 @@ const (
 	// L2RoutableReasonScaledToZero: the transport is scaled to zero because
 	// of a model name mismatch. NotAccepted ranks above it.
 	L2RoutableReasonScaledToZero L2RoutableReason = "ScaledToZero"
-	// L2RoutableReasonTransportPodsNotRunning: no transport pod runs.
-	L2RoutableReasonTransportPodsNotRunning L2RoutableReason = "TransportPodsNotRunning"
-	// L2RoutableReasonWaitingForUpstream: Ready is False and no pod is a
-	// member: Pylon waits for the backend before it joins L2. It starts its
-	// pool proxy only once the backend answers its health check, so its pods
-	// may export no L2 metrics yet.
-	L2RoutableReasonWaitingForUpstream L2RoutableReason = "WaitingForUpstream"
-	// L2RoutableReasonProxyNotStarted: Ready is True, but no transport pod
-	// has started its pool proxy (they export no L2 metrics) three minutes
-	// after the pool could start: Pylon does not reach the backend from the
-	// transport pods although the operator does.
+	// L2RoutableReasonRelayPodsNotRunning: no relay pod runs, for example
+	// after an image pull failure or a crash loop, so nothing announces the
+	// pool. (The Dynamo operator calls it NoReplicas.)
+	L2RoutableReasonRelayPodsNotRunning L2RoutableReason = "RelayPodsNotRunning"
+	// L2RoutableReasonProxyNotStarted: no running relay pod exports the
+	// l2_relay_* series three minutes after the pool could start: the relay
+	// container does not run pylon-relay (the Pylon image lacks it), or it
+	// does not serve its metrics. (The Dynamo operator reports
+	// ProxyNotRunning at once.)
 	L2RoutableReasonProxyNotStarted L2RoutableReason = "ProxyNotStarted"
-	// L2RoutableReasonPending: always status Unknown, never False: Ready is
-	// True but Pylon has not started its pool proxy yet; the pods' proxies
-	// report no Stargate replica yet, or every one they track is still
-	// joining; each for at most three minutes from the latest of the
-	// generation's declaration and the earliest start of a running transport
-	// pod (of its pool proxy, once seen starting) and, before any proxy runs,
-	// Ready becoming True; the pool was declared for the first time,
-	// or again, a moment ago and no read shows a transport pod a member yet;
-	// or a pod has not applied the declared generation yet.
+	// L2RoutableReasonPending: always status Unknown, never False: the relay
+	// pods report no Stargate replica yet, or every one they track is still
+	// joining, for at most three minutes from the later of the generation's
+	// declaration and the earliest start of a running relay pod; the relay
+	// pods have not exported their series yet (the same bound); the pool was
+	// declared for the first time, or again, a moment ago and no read shows
+	// a relay pod a member yet; or a relay pod has not applied the declared
+	// generation yet.
 	L2RoutableReasonPending L2RoutableReason = "Pending"
-	// L2RoutableReasonDeclarationNotApplied: a transport pod has not applied
+	// L2RoutableReasonDeclarationNotApplied: a relay pod has not applied
 	// the declared generation (withdrawn at an earlier one, or started
 	// without a declaration) three minutes after it was declared.
 	L2RoutableReasonDeclarationNotApplied L2RoutableReason = "DeclarationNotApplied"
-	// L2RoutableReasonNotMember: the transport pods report Stargate replicas,
-	// but none counts a pod a member, for example because Stargate refused
-	// the announcement; or Stargate refused the pool for a configuration
-	// reason; or the pods' proxies have reported no Stargate replica for
-	// three minutes (see Pending).
+	// L2RoutableReasonNotMember: the relay pods track Stargate replicas, but
+	// none counts one a member, for example because Stargate refused the
+	// announcement; or Stargate refused the pool for a configuration reason;
+	// or the relay pods have reported no Stargate replica for three minutes
+	// (see Pending).
 	L2RoutableReasonNotMember L2RoutableReason = "NotMember"
 	// L2RoutableReasonMetricsUnavailable: status Unknown. No pod is known to
-	// be a member, and the metrics of a running transport pod could not be
+	// be a member, and the metrics of a running relay pod could not be
 	// read for longer than the operator reuses a pod's last reading, so its
 	// membership is unknown.
 	L2RoutableReasonMetricsUnavailable L2RoutableReason = "MetricsUnavailable"
@@ -171,11 +175,11 @@ const (
 type L2CoverageReason string
 
 const (
-	// L2CoverageReasonAllStargates: every Stargate replica the transport
-	// pods report counts at least one of them a member.
+	// L2CoverageReasonAllStargates: one relay pod is a member of every
+	// Stargate replica it tracks (and of every listed replica).
 	L2CoverageReasonAllStargates L2CoverageReason = "AllStargates"
-	// L2CoverageReasonPartial: some reported Stargate replica counts no
-	// transport pod a member.
+	// L2CoverageReasonPartial: no relay pod is a member of every Stargate
+	// replica it tracks.
 	L2CoverageReasonPartial L2CoverageReason = "Partial"
 	// L2CoverageReasonNotRoutable: L2Routable is False. With NotAccepted it
 	// stays while the pool is withdrawn in place and after.
@@ -183,7 +187,7 @@ const (
 	// L2CoverageReasonPending: status Unknown, L2Routable is Unknown with
 	// reason Pending.
 	L2CoverageReasonPending L2CoverageReason = "Pending"
-	// L2CoverageReasonMetricsUnavailable: status Unknown. A transport pod
+	// L2CoverageReasonMetricsUnavailable: status Unknown. A relay pod
 	// whose metrics cannot be read may be the member a Stargate replica
 	// lacks, or L2Routable is Unknown.
 	L2CoverageReasonMetricsUnavailable L2CoverageReason = "MetricsUnavailable"

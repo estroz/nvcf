@@ -15,63 +15,71 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-// Package membership is the L2 membership observer. It scrapes Pylon's
-// /metrics on every transport pod of an InferenceEndpoint and derives the
-// L2Routable and L2Coverage conditions and status.l2's membership counts
-// from pylon_l2_stargate_member{stargate,refusal}, one series per Stargate
-// replica the pod's relay role knows: 1 while that replica counts the pod a
-// member, with the refusal code of a not-member answer. It also reads the
-// withdrawal gauges pylon_l2_withdrawn{cause} and
-// pylon_l2_withdrawn_generation. It never contacts Stargate.
+// Package membership is the L2 membership observer. It scrapes the pool
+// relay's /metrics on every relay pod of an InferenceEndpoint and derives the
+// L2Routable and L2Coverage conditions and status.l2's membership counts from
+// l2_relay_stargate_replicas{state,refusal}: the Stargate replicas by what
+// they make of that relay pod (joining, member, not_member with Stargate's
+// refusal code, unresponsive). It also reads the withdrawal gauges
+// l2_relay_withdrawn{cause} and l2_relay_withdrawn_generation, the replica
+// list's size and the feed's coverage (l2_relay_proxies). It never contacts
+// Stargate.
 //
 // Implements SDD 5:
-//   - D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): status read from the proxies'
-//     membership metrics, the way the operator scraped Pylon's registration
-//     metrics before L2. A refused announcement surfaces with Stargate's
-//     refusal code on L2Routable and L2Accepted, and a pod withdrawn
-//     because Stargate refused the declared generation as withdrawn sets
-//     L2Routable False with reason PoolWithdrawnByStargate.
+//   - D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): status read from the relay's
+//     membership metrics, since membership is the relay's (D-PRL-09): the
+//     Pylons export tunnel connectivity only. A refused announcement surfaces
+//     with Stargate's refusal code on L2Routable and L2Accepted, and a relay
+//     pod withdrawn because Stargate refused the declared generation as
+//     withdrawn sets L2Routable False with reason PoolWithdrawnByStargate.
+//     The condition vocabulary is shared with the Dynamo operator, which
+//     reads the same series from its relay.
 //   - D-DEP-13 (SRD MDL-17, PRL-02): the removal and the in-place withdrawal
-//     use the same snapshot for positive evidence that every pod has left
-//     (Sample.Left): with the withdrawal gauges, withdrawn at the generation
-//     being withdrawn, or never declared; from an older Pylon, a member of
-//     no Stargate replica.
+//     use the same snapshot for positive evidence that every relay pod has
+//     left (Sample.Left): with the withdrawal gauges, withdrawn at the
+//     generation being withdrawn, or never declared; from a relay without
+//     them, a member of no Stargate replica.
 //
-// Only the pods of the endpoint's own transport are observed: pods whose
-// controller is a ReplicaSet controlled by the transport Deployment, which
-// the endpoint controls. A pod that merely carries the transport's labels is
-// ignored, so it can neither make a pool look routable nor hold its removal.
+// Only the pods of the endpoint's own relay are observed: pods whose
+// controller is a ReplicaSet controlled by the relay Deployment, which the
+// endpoint controls. A pod that merely carries the relay's labels is ignored,
+// so it can neither make a pool look routable nor hold its removal.
 //
 // A failed scrape is not evidence that a pod left L2. The observer reuses a
 // pod's last good reading for MaxReuse (a few scrape intervals); after that
 // the pod's membership is unknown, and the conditions report Unknown rather
 // than False when no other pod settles them. The removal waits for every
-// running pod to be scraped and found a member of nothing.
+// running pod to be scraped and found to have left.
 //
-// Design note: "every listed Stargate replica" (L2Coverage) is every
-// Stargate replica some transport pod reports a series for. A replica that
-// no transport pod ever opened a control stream with has no series, so it is
-// not counted: Pylon exports no metric for replicas it could not reach.
+// Design note: the relay's metrics count Stargate replicas without naming
+// them (the Pylons' per-replica pylon_l2_stargate_member series are gone from
+// this path), so "every listed Stargate replica" (L2Coverage) is judged by
+// counts: one relay pod is a member of every Stargate replica it tracks, and
+// of at least as many as its replica list names. A Partial message gives the
+// best count and cannot name the missing replicas, and status.l2.stargates
+// is the largest number of replicas that count one relay pod a member.
 //
-// Compatibility kept: both shapes of Pylon's series are read (see Parse).
-// From a Pylon without the refusal label the NotMember message points at
-// the transport pods' logs, and without the withdrawal gauges a pod has
-// left when it is a member of nothing, as before.
+// Design note: L2Routable is the relay's membership. A Pylon that has not
+// connected its tunnel yet, or an engine that is down, does not change it
+// (the relay announces the pool whatever the engine does, and Stargate never
+// routes to a Pylon without a tunnel); the Member message reports the feed's
+// coverage (l2_relay_proxies), and Ready reports the backend.
 package membership
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -88,8 +96,8 @@ import (
 )
 
 const (
-	// MetricsPath is Pylon's metrics path on transport.MetricsPort.
-	MetricsPath = "/metrics"
+	// MetricsPath is the relay's metrics path on transport.RelayHTTPPort.
+	MetricsPath = transport.RelayMetricsPath
 	// DefaultTimeout bounds each scrape.
 	DefaultTimeout = 2 * time.Second
 	// JitterFraction is the largest fraction of the scrape interval added to
@@ -101,51 +109,41 @@ const (
 	ReuseIntervals = 3
 	// DefaultMaxReuse is MaxReuse for the default scrape interval.
 	DefaultMaxReuse = ReuseIntervals * 5 * time.Second
-	// DefaultMaxParallel bounds the pods of one transport scraped at once.
+	// DefaultMaxParallel bounds the pods of one relay scraped at once.
 	DefaultMaxParallel = 8
 	// DefaultDeadline bounds one Read: listing and every scrape. A pod not
 	// scraped by then counts as a failed scrape.
 	DefaultDeadline = 2 * DefaultTimeout
 
-	// maxListed caps the Stargate replicas quoted in a message.
+	// maxListed caps the pod names quoted in a message.
 	maxListed = 3
-	// maxIDRunes caps each Stargate replica ID quoted in a message. The IDs
-	// come from the transport pods' /metrics, which the tenant's image
-	// serves, and a condition message is at most 32768 bytes.
-	maxIDRunes = 64
 )
 
-// Target names the transport whose pods are observed.
+// Target names the relay whose pods are observed.
 type Target struct {
 	// Namespace is the endpoint's namespace.
 	Namespace string
-	// DeploymentName is the transport Deployment.
+	// DeploymentName is the relay Deployment.
 	DeploymentName string
-	// PodLabels select the transport pods.
+	// PodLabels select the relay pods.
 	PodLabels map[string]string
 	// OwnerUID is the InferenceEndpoint that must control the Deployment.
 	OwnerUID types.UID
 }
 
-// Pod is one transport pod as observed.
+// Pod is one relay pod as observed.
 type Pod struct {
-	// Name is the pod name, which is also its L2 replica ID.
+	// Name is the pod name.
 	Name string
 	// Running is true in phase Running.
 	Running bool
 	// Terminating is true when the pod is being deleted (it has a
-	// deletionTimestamp), still running through its shutdown drain.
+	// deletionTimestamp), still running through its shutdown.
 	Terminating bool
-	// Started is when the pod's Pylon container last started
+	// Started is when the pod's relay container last started
 	// (status.containerStatuses[].state.running.startedAt); zero when it is
 	// not running or unknown.
 	Started time.Time
-	// ProxySince is when this observer first read the container's pool
-	// proxy running, after a reading that showed it not running (Pylon was
-	// waiting for its backend); zero when it was not seen starting, for
-	// example when the first reading after an operator restart shows it
-	// running already.
-	ProxySince time.Time
 	// Scraped is true when the pod's metrics were read in this observation.
 	Scraped bool
 	// Reused is true when this scrape failed and Sample is the pod's last
@@ -160,9 +158,9 @@ type Pod struct {
 // a recent one.
 func (p Pod) Known() bool { return p.Scraped || p.Reused }
 
-// Snapshot is the L2 membership of one endpoint's transport pods.
+// Snapshot is the L2 membership of one endpoint's relay pods.
 type Snapshot struct {
-	// Pods are the transport pods not in a terminal phase, sorted by name.
+	// Pods are the relay pods not in a terminal phase, sorted by name.
 	Pods []Pod
 }
 
@@ -183,10 +181,10 @@ func (s Snapshot) Unknown() int {
 	return s.count(func(p Pod) bool { return p.Running && !p.Known() })
 }
 
-// MemberPods is the number of pods that are a member of at least one
-// Stargate replica.
+// MemberPods is the number of pods with a known reading that are a member of
+// at least one Stargate replica.
 func (s Snapshot) MemberPods() int {
-	return s.count(func(p Pod) bool { return len(p.Sample.MemberOf()) > 0 })
+	return s.count(func(p Pod) bool { return p.Known() && p.Sample.Member > 0 })
 }
 
 func (s Snapshot) count(pred func(Pod) bool) int {
@@ -199,27 +197,16 @@ func (s Snapshot) count(pred func(Pod) bool) int {
 	return n
 }
 
-// Members are the Stargate replicas that count at least one pod a member,
-// sorted.
-func (s Snapshot) Members() []string {
-	set := map[string]struct{}{}
+// Members is the largest number of Stargate replicas that count one pod a
+// member: the best count, since the relay does not name the replicas.
+func (s Snapshot) Members() int {
+	best := int64(0)
 	for _, p := range s.Pods {
-		for _, id := range p.Sample.MemberOf() {
-			set[id] = struct{}{}
+		if p.Known() {
+			best = max(best, p.Sample.Member)
 		}
 	}
-	return sortedKeys(set)
-}
-
-// Listed are the Stargate replicas any pod reports, member or not, sorted.
-func (s Snapshot) Listed() []string {
-	set := map[string]struct{}{}
-	for _, p := range s.Pods {
-		for id := range p.Sample.Stargates {
-			set[id] = struct{}{}
-		}
-	}
-	return sortedKeys(set)
+	return int(best)
 }
 
 // NotLeft returns the running pods scraped in this observation that have
@@ -234,10 +221,11 @@ func (s Snapshot) NotLeft(generation int64) []string {
 	return out
 }
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): pods that
-// withdrew because Stargate refused the declared generation as withdrawn.
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11), D-DEP-03 (SRD MDL-01): relay pods
+// that withdrew because Stargate refused the declared generation as
+// withdrawn.
 //
-// RefusedAt returns the running pods, with a known reading, whose replica
+// RefusedAt returns the running pods, with a known reading, whose relay
 // withdrew the pool at generation because a Stargate replica refused it as
 // withdrawn, by name. None when generation is 0 (no declared generation).
 func (s Snapshot) RefusedAt(generation int64) []string {
@@ -251,14 +239,14 @@ func (s Snapshot) RefusedAt(generation int64) []string {
 	return out
 }
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a pod that has not applied the
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a relay pod that has not applied the
 // declaration, from its withdrawal gauges.
 //
 // NotApplied returns the running pods, with a known reading, whose
 // withdrawal gauges show they have not applied the declared generation:
 // withdrawn (deleted or refused) at a lower generation, or undeclared. Pods
 // being deleted are not counted: they leave whatever they report. None when
-// generation is 0 (no declaration), or from a Pylon without the gauges.
+// generation is 0 (no declaration), or from a relay without the gauges.
 func (s Snapshot) NotApplied(generation int64) []string {
 	var out []string
 	for _, p := range s.Pods {
@@ -281,17 +269,15 @@ func (s Snapshot) NotApplied(generation int64) []string {
 // ConfigurationRefused reports whether a pod with a known reading reports a
 // configuration refusal (not_authorized, routing_key_conflict,
 // invalid_announcement or registration_conflict): Stargate refuses the pool
-// for a reason that does not pass on its own.
+// for a reason that does not pass on its own. With an empty replica list the
+// refusal is the list seed's refusing the relay's credential.
 func (s Snapshot) ConfigurationRefused() bool {
 	for _, p := range s.Pods {
 		if !p.Known() {
 			continue
 		}
-		if _, ok := configurationRefusals[p.Sample.SeedRefusal]; ok {
-			return true
-		}
-		for _, code := range p.Sample.Refusals {
-			if _, ok := configurationRefusals[code]; ok {
+		for code, n := range p.Sample.Refusals {
+			if _, ok := configurationRefusals[code]; ok && n > 0 {
 				return true
 			}
 		}
@@ -302,90 +288,68 @@ func (s Snapshot) ConfigurationRefused() bool {
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): a refused announcement surfaces
 // with Stargate's refusal code.
 //
-// RefusalMessage counts the not-member answers with a refusal code in every
-// known pod's reading, by code: "Stargate replicas refused 3 announcements:
-// not_authorized (1), routing_key_conflict (2)". Empty when there is none,
-// which is always the case from a Pylon without the refusal label. The
-// codes are bounded, so the message is.
+// RefusalMessage counts the not-member answers in every known pod's reading,
+// by refusal code, the rest as without a code (a relay from before the label):
+// "Stargate replicas refused 3 announcements: not_authorized (1),
+// routing_key_conflict (2)". Empty when there is none. The codes are bounded,
+// so the message is. With an empty replica list the answer is the list
+// seed's refusing the relay's credential.
 func (s Snapshot) RefusalMessage() string {
-	byCode := map[string]int{}
-	seed := map[string]int{}
-	total := 0
+	var notMember, coded int64
+	byCode := map[string]int64{}
+	seed := false
 	for _, p := range s.Pods {
 		if !p.Known() {
 			continue
 		}
-		for _, code := range p.Sample.Refusals {
-			byCode[code]++
-			total++
+		notMember += p.Sample.NotMember
+		for code, n := range p.Sample.Refusals {
+			byCode[code] += n
+			coded += n
 		}
-		if p.Sample.SeedRefusal != "" {
-			seed[p.Sample.SeedRefusal]++
-		}
+		seed = seed || (!p.Sample.listsReplicas() && p.Sample.NotMember > 0)
 	}
-	seedMessage := ""
-	if len(seed) > 0 {
-		codes := make([]string, 0, len(seed))
-		for code := range seed {
-			codes = append(codes, code)
-		}
-		sort.Strings(codes)
-		parts := make([]string, 0, len(codes))
-		for _, code := range codes {
-			parts = append(parts, fmt.Sprintf("%s (%d)", code, seed[code]))
-		}
-		seedMessage = "the replica-list seed refused the pool's credential, so no Stargate replica is listed: " + strings.Join(parts, ", ")
+	if notMember == 0 && coded == 0 {
+		return ""
 	}
-	if total == 0 {
-		return seedMessage
-	}
-	codes := make([]string, 0, len(byCode))
-	for code := range byCode {
-		codes = append(codes, code)
-	}
-	sort.Strings(codes)
-	parts := make([]string, 0, len(codes))
-	for _, code := range codes {
+	parts := []string{}
+	for _, code := range slices.Sorted(maps.Keys(byCode)) {
 		parts = append(parts, fmt.Sprintf("%s (%d)", code, byCode[code]))
 	}
-	noun := "announcements"
-	if total == 1 {
-		noun = "announcement"
+	if uncoded := notMember - coded; uncoded > 0 {
+		parts = append(parts, fmt.Sprintf("without a refusal code (%d)", uncoded))
 	}
-	msg := fmt.Sprintf("Stargate replicas refused %d %s: %s", total, noun, strings.Join(parts, ", "))
-	if seedMessage != "" {
-		msg += "; " + seedMessage
+	msg := fmt.Sprintf("Stargate replicas refused %d announcements: %s", max(notMember, coded), strings.Join(parts, ", "))
+	if seed {
+		msg += "; no Stargate replica is listed, so the replica-list seed refused the pool's credential"
 	}
 	return msg
 }
 
-// AllJoining reports whether the running pods whose proxy runs track at
-// least one Stargate replica and every one is still joining: per pod, none
-// is a member or refused (pylon_l2_stargate_member), and Pylon's
-// pylon_l2_stargate_replicas counts none unresponsive. The joining count is
-// not matched against the listed replicas: a scrape may catch the two
-// series between Pylon's updates. False from a Pylon without
-// pylon_l2_stargate_replicas.
-func (s Snapshot) AllJoining() bool {
-	tracked := false
-	for _, p := range s.Pods {
-		if !p.Running || !p.Known() || !p.Sample.Proxy || len(p.Sample.Stargates) == 0 {
-			continue
-		}
-		if !p.Sample.Aggregate || p.Sample.Unresponsive > 0 || len(p.Sample.Refusals) > 0 || p.Sample.SeedRefusal != "" {
-			return false
-		}
-		for _, member := range p.Sample.Stargates {
-			if member {
-				return false
-			}
-		}
-		tracked = true
-	}
-	return tracked
+// Dialing reports whether no pod with a known reading counts a Stargate
+// replica as anything but joining: none is a member, refused it or ended it,
+// or is unresponsive. It is true while the relay pods track no Stargate
+// replica yet, and while every one they track is still joining.
+func (s Snapshot) Dialing() bool {
+	return s.count(func(p Pod) bool {
+		return p.Running && p.Known() && (p.Sample.Member > 0 || p.Sample.NotMember > 0 || p.Sample.Unresponsive > 0)
+	}) == 0
 }
 
-// Replicas is status.l2.replicas: one entry per pod, sorted by pod name.
+// joiningCount is the Stargate replicas the known running pods track that are
+// still joining.
+func (s Snapshot) joiningCount() int64 {
+	var n int64
+	for _, p := range s.Pods {
+		if p.Running && p.Known() {
+			n += p.Sample.Joining
+		}
+	}
+	return n
+}
+
+// Replicas is status.l2.replicas: one entry per relay pod, sorted by pod
+// name.
 func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 	if len(s.Pods) == 0 {
 		return nil
@@ -394,8 +358,8 @@ func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 	for _, p := range s.Pods {
 		out = append(out, pylonv1alpha1.L2ReplicaStatus{
 			Pod:       p.Name,
-			MemberOf:  int32(len(p.Sample.MemberOf())),
-			Stargates: int32(len(p.Sample.Stargates)),
+			MemberOf:  int32(p.Sample.Member),
+			Stargates: int32(p.Sample.Tracked()),
 		})
 	}
 	return out
@@ -405,17 +369,14 @@ func (s Snapshot) Replicas() []pylonv1alpha1.L2ReplicaStatus {
 type reading struct {
 	sample Sample
 	at     time.Time
-	// started is the Pylon container start the reading belongs to.
+	// started is the relay container start the reading belongs to.
 	started time.Time
-	// proxySince is when a reading of this container first showed its pool
-	// proxy running after one that did not; zero when not seen starting.
-	proxySince time.Time
 }
 
-// Observer scrapes transport pods. Reader, Client, MetricsURL, Timeout,
+// Observer scrapes relay pods. Reader, Client, MetricsURL, Timeout,
 // MaxReuse, Now and Rand are injectable for tests.
 type Observer struct {
-	// Reader reads the transport Deployment and lists its ReplicaSets and
+	// Reader reads the relay Deployment and lists its ReplicaSets and
 	// pods.
 	Reader client.Reader
 	// Client sends the scrapes.
@@ -442,9 +403,10 @@ type Observer struct {
 	last map[types.UID]reading
 }
 
-// New returns an Observer that scrapes pods by IP on transport.MetricsPort.
-// Its HTTP client follows no redirect: a pod's /metrics is the tenant's
-// code, and must not send the operator anywhere else.
+// New returns an Observer that scrapes pods by IP on transport.RelayHTTPPort.
+// Its HTTP client follows no redirect: the relay image is the tenant's (the
+// Pylon image), and a pod's /metrics must not send the operator anywhere
+// else.
 func New(reader client.Reader, m *metrics.Metrics) *Observer {
 	return &Observer{
 		Reader:      reader,
@@ -466,9 +428,9 @@ func NoRedirectClient() *http.Client {
 	return &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-// PodMetricsURL is http://<pod IP>:<transport.MetricsPort>/metrics.
+// PodMetricsURL is http://<pod IP>:<transport.RelayHTTPPort>/metrics.
 func PodMetricsURL(pod *corev1.Pod) string {
-	return "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(transport.MetricsPort))) + MetricsPath
+	return "http://" + net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(int(transport.RelayHTTPPort))) + MetricsPath
 }
 
 // NextScrape returns interval moved by up to JitterFraction of it in either
@@ -512,27 +474,27 @@ func (o *Observer) now() time.Time {
 	return time.Now()
 }
 
-// D-DEP-14 (SRD MDL-18): only the operator's own transport pods count.
+// D-DEP-14 (SRD MDL-18): only the operator's own relay pods count.
 //
-// transportPods lists the pods of t's transport: pods selected by
+// relayPods lists the pods of t's relay: pods selected by
 // t.PodLabels whose controller is a ReplicaSet controlled by the Deployment
 // t.DeploymentName, which t.OwnerUID controls. Pods in a terminal phase,
 // which a Deployment leaves behind after an eviction, are dropped. No
 // Deployment, or one the endpoint does not control, has no pods.
-func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, error) {
+func (o *Observer) relayPods(ctx context.Context, t Target) ([]corev1.Pod, error) {
 	deploy := &appsv1.Deployment{}
 	if err := o.Reader.Get(ctx, client.ObjectKey{Namespace: t.Namespace, Name: t.DeploymentName}, deploy); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("reading the transport Deployment: %w", err)
+		return nil, fmt.Errorf("reading the relay Deployment: %w", err)
 	}
 	if ref := metav1.GetControllerOf(deploy); ref == nil || ref.UID != t.OwnerUID {
 		return nil, nil
 	}
 	var sets appsv1.ReplicaSetList
 	if err := o.Reader.List(ctx, &sets, client.InNamespace(t.Namespace), client.MatchingLabels(t.PodLabels)); err != nil {
-		return nil, fmt.Errorf("listing transport ReplicaSets: %w", err)
+		return nil, fmt.Errorf("listing relay ReplicaSets: %w", err)
 	}
 	owned := map[types.UID]struct{}{}
 	for i := range sets.Items {
@@ -542,7 +504,7 @@ func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, e
 	}
 	var list corev1.PodList
 	if err := o.Reader.List(ctx, &list, client.InNamespace(t.Namespace), client.MatchingLabels(t.PodLabels)); err != nil {
-		return nil, fmt.Errorf("listing transport pods: %w", err)
+		return nil, fmt.Errorf("listing relay pods: %w", err)
 	}
 	var out []corev1.Pod
 	for _, p := range list.Items {
@@ -561,7 +523,7 @@ func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, e
 	return out, nil
 }
 
-// Read lists t's transport pods and scrapes every running pod with an IP,
+// Read lists t's relay pods and scrapes every running pod with an IP,
 // at most MaxParallel at once and within Deadline overall; a pod not
 // scraped by then counts as a failed scrape. A pod whose scrape fails keeps
 // its last good reading for MaxReuse; after that its membership is unknown
@@ -570,7 +532,7 @@ func (o *Observer) transportPods(ctx context.Context, t Target) ([]corev1.Pod, e
 func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, o.deadline())
 	defer cancel()
-	items, err := o.transportPods(ctx, t)
+	items, err := o.relayPods(ctx, t)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -580,7 +542,7 @@ func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 	var wg sync.WaitGroup
 	for i := range items {
 		pod := &items[i]
-		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning, Terminating: pod.DeletionTimestamp != nil, Started: pylonStarted(pod)}
+		pods[i] = Pod{Name: pod.Name, Running: pod.Status.Phase == corev1.PodRunning, Terminating: pod.DeletionTimestamp != nil, Started: relayStarted(pod)}
 		if !pods[i].Running || pod.Status.PodIP == "" {
 			continue
 		}
@@ -603,7 +565,7 @@ func (o *Observer) Read(ctx context.Context, t Target) (Snapshot, error) {
 					reason = se.Reason
 				}
 				o.Metrics.IncScrapeFailure(reason)
-				log.FromContext(ctx).V(1).Info("Scraping a transport pod failed; its last reading stands in for a while, then its membership is unknown",
+				log.FromContext(ctx).V(1).Info("Scraping a relay pod failed; its last reading stands in for a while, then its membership is unknown",
 					"pod", pod.Name, "url", url, "reason", string(reason), "error", err.Error())
 				return
 			}
@@ -629,26 +591,12 @@ func (o *Observer) remember(items []corev1.Pod, pods []Pod, fresh []bool) {
 	for i := range items {
 		uid := items[i].UID
 		prev, had := o.last[uid]
-		sameContainer := had && prev.started.Equal(pods[i].Started)
 		switch {
 		case fresh[i]:
-			r := reading{sample: pods[i].Sample, at: now, started: pods[i].Started}
-			switch {
-			case !r.sample.Proxy || !sameContainer:
-			case prev.sample.Proxy:
-				r.proxySince = prev.proxySince
-			default:
-				// D-DEP-12 (SRD MDL-16, OBS-11): the proxy was seen starting.
-				r.proxySince = now
-			}
-			o.last[uid] = r
-			pods[i].ProxySince = r.proxySince
+			o.last[uid] = reading{sample: pods[i].Sample, at: now, started: pods[i].Started}
 		case pods[i].Running:
 			if had && now.Sub(prev.at) <= o.MaxReuse {
 				pods[i].Reused, pods[i].Sample = true, prev.sample
-				if sameContainer {
-					pods[i].ProxySince = prev.proxySince
-				}
 			}
 		}
 	}
@@ -667,33 +615,57 @@ type Verdict[R ~string] struct {
 }
 
 // NotAppliedGrace is how long after the current generation was declared
-// (status.l2.declaredAt) L2Routable may read Pending: while a transport pod
-// has not applied the generation, after which it is False with reason
-// DeclarationNotApplied, and while no pod reports a Stargate replica, after
-// which it is False with reason NotMember.
+// (status.l2.declaredAt) L2Routable may read Pending: while a relay pod has
+// not applied the generation, after which it is False with reason
+// DeclarationNotApplied, and while no relay pod reports a Stargate replica,
+// after which it is False with reason NotMember.
 const NotAppliedGrace = 3 * time.Minute
 
-// pylonStarted is when pod's Pylon container last started; zero when it is
+// relayStarted is when pod's relay container last started; zero when it is
 // not running.
-func pylonStarted(pod *corev1.Pod) time.Time {
+func relayStarted(pod *corev1.Pod) time.Time {
 	for _, c := range pod.Status.ContainerStatuses {
-		if c.Name == transport.ContainerName && c.State.Running != nil {
+		if c.Name == transport.RelayContainerName && c.State.Running != nil {
 			return c.State.Running.StartedAt.Time
 		}
 	}
 	return time.Time{}
 }
 
-// D-DEP-12 (SRD MDL-16, MDL-02): routable means at least one replica is a
+// D-DEP-12 (SRD MDL-16, OBS-11): the grace of a starting pool counts from
+// when it could last have started.
+//
+// graceStart is when the Pending grace began: the later of the generation's
+// declaration (st.DeclaredAt) and the earliest start among the running pods
+// with a known reading, so a routine restart is a fresh start while an older
+// pod still counts. ok is false when neither is known (a namespace being
+// deleted, or a Problem before the first declaration, without pod starts); no
+// bound applies then.
+func graceStart(pods []Pod, st transport.State) (since time.Time, ok bool) {
+	since = st.DeclaredAt
+	var earliest time.Time
+	for _, p := range pods {
+		if p.Running && p.Known() && !p.Started.IsZero() && (earliest.IsZero() || p.Started.Before(earliest)) {
+			earliest = p.Started
+		}
+	}
+	if earliest.After(since) {
+		since = earliest
+	}
+	return since, !since.IsZero()
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): routable means at least one relay pod is a
 // member of at least one Stargate replica.
 //
-// Routable applies the reasons of L2Routable in order:
-//   - PoolWithdrawnByStargate when a running pod withdrew because Stargate
-//     refused the declared generation (st.Generation) as withdrawn;
+// Routable applies the reasons of L2Routable in order, the order both
+// operators share (SDD D-DEP-12):
+//   - PoolWithdrawnByStargate when a running relay pod withdrew because
+//     Stargate refused the declared generation (st.Generation) as withdrawn;
 //   - Member when any pod is known to be a member of any Stargate replica,
 //     whatever the backend does (Ready False with L2Routable True is the
 //     shape of a backend outage);
-//   - TransportPodsNotRunning when no pod runs;
+//   - RelayPodsNotRunning when no relay pod runs;
 //   - Unknown with MetricsUnavailable while a running pod's membership is
 //     unknown, since that pod may be the member;
 //   - NotMember when a pod reports a configuration refusal
@@ -702,25 +674,21 @@ func pylonStarted(pod *corev1.Pod) time.Time {
 //     applied the declared generation (Snapshot.NotApplied), until
 //     NotAppliedGrace after it was declared (st.DeclaredAt; without a bound
 //     while that is unknown), then False with DeclarationNotApplied;
-//   - while no pod reports a Stargate replica: WaitingForUpstream while no
-//     pod has started its pool proxy and Ready is not True; else Unknown
-//     with Pending for NotAppliedGrace, then False with ProxyNotStarted
-//     (no proxy) or NotMember (unlisted);
-//   - Unknown with Pending while every Stargate replica the proxies track
-//     is still joining, for NotAppliedGrace (joining);
-//   - WaitingForUpstream while Ready is not True, since Pylon waits for the
-//     backend before it joins;
+//   - Unknown with Pending until NotAppliedGrace after graceStart while no
+//     pod exports the l2_relay_* series, then False with ProxyNotStarted
+//     (the container does not run pylon-relay);
+//   - Unknown with Pending until NotAppliedGrace after graceStart while the
+//     pods track no Stargate replica, or every one is still joining
+//     (Snapshot.Dialing), then False with NotMember naming the seed and the
+//     ingress to check;
 //   - NotMember otherwise.
 //
 // A refused declaration never gets here: L2Routable is NotAccepted, a fast
 // negative of the transport step (transport.State.FastNegative), during its
-// withdrawal and after it. What the pods report about their own L2 state
-// ranks above WaitingForUpstream, which is inferred from Ready; Pending is
-// always Unknown, never False. Member and NotMember messages name the
-// refusal codes the pods report. st is the transport step's State, ready is
-// whether Ready is True and now the reconcile's clock.
-func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
-	members := s.Members()
+// withdrawal and after it. Pending is always Unknown, never False. Member
+// and NotMember messages name the refusal codes the pods report. st is the
+// transport step's State and now the reconcile's clock.
+func Routable(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
 	refusals := s.RefusalMessage()
 	refused := s.RefusedAt(st.Generation)
 	switch {
@@ -730,20 +698,26 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
 			Reason: pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate,
-			Message: fmt.Sprintf("Transport pods %s withdrew the pool because Stargate refused generation %d as withdrawn "+
+			Message: fmt.Sprintf("Relay pods %s withdrew the pool because Stargate refused generation %d as withdrawn "+
 				"(it holds a withdrawal of this generation); no pod rejoins until a higher generation is declared, "+
 				"which the operator does when the namespace's routing key label is removed and, once the withdrawal finished, restored, "+
 				"or when the InferenceEndpoint is recreated",
 				names(refused), st.Generation),
 		}
-	case len(members) > 0:
-		msg := fmt.Sprintf("%d of %d transport pods are members of %s",
-			s.MemberPods(), len(s.Pods), describe(members))
+	case s.MemberPods() > 0:
+		msg := fmt.Sprintf("%d of %d relay pods are members of at least one Stargate replica (the best is a member of %d)",
+			s.MemberPods(), len(s.Pods), s.Members())
+		if unknown := s.Unknown(); unknown > 0 {
+			msg += fmt.Sprintf("; the membership of %d is unknown", unknown)
+		}
+		if feed := s.feedMessage(); feed != "" {
+			msg += "; " + feed
+		}
 		if refusals != "" {
 			msg += "; " + refusals
 		}
 		if pods := s.NotApplied(st.Generation); len(pods) > 0 {
-			msg += fmt.Sprintf("; transport pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
+			msg += fmt.Sprintf("; relay pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
 		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status:  metav1.ConditionTrue,
@@ -753,9 +727,9 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	case s.Running() == 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonTransportPodsNotRunning,
-			Message: fmt.Sprintf("Transport Deployment %q has no running pods (%d desired)",
-				st.DeploymentName, st.DesiredReplicas),
+			Reason: pylonv1alpha1.L2RoutableReasonRelayPodsNotRunning,
+			Message: fmt.Sprintf("Relay Deployment %q has no running pods (%d desired), so nothing announces the pool; check its pods and events",
+				st.RelayDeploymentName, st.RelayDesiredReplicas),
 		}
 	case s.Unknown() > 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
@@ -763,191 +737,86 @@ func Routable(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 			Reason:  pylonv1alpha1.L2RoutableReasonMetricsUnavailable,
 			Message: unknownMessage(s),
 		}
-	}
-	listed := s.Listed()
-	if refusals != "" && s.ConfigurationRefused() {
-		return notMemberRefused(listed, refusals)
+	case s.ConfigurationRefused():
+		return notMemberRefused(s, refusals)
 	}
 	if pods := s.NotApplied(st.Generation); len(pods) > 0 {
 		written := st.DeclaredAt
 		if written.IsZero() {
 			// No declaration time in this reconcile (see graceStart): no
 			// bound applies yet.
-			return pendingVerdict(fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
+			return pendingVerdict(fmt.Sprintf("Relay pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
 				"or started without a declaration", names(pods), st.Generation))
 		}
 		until := written.Add(NotAppliedGrace)
 		if now.Before(until) {
-			return Verdict[pylonv1alpha1.L2RoutableReason]{
-				Status: metav1.ConditionUnknown,
-				Reason: pylonv1alpha1.L2RoutableReasonPending,
-				Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
-					"or started without a declaration. L2Routable is False with reason %s if they have not by %s",
-					names(pods), st.Generation, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, until.UTC().Format(time.RFC3339)),
-			}
+			return pendingVerdict(fmt.Sprintf("Relay pods %s have not applied the declaration at generation %d yet: they are withdrawn at an earlier generation "+
+				"or started without a declaration. L2Routable is False with reason %s if they have not by %s",
+				names(pods), st.Generation, pylonv1alpha1.L2RoutableReasonDeclarationNotApplied, until.UTC().Format(time.RFC3339)))
 		}
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
 			Reason: pylonv1alpha1.L2RoutableReasonDeclarationNotApplied,
-			Message: fmt.Sprintf("Transport pods %s have not applied the declaration at generation %d, declared at %s: they are withdrawn at an earlier generation "+
+			Message: fmt.Sprintf("Relay pods %s have not applied the declaration at generation %d, declared at %s: they are withdrawn at an earlier generation "+
 				"or started without a declaration, so the kubelet has not delivered pool.json to them. Check the pods' volumes and events; restarting the pods reads it again",
 				names(pods), st.Generation, written.UTC().Format(time.RFC3339)),
 		}
 	}
-	if len(listed) == 0 {
-		return unlisted(s, ready, st, now)
+	if s.count(func(p Pod) bool { return p.Running && p.Known() && p.Sample.Relay }) == 0 {
+		return noSeries(s, st, now)
 	}
-	allJoining := s.AllJoining()
-	if allJoining {
-		if v, ok := joining(s, st, now); ok {
-			return v
-		}
+	if s.Dialing() {
+		return dialing(s, st, now)
 	}
-	if !ready {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status:  metav1.ConditionFalse,
-			Reason:  pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
-			Message: "Ready is False, so Pylon waits for the backend to answer its health probe before it joins L2",
-		}
-	}
-	if refusals != "" {
-		return notMemberRefused(listed, refusals)
-	}
-	if allJoining {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-			Message: fmt.Sprintf("Every Stargate replica the transport pods report (%s) is still joining %s after the pool could start: "+
-				"Stargate has not answered the announcement. Stargate's reason, if any, is in the transport pods' logs; "+
-				"check the namespace's routing key, model and service account in Stargate's issuer registry",
-				describe(listed), NotAppliedGrace),
-		}
-	}
-	return Verdict[pylonv1alpha1.L2RoutableReason]{
-		Status: metav1.ConditionFalse,
-		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member: the announcement is pending or Stargate refused it. "+
-			"Stargate's reason is in the transport pods' logs; check the namespace's routing key, model and service account in Stargate's issuer registry",
-			describe(listed)),
-	}
-}
-
-// D-DEP-12 (SRD MDL-16, OBS-11): the grace of a starting pool counts from
-// when it could last have started.
-//
-// graceStart is when the Pending grace for pods began: the latest of the
-// generation's declaration (st.DeclaredAt), the earliest start among pods,
-// so a routine restart is a fresh start while an older pod still counts,
-// and st.ReadySince when the caller passes it. A pod's start is its Pylon
-// container's (Pod.Started), or, when it was seen starting later, its pool
-// proxy's (Pod.ProxySince): Pylon starts the proxy only once the backend
-// answers, so a slow backend is a fresh start too, while a backend that
-// flaps once the proxy runs is not. what names it for a message. Unknown
-// values are left out: DeclaredAt is zero when the transport step did not
-// declare the pool in this reconcile (a namespace being deleted, or a
-// Problem before the first declaration), and Started when a container is
-// not running. ok is false when none is known; no bound applies then.
-func graceStart(pods []Pod, st transport.State) (since time.Time, what string, ok bool) {
-	if !st.DeclaredAt.IsZero() {
-		since, what = st.DeclaredAt, fmt.Sprintf("generation %d was declared", st.Generation)
-	}
-	var started time.Time
-	proxy := false
-	for _, p := range pods {
-		start, isProxy := p.Started, false
-		if p.ProxySince.After(start) {
-			start, isProxy = p.ProxySince, true
-		}
-		if !start.IsZero() && (started.IsZero() || start.Before(started)) {
-			started, proxy = start, isProxy
-		}
-	}
-	if started.After(since) {
-		since, what = started, "the earliest running transport pod started"
-		if proxy {
-			what = "the earliest pool proxy was seen running"
-		}
-	}
-	if st.ReadySince.After(since) {
-		since, what = st.ReadySince, "Ready became True"
-	}
-	return since, what, !since.IsZero()
+	return notMemberRefused(s, refusals)
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): Pending is always Unknown, never False, so
-// a pool that is starting emits no Warning; a pod whose pool proxy has not
-// started is reported from readiness, never as a connectivity failure; and
-// both a proxy that never starts and proxies that reach no Stargate replica
-// are bounded, so a pool that never reaches Stargate is not silent.
+// a pool that is starting emits no Warning; a pool that never gets going is
+// bounded, so it is not silent.
 //
-// unlisted is L2Routable while no transport pod reports a Stargate replica
-// (every running pod's reading is known):
-//   - no pod exports Pylon's L2 series: Pylon has not started its pool
-//     proxy, which it does once the backend answers its own health check
-//     (it may wait up to --upstream-health-wait-ms). WaitingForUpstream
-//     while Ready is not True, without a bound; else Unknown with Pending
-//     until NotAppliedGrace after graceStart of the running pods and Ready
-//     becoming True, then False with ProxyNotStarted: the backend answers
-//     the operator, but Pylon does not reach it from the transport pod;
-//   - otherwise Unknown with Pending until NotAppliedGrace after graceStart
-//     of the running pods whose proxy runs, which counts a proxy's start but
-//     not Ready's, so a flapping backend does not restart it; then False
-//     with NotMember, naming the seed and Stargate's ingress to check.
-func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
-	var running, proxies []Pod
-	for _, p := range s.Pods {
-		if p.Running && p.Known() {
-			running = append(running, p)
-			if p.Sample.Proxy {
-				proxies = append(proxies, p)
-			}
-		}
-	}
-	if !ready {
-		st.ReadySince = time.Time{}
-	}
-	if len(proxies) == 0 {
-		// Ready's time counts only before any proxy runs: no pod has started
-		// one, and Pylon starts it once the backend answers.
-		if !ready {
-			return Verdict[pylonv1alpha1.L2RoutableReason]{
-				Status: metav1.ConditionFalse,
-				Reason: pylonv1alpha1.L2RoutableReasonWaitingForUpstream,
-				Message: "Ready is False and no transport pod has started its pool proxy: " +
-					"Pylon starts it, and joins L2, once the backend answers its health check",
-			}
-		}
-		const waiting = "No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check"
-		since, what, ok := graceStart(running, st)
-		if !ok {
-			return pendingVerdict(waiting)
-		}
-		until := since.Add(NotAppliedGrace)
-		if now.Before(until) {
-			return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if none has by %s",
-				waiting, pylonv1alpha1.L2RoutableReasonProxyNotStarted, until.UTC().Format(time.RFC3339)))
-		}
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonProxyNotStarted,
-			Message: fmt.Sprintf("Ready is True, but no transport pod has started its pool proxy (they export no L2 metrics) %s after %s (%s). "+
-				"Pylon starts it once the backend answers Pylon's own health check from the transport pod, so Pylon does not reach the backend although the operator does: "+
-				"check the transport pods' logs, and that a NetworkPolicy lets the transport pods reach the backend",
-				NotAppliedGrace, what, since.UTC().Format(time.RFC3339)),
-		}
-	}
-	const dialing = "No transport pod reports a Stargate replica yet; Pylon is dialing"
-	// Once a proxy runs, its start counts (Pod.ProxySince), not Ready's: a
-	// backend that flaps does not restart the grace.
-	st.ReadySince = time.Time{}
-	since, what, ok := graceStart(proxies, st)
+// noSeries is L2Routable while no running relay pod exports the l2_relay_*
+// series (every running pod's reading is known): Unknown with Pending until
+// NotAppliedGrace after graceStart, then False with ProxyNotStarted. The relay
+// registers its series as it starts, so a pod that serves metrics without
+// them runs another binary: the Pylon image lacks pylon-relay.
+func noSeries(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
+	const waiting = "No relay pod exports the l2_relay_* series yet"
+	since, ok := graceStart(s.Pods, st)
 	if !ok {
-		return pendingVerdict(dialing)
+		return pendingVerdict(waiting)
 	}
 	until := since.Add(NotAppliedGrace)
 	if now.Before(until) {
 		return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if none does by %s",
-			dialing, pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)))
+			waiting, pylonv1alpha1.L2RoutableReasonProxyNotStarted, until.UTC().Format(time.RFC3339)))
+	}
+	return Verdict[pylonv1alpha1.L2RoutableReason]{
+		Status: metav1.ConditionFalse,
+		Reason: pylonv1alpha1.L2RoutableReasonProxyNotStarted,
+		Message: fmt.Sprintf("No relay pod exports the l2_relay_* series %s after %s: the relay container runs %q, but serves no relay metrics on port %d. "+
+			"Check that the Pylon image contains %s and the relay pods' logs",
+			NotAppliedGrace, since.UTC().Format(time.RFC3339), transport.RelayCommand, transport.RelayHTTPPort, transport.RelayCommand),
+	}
+}
+
+// dialing is L2Routable while the relay pods track no Stargate replica, or
+// every one is still joining: Unknown with Pending until NotAppliedGrace after
+// graceStart, then False with NotMember, naming the seed and Stargate's
+// ingress to check.
+func dialing(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alpha1.L2RoutableReason] {
+	what := "No relay pod reports a Stargate replica yet; the relay is starting or dialing"
+	if joining := s.joiningCount(); joining > 0 {
+		what = fmt.Sprintf("Every Stargate replica the relay pods track (%d) is still joining: Stargate has not answered the announcement yet", joining)
+	}
+	since, ok := graceStart(s.Pods, st)
+	if !ok {
+		return pendingVerdict(what)
+	}
+	until := since.Add(NotAppliedGrace)
+	if now.Before(until) {
+		return pendingVerdict(fmt.Sprintf("%s. L2Routable is False with reason %s if no pod is a member by %s",
+			what, pylonv1alpha1.L2RoutableReasonNotMember, until.UTC().Format(time.RFC3339)))
 	}
 	seed := st.Seed
 	if seed == "" {
@@ -956,41 +825,11 @@ func unlisted(s Snapshot, ready bool, st transport.State, now time.Time) Verdict
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-		Message: fmt.Sprintf("No transport pod reports a Stargate replica %s after %s (%s), so Pylon reaches no Stargate replica. "+
-			"Check %s and that Stargate's QUIC ingress is reachable from the transport pods (for example a NetworkPolicy or firewall); "+
-			"the transport pods' logs show the dial errors",
-			NotAppliedGrace, what, since.UTC().Format(time.RFC3339), seed),
+		Message: fmt.Sprintf("%s, and no relay pod is a member %s after %s (the later of the declaration and the earliest relay start), "+
+			"so the relay reaches no Stargate replica. Check %s and that Stargate's QUIC ingress is reachable from the relay pods "+
+			"(for example a NetworkPolicy or firewall); the relay pods' logs show the dial errors",
+			what, NotAppliedGrace, since.UTC().Format(time.RFC3339), seed),
 	}
-}
-
-// D-DEP-12 (SRD MDL-16, OBS-11): a pool whose proxies track Stargate
-// replicas that are all still joining is starting, bounded like one that
-// lists none.
-//
-// joining is L2Routable while every Stargate replica a running proxy
-// tracks is still joining (Snapshot.AllJoining): Unknown with Pending until
-// NotAppliedGrace after graceStart of the running pods whose proxy runs
-// (not Ready's time, as in unlisted). ok is false after it, or with no start
-// known, and the usual reasons apply: WaitingForUpstream while Ready is not
-// True, else NotMember.
-func joining(s Snapshot, st transport.State, now time.Time) (Verdict[pylonv1alpha1.L2RoutableReason], bool) {
-	var proxies []Pod
-	for _, p := range s.Pods {
-		if p.Running && p.Known() && p.Sample.Proxy {
-			proxies = append(proxies, p)
-		}
-	}
-	st.ReadySince = time.Time{}
-	since, _, ok := graceStart(proxies, st)
-	if !ok {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{}, false
-	}
-	until := since.Add(NotAppliedGrace)
-	if !now.Before(until) {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{}, false
-	}
-	return pendingVerdict(fmt.Sprintf("Every Stargate replica the transport pods report (%s) is still joining: Stargate has not answered the announcement yet. "+
-		"L2Routable is False if it has not by %s", describe(s.Listed()), until.UTC().Format(time.RFC3339))), true
 }
 
 // pendingVerdict is L2Routable Unknown with reason Pending.
@@ -998,23 +837,40 @@ func pendingVerdict(message string) Verdict[pylonv1alpha1.L2RoutableReason] {
 	return Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionUnknown, Reason: pylonv1alpha1.L2RoutableReasonPending, Message: message}
 }
 
-// notMemberRefused is NotMember with the refusal codes the pods report.
-func notMemberRefused(listed []string, refusals string) Verdict[pylonv1alpha1.L2RoutableReason] {
-	if len(listed) == 0 {
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status: metav1.ConditionFalse,
-			Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-			Message: fmt.Sprintf("No transport pod reports a Stargate replica; %s. "+
-				"Check the pool's service account and namespace in Stargate's issuer registry", refusals),
+// notMemberRefused is NotMember, with the refusal codes the pods report.
+func notMemberRefused(s Snapshot, refusals string) Verdict[pylonv1alpha1.L2RoutableReason] {
+	var joining, unresponsive int64
+	for _, p := range s.Pods {
+		if p.Running && p.Known() {
+			joining += p.Sample.Joining
+			unresponsive += p.Sample.Unresponsive
 		}
+	}
+	msg := fmt.Sprintf("No relay pod is a member of a Stargate replica (joining: %d, unresponsive: %d)", joining, unresponsive)
+	if refusals != "" {
+		msg += "; " + refusals
 	}
 	return Verdict[pylonv1alpha1.L2RoutableReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2RoutableReasonNotMember,
-		Message: fmt.Sprintf("The transport pods report %s, but none counts a pod a member; %s. "+
-			"Check the namespace's routing key, model and service account in Stargate's issuer registry",
-			describe(listed), refusals),
+		Message: msg + ". Stargate's reason is in the relay pods' logs; check the namespace's routing key, the pool's model and the relay's service account " +
+			"(publishes_for the Pylons' account) in Stargate's issuer registry",
 	}
+}
+
+// feedMessage describes the feed's coverage in the best known relay pod: how
+// many Pylons it expects and reads fresh. Empty without the series.
+func (s Snapshot) feedMessage() string {
+	var best *Feed
+	for _, p := range s.Pods {
+		if p.Known() && p.Sample.Feed != nil && (best == nil || p.Sample.Feed.Fresh > best.Fresh) {
+			best = p.Sample.Feed
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return fmt.Sprintf("the relay's feed reads %d of %d expected Pylon pods fresh", best.Fresh, best.Expected)
 }
 
 // names lists pod names, at most maxListed of them.
@@ -1025,15 +881,17 @@ func names(pods []string) string {
 	return strings.Join(pods, ", ")
 }
 
-// D-DEP-12 (SRD MDL-16, OBS-11): coverage means every listed Stargate
-// replica has a member.
+// D-DEP-12 (SRD MDL-16, OBS-11): coverage means a relay pod is a member of
+// every Stargate replica.
 //
-// Coverage is True when every Stargate replica a transport pod reports
-// counts at least one transport pod a member. routable is the L2Routable
-// verdict of the same observation: while it is Unknown, coverage is Unknown;
-// while it is False, coverage is False with reason NotRoutable. A replica
-// without a known member while some pod's membership is unknown makes
-// coverage Unknown, since that pod may be its member.
+// Coverage is True when one pod with a known reading is a member of every
+// Stargate replica it tracks, and of at least as many as its replica list
+// names. routable is the L2Routable verdict of the same observation: while it
+// is Unknown, coverage is Unknown; while it is False, coverage is False with
+// reason NotRoutable. With no pod that lists a Stargate replica (an empty
+// replica list) coverage is Unknown with reason Pending: there is nothing to
+// judge yet. A pod whose membership is unknown may be the member everywhere,
+// so coverage is Unknown while one is.
 func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verdict[pylonv1alpha1.L2CoverageReason] {
 	switch routable.Status {
 	case metav1.ConditionTrue:
@@ -1054,80 +912,58 @@ func Coverage(s Snapshot, routable Verdict[pylonv1alpha1.L2RoutableReason]) Verd
 			Message: fmt.Sprintf("L2Routable is False with reason %s", routable.Reason),
 		}
 	}
-	members := map[string]struct{}{}
-	for _, id := range s.Members() {
-		members[id] = struct{}{}
-	}
-	listed := s.Listed()
-	var missing []string
-	for _, id := range listed {
-		if _, ok := members[id]; !ok {
-			missing = append(missing, id)
+	if s.count(func(p Pod) bool { return p.Known() && p.Sample.Relay && p.Sample.listsReplicas() }) == 0 && s.Unknown() == 0 {
+		return Verdict[pylonv1alpha1.L2CoverageReason]{
+			Status:  metav1.ConditionUnknown,
+			Reason:  pylonv1alpha1.L2CoverageReasonPending,
+			Message: "the relay pods' Stargate replica lists are empty; coverage is judged once a replica is listed",
 		}
 	}
-	switch {
-	case len(missing) == 0:
-		return Verdict[pylonv1alpha1.L2CoverageReason]{
-			Status:  metav1.ConditionTrue,
-			Reason:  pylonv1alpha1.L2CoverageReasonAllStargates,
-			Message: fmt.Sprintf("Every Stargate replica the transport pods report counts one of them a member: %s", describe(listed)),
+	for _, p := range s.Pods {
+		if p.Known() && p.Sample.covers() {
+			return Verdict[pylonv1alpha1.L2CoverageReason]{
+				Status:  metav1.ConditionTrue,
+				Reason:  pylonv1alpha1.L2CoverageReasonAllStargates,
+				Message: fmt.Sprintf("Relay pod %s is a member of all %d Stargate replicas it tracks", p.Name, p.Sample.Member),
+			}
 		}
-	case s.Unknown() > 0:
+	}
+	if s.Unknown() > 0 {
 		return Verdict[pylonv1alpha1.L2CoverageReason]{
-			Status: metav1.ConditionUnknown,
-			Reason: pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
-			Message: fmt.Sprintf("No transport pod is known to be a member of %s; %s",
-				describe(missing), unknownMessage(s)),
+			Status:  metav1.ConditionUnknown,
+			Reason:  pylonv1alpha1.L2CoverageReasonMetricsUnavailable,
+			Message: "No known relay pod is a member of every Stargate replica; " + unknownMessage(s),
 		}
+	}
+	best := Sample{}
+	for _, p := range s.Pods {
+		if p.Known() && p.Sample.Member > best.Member {
+			best = p.Sample
+		}
+	}
+	listed := int64(0)
+	if best.Listed != nil {
+		listed = *best.Listed
 	}
 	return Verdict[pylonv1alpha1.L2CoverageReason]{
 		Status: metav1.ConditionFalse,
 		Reason: pylonv1alpha1.L2CoverageReasonPartial,
-		Message: fmt.Sprintf("Members of %d of %d Stargate replicas; no transport pod is a member of %s",
-			len(listed)-len(missing), len(listed), describe(missing)),
+		Message: fmt.Sprintf("No relay pod is a member of every Stargate replica; the best is a member of %d of %d. "+
+			"The relay's metrics count Stargate replicas without naming them, so the missing ones cannot be named here; "+
+			"the relay's logs name each replica's state, and Stargate's pool members name the replicas that count the pool",
+			best.Member, max(best.Tracked(), listed)),
 	}
 }
 
 // unknownMessage explains a pod whose membership is unknown.
 func unknownMessage(s Snapshot) string {
-	return fmt.Sprintf("the metrics of %d of %d running transport pods could not be read on port %d for several scrape intervals, so their L2 membership is unknown; "+
+	var unknown []string
+	for _, p := range s.Pods {
+		if p.Running && !p.Known() {
+			unknown = append(unknown, p.Name)
+		}
+	}
+	return fmt.Sprintf("the metrics of %d of %d running relay pods (%s) could not be read on port %d for several scrape intervals, so their L2 membership is unknown; "+
 		"check that the operator can reach the pods (for example a NetworkPolicy) and the pods' logs",
-		s.Unknown(), s.Running(), transport.MetricsPort)
-}
-
-// describe names Stargate replicas: "2 Stargate replicas (\"a\", \"b\")".
-func describe(ids []string) string {
-	noun := "Stargate replicas"
-	if len(ids) == 1 {
-		noun = "Stargate replica"
-	}
-	quoted := make([]string, 0, len(ids))
-	for _, id := range ids {
-		quoted = append(quoted, quoteID(id))
-	}
-	if len(quoted) > maxListed {
-		quoted = append(quoted[:maxListed], fmt.Sprintf("and %d more", len(ids)-maxListed))
-	}
-	return fmt.Sprintf("%d %s (%s)", len(ids), noun, strings.Join(quoted, ", "))
-}
-
-// quoteID quotes a Stargate replica ID in ASCII, cut to maxIDRunes runes and
-// then marked with "...".
-func quoteID(id string) string {
-	if utf8.RuneCountInString(id) <= maxIDRunes {
-		return strconv.QuoteToASCII(id)
-	}
-	return strconv.QuoteToASCII(string([]rune(id)[:maxIDRunes])) + "..."
-}
-
-func sortedKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
+		len(unknown), s.Running(), names(unknown), transport.RelayHTTPPort)
 }

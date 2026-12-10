@@ -41,31 +41,31 @@ import (
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/transport"
 )
 
-// replicaSetUID is the UID of transportReplicaSet.
-const replicaSetUID = types.UID("uid-transport-rs")
+// relayReplicaSetUID is the UID of relayReplicaSet.
+const relayReplicaSetUID = types.UID("uid-relay-rs")
 
-func transportLabels() map[string]string {
-	labels := transport.PodLabels(inferenceEndpoint(1))
+func relayLabels() map[string]string {
+	labels := transport.RelayPodLabels(inferenceEndpoint(1))
 	labels[config.ManagedByLabel] = config.ManagedBy
 	return labels
 }
 
-// transportReplicaSet is the ReplicaSet of readyTransport, as the
-// Deployment controller creates it.
-func transportReplicaSet() *appsv1.ReplicaSet {
+// relayReplicaSet is the ReplicaSet of readyRelay, as the Deployment
+// controller creates it.
+func relayReplicaSet() *appsv1.ReplicaSet {
 	return &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{
-		Name: "pylon-llama-6d5f", Namespace: testNamespace, UID: replicaSetUID, Labels: transportLabels(),
-		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "pylon-llama", UID: transportUID, Controller: ptr.To(true)}},
+		Name: "pylon-llama-l2-relay-6d5f", Namespace: testNamespace, UID: relayReplicaSetUID, Labels: relayLabels(),
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: "pylon-llama-l2-relay", UID: relayUID, Controller: ptr.To(true)}},
 	}}
 }
 
-// transportPod is a running transport pod of the test endpoint's transport,
-// with its ReplicaSet, visible to the observer.
-func transportPod(name string) []client.Object {
-	return []client.Object{transportReplicaSet(), &corev1.Pod{
+// relayPod is a running relay pod of the test endpoint's relay, with its
+// ReplicaSet, visible to the observer.
+func relayPod(name string) []client.Object {
+	return []client.Object{relayReplicaSet(), &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: name, Namespace: testNamespace, UID: types.UID("uid-" + name), Labels: transportLabels(),
-			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "pylon-llama-6d5f", UID: replicaSetUID, Controller: ptr.To(true)}},
+			Name: name, Namespace: testNamespace, UID: types.UID("uid-" + name), Labels: relayLabels(),
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "pylon-llama-l2-relay-6d5f", UID: relayReplicaSetUID, Controller: ptr.To(true)}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.5"},
 	}}
@@ -94,7 +94,7 @@ func (m *fakeMembership) Latest(_ context.Context, key types.NamespacedName, t m
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.calls++
-	if key != testKey || t.Namespace != testNamespace || t.DeploymentName != "pylon-llama" || t.PodLabels[transport.EndpointLabel] != testName || t.OwnerUID != testUID {
+	if key != testKey || t.Namespace != testNamespace || t.DeploymentName != "pylon-llama-l2-relay" || t.PodLabels[transport.EndpointLabel] != testName || t.OwnerUID != testUID {
 		panic(fmt.Sprintf("unexpected target %v %+v", key, t))
 	}
 	if m.unread {
@@ -141,26 +141,41 @@ func (m *fakeMembership) set(snapshots ...membership.Snapshot) {
 	m.snapshots = snapshots
 }
 
-// members is a snapshot of one running, scraped pod of a Pylon without the
-// withdrawal gauges, with the given membership per Stargate replica.
+// sample counts stargates by what they make of the relay: a member for true,
+// a not-member (no refusal code) for false.
+func sample(stargates map[string]bool) membership.Sample {
+	out := membership.Sample{Relay: true}
+	for _, member := range stargates {
+		if member {
+			out.Member++
+		} else {
+			out.NotMember++
+		}
+	}
+	return out
+}
+
+// members is a snapshot of one running, scraped relay pod without the
+// withdrawal gauges, with the given membership per Stargate replica (the relay
+// counts them; the names only say how many).
 func members(stargates map[string]bool) membership.Snapshot {
 	return membership.Snapshot{Pods: []membership.Pod{{
-		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates, Proxy: true},
+		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: sample(stargates),
 	}}}
 }
 
-// withdrawn is a snapshot of one running, scraped pod of a Pylon with the
+// withdrawn is a snapshot of one running, scraped relay pod with the
 // withdrawal gauges, withdrawn for cause at generation (cause "" while
-// announced), a member of the Stargate replicas in member.
+// announced), a member of the Stargate replicas in member and a not-member of
+// one more.
 func withdrawn(cause string, generation int64, member ...string) membership.Snapshot {
 	stargates := map[string]bool{"sg-0": false}
 	for _, id := range member {
 		stargates[id] = true
 	}
-	return membership.Snapshot{Pods: []membership.Pod{{
-		Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Stargates: stargates, Proxy: true,
-			Withdrawal: &membership.Withdrawal{Cause: cause, Generation: generation}},
-	}}}
+	s := sample(stargates)
+	s.Withdrawal = &membership.Withdrawal{Cause: cause, Generation: generation}
+	return membership.Snapshot{Pods: []membership.Pod{{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: s}}}
 }
 
 // l2RoutableGauge returns nvcf_pylon_operator_l2_routable for endpoint.
@@ -181,86 +196,114 @@ func (f *fixture) l2RoutableGauge(endpoint string) (float64, bool) {
 	return 0, false
 }
 
+// relayBody is a relay's exposition: member Stargate replicas count it a
+// member, joining are still answering the announcement, and the not-member
+// ones refused it with the codes in refused (a code "" is a refusal without
+// one). listed < 0 leaves out the replica list's size (a single-replica seed).
+func relayBody(member, joining int, refused map[string]int, listed int) string {
+	body := "# TYPE l2_relay_stargate_replicas gauge\n" +
+		fmt.Sprintf("l2_relay_stargate_replicas{refusal=\"\",state=\"member\"} %d\n", member) +
+		fmt.Sprintf("l2_relay_stargate_replicas{refusal=\"\",state=\"joining\"} %d\n", joining)
+	for code, n := range refused {
+		body += fmt.Sprintf("l2_relay_stargate_replicas{refusal=%q,state=\"not_member\"} %d\n", code, n)
+	}
+	if listed >= 0 {
+		body += fmt.Sprintf("# TYPE l2_relay_discovery_listed_replicas gauge\nl2_relay_discovery_listed_replicas %d\n", listed)
+	}
+	return body
+}
+
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable, L2Coverage and
-// status.l2 from Pylon's pylon_l2_stargate_member, scraped from the
-// transport pod.
-func TestMembershipStepFromPylonMetrics(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
-	f.pylon.set("# TYPE pylon_l2_stargate_member gauge\n" +
-		"pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n" +
-		"pylon_l2_stargate_member{stargate=\"region-b/sg-0\"} 1\n" +
-		"pylon_l2_joined 1\n")
+// status.l2 from the relay's l2_relay_stargate_replicas, scraped from the
+// relay pod (membership is the relay's, D-PRL-09).
+func TestMembershipStepFromRelayMetrics(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	f.pylon.set(relayBody(2, 0, nil, 2))
 	res := f.mustReconcile()
 	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, res, "requeued within the scrape interval")
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
-		`1 of 1 transport pods are members of 2 Stargate replicas ("region-a/sg-0", "region-b/sg-0")`)
-	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+		"1 of 1 relay pods are members of at least one Stargate replica (the best is a member of 2)")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates",
+		"Relay pod pylon-llama-l2-relay-abc12 is a member of all 2 Stargate replicas it tracks")
 	got := f.endpoint().Status.L2
 	assert.Equal(t, int32(2), got.Stargates)
-	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12", MemberOf: 2, Stargates: 2}}, got.Replicas)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-l2-relay-abc12", MemberOf: 2, Stargates: 2}}, got.Replicas)
 	gauge, ok := f.l2RoutableGauge("models/llama")
 	require.True(t, ok)
 	assert.Equal(t, 1.0, gauge)
 
-	// One Stargate replica drops the pod: routable, not covering.
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\npylon_l2_stargate_member{stargate=\"region-b/sg-0\"} 0\n")
+	// One Stargate replica refuses the relay: routable, not covering.
+	f.pylon.set(relayBody(1, 0, map[string]int{"": 1}, 2))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "Partial",
-		`Members of 1 of 2 Stargate replicas; no transport pod is a member of 1 Stargate replica ("region-b/sg-0")`)
+		"No relay pod is a member of every Stargate replica; the best is a member of 1 of 2. "+
+			"The relay's metrics count Stargate replicas without naming them, so the missing ones cannot be named here; "+
+			"the relay's logs name each replica's state, and Stargate's pool members name the replicas that count the pool")
 	assert.Equal(t, int32(1), f.endpoint().Status.L2.Stargates)
 
-	// Refused everywhere.
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 0\n")
+	// Refused everywhere, and the backend is down too: the relay's membership
+	// does not wait for the backend, so the reason is not WaitingForUpstream
+	// (which is gone) but what Stargate says.
+	f.backend.health.Store(503)
+	f.pylon.set(relayBody(0, 0, map[string]int{RefusalCode: 1}, 1))
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember",
+		"No relay pod is a member of a Stargate replica (joining: 0, unresponsive: 0); Stargate replicas refused 1 announcements: stale_incarnation (1). "+
+			"Stargate's reason is in the relay pods' logs; check the namespace's routing key, the pool's model and the relay's service account "+
+			"(publishes_for the Pylons' account) in Stargate's issuer registry")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotMember")
 	gauge, _ = f.l2RoutableGauge("models/llama")
 	assert.Equal(t, 0.0, gauge)
 
-	// The backend fails and the pod is no member: Pylon waits for it.
-	f.backend.health.Store(503)
+	// A member again while Ready is False: a backend outage is the shape
+	// Ready False with L2Routable True.
+	f.pylon.set(relayBody(1, 0, nil, -1))
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
+	assert.Equal(t, metav1.ConditionFalse, f.condition(pylonv1alpha1.ConditionReady).Status)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
 }
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): pool-link's replica-list seed
-// refusal, reported under the relay-status key "replica-list seed", is not a
-// Stargate replica: L2Routable is NotMember with its not_authorized code,
-// and neither coverage nor status.l2 counts it.
+// RefusalCode is a transient refusal code, which is not a configuration
+// refusal: the relay may still be admitted.
+const RefusalCode = membership.RefusalStaleIncarnation
+
+// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): with an empty replica list, the
+// relay's not-member answer is the list seed's refusing its credential: no
+// Stargate replica, so L2Routable is NotMember with the code and neither
+// coverage nor status.l2 counts a replica.
 func TestMembershipStepSeedRefusal(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
-	f.pylon.set("# TYPE pylon_l2_stargate_member gauge\n" +
-		"pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n" +
-		"pylon_l2_joined 0\n")
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	f.pylon.set(relayBody(0, 0, map[string]int{membership.RefusalNotAuthorized: 1}, 0))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember",
-		"No transport pod reports a Stargate replica; the replica-list seed refused the pool's credential, so no Stargate replica is listed: "+
-			"not_authorized (1). Check the pool's service account and namespace in Stargate's issuer registry")
+		"No relay pod is a member of a Stargate replica (joining: 0, unresponsive: 0); Stargate replicas refused 1 announcements: not_authorized (1); "+
+			"no Stargate replica is listed, so the replica-list seed refused the pool's credential. "+
+			"Stargate's reason is in the relay pods' logs; check the namespace's routing key, the pool's model and the relay's service account "+
+			"(publishes_for the Pylons' account) in Stargate's issuer registry")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotMember")
 	got := f.endpoint().Status.L2
 	assert.Zero(t, got.Stargates)
-	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12"}}, got.Replicas)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-l2-relay-abc12", Stargates: 1}}, got.Replicas)
 	assert.NotEmpty(t, conditionEvents(f.events(), "NotMember"))
 
-	// A replica is listed and the pod joins it: the seed's entry is gone
-	// (pool-link forgets it), and it would not count if it stayed.
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n" +
-		"pylon_l2_stargate_member{refusal=\"not_authorized\",stargate=\"replica-list seed\"} 0\n")
+	// A replica is listed and the relay joins it.
+	f.pylon.set(relayBody(1, 0, nil, 1))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
 	got = f.endpoint().Status.L2
 	assert.Equal(t, int32(1), got.Stargates)
-	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-abc12", MemberOf: 1, Stargates: 1}}, got.Replicas)
+	assert.Equal(t, []pylonv1alpha1.L2ReplicaStatus{{Pod: "pylon-llama-l2-relay-abc12", MemberOf: 1, Stargates: 1}}, got.Replicas)
 }
 
-// D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): while no transport pod reports a
-// Stargate replica, both conditions are Unknown with reason Pending for
-// three minutes after the generation was declared, also while Ready is
-// False; then L2Routable is False with reason NotMember, naming the seed
-// and Stargate's ingress, with exactly one Warning. Once a replica is
-// listed, WaitingForUpstream applies again.
+// D-DEP-12 (SRD MDL-16, OBS-11): while no relay pod reports a Stargate
+// replica, both conditions are Unknown with reason Pending for three minutes
+// after the generation was declared (the first declaration's window is one
+// minute); then L2Routable is False with reason NotMember, naming the seed
+// and Stargate's ingress, with exactly one Warning. Ready does not matter: the
+// relay announces the pool whatever the backend does.
 func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
@@ -276,7 +319,7 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	f.now = declaredAt.Add(RedeclarationGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		"No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by "+
+		"No relay pod reports a Stargate replica yet; the relay is starting or dialing. L2Routable is False with reason NotMember if no pod is a member by "+
 			until.UTC().Format(time.RFC3339))
 	f.now = until.Add(-time.Second)
 	f.mustReconcile()
@@ -288,9 +331,10 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	// reconciled.
 	f.now = until
 	f.mustReconcile()
-	msg := fmt.Sprintf("No transport pod reports a Stargate replica 3m0s after generation %d was declared (%s), so Pylon reaches no Stargate replica. "+
-		"Check the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed) and that Stargate's QUIC ingress is reachable from the transport pods "+
-		"(for example a NetworkPolicy or firewall); the transport pods' logs show the dial errors", testGeneration, declaredAt.UTC().Format(time.RFC3339))
+	msg := fmt.Sprintf("No relay pod reports a Stargate replica yet; the relay is starting or dialing, and no relay pod is a member 3m0s after %s "+
+		"(the later of the declaration and the earliest relay start), so the relay reaches no Stargate replica. "+
+		"Check the L2 discovery seed https://stargate.l2.example:443 (--l2-discovery-seed) and that Stargate's QUIC ingress is reachable from the relay pods "+
+		"(for example a NetworkPolicy or firewall); the relay pods' logs show the dial errors", declaredAt.UTC().Format(time.RFC3339))
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", msg)
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason NotMember")
 	for range 3 {
@@ -302,28 +346,18 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	assert.Equal(t, []string{"Warning NotMember L2Routable is False: " + msg}, conditionEvents(events, "NotMember"))
 	assert.Len(t, conditionEvents(events, "NotRoutable"), 1)
 
-	// A replica is listed while Ready is False: WaitingForUpstream, as
-	// before.
+	// A replica is tracked and refuses, with the backend down: still NotMember
+	// (the backend is not the reason). Then it counts the relay a member.
 	f.backend.health.Store(503)
 	m.set(members(map[string]bool{"sg-0": false}))
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 	f.backend.health.Store(200)
 	m.set(members(map[string]bool{"sg-0": true}))
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
-
-	// Within the grace, past the first window, a listed replica gives
-	// WaitingForUpstream too.
-	g := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
-	g.backend.health.Store(503)
-	m.set(members(map[string]bool{"sg-0": false}))
-	g.mustReconcile()
-	g.now = g.now.Add(RedeclarationGrace)
-	g.mustReconcile()
-	g.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
 
 	// With Ready False the grace runs from the declaration alone.
 	h := newFixture(t, withObjects(healthyObjects()...), withMembership(&fakeMembership{snapshots: []membership.Snapshot{members(map[string]bool{})}}))
@@ -338,63 +372,48 @@ func TestNoStargateReplicaIsPendingForTheGrace(t *testing.T) {
 	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 }
 
-// D-DEP-12 (SRD MDL-16, OBS-11): a Pylon waiting for its backend's health
-// check exports no L2 metrics: its pool proxy has not started. That is
-// reported from readiness, never as a connectivity failure: WaitingForUpstream
-// while Ready is False, however long; with Ready True, Pending for three
-// minutes after Ready became True, then ProxyNotStarted with one Warning.
-// Read through the real scrape.
-func TestPoolProxyNotStarted(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+// D-DEP-12 (SRD MDL-16, OBS-11): a relay container that serves metrics without
+// the l2_relay_* series does not run pylon-relay. That is no Stargate problem:
+// Pending for three minutes after the generation was declared, then
+// ProxyNotStarted with one Warning, never NotMember. Read through the real
+// scrape.
+func TestRelayWithoutSeries(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
 	f.pylon.set("# TYPE pylon_http_requests_total counter\npylon_http_requests_total 0\n")
-	f.backend.health.Store(503)
 	f.mustReconcile()
 	declaredAt := f.endpoint().Status.L2.DeclaredAt
 	require.NotNil(t, declaredAt)
 
-	f.now = declaredAt.Add(time.Hour)
-	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream",
-		"Ready is False and no transport pod has started its pool proxy: Pylon starts it, and joins L2, once the backend answers its health check")
-	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "")
-	f.events()
-
-	// The backend answers an hour after the pods started: a fresh grace.
-	f.backend.health.Store(200)
-	f.now = f.now.Add(time.Second)
-	readyAt := f.now
+	f.now = declaredAt.Add(RedeclarationGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		"No transport pod has started its pool proxy yet (they export no L2 metrics): Pylon starts it once the backend answers Pylon's own health check. "+
-			"L2Routable is False with reason ProxyNotStarted if none has by "+readyAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
-	f.now = readyAt.Add(membership.NotAppliedGrace - time.Second)
-	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+		"No relay pod exports the l2_relay_* series yet. L2Routable is False with reason ProxyNotStarted if none does by "+
+			declaredAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
 	assert.Empty(t, conditionEvents(f.events(), "NotMember", "ProxyNotStarted"))
 
-	// Still no proxy: ProxyNotStarted, one Warning, never NotMember.
-	f.now = readyAt.Add(membership.NotAppliedGrace)
+	f.now = declaredAt.Add(membership.NotAppliedGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ProxyNotStarted", "")
-	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "a NetworkPolicy lets the transport pods reach the backend")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, `runs "pylon-relay", but serves no relay metrics on port 8080`)
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason ProxyNotStarted")
 	f.now = f.now.Add(time.Hour)
 	f.mustReconcile()
 	events := f.events()
 	assert.Len(t, conditionEvents(events, "ProxyNotStarted"), 1)
-	assert.Empty(t, conditionEvents(events, "NotMember"), "never a connectivity failure")
+	assert.Empty(t, conditionEvents(events, "NotMember"), "never blamed on Stargate")
 
-	// The proxy starts and joins.
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"region-a/sg-0\"} 1\n")
+	// The right image rolls out and the relay joins.
+	f.pylon.set(relayBody(1, 0, nil, -1))
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): the no-replica grace counts from the later
-// of the declaration and the earliest start of a running pod whose proxy
-// runs, so a routine restart long after the declaration is a fresh start,
-// while a set with an old pod listing nothing still fires.
+// of the declaration and the earliest start of a running relay pod, so a
+// routine restart long after the declaration is a fresh start, while a set
+// with an old pod listing nothing still fires.
 func TestNoStargateReplicaAfterARestart(t *testing.T) {
 	m := &fakeMembership{}
 	f := newFixture(t, withObjects(healthyObjects()...), withMembership(m))
@@ -404,8 +423,7 @@ func TestNoStargateReplicaAfterARestart(t *testing.T) {
 	f.events()
 
 	dialing := func(name string, started time.Time) membership.Pod {
-		return membership.Pod{Name: name, Running: true, Scraped: true, Started: started,
-			Sample: membership.Sample{Proxy: true, Stargates: map[string]bool{}}}
+		return membership.Pod{Name: name, Running: true, Scraped: true, Started: started, Sample: membership.Sample{Relay: true}}
 	}
 	// A day later the pod restarts.
 	f.now = f.now.Add(24 * time.Hour)
@@ -420,7 +438,7 @@ func TestNoStargateReplicaAfterARestart(t *testing.T) {
 	f.now = restarted.Add(membership.NotAppliedGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
-	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "3m0s after the earliest running transport pod started")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "3m0s after "+restarted.UTC().Format(time.RFC3339))
 	assert.Len(t, conditionEvents(f.events(), "NotMember"), 1)
 
 	// A second pod, new, beside the old one listing nothing: still fired.
@@ -432,14 +450,11 @@ func TestNoStargateReplicaAfterARestart(t *testing.T) {
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): a pool whose Stargate replicas are all
-// still joining is starting: Pending for the grace, without the NotMember
-// Warning it used to raise at every start; then NotMember. Read through the
-// real scrape.
+// still joining is starting: Pending for the grace, without a Warning at
+// every start; then NotMember. Read through the real scrape.
 func TestStartupJoiningIsPending(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
-	joining := "pylon_l2_stargate_member{refusal=\"\",stargate=\"region-a/sg-0\"} 0\n" +
-		"pylon_l2_stargate_replicas{refusal=\"\",state=\"joining\"} 1\n" +
-		"pylon_l2_stargate_replicas{refusal=\"\",state=\"member\"} 0\n"
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	joining := relayBody(0, 1, nil, 1)
 	f.pylon.set(joining)
 	f.mustReconcile()
 	declaredAt := f.endpoint().Status.L2.DeclaredAt
@@ -447,14 +462,12 @@ func TestStartupJoiningIsPending(t *testing.T) {
 	f.now = declaredAt.Add(RedeclarationGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		`Every Stargate replica the transport pods report (1 Stargate replica ("region-a/sg-0")) is still joining: `+
-			"Stargate has not answered the announcement yet. L2Routable is False if it has not by "+declaredAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
+		"Every Stargate replica the relay pods track (1) is still joining: Stargate has not answered the announcement yet. "+
+			"L2Routable is False with reason NotMember if no pod is a member by "+declaredAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
 
 	// It joins inside the grace: True, and no Warning on the way.
-	f.pylon.set("pylon_l2_stargate_member{refusal=\"\",stargate=\"region-a/sg-0\"} 1\n" +
-		"pylon_l2_stargate_replicas{refusal=\"\",state=\"joining\"} 0\n" +
-		"pylon_l2_stargate_replicas{refusal=\"\",state=\"member\"} 1\n")
+	f.pylon.set(relayBody(1, 0, nil, 1))
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
@@ -463,13 +476,13 @@ func TestStartupJoiningIsPending(t *testing.T) {
 	assert.Len(t, conditionEvents(events, "Member"), 1)
 
 	// Still joining past the grace: NotMember, once.
-	g := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	g := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
 	g.pylon.set(joining)
 	g.mustReconcile()
 	g.now = g.now.Add(membership.NotAppliedGrace)
 	g.mustReconcile()
 	g.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
-	assert.Contains(t, g.condition(pylonv1alpha1.ConditionL2Routable).Message, "is still joining 3m0s after the pool could start")
+	assert.Contains(t, g.condition(pylonv1alpha1.ConditionL2Routable).Message, "Every Stargate replica the relay pods track (1) is still joining")
 	g.now = g.now.Add(time.Minute)
 	g.mustReconcile()
 	assert.Len(t, conditionEvents(g.events(), "NotMember"), 1)
@@ -487,15 +500,16 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	declaredAt := f.endpoint().Status.L2.DeclaredAt
 	require.NotNil(t, declaredAt)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		fmt.Sprintf("The pool was declared at generation %d at %s; the transport pods have not rejoined in the latest read (TransportPodsNotRunning: "+
-			"Transport Deployment \"pylon-llama\" has no running pods (1 desired)). L2Routable reports what the pods show once a read shows a member, at the latest at %s",
+		fmt.Sprintf("The pool was declared at generation %d at %s; the relay pods have not rejoined in the latest read (RelayPodsNotRunning: "+
+			"Relay Deployment \"pylon-llama-l2-relay\" has no running pods (2 desired), so nothing announces the pool; check its pods and events). "+
+			"L2Routable reports what the pods show once a read shows a member, at the latest at %s",
 			testGeneration, declaredAt.UTC().Format(time.RFC3339), declaredAt.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
 	assert.Zero(t, m.invalidations, "nothing to drop")
 	f.now = f.now.Add(RedeclarationGrace - time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
-	assert.Empty(t, conditionEvents(f.events(), "TransportPodsNotRunning", "NotRoutable", "Pending"), "no Warning while the first pods start")
+	assert.Empty(t, conditionEvents(f.events(), "RelayPodsNotRunning", "NotRoutable", "Pending"), "no Warning while the first pods start")
 
 	// A member ends it: True, with a Normal event.
 	m.set(members(map[string]bool{"sg-0": true}))
@@ -505,9 +519,10 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	assert.Len(t, conditionEvents(f.events(), "Member"), 1)
 
 	// A configuration refusal ends it at once, with its Warning.
+	refused := sample(map[string]bool{"sg-0": false})
+	refused.Refusals = map[string]int64{membership.RefusalNotAuthorized: 1}
 	g := newFixture(t, withObjects(healthyObjects()...), withMembership(&fakeMembership{snapshots: []membership.Snapshot{
-		{Pods: []membership.Pod{{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: membership.Sample{Proxy: true,
-			Stargates: map[string]bool{"sg-0": false}, Refusals: map[string]string{"sg-0": membership.RefusalNotAuthorized}}}}},
+		{Pods: []membership.Pod{{Name: "pylon-llama-a", Running: true, Scraped: true, Sample: refused}}},
 	}}))
 	g.mustReconcile()
 	g.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
@@ -518,8 +533,8 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	h.mustReconcile()
 	h.now = h.now.Add(RedeclarationGrace)
 	h.mustReconcile()
-	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "TransportPodsNotRunning", "")
-	assert.Len(t, conditionEvents(h.events(), "TransportPodsNotRunning"), 1)
+	h.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "RelayPodsNotRunning", "")
+	assert.Len(t, conditionEvents(h.events(), "RelayPodsNotRunning"), 1)
 }
 
 // D-DEP-12 (SRD MDL-16, OBS-11): with a Problem (here the L2 CA missing)
@@ -538,38 +553,21 @@ func TestProblemKeepsTheDeclarationTime(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionFalse, "CABundleMissing", "")
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message,
-		fmt.Sprintf("3m0s after generation %d was declared (%s)", testGeneration, declaredAt.UTC().Format(time.RFC3339)))
+		fmt.Sprintf("3m0s after %s", declaredAt.UTC().Format(time.RFC3339)))
 }
 
-// D-DEP-12 (SRD MDL-16, OBS-11): a backend that takes an hour to load is a
-// fresh start once Pylon's proxy is seen starting; once the proxy runs, a
-// flapping backend neither restarts the grace nor repeats the Warning.
-// Read through the real scrape.
-func TestRunningProxyGraceIgnoresAFlappingBackend(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
-	f.pylon.set("# TYPE pylon_http_requests_total counter\npylon_http_requests_total 0\n")
-	f.backend.health.Store(503)
+// D-DEP-12 (SRD MDL-16, OBS-11): the backend's readiness is not the relay's
+// membership: a flapping backend neither changes L2Routable nor repeats its
+// Warning. Read through the real scrape.
+func TestFlappingBackendDoesNotMoveMembership(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	f.pylon.set(relayBody(0, 0, map[string]int{"": 1}, 1))
 	f.mustReconcile()
-	f.now = f.now.Add(time.Hour)
-	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "WaitingForUpstream", "")
-
-	// The backend answers and the proxy starts, but reaches no Stargate.
-	f.backend.health.Store(200)
-	f.pylon.set("# TYPE pylon_l2_joined gauge\npylon_l2_joined 0\n")
-	f.now = f.now.Add(time.Second)
-	proxySeen := f.now
-	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		"No transport pod reports a Stargate replica yet; Pylon is dialing. L2Routable is False with reason NotMember if none does by "+
-			proxySeen.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
-	f.events()
-	f.now = proxySeen.Add(membership.NotAppliedGrace)
+	f.now = f.now.Add(membership.NotAppliedGrace)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
-	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "3m0s after the earliest pool proxy was seen running")
+	f.events()
 
-	// The backend flaps: Ready True for two minutes, False for ten seconds.
 	for range 4 {
 		f.backend.health.Store(503)
 		f.now = f.now.Add(10 * time.Second)
@@ -581,10 +579,9 @@ func TestRunningProxyGraceIgnoresAFlappingBackend(t *testing.T) {
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 		f.now = f.now.Add(2 * time.Minute)
 		f.mustReconcile()
-		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "NotMember", "")
 	}
 	events := f.events()
-	assert.Len(t, conditionEvents(events, "NotMember"), 1, "exactly one Warning")
+	assert.Empty(t, conditionEvents(events, "NotMember"), "the Warning came with the first verdict, and does not repeat")
 	assert.Empty(t, conditionEvents(events, "Pending"))
 }
 
@@ -598,7 +595,7 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "L2Routable is Unknown with reason Pending")
 	assert.Empty(t, conditionEvents(f.events(), "Pending", "NotRoutable"))
-	// Above WaitingForUpstream, which is inferred from Ready.
+	// Ready does not move it: membership is the relay's.
 	f.backend.health.Store(503)
 	f.mustReconcile()
 	assert.Equal(t, metav1.ConditionFalse, f.condition(pylonv1alpha1.ConditionReady).Status)
@@ -636,9 +633,9 @@ func TestMembershipStepWithAFakeSource(t *testing.T) {
 // conditions Unknown, which emits no Warning, and a good scrape restores
 // them.
 func TestMembershipStepToleratesFailedScrapes(t *testing.T) {
-	f := newFixture(t, withObjects(append(healthyObjects(), transportPod("pylon-llama-abc12")...)...))
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-abc12")...)...))
 	f.observer.MaxReuse = 3 * scrapeInterval
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n")
+	f.pylon.set(relayBody(1, 0, nil, -1))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 	f.events()
@@ -669,18 +666,18 @@ func TestMembershipStepToleratesFailedScrapes(t *testing.T) {
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
 }
 
-// D-DEP-14 (SRD MDL-18): a pod that only carries the transport's labels does
-// not count, however it reports itself.
-func TestMembershipStepIgnoresPodsOutsideTheTransport(t *testing.T) {
-	impostor := transportPod("pylon-llama-impostor")[1].(*corev1.Pod)
+// D-DEP-14 (SRD MDL-18): a pod that only carries the relay's labels does not
+// count, however it reports itself.
+func TestMembershipStepIgnoresPodsOutsideTheRelay(t *testing.T) {
+	impostor := relayPod("pylon-llama-impostor")[1].(*corev1.Pod)
 	impostor.OwnerReferences = nil
 	f := newFixture(t, withObjects(append(healthyObjects(), impostor)...))
-	f.pylon.set("pylon_l2_stargate_member{stargate=\"sg-0\"} 1\n")
+	f.pylon.set(relayBody(1, 0, nil, -1))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
 	f.now = f.now.Add(RedeclarationGrace)
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "TransportPodsNotRunning", "")
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "RelayPodsNotRunning", "")
 	assert.Empty(t, f.endpoint().Status.L2.Replicas)
 }
 

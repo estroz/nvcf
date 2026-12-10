@@ -38,10 +38,10 @@ alias(
 go_test(
     name = "membership_test",
     srcs = [
+        "conditions_test.go",
         "membership_test.go",
         "poller_test.go",
         "scrape_test.go",
-        "shapes_test.go",
     ],
     embed = [":membership"],
     deps = [

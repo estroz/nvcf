@@ -6,6 +6,8 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "transport",
     srcs = [
+        "relay.go",
+        "relay_render.go",
         "render.go",
         "replicate.go",
         "transport.go",
@@ -18,6 +20,8 @@ go_library(
         "//src/compute-plane-services/pylon-operator/internal/l2",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//networking/v1:networking",
+        "@io_k8s_api//rbac/v1:rbac",
         "@io_k8s_apimachinery//pkg/api/equality",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/meta",
@@ -40,6 +44,8 @@ alias(
 go_test(
     name = "transport_test",
     srcs = [
+        "relay_render_test.go",
+        "relay_test.go",
         "render_test.go",
         "transport_test.go",
     ],
@@ -53,6 +59,8 @@ go_test(
         "@com_github_stretchr_testify//require",
         "@io_k8s_api//apps/v1:apps",
         "@io_k8s_api//core/v1:core",
+        "@io_k8s_api//networking/v1:networking",
+        "@io_k8s_api//rbac/v1:rbac",
         "@io_k8s_apimachinery//pkg/api/errors",
         "@io_k8s_apimachinery//pkg/api/resource",
         "@io_k8s_apimachinery//pkg/apis/meta/v1:meta",

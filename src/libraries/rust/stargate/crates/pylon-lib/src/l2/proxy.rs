@@ -13,27 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The running pool proxy: pool-link's tunnel client with the relay role as its control hook,
-//! Pylon's forwarding as the handler, and the replica's lifecycle (readiness, declaration
-//! changes, withdraw, SIGTERM drain). See the parent module for the SDD items.
+//! The running pool proxy: pool-link's tunnel client (no control stream since tunnel protocol 4)
+//! with Pylon's forwarding as the handler, the accounting feed the pool relay reads (pool-link's
+//! `feed::FeedServer`), and the replica's lifecycle (readiness, declaration changes and
+//! deletion, SIGTERM drain). See the parent module for the SDD items.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use dynamo_pool_link::client::{
-    BackoffConfig, ReplicaStatus, ReplicaTarget, TunnelClient, TunnelClientConfig, TunnelError,
-    TunnelHandler,
+    BackoffConfig, ConnectedStargates, ReplicaStatus, ReplicaTarget, TunnelClient,
+    TunnelClientConfig, TunnelError, TunnelHandler,
 };
 use dynamo_pool_link::control::{
-    DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayError, RelayRole,
-    RelayTiming, RolePhase, WithdrawalCause, WithdrawnWait, read_declaration,
+    DeclarationFileError, PoolDeclaration, ReadDeclaration, read_declaration,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryError, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
+};
+use dynamo_pool_link::feed::{
+    FeedError, FeedServer, FeedServerConfig, FeedTokenValidator, RELAY_PUBLISH_GRACE,
 };
 use dynamo_pool_link::names::BackendKind;
 use parking_lot::Mutex;
@@ -41,39 +45,39 @@ use stargate_runtime::{OwnedTask, TASK_SHUTDOWN_TIMEOUT};
 use tokio::sync::watch;
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::Instant;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{info, warn};
 
 use crate::drain::{DrainRecorder, DrainSummary};
 use crate::quic_http_tunnel::{PylonTunnelHandler, TunnelForwardingConfig};
-use crate::registration::REVERSE_TUNNEL_ACCEPT_WINDOW;
 use crate::runtime_state::PylonRuntimeState;
 use crate::stats::StartupReadiness;
 
-use super::load::RuntimeLoadSource;
+use super::load::{DeclaredModels, RuntimeLoadSource};
+use super::metrics::PoolPathMetrics;
 
 /// How often the declaration file is read for changes (1 s).
 pub const DEFAULT_DECLARATION_POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// How long a withdraw waits for every Stargate replica's ack before the tunnels shut down (5 s).
-pub const DEFAULT_WITHDRAW_TIMEOUT: Duration = Duration::from_secs(5);
-/// Consecutive reads that must find the declaration file missing before the pool is withdrawn.
+/// Longest a SIGTERM waits for every relay connection to take the draining report (2 s, Pylon's
+/// former accept window). pool-link's `FeedServer::await_reported`.
+pub const DEFAULT_DRAINING_REPORT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Consecutive reads that must find the declaration file missing before it counts as deleted.
 /// Two, so a file replaced by a non-atomic writer is not taken for a deletion.
 const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
-/// The `withdraw` reason sent when the declaration file is deleted.
-const WITHDRAW_REASON: &str = "pool declaration deleted";
 
 /// The backend kind a Pylon pool declares: one OpenAI-compatible HTTP engine. A declaration
 /// file may omit it; any other kind is refused.
 pub const PYLON_BACKEND_KIND: BackendKind = BackendKind::OpenAiHttp;
 
-// D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): one reader for both pool proxies,
-// pool-link's.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-15 (SRD PXY-07, PRL-07), D-DEP-01 (SRD PRC-03): Pylon
+// follows the file (presence and declared models) with the one reader both pool proxies and
+// both relays use, pool-link's.
 /// Reads the pool declaration file at `path` for this replica with pool-link's shared reader
-/// (`control::read_declaration`, also the Dynamo frontend's): at most the control-frame cap
-/// (256 KiB), strictly UTF-8, parsed for [`PYLON_BACKEND_KIND`] (unknown fields refused,
-/// unknown feature names dropped and returned) and checked to fit one `poolHello` from
-/// `replica_id`. Startup and the watcher both use it, so the watcher never announces what
-/// startup would refuse. Blocking.
+/// (`control::read_declaration`, also the Dynamo frontend's and both relays'): at most the
+/// control-frame cap (256 KiB), strictly UTF-8, parsed for [`PYLON_BACKEND_KIND`] (unknown fields
+/// refused, unknown feature names dropped and returned) and checked to fit one `poolHello`.
+/// Startup and the watcher both use it, so the watcher never takes what startup would refuse.
+/// Blocking.
 pub fn read_pool_declaration(
     path: &Path,
     replica_id: &str,
@@ -82,7 +86,7 @@ pub fn read_pool_declaration(
 }
 
 /// Reads the declaration file at startup ([`read_pool_declaration`]) and logs the feature names
-/// this build does not know (they are not announced). An invalid file fails startup.
+/// this build does not know. An invalid file fails startup.
 pub fn load_pool_declaration(
     path: &Path,
     replica_id: &str,
@@ -98,9 +102,19 @@ fn warn_unknown_features(path: &Path, unknown: &[String]) {
         warn!(
             path = %path.display(),
             unknown = ?unknown,
-            "L2 pool declaration names features this build does not know; they are not announced"
+            "L2 pool declaration names features this build does not know; the pool relay does \
+             not announce them"
         );
     }
+}
+
+/// The declared model names, in declaration order.
+fn model_names(declaration: &PoolDeclaration) -> Vec<String> {
+    declaration
+        .models
+        .iter()
+        .map(|model| model.name.clone())
+        .collect()
 }
 
 // D-DSC-02 (SRD DSC-02), D-DSC-03 (SRD PRL-05, RES-07): where the replicas to dial come from.
@@ -125,21 +139,42 @@ pub enum PoolProxyError {
     /// The tunnel client refused its configuration or a replica target.
     #[error("invalid L2 tunnel configuration: {0}")]
     Tunnel(#[from] TunnelError),
-    /// The relay role refused the declaration or its timing.
-    #[error("invalid L2 relay configuration: {0}")]
-    Relay(#[from] RelayError),
     /// No Stargate replica to dial.
     #[error("no Stargate replica to dial: set --l2-seed or --l2-discovery-seed")]
     NoReplicas,
     /// The discovery follower refused its configuration.
     #[error("invalid L2 discovery configuration: {0}")]
     Discovery(#[from] DiscoveryError),
+    /// The accounting feed refused its configuration, or its port could not be bound.
+    #[error("L2 accounting feed: {0}")]
+    Feed(#[from] FeedError),
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-01 (SRD PRL-01, DSC-04): everything the projected-token
-// path needs: the client, the declaration and its file, the replicas to dial, the timings.
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the feed port and who may read it.
+/// The accounting feed the pool relay reads.
+pub struct PoolFeed {
+    /// The feed port's configuration: listen address, certificate, the relay's service account,
+    /// timings. Its `replica_id` and `incarnation` are replaced by the tunnel client's, so the
+    /// relay's per-proxy entry joins with this replica's tunnels at Stargate.
+    pub config: FeedServerConfig,
+    /// Who the relay's token belongs to: the Kubernetes TokenReview API in production
+    /// ([`super::TokenReviewValidator`]), pool-link's `feed::StaticTokenValidator` in tests and
+    /// local development.
+    pub validator: Arc<dyn FeedTokenValidator>,
+}
+
+impl std::fmt::Debug for PoolFeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PoolFeed")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-15 (SRD PXY-07): everything the projected-token path
+// needs: the client, the declaration and its file, the replicas to dial, the feed, the timings.
 /// Configuration of the projected-token pool path.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PoolProxyConfig {
     /// The tunnel client: replica ID, incarnation, pool token, TLS trust, QUIC transport,
     /// timeouts and reconnect backoff (pool-link's defaults). [`Self::new`] sets its drain
@@ -150,29 +185,30 @@ pub struct PoolProxyConfig {
     /// The declaration file, watched for changes and deletion.
     pub declaration_path: PathBuf,
     /// The declaration read at startup ([`super::load_pool_declaration`]). `None` when the file
-    /// did not exist at startup: Pylon starts withdrawn, announcing nothing and dialing nothing,
-    /// and joins when a valid declaration appears (D-PRL-02).
+    /// did not exist at startup: Pylon dials nothing and stays unready until a valid declaration
+    /// appears (D-PRL-02, D-PXY-05).
     pub declaration: Option<PoolDeclaration>,
     /// The Stargate replicas to dial.
     pub replicas: StargateReplicas,
-    /// The relay role's timing (pool-link's defaults: 10 ms coalescing, 1 s heartbeat when the
-    /// ack names none, 5 s token retry, 15 s unresponsive bound).
-    pub relay_timing: RelayTiming,
+    /// The accounting feed; `None` runs none (the relay then cannot read this replica, so
+    /// Stargate sees no load for it and the pool totals stay absent).
+    pub feed: Option<PoolFeed>,
     /// How often the declaration file is read.
     pub declaration_poll_interval: Duration,
     /// The SIGTERM budget, counted from the signal: the draining report, the in-flight drain and
     /// the tunnels' close all fit in it (Pylon's `--pylon-shutdown-drain-timeout-ms`).
     pub shutdown_drain_timeout: Duration,
-    /// How long shutdown waits for Stargate to acknowledge the draining report before the
-    /// tunnels refuse new streams. Pylon's 2 s accept window: in that window the tunnels still
-    /// serve the requests Stargate sent before it saw the report.
+    /// Longest the shutdown waits for every relay connection to take the draining report
+    /// ([`DEFAULT_DRAINING_REPORT_TIMEOUT`]); the tunnels serve meanwhile.
     pub drain_report_timeout: Duration,
-    /// How long a withdraw waits for Stargate's acks before the tunnels shut down.
-    pub withdraw_timeout: Duration,
+    /// How long the shutdown then waits for the relays to publish the report to Stargate
+    /// (pool-link's `feed::RELAY_PUBLISH_GRACE`, 1 s), when a relay is connected; the tunnels
+    /// serve meanwhile.
+    pub relay_publish_grace: Duration,
 }
 
 impl PoolProxyConfig {
-    /// A configuration with the default timings; `client.drain_timeout` becomes
+    /// A configuration with the default timings and no feed; `client.drain_timeout` becomes
     /// `shutdown_drain_timeout`.
     pub fn new(
         mut client: TunnelClientConfig,
@@ -189,31 +225,79 @@ impl PoolProxyConfig {
             declaration_path: declaration_path.into(),
             declaration: declaration.into(),
             replicas,
-            relay_timing: RelayTiming::default(),
+            feed: None,
             declaration_poll_interval: DEFAULT_DECLARATION_POLL_INTERVAL,
             shutdown_drain_timeout,
-            drain_report_timeout: REVERSE_TUNNEL_ACCEPT_WINDOW,
-            withdraw_timeout: DEFAULT_WITHDRAW_TIMEOUT,
+            drain_report_timeout: DEFAULT_DRAINING_REPORT_TIMEOUT,
+            relay_publish_grace: RELAY_PUBLISH_GRACE,
         }
     }
 }
 
-// D-PXY-05 (SRD PXY-08, MDL-02): readiness gates a rollout on the first join, then follows
-// Pylon's own state.
+type ReplicaStatuses = Arc<Mutex<HashMap<ReplicaTarget, watch::Receiver<ReplicaStatus>>>>;
+
+// D-PXY-01 (SRD PXY-01), D-DSC-03 (SRD PRL-05): the tunnels, observable.
+/// Who owns the replica tunnels, as readiness, metrics and the handle read them. Cheap to clone;
+/// clones share the state.
+#[derive(Clone)]
+pub(crate) enum ProxyLinks {
+    /// Pylon's supervisor, over a static list; its tasks' statuses.
+    Supervisor(ReplicaStatuses),
+    /// pool-link's discovery follower and the tunnel set it drives.
+    Discovery {
+        discovery: Discovery,
+        tunnel_set: TunnelSet<PylonTunnelHandler>,
+    },
+}
+
+impl ProxyLinks {
+    /// Every tunnel and what it does, keyed by the Stargate replica it goes to: its listed ID
+    /// with discovery, its TLS server name with a static list.
+    pub(crate) fn tunnels(&self) -> Vec<(String, TunnelState)> {
+        match self {
+            Self::Supervisor(statuses) => statuses
+                .lock()
+                .iter()
+                .map(|(target, status)| {
+                    (
+                        target.server_name.clone(),
+                        TunnelState::Running(status.borrow().clone()),
+                    )
+                })
+                .collect(),
+            Self::Discovery { tunnel_set, .. } => tunnel_set
+                .status()
+                .into_iter()
+                .map(|(key, state)| (key.id, state))
+                .collect(),
+        }
+    }
+
+    // D-PXY-05 (SRD PXY-08): a tunnel Stargate accepted is how a proxy knows it is reachable.
+    /// Whether any tunnel is connected now (Stargate accepted its handshake).
+    fn any_connected(&self) -> bool {
+        self.tunnels()
+            .iter()
+            .any(|(_, state)| matches!(state, TunnelState::Running(ReplicaStatus::Connected(_))))
+    }
+}
+
+// D-PXY-05 (SRD PXY-08, MDL-02): readiness gates a rollout on the first connected tunnel, then
+// follows Pylon's own state.
 /// `GET /ready` on the pool path.
 ///
-/// Until this replica is first a member of a Stargate replica, it is ready only while it is
-/// one, so a rollout waits for each new replica to join. From the first join on, readiness
-/// follows Pylon's own state only: the engine serves a model, the relay role is serving (not
-/// draining, not withdrawn) and shutdown has not begun. A rejoin after a withdraw (D-PRL-02)
-/// starts over: not ready until a Stargate replica counts the replica a member again. Losing
-/// every Stargate replica, or the
-/// replica list, after that changes nothing, so a Stargate or discovery outage never takes a
-/// pool's replicas out of their Services. Membership stays visible per Stargate replica in
-/// `pylon_l2_stargate_member`.
+/// Until one of this replica's tunnels is first connected (Stargate accepted its handshake), it
+/// is not ready, so a rollout waits for each new replica to reach Stargate. From then on
+/// readiness follows Pylon's own state only: the engine serves a model, the replica has a
+/// declaration and shutdown has not begun. Losing every Stargate replica, or the replica list,
+/// after that changes nothing, so a Stargate or discovery outage never takes a pool's replicas
+/// out of their Services. A deleted declaration makes the replica unready (Pylon is an L2-only
+/// transport: it closes its tunnels and serves nothing); when the declaration comes back, the
+/// first-connection rule applies again.
 #[derive(Debug)]
-struct PoolReadiness {
-    role: RelayRole,
+pub(crate) struct PoolReadiness {
+    links: ProxyLinks,
+    connected: ConnectedStargates,
     runtime_state: PylonRuntimeState,
     readiness: StartupReadiness,
     /// The lock also orders a refresh against the close, so a late refresh cannot turn
@@ -221,68 +305,74 @@ struct PoolReadiness {
     state: Mutex<ReadinessState>,
 }
 
+impl std::fmt::Debug for ProxyLinks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.tunnels()).finish()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ReadinessState {
     /// Set once by shutdown; readiness stays false from then on.
     shut_down: bool,
-    /// Set by a withdraw, cleared by a rejoin (D-PRL-02).
-    withdrawn: bool,
-    /// Set once this replica was first a member of a Stargate replica, since startup or since
-    /// the last rejoin.
+    /// Whether the replica has a declaration (and so dials Stargate).
+    declared: bool,
+    /// Set once a tunnel of this replica was first connected, since startup or since the
+    /// declaration came back.
     joined: bool,
-    /// The Stargate IDs `pylon_l2_stargate_member` has a series for, with its refusal label.
-    exported: BTreeMap<String, &'static str>,
 }
 
 impl ReadinessState {
-    /// Takes in whether some Stargate replica counts this replica a member now (`member`) and
-    /// whether Pylon's own state allows serving (`own_ready`); returns the readiness.
-    fn update(&mut self, member: bool, own_ready: bool) -> bool {
-        self.joined |= member;
-        !self.shut_down && !self.withdrawn && own_ready && self.joined
+    /// Takes in whether a tunnel is connected now (`connected`) and whether Pylon's own state
+    /// allows serving (`own_ready`); returns the readiness.
+    fn update(&mut self, connected: bool, own_ready: bool) -> bool {
+        self.joined |= connected;
+        !self.shut_down && self.declared && own_ready && self.joined
     }
 
-    /// A rejoin after a withdraw: the first-join rule applies again, so the replica is not
-    /// ready until a Stargate replica counts it a member once more.
-    fn rejoin(&mut self) {
-        self.withdrawn = false;
+    /// A new run of the tunnels (startup with a declaration, or the declaration back after a
+    /// deletion): the first-connection rule applies again.
+    fn begin_run(&mut self) {
+        self.declared = true;
         self.joined = false;
     }
 }
 
 impl PoolReadiness {
-    fn new(role: RelayRole, runtime_state: PylonRuntimeState, readiness: StartupReadiness) -> Self {
+    /// Readiness for a replica that has a declaration at start (`declared`) or not.
+    fn new(
+        links: ProxyLinks,
+        connected: ConnectedStargates,
+        runtime_state: PylonRuntimeState,
+        readiness: StartupReadiness,
+        declared: bool,
+    ) -> Self {
         Self {
-            role,
+            links,
+            connected,
             runtime_state,
             readiness,
-            state: Mutex::new(ReadinessState::default()),
+            state: Mutex::new(ReadinessState {
+                declared,
+                ..ReadinessState::default()
+            }),
         }
     }
 
     fn refresh(&self) {
-        let status = self.role.status();
-        let member = status.values().any(|state| *state == MemberState::Member);
-        let serving = self.role.phase() == RolePhase::Serving;
+        let connected = !self.connected.ids().is_empty() || self.links.any_connected();
         let engine_serves = self.runtime_state.serves_any_model();
         let mut state = self.state.lock();
         let joined_before = state.joined;
         let was_ready = self.readiness.is_ready();
-        let ready = state.update(member, serving && engine_serves);
-        if let Some(metrics) = self.runtime_state.metrics() {
-            super::metrics::export_membership(metrics, &status, &mut state.exported);
-            metrics.observe_l2_joined(state.joined);
-        }
+        let ready = state.update(connected, engine_serves);
         if state.joined && !joined_before {
-            info!(
-                "first member of a Stargate replica; readiness now follows Pylon's own state \
-                 (D-PXY-05)"
-            );
+            info!("first L2 tunnel connected; readiness now follows Pylon's own state (D-PXY-05)");
         }
-        if ready != was_ready && !state.shut_down && !state.withdrawn {
+        if ready != was_ready && !state.shut_down && state.declared {
             info!(
                 ready,
-                member, engine_serves, serving, "L2 pool proxy readiness changed"
+                connected, engine_serves, "L2 pool proxy readiness changed"
             );
         }
         self.readiness.set_ready(ready);
@@ -295,75 +385,73 @@ impl PoolReadiness {
         self.readiness.set_ready(false);
     }
 
-    /// A withdraw: not ready until a rejoin and a new first join.
-    fn withdraw(&self) {
+    /// The declaration was deleted: not ready until it comes back and a tunnel connects again.
+    fn undeclare(&self) {
         let mut state = self.state.lock();
-        state.withdrawn = true;
+        state.declared = false;
         self.readiness.set_ready(false);
     }
 
-    /// A rejoin after a withdraw: ready again once a Stargate replica counts this replica a
-    /// member.
-    fn rejoin(&self) {
-        self.state.lock().rejoin();
+    /// A run of the tunnels begins: ready once a tunnel of it connects.
+    fn begin_run(&self) {
+        self.state.lock().begin_run();
         self.refresh();
     }
 
-    fn joined(&self) -> bool {
+    pub(crate) fn joined(&self) -> bool {
         self.state.lock().joined
     }
-}
 
-type ReplicaStatuses = Arc<Mutex<HashMap<ReplicaTarget, watch::Receiver<ReplicaStatus>>>>;
-
-/// Who owns the replica tunnels.
-enum TunnelOwner {
-    /// Pylon's supervisor, over a static list; its tasks' statuses.
-    Supervisor(ReplicaStatuses),
-    /// pool-link's discovery follower and the tunnel set it drives.
-    Discovery {
-        discovery: Discovery,
-        tunnel_set: TunnelSet<PylonTunnelHandler>,
-    },
+    pub(crate) fn declared(&self) -> bool {
+        self.state.lock().declared
+    }
 }
 
 /// The running projected-token pool path. Dropping it aborts every task; call
 /// [`Self::shutdown`] for the graceful drain.
 pub struct PoolProxyHandle {
-    role: RelayRole,
     readiness: Arc<PoolReadiness>,
     runs: Arc<TunnelRuns>,
-    owner: TunnelOwner,
+    links: ProxyLinks,
+    declared: DeclaredModels,
+    feed: Option<(FeedServer, SocketAddr)>,
+    /// Ends the feed port when dropped: once the tunnels drained, or with the handle.
+    feed_shutdown: DropGuard,
     drain: Arc<DrainRecorder>,
     shutdown_drain_timeout: Duration,
     drain_report_timeout: Duration,
+    relay_publish_grace: Duration,
     root: OwnedTask,
 }
 
 impl std::fmt::Debug for PoolProxyHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PoolProxyHandle")
-            .field("role", &self.role)
             .field("ready", &self.is_ready())
+            .field("models", &self.declared.names())
+            .field("feed", &self.feed_addr())
             .finish_non_exhaustive()
     }
 }
 
-// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02, PXY-03), D-PRL-01 (SRD PRL-01, DSC-04,
-// MDL-10): pool-link's client and relay role around Pylon's handler.
-/// Starts the projected-token pool path: dials every Stargate replica in `config.replicas`
-/// over raw QUIC with handshake v2, runs the relay role on each tunnel's control stream, and
-/// serves request streams with Pylon's forwarding (`forwarding`, whose runtime state is also the
-/// relay role's load source). `readiness` backs `GET /ready`: it waits for the first membership,
+// D-PXY-01 (SRD PXY-01, RES-07), D-PXY-02 (SRD PXY-02, PXY-03), D-PXY-15 (SRD PXY-07, PRL-07):
+// pool-link's client around Pylon's handler, and the feed port.
+/// Starts the projected-token pool path: dials every Stargate replica in `config.replicas` over
+/// raw QUIC with handshake v2 (tunnel protocol 4: no control stream; the tunnels carry requests
+/// only), serves request streams with Pylon's forwarding (`forwarding`, whose runtime state is
+/// also the feed's load source), and binds the accounting feed port (`config.feed`) that the
+/// pool relay reads. `readiness` backs `GET /ready`: it waits for the first connected tunnel,
 /// then follows Pylon's own state (D-PXY-05, [`PoolProxyHandle::is_ready`]).
 ///
 /// With [`StargateReplicas::Static`] each listed replica is dialed until shutdown by Pylon's
 /// supervisor. With [`StargateReplicas::Discovery`] pool-link's follower watches the
 /// environment's replica list (WatchStargates v2, presenting the pool token) and its `TunnelSet`
-/// owns the tunnels: one per listed replica that is not draining.
+/// owns the tunnels: one per listed replica that is not draining. Without a declaration nothing
+/// is dialed until one appears in `config.declaration_path`.
 ///
 /// Fails, starting nothing, when the client configuration, a static replica target, the
-/// discovery configuration, the declaration or the relay timing is invalid.
+/// discovery configuration or the feed configuration is invalid, or the feed port cannot be
+/// bound. Must be called inside a Tokio runtime.
 pub fn start_pool_proxy(
     config: PoolProxyConfig,
     forwarding: TunnelForwardingConfig,
@@ -375,11 +463,11 @@ pub fn start_pool_proxy(
         declaration_path,
         declaration,
         mut replicas,
-        relay_timing,
+        feed,
         declaration_poll_interval,
         shutdown_drain_timeout,
         drain_report_timeout,
-        withdraw_timeout,
+        relay_publish_grace,
     } = config;
     match &mut replicas {
         StargateReplicas::Static(targets) => {
@@ -403,45 +491,49 @@ pub fn start_pool_proxy(
         runtime_state.drain_counters(),
         shutdown_drain_timeout,
     ));
-
-    // D-PRL-05 (SRD PRL-07, PRL-09): the load is Pylon's own accounting.
-    let load = Arc::new(RuntimeLoadSource::new(runtime_state.clone()));
-    let connected = dynamo_pool_link::client::ConnectedStargates::new();
-    // D-PRL-02 (SRD PRL-02, DSC-07): without a declaration file at startup, the relay role starts
-    // withdrawn (cause `Undeclared`): no tunnel is dialed until a valid declaration rejoins it
-    // (`watch_declaration`).
-    let role = match declaration {
-        Some(declaration) => RelayRole::builder(declaration, load, connected.clone()),
-        None => RelayRole::builder_undeclared(PYLON_BACKEND_KIND, load, connected.clone()),
-    };
-    let mut role = role.timing(relay_timing);
-    // D-SEC-03 (SRD PSA-02, PSA-06): the relay role reads the same token file for tokenRefresh.
-    if let Some(token) = client_config.token.clone() {
-        role = role.token(token);
-    }
-    let role = role.build()?;
+    let declared_at_start = declaration.is_some();
+    let declared = DeclaredModels::new(declaration.iter().flat_map(model_names));
     let replica_id = client_config.replica_id.clone();
     let incarnation = client_config.incarnation;
     let backoff = client_config.backoff.clone();
     let handler = PylonTunnelHandler::new(&replica_id, upstream_http_base_url, forwarding);
-    let client = TunnelClient::new(client_config, handler)?
-        .with_control_hook(role.hook())
-        .with_connected_stargates(connected);
+    // D-PXY-01 (SRD PXY-01): since tunnel protocol 4 the proxy opens no control stream: no
+    // control hook. Connected Stargate replicas are tracked for readiness.
+    let connected = ConnectedStargates::new();
+    let client =
+        TunnelClient::new(client_config, handler)?.with_connected_stargates(connected.clone());
 
-    let readiness = Arc::new(PoolReadiness::new(
-        role.clone(),
-        runtime_state.clone(),
-        readiness,
-    ));
-    // D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): every bounded series exists,
-    // with the withdrawal's current value, before this returns, so no scrape misses them.
-    if let Some(metrics) = runtime_state.metrics() {
-        super::metrics::init(metrics);
-        super::metrics::export_withdrawal(metrics, role.withdrawal());
-    }
-    readiness.refresh();
-    let runs = Arc::new(TunnelRuns::new());
-    let (owner, tunnel_tasks) = match replicas {
+    // D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the feed port, bound now so a port in use fails the
+    // start, reporting under the tunnel client's replica ID and incarnation.
+    let feed_shutdown = CancellationToken::new();
+    let feed = match feed {
+        Some(PoolFeed {
+            mut config,
+            validator,
+        }) => {
+            config.replica_id = replica_id.clone();
+            config.incarnation = incarnation;
+            let load = Arc::new(RuntimeLoadSource::new(
+                runtime_state.clone(),
+                declared.clone(),
+            ));
+            let server = FeedServer::new(config, validator, load)?;
+            let bound = server.bind()?;
+            let addr = bound.local_addr();
+            info!(%addr, "L2 accounting feed listening for the pool relay");
+            tokio::spawn(bound.serve(feed_shutdown.clone()));
+            Some((server, addr))
+        }
+        None => {
+            warn!(
+                "no L2 accounting feed (--l2-feed-*): the pool relay cannot read this replica, so \
+                 Stargate sees no load for it and the pool totals stay absent"
+            );
+            None
+        }
+    };
+
+    let (links, tunnel_tasks) = match replicas {
         StargateReplicas::Static(targets) => {
             info!(
                 replica_id = %replica_id,
@@ -452,7 +544,7 @@ pub fn start_pool_proxy(
             );
             let statuses = ReplicaStatuses::default();
             (
-                TunnelOwner::Supervisor(statuses.clone()),
+                ProxyLinks::Supervisor(statuses.clone()),
                 TunnelTasks::Supervisor {
                     client,
                     backoff,
@@ -473,7 +565,7 @@ pub fn start_pool_proxy(
             let discovery = Discovery::new(*config)?;
             let tunnel_set = TunnelSet::new(client, discovery.subscribe());
             (
-                TunnelOwner::Discovery {
+                ProxyLinks::Discovery {
                     discovery: discovery.clone(),
                     tunnel_set: tunnel_set.clone(),
                 },
@@ -482,30 +574,54 @@ pub fn start_pool_proxy(
         }
     };
 
+    let readiness = Arc::new(PoolReadiness::new(
+        links.clone(),
+        connected.clone(),
+        runtime_state.clone(),
+        readiness,
+        declared_at_start,
+    ));
+    // D-DEP-12 (SRD MDL-16, OBS-11): the pool path's series, read at scrape time.
+    if let Some(metrics) = runtime_state.metrics() {
+        let collector = PoolPathMetrics::new(
+            links.clone(),
+            readiness.clone(),
+            feed.as_ref().map(|(server, _)| server.clone()),
+        );
+        if let Err(error) = collector.and_then(|collector| collector.register(&metrics.registry()))
+        {
+            warn!(%error, "L2 pool path metrics not registered");
+        }
+    }
+    readiness.refresh();
+    let runs = Arc::new(TunnelRuns::new());
+    let (declared_tx, declared_rx) = watch::channel(declared_at_start);
+    let feed_server = feed.as_ref().map(|(server, _)| server.clone());
+
     let root = OwnedTask::spawn("L2 pool proxy", {
-        let role = role.clone();
         let readiness = readiness.clone();
         let runs = runs.clone();
+        let declared = declared.clone();
         move |stop| async move {
             tokio::join!(
                 run_tunnels(
                     tunnel_tasks,
                     runs.clone(),
-                    role.clone(),
-                    withdraw_timeout,
+                    declared_rx,
+                    readiness.clone(),
                     stop.clone()
                 ),
-                export_withdrawal(role.clone(), runtime_state.clone(), stop.clone()),
-                forward_load_changes(runtime_state, role.clone(), stop.clone()),
-                follow_membership(readiness.clone(), stop.clone()),
+                forward_load_changes(runtime_state, feed_server.clone(), stop.clone()),
+                follow_readiness(readiness.clone(), connected, stop.clone()),
                 watch_declaration(
                     DeclarationWatch {
                         path: declaration_path,
                         replica_id,
                         poll_interval: declaration_poll_interval,
-                        withdraw_timeout,
+                        declared,
+                        declared_tx,
+                        feed: feed_server,
                     },
-                    role,
                     readiness,
                     runs,
                     stop,
@@ -515,55 +631,65 @@ pub fn start_pool_proxy(
     });
 
     Ok(PoolProxyHandle {
-        role,
         readiness,
         runs,
-        owner,
+        links,
+        declared,
+        feed,
+        feed_shutdown: feed_shutdown.drop_guard(),
         drain,
         shutdown_drain_timeout,
         drain_report_timeout,
+        relay_publish_grace,
         root,
     })
 }
 
 impl PoolProxyHandle {
-    /// The relay role: membership per Stargate replica ([`RelayRole::status`]), its phase and
-    /// counters.
-    pub fn relay_role(&self) -> &RelayRole {
-        &self.role
-    }
-
-    /// Whether `GET /ready` currently answers 200 (D-PXY-05): before the first membership only
-    /// while a Stargate replica counts this replica a member, from then on while the engine
-    /// serves a model and the replica is neither shutting down nor withdrawn.
+    /// Whether `GET /ready` currently answers 200 (D-PXY-05): before the first connected tunnel
+    /// never; from then on while the engine serves a model, the replica has a declaration and
+    /// it is not shutting down.
     pub fn is_ready(&self) -> bool {
         self.readiness.readiness.is_ready()
     }
 
-    /// Whether a Stargate replica has counted this replica a member at least once, so that
-    /// readiness follows Pylon's own state (D-PXY-05).
-    pub fn has_joined(&self) -> bool {
+    /// Whether a tunnel of this replica has been connected since startup (or since the
+    /// declaration came back), so that readiness follows Pylon's own state (D-PXY-05).
+    pub fn has_connected(&self) -> bool {
         self.readiness.joined()
     }
 
-    /// Whether Pylon started without a declaration file and none has appeared yet: it is
-    /// withdrawn (cause `Undeclared`), dialing and announcing nothing (D-PRL-02).
-    pub fn awaiting_declaration(&self) -> bool {
-        self.role
-            .withdrawal()
-            .is_some_and(|withdrawal| withdrawal.cause == WithdrawalCause::Undeclared)
+    /// Whether Pylon has a pool declaration and dials Stargate: false before the file appears
+    /// and after it is deleted (D-PRL-02).
+    pub fn is_declared(&self) -> bool {
+        self.readiness.declared()
+    }
+
+    /// The model names the pool declaration names now (the feed reports these only).
+    pub fn declared_models(&self) -> Vec<String> {
+        self.declared.names()
+    }
+
+    /// The accounting feed port, when one runs: its counters and its draining switch.
+    pub fn feed(&self) -> Option<&FeedServer> {
+        self.feed.as_ref().map(|(server, _)| server)
+    }
+
+    /// The address the feed port is bound to (useful with port 0).
+    pub fn feed_addr(&self) -> Option<SocketAddr> {
+        self.feed.as_ref().map(|(_, addr)| *addr)
     }
 
     /// The status of the tunnel to each Stargate replica being dialed. With discovery, the
     /// replicas whose tunnel runs, at the address and name the list gives.
     pub fn replica_statuses(&self) -> Vec<(ReplicaTarget, ReplicaStatus)> {
-        match &self.owner {
-            TunnelOwner::Supervisor(statuses) => statuses
+        match &self.links {
+            ProxyLinks::Supervisor(statuses) => statuses
                 .lock()
                 .iter()
                 .map(|(target, status)| (target.clone(), status.borrow().clone()))
                 .collect(),
-            TunnelOwner::Discovery {
+            ProxyLinks::Discovery {
                 discovery,
                 tunnel_set,
             } => {
@@ -586,41 +712,44 @@ impl PoolProxyHandle {
     /// With discovery, the follower's status: whether the seed's list is live, unavailable or
     /// refused. `None` for static seeds.
     pub fn discovery_status(&self) -> Option<DiscoveryStatus> {
-        match &self.owner {
-            TunnelOwner::Discovery { discovery, .. } => Some(discovery.status()),
-            TunnelOwner::Supervisor(_) => None,
+        match &self.links {
+            ProxyLinks::Discovery { discovery, .. } => Some(discovery.status()),
+            ProxyLinks::Supervisor(_) => None,
         }
     }
 
     /// With discovery, what the tunnel set does about each listed replica (running, stopping,
     /// gone away, restarting after an abnormal end, not dialed). `None` for static seeds.
     pub fn tunnel_states(&self) -> Option<BTreeMap<ReplicaKey, TunnelState>> {
-        match &self.owner {
-            TunnelOwner::Discovery { tunnel_set, .. } => Some(tunnel_set.status()),
-            TunnelOwner::Supervisor(_) => None,
+        match &self.links {
+            ProxyLinks::Discovery { tunnel_set, .. } => Some(tunnel_set.status()),
+            ProxyLinks::Supervisor(_) => None,
         }
     }
 
     /// Completes only if the pool proxy's task ends on its own (a panic): a critical failure.
-    /// A withdraw does not end it: the replica keeps watching its declaration, and rejoins when
-    /// it comes back with a higher generation (D-PRL-02).
+    /// A deleted declaration does not end it: the replica keeps watching its declaration, and
+    /// dials again when it comes back.
     pub async fn wait_for_exit(&mut self) -> Result<(), JoinError> {
         self.root.wait_for_exit().await
     }
 
-    // D-PXY-06 (SRD PXY-09, MDL-09), D-PRL-02 (SRD PRL-02, DSC-07): a replica's own shutdown.
+    // D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07, PRL-10): a replica's own shutdown,
+    // pool-link's proxy sequence.
     /// The replica's graceful shutdown (SIGTERM), bounded by the shutdown drain timeout counted
     /// from this call:
     ///
     /// 1. readiness turns false and the drain summary starts (Pylon's `DrainCounters`);
-    /// 2. every control stream reports every model `draining`; this waits up to the drain
-    ///    report timeout (Pylon's 2 s accept window) for Stargate's acks, while the tunnels still
-    ///    serve what Stargate sent before it saw the report. Never `withdraw`: the pool's other
-    ///    replicas keep serving;
+    /// 2. the feed reports every model `draining` (`FeedServer::set_draining`), and this waits
+    ///    until every relay connection wrote that report (`FeedServer::await_reported`, at most
+    ///    the drain report timeout, 2 s), then, when a relay is connected, for the relays to
+    ///    publish it to Stargate (`feed::RELAY_PUBLISH_GRACE`, 1 s). The tunnels serve normally
+    ///    meanwhile: Stargate sends new requests here until it reads the report. Never a
+    ///    withdraw: the pool's other replicas keep serving, and a proxy announces nothing;
     /// 3. the tunnels drain: new streams get pool-link's retryable `draining` refusal (Stargate
-    ///    retries them on a sibling replica, D-SG-04), in-flight requests finish, the control
-    ///    streams finish, the connections close after the close linger (1 s);
-    /// 4. what is still running at the deadline is cut off.
+    ///    retries them on a sibling replica, D-SG-04), in-flight requests finish, the
+    ///    connections close after the close linger (1 s);
+    /// 4. what is still running at the deadline is cut off; then the feed port closes.
     ///
     /// Returns what the drain did, for Pylon's drain log line.
     pub async fn shutdown(self) -> Option<DrainSummary> {
@@ -628,12 +757,14 @@ impl PoolProxyHandle {
         let deadline = started + self.shutdown_drain_timeout;
         self.drain.start();
         self.readiness.close();
-        let report_timeout = self.drain_report_timeout.min(self.shutdown_drain_timeout);
-        if !self.role.report_replica_draining(report_timeout).await {
-            warn!(
-                timeout_ms = report_timeout.as_millis(),
-                "not every Stargate replica acknowledged the draining report; draining anyway"
-            );
+        if let Some((feed, _)) = &self.feed {
+            report_draining(
+                feed,
+                self.drain_report_timeout,
+                self.relay_publish_grace,
+                deadline,
+            )
+            .await;
         }
         self.runs.end_all();
         if tokio::time::timeout_at(deadline, self.runs.wait_stopped())
@@ -647,8 +778,36 @@ impl PoolProxyHandle {
         }
         // Summarize before the tasks stop: stopping drops the requests still running.
         let summary = self.drain.summary();
+        // The feed serves until the tunnels drained, so the relays keep reading the draining
+        // report meanwhile.
+        drop(self.feed_shutdown);
         self.root.shutdown(TASK_SHUTDOWN_TIMEOUT).await;
         summary
+    }
+}
+
+// D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07, PRL-10): pool-link's proxy shutdown
+// sequence, before the tunnels drain.
+/// Reports every model draining on the feed, waits until every relay connection wrote that
+/// report (at most `report_timeout`), then, when a relay is connected, `grace` for the relays
+/// to publish it to Stargate; never past `deadline`. Logs a report not written in time.
+async fn report_draining(
+    feed: &FeedServer,
+    report_timeout: Duration,
+    grace: Duration,
+    deadline: Instant,
+) {
+    feed.set_draining(true);
+    let report_timeout = report_timeout.min(deadline.saturating_duration_since(Instant::now()));
+    if !feed.await_reported(report_timeout).await {
+        warn!(
+            timeout_ms = report_timeout.as_millis(),
+            "not every pool relay connection took the draining report in time; draining anyway"
+        );
+    }
+    if feed.stats().open_connections > 0 {
+        let grace = grace.min(deadline.saturating_duration_since(Instant::now()));
+        tokio::time::sleep(grace).await;
     }
 }
 
@@ -832,9 +991,11 @@ enum TunnelTasks {
     Discovery(Discovery, TunnelSet<PylonTunnelHandler>),
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): a withdraw ends the tunnels' run, a rejoin starts another.
-/// The runs of the replica tunnels: one from startup until a withdraw or the shutdown, and a
-/// new one for each rejoin after a withdraw (a declaration recreated with a higher generation).
+// D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration ends the tunnels' run, its return starts
+// another.
+/// The runs of the replica tunnels: one from startup (or from the first declaration) until the
+/// declaration is deleted or the replica shuts down, and a new one each time the declaration
+/// comes back.
 #[derive(Debug)]
 struct TunnelRuns {
     state: Mutex<RunsState>,
@@ -850,9 +1011,8 @@ enum RunStart {
     Started(CancellationToken),
     /// Shutdown began: no run starts again.
     Ended,
-    /// The relay role is not serving (withdrawn, also before a first declaration): no run
-    /// started.
-    NotServing,
+    /// No declaration: no run started.
+    Undeclared,
 }
 
 #[derive(Debug)]
@@ -861,9 +1021,6 @@ struct RunsState {
     current: CancellationToken,
     /// Shutdown began: no run starts again.
     ended: bool,
-    /// The declaration watcher is withdrawing the pool: it ends the run itself once every
-    /// Stargate replica took the `withdraw` (or the wait timed out).
-    withdrawing: bool,
 }
 
 impl TunnelRuns {
@@ -872,43 +1029,35 @@ impl TunnelRuns {
             state: Mutex::new(RunsState {
                 current: CancellationToken::new(),
                 ended: false,
-                withdrawing: false,
             }),
             stopped: watch::Sender::new(true),
         }
     }
 
-    /// The token of a new run, or `None` once shutdown began.
-    #[cfg(test)]
-    fn begin(&self) -> Option<CancellationToken> {
-        match self.begin_if(|| true) {
-            RunStart::Started(run) => Some(run),
-            RunStart::Ended | RunStart::NotServing => None,
-        }
-    }
-
-    /// Starts a run if shutdown has not begun and `serving()`, checked under the lock that a
-    /// withdraw's [`Self::end_current`] takes: a withdraw after the check ends the new run.
-    fn begin_if(&self, serving: impl FnOnce() -> bool) -> RunStart {
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a run's start and a deletion are
+    // ordered, so readiness never says "declared" for a run a deletion already ended.
+    /// Starts a run if shutdown has not begun and `declared()`, then calls `on_start` (the
+    /// readiness gate's new run), both under the lock a deletion's [`Self::end_current_with`]
+    /// takes: a deletion either comes first (no run starts) or ends the new run after
+    /// `on_start`, and its own update wins.
+    fn begin_if(&self, declared: impl FnOnce() -> bool, on_start: impl FnOnce()) -> RunStart {
         let mut state = self.state.lock();
         if state.ended {
             return RunStart::Ended;
         }
-        if !serving() {
-            return RunStart::NotServing;
+        if !declared() {
+            return RunStart::Undeclared;
         }
         state.current = CancellationToken::new();
         self.stopped.send_replace(false);
+        on_start();
         RunStart::Started(state.current.clone())
     }
 
     /// Whether no run's tunnels are up.
+    #[cfg(test)]
     fn is_stopped(&self) -> bool {
         *self.stopped.borrow()
-    }
-
-    fn subscribe_stopped(&self) -> watch::Receiver<bool> {
-        self.stopped.subscribe()
     }
 
     /// The current run's tunnels ended.
@@ -916,44 +1065,12 @@ impl TunnelRuns {
         self.stopped.send_replace(true);
     }
 
-    /// Runs `apply` if a run is up and not ending (no shutdown, no withdraw of the watcher's,
-    /// not cancelled), under the lock that [`Self::end_current_if`] takes: a declaration applied
-    /// here reaches live tunnels, never draining ones. `None` when no such run is up.
-    fn apply_if_live<R>(&self, apply: impl FnOnce() -> R) -> Option<R> {
+    /// The declaration was deleted: calls `on_end` (readiness off, the runner told), then the
+    /// current run's tunnels drain, both under the lock [`Self::begin_if`] takes.
+    fn end_current_with(&self, on_end: impl FnOnce()) {
         let state = self.state.lock();
-        let live = !state.ended
-            && !state.withdrawing
-            && !state.current.is_cancelled()
-            && !*self.stopped.borrow();
-        live.then(apply)
-    }
-
-    /// The declaration watcher starts withdrawing the pool: the run must stay up until the
-    /// `withdraw` went out on its control streams ([`Self::end_current`] follows).
-    fn begin_withdraw(&self) {
-        self.state.lock().withdrawing = true;
-    }
-
-    fn is_withdrawing(&self) -> bool {
-        self.state.lock().withdrawing
-    }
-
-    /// A withdraw: the current run's tunnels drain; a rejoin starts another run.
-    fn end_current(&self) {
-        let mut state = self.state.lock();
-        state.withdrawing = false;
+        on_end();
         state.current.cancel();
-    }
-
-    /// Ends the current run if `still_withdrawn()`, checked under the lock that
-    /// [`Self::apply_if_live`] takes: a declaration that rejoined the role first keeps the run.
-    fn end_current_if(&self, still_withdrawn: impl FnOnce() -> bool) -> bool {
-        let state = self.state.lock();
-        let end = still_withdrawn();
-        if end {
-            state.current.cancel();
-        }
-        end
     }
 
     /// Shutdown: the current run's tunnels drain and no run starts again.
@@ -963,11 +1080,6 @@ impl TunnelRuns {
         state.current.cancel();
     }
 
-    #[cfg(test)]
-    fn has_ended(&self) -> bool {
-        self.state.lock().ended
-    }
-
     /// Waits until no run's tunnels are up.
     async fn wait_stopped(&self) {
         let mut stopped = self.stopped.subscribe();
@@ -975,120 +1087,72 @@ impl TunnelRuns {
     }
 }
 
-/// Runs the replica tunnels: a run until it is ended (shutdown, or the relay role withdrawn),
-/// waiting for every tunnel to drain; then, after a withdraw, another run once the relay role
-/// rejoins (its phase is `Serving` again, D-PRL-02). Returns once `stop` is cancelled. With
-/// discovery, the follower runs only while the tunnels do: a withdrawn replica presents its pool
-/// token to the seed no more.
+// D-PXY-01 (SRD PXY-01, RES-07), D-PRL-02 (SRD PRL-02, DSC-07): the tunnels run while the pool
+// is declared.
+/// Runs the replica tunnels: a run while the pool is declared, until the declaration is deleted
+/// or shutdown begins, waiting for every tunnel to drain; then another run once the declaration
+/// is back. Each run starts the readiness gate over (D-PXY-05), after the previous run's tunnels
+/// all ended, so a dying tunnel never opens it. Returns once `stop` is cancelled. With
+/// discovery, the follower runs only while the tunnels do: an undeclared replica presents its
+/// pool token to the seed no more.
 async fn run_tunnels(
     tasks: TunnelTasks,
     runs: Arc<TunnelRuns>,
-    role: RelayRole,
-    withdraw_timeout: Duration,
+    mut declared: watch::Receiver<bool>,
+    readiness: Arc<PoolReadiness>,
     stop: CancellationToken,
 ) {
-    let mut phases = role.phase_watch();
     let mut first = true;
     loop {
-        // The phase is checked under the runs' lock, so a withdraw that lands between the check
-        // and the start ends the new run (its `end_current` comes after the phase change).
-        let run = match runs.begin_if(|| role.phase() == RolePhase::Serving) {
+        let run = match runs.begin_if(|| *declared.borrow_and_update(), || readiness.begin_run()) {
             RunStart::Started(run) => run,
             RunStart::Ended => break,
-            // Withdrawn (also before a first declaration): wait for a rejoin, unless shutdown
-            // began.
-            RunStart::NotServing => {
+            RunStart::Undeclared => {
                 tokio::select! {
                     () = stop.cancelled() => return,
-                    _ = phases.changed() => continue,
+                    changed = declared.changed() => {
+                        if changed.is_err() {
+                            stop.cancelled().await;
+                            return;
+                        }
+                        continue;
+                    }
                 }
             }
         };
         if !first {
-            info!("L2 pool rejoined; dialing the Stargate replicas again");
+            info!("L2 pool declaration present; dialing the Stargate replicas again");
         }
         first = false;
-        let tunnels = async {
-            match &tasks {
-                TunnelTasks::Supervisor {
-                    client,
-                    backoff,
-                    targets,
-                    statuses,
-                } => {
-                    statuses.lock().clear();
-                    let supervisor = ReplicaSupervisor::new(
-                        client.clone(),
-                        backoff.clone(),
-                        run.clone(),
-                        statuses.clone(),
-                    );
-                    supervise_replicas(supervisor, targets.clone(), stop.clone()).await;
-                }
-                // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): the follower
-                // keeps the list while the tunnels run; the tunnel set drains every tunnel once
-                // the run ends and returns when all ended; then the follower stops too.
-                TunnelTasks::Discovery(discovery, tunnel_set) => {
-                    let following = stop.child_token();
-                    let follow = discovery.run(following.clone());
-                    let drive = async {
-                        tunnel_set.run(run.clone()).await;
-                        following.cancel();
-                    };
-                    tokio::join!(follow, drive);
-                }
+        match &tasks {
+            TunnelTasks::Supervisor {
+                client,
+                backoff,
+                targets,
+                statuses,
+            } => {
+                statuses.lock().clear();
+                let supervisor = ReplicaSupervisor::new(
+                    client.clone(),
+                    backoff.clone(),
+                    run.clone(),
+                    statuses.clone(),
+                );
+                supervise_replicas(supervisor, targets.clone(), stop.clone()).await;
             }
-        };
-        // D-PRL-02 (SRD PRL-02, DSC-07): whatever withdrew the role, the run ends: a withdrawn
-        // role announces nothing, so its tunnels would only be closed by Stargate and redialed.
-        // The declaration watcher's own withdraw ends the run itself, once the `withdraw` went
-        // out. A withdraw by pool-link (a Stargate replica refused a hello with `pool
-        // withdrawn`, its tombstone) ends it here, once the `withdraw` pool-link sent on the
-        // other control streams was answered (or the withdraw timeout passed), so Stargate
-        // replicas without the tombstone get it before the tunnels close. `await_withdrawn`
-        // sends nothing itself. If a recreated declaration rejoined the role meanwhile (the
-        // watcher applies it to live tunnels), the run is kept: the tunnels announce it.
-        let end_when_withdrawn = async {
-            let mut run_phases = role.phase_watch();
-            loop {
-                if matches!(role.phase(), RolePhase::Withdrawn { .. }) && !runs.is_withdrawing() {
-                    info!(
-                        generation = ?role.withdrawn_generation(),
-                        "a Stargate replica refused the L2 pool as withdrawn; closing the tunnels \
-                         once the other Stargate replicas took the withdraw"
-                    );
-                    let waited = tokio::select! {
-                        waited = role.await_withdrawn(withdraw_timeout) => waited,
-                        () = run.cancelled() => return,
-                    };
-                    match waited {
-                        WithdrawnWait::NotWithdrawn => {
-                            info!(
-                                "the L2 pool rejoined during the refusal wait; keeping the tunnels"
-                            );
-                            continue;
-                        }
-                        WithdrawnWait::TimedOut => warn!(
-                            timeout_ms = withdraw_timeout.as_millis(),
-                            "not every Stargate replica acknowledged the withdraw"
-                        ),
-                        WithdrawnWait::Answered => {}
-                    }
-                    // The watcher may have rejoined the role since the wait ended: close only a
-                    // role that is still withdrawn, checked under the lock the watcher's
-                    // rejoin takes.
-                    if runs.end_current_if(|| matches!(role.phase(), RolePhase::Withdrawn { .. })) {
-                        return;
-                    }
-                    continue;
-                }
-                tokio::select! {
-                    () = run.cancelled() => return,
-                    _ = run_phases.changed() => {}
-                }
+            // D-DSC-03 (SRD PRL-05, RES-07), D-DSC-04 (SRD DSC-09, RES-03): the follower keeps
+            // the list while the tunnels run; the tunnel set drains every tunnel once the run
+            // ends and returns when all ended; then the follower stops too.
+            TunnelTasks::Discovery(discovery, tunnel_set) => {
+                let following = stop.child_token();
+                let follow = discovery.run(following.clone());
+                let drive = async {
+                    tunnel_set.run(run.clone()).await;
+                    following.cancel();
+                };
+                tokio::join!(follow, drive);
             }
-        };
-        tokio::join!(tunnels, end_when_withdrawn);
+        }
         runs.run_stopped();
         if stop.is_cancelled() {
             return;
@@ -1129,13 +1193,17 @@ async fn supervise_replicas<R: ReplicaRunner>(
     }
 }
 
-// D-PRL-03 (SRD PRL-03, PRL-06): change-driven publication from Pylon's accounting. The runtime
-// state signals every change of status or stats, as it does for the legacy registration stream.
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): change-driven reports from Pylon's accounting. The runtime state signals every change of status or stats, as it does for the
+// legacy registration stream; the feed coalesces them (50 ms) and reports at least every second.
 async fn forward_load_changes(
     runtime_state: PylonRuntimeState,
-    role: RelayRole,
+    feed: Option<FeedServer>,
     stop: CancellationToken,
 ) {
+    let Some(feed) = feed else {
+        stop.cancelled().await;
+        return;
+    };
     let mut changes = runtime_state.subscribe_registration_changes();
     loop {
         tokio::select! {
@@ -1145,81 +1213,64 @@ async fn forward_load_changes(
                     stop.cancelled().await;
                     return;
                 }
-                role.load_changed();
+                feed.load_changed();
             }
         }
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, visible to
-// operators.
-/// Keeps `pylon_l2_withdrawn` and `pylon_l2_withdrawn_generation` in step with the relay role's
-/// withdrawal (`start_pool_proxy` created the series).
-async fn export_withdrawal(
-    role: RelayRole,
-    runtime_state: PylonRuntimeState,
+// D-PXY-05 (SRD PXY-08, MDL-02): readiness changes as soon as a tunnel connects or the engine's
+// state changes.
+async fn follow_readiness(
+    readiness: Arc<PoolReadiness>,
+    connected: ConnectedStargates,
     stop: CancellationToken,
 ) {
-    let Some(metrics) = runtime_state.metrics() else {
-        stop.cancelled().await;
-        return;
-    };
-    let mut phases = role.phase_watch();
-    loop {
-        super::metrics::export_withdrawal(metrics, role.withdrawal());
-        tokio::select! {
-            () = stop.cancelled() => return,
-            _ = phases.changed() => {}
-        }
-    }
-}
-
-// D-PXY-05 (SRD PXY-08, MDL-02): readiness changes as soon as membership or the engine's state
-// does.
-async fn follow_membership(readiness: Arc<PoolReadiness>, stop: CancellationToken) {
-    let mut status = readiness.role.status_watch();
+    let mut connected = connected.subscribe();
     let mut engine = readiness.runtime_state.subscribe_registration_changes();
     readiness.refresh();
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            _ = status.changed() => readiness.refresh(),
+            _ = connected.changed() => readiness.refresh(),
             // The runtime state, which holds the sender, lives as long as `readiness`.
             Ok(()) = engine.changed() => readiness.refresh(),
         }
     }
 }
 
+/// What the declaration watcher reads and updates.
 struct DeclarationWatch {
     path: PathBuf,
-    /// The replica that announces it: a changed declaration must fit its `poolHello`.
+    /// The replica whose `poolHello` the declaration must fit (pool-link's shared check, so a
+    /// proxy and its relay accept the same files).
     replica_id: String,
     poll_interval: Duration,
-    withdraw_timeout: Duration,
+    /// The declared model names the feed reports.
+    declared: DeclaredModels,
+    /// Whether the pool is declared: the tunnels run while it is.
+    declared_tx: watch::Sender<bool>,
+    /// Told when the declared names change, so the next report follows at once.
+    feed: Option<FeedServer>,
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04): every announced field follows the mounted file.
-// D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration withdraws the pool; one recreated with a
-// higher generation rejoins it.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-15 (SRD PXY-07, PRL-07): the mounted declaration,
+// watched by polling: its presence decides the tunnels, its models what the feed reports.
 /// Reads the declaration file every poll interval, starting at once, with the same bounded,
 /// strict reader as startup, for as long as the replica runs.
 ///
-/// While the pool is announced: a declaration that differs from the one the relay role
-/// announces is announced, so a change made while Pylon started, after its startup read, is
-/// announced at the first poll instead of being taken for the baseline. A file that cannot be
-/// read or is invalid keeps the current declaration (logged once per distinct failure); a file
-/// missing on two reads in a row withdraws the pool, and the tunnels close.
-///
-/// While withdrawn (by this watcher, or by pool-link): a file that comes back with a generation
-/// strictly above the withdrawn one (any generation after a withdrawal without one) goes to the
-/// relay role, which rejoins, once the withdrawn run's tunnels have stopped (a recreation while
-/// they still drain waits for them; [`rejoin`]); the tunnels are then dialed again and readiness
-/// waits for a new first join. A file with an equal, lower or no generation leaves the pool
-/// withdrawn (logged once per distinct reason): Stargate would refuse it, and a restart
-/// announces it.
+/// - A changed, valid file replaces the declared model names, which the feed reports (the pool
+///   relay announces the declaration; Pylon only follows it). A file that cannot be read or is
+///   invalid keeps the current names (logged once per distinct failure).
+/// - A file missing on two reads in a row is a deleted declaration (the pool relay withdraws the
+///   pool): readiness turns off and the tunnels drain and close; the feed keeps serving with no
+///   model.
+/// - A valid file after that (or the first one, when the replica started without) brings the
+///   tunnels back once the previous run's tunnels have all ended, and readiness waits for a new
+///   first connection. No generation is compared: a proxy tunnel carries no announcement, and
+///   fencing a withdrawn generation is the relay's and Stargate's (D-PRL-02).
 async fn watch_declaration(
     watch: DeclarationWatch,
-    role: RelayRole,
     readiness: Arc<PoolReadiness>,
     runs: Arc<TunnelRuns>,
     stop: CancellationToken,
@@ -1228,17 +1279,12 @@ async fn watch_declaration(
     let mut last_text: Option<String> = None;
     let mut last_error: Option<String> = None;
     let mut missing = 0;
-    // A recreated declaration waits for the withdrawn run's tunnels to stop.
-    let mut waiting_for_drain = false;
-    let mut stopped = runs.subscribe_stopped();
     let mut interval = tokio::time::interval(watch.poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
             _ = interval.tick() => {}
-            // Read again as soon as the withdrawn run stopped.
-            Ok(()) = stopped.changed(), if waiting_for_drain => {}
         }
         let read = {
             let path = watch.path.clone();
@@ -1252,89 +1298,70 @@ async fn watch_declaration(
                 source: std::io::Error::other(error),
             }),
         };
-        let withdrawn = matches!(role.phase(), RolePhase::Withdrawn { .. });
+        let declared = *watch.declared_tx.borrow();
         let note = match read {
             Ok(read) => {
                 missing = 0;
-                if last_text.as_deref() == Some(read.text.as_str()) {
+                last_error = None;
+                if last_text.as_deref() == Some(read.text.as_str()) && declared {
                     continue;
                 }
                 last_text = Some(read.text);
-                if withdrawn {
-                    match rejoin(&watch, &role, &readiness, &runs, read.declaration) {
-                        Rejoin::Rejoined => {
-                            last_error = None;
-                            waiting_for_drain = false;
-                            continue;
-                        }
-                        Rejoin::AfterDrain => {
-                            // Read the file again once the run stopped: the latest one rejoins.
-                            last_text = None;
-                            if !waiting_for_drain {
-                                info!(
-                                    path = %watch.path.display(),
-                                    "L2 pool declaration recreated with a higher generation; \
-                                     rejoining once the withdrawn tunnels have drained"
-                                );
-                            }
-                            waiting_for_drain = true;
-                            continue;
-                        }
-                        Rejoin::Stays(note) => {
-                            waiting_for_drain = false;
-                            note
-                        }
-                        Rejoin::NotWithdrawn => {
-                            // The role rejoined meanwhile: read the file again as a change.
-                            last_text = None;
-                            continue;
-                        }
-                    }
-                } else {
-                    last_error = None;
-                    if read.declaration == role.declaration() {
-                        continue;
-                    }
+                let names = model_names(&read.declaration);
+                let changed = watch.declared.replace(names.clone());
+                if changed || !declared {
                     warn_unknown_features(&watch.path, &read.unknown_features);
-                    // D-PRL-02 (SRD PRL-02, DSC-07): a change reaches live tunnels only. If
-                    // pool-link withdrew the role and the run is ending, the file is read again
-                    // and handled as a recreation once the run stopped.
-                    let declaration = read.declaration;
-                    match runs.apply_if_live(|| role.set_declaration(declaration)) {
-                        Some(Ok(())) => {
-                            info!(
-                                path = %watch.path.display(),
-                                "L2 pool declaration changed; announcing it"
-                            );
-                            continue;
-                        }
-                        Some(Err(error)) => format!(
-                            "keeping the current L2 pool declaration: the relay role refused it: \
-                             {error}"
-                        ),
-                        None => {
-                            last_text = None;
-                            continue;
-                        }
-                    }
                 }
+                if !declared {
+                    info!(
+                        path = %watch.path.display(),
+                        models = ?names,
+                        "L2 pool declaration present; dialing the Stargate replicas"
+                    );
+                    warn_unserved(&watch.path, &readiness.runtime_state, &names);
+                    watch.declared_tx.send_replace(true);
+                } else if changed {
+                    info!(
+                        path = %watch.path.display(),
+                        models = ?names,
+                        "L2 pool declaration changed; the feed reports its models"
+                    );
+                    warn_unserved(&watch.path, &readiness.runtime_state, &names);
+                }
+                if changed && let Some(feed) = &watch.feed {
+                    feed.load_changed();
+                }
+                continue;
             }
             Err(error) if error.is_not_found() => {
                 missing += 1;
                 last_text = None;
-                if !withdrawn && missing >= MISSING_READS_BEFORE_WITHDRAW {
-                    withdraw_pool(&watch, &role, &readiness, &runs).await;
-                    last_error = None;
+                if declared && missing >= MISSING_READS_BEFORE_WITHDRAW {
+                    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): the pool relay
+                    // withdraws the pool; this replica stops serving it.
+                    info!(
+                        path = %watch.path.display(),
+                        "L2 pool declaration deleted; closing the tunnels until it comes back"
+                    );
+                    runs.end_current_with(|| {
+                        readiness.undeclare();
+                        watch.declared_tx.send_replace(false);
+                    });
+                    if watch.declared.replace(Vec::new())
+                        && let Some(feed) = &watch.feed
+                    {
+                        feed.load_changed();
+                    }
                 }
                 continue;
             }
             Err(error) => {
                 // A file that becomes valid again with the old contents is handled again.
                 last_text = None;
-                if withdrawn {
-                    format!("staying withdrawn: {error}")
-                } else {
+                if declared {
                     format!("keeping the current L2 pool declaration: {error}")
+                } else {
+                    format!("not dialing Stargate: {error}")
                 }
             }
         };
@@ -1345,161 +1372,25 @@ async fn watch_declaration(
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07): the pool's declaration was deleted.
-/// Withdraws the pool on every Stargate replica, turns readiness off and ends the tunnels' run;
-/// the watcher keeps reading the file for a rejoin.
-async fn withdraw_pool(
-    watch: &DeclarationWatch,
-    role: &RelayRole,
-    readiness: &PoolReadiness,
-    runs: &TunnelRuns,
-) {
-    info!(
-        path = %watch.path.display(),
-        "L2 pool declaration deleted; withdrawing the pool"
-    );
-    readiness.withdraw();
-    runs.begin_withdraw();
-    if !role.withdraw(WITHDRAW_REASON, watch.withdraw_timeout).await {
+// D-PRL-05 (SRD PRL-07, PRL-09): a declared model this Pylon does not serve has no state in its
+// feed; say so instead of leaving a quiet gap.
+fn warn_unserved(path: &Path, runtime_state: &PylonRuntimeState, declared: &[String]) {
+    let served = runtime_state.advertised_model_ids();
+    for model in declared.iter().filter(|model| !served.contains(model)) {
         warn!(
-            timeout_ms = watch.withdraw_timeout.as_millis(),
-            "not every Stargate replica acknowledged the withdraw"
+            model = %model,
+            served = ?served,
+            path = %path.display(),
+            "the L2 pool declaration names a model this Pylon does not serve yet; Stargate does \
+             not offer it from this replica until it does"
         );
     }
-    // The pool is gone from every Stargate replica and this process announces nothing more:
-    // close the tunnels, stay up and unready, and keep watching the file.
-    runs.end_current();
-    match role.withdrawn_generation() {
-        Some(generation) => info!(
-            generation,
-            "L2 pool withdrawn; a declaration with a higher generation rejoins it"
-        ),
-        None => info!(
-            "L2 pool withdrawn; its declaration had no generation, so only a restart rejoins it"
-        ),
-    }
-}
-
-/// What [`rejoin`] did with a declaration read while withdrawn.
-enum Rejoin {
-    /// Its generation is higher: the pool rejoined.
-    Rejoined,
-    /// Its generation is higher, but the withdrawn run's tunnels still drain: read it again once
-    /// they stopped.
-    AfterDrain,
-    /// The pool stays withdrawn, for this reason.
-    Stays(String),
-    /// The role is not withdrawn (it rejoined meanwhile): handle the file as a change.
-    NotWithdrawn,
-}
-
-// D-PRL-02 (SRD PRL-02, DSC-07): the withdraw fence on the pool side.
-/// A declaration read while withdrawn: rejoins when its generation is strictly above the
-/// withdrawn one and the withdrawn run's tunnels have stopped. Until they have, the rejoin
-/// waits: pool-link would announce the pool again on their still-open control streams, so
-/// Stargate would route new requests to tunnels that refuse them with `draining`, and
-/// readiness could take a dying stream for the new first join.
-fn rejoin(
-    watch: &DeclarationWatch,
-    role: &RelayRole,
-    readiness: &PoolReadiness,
-    runs: &TunnelRuns,
-    declaration: PoolDeclaration,
-) -> Rejoin {
-    let generation = declaration.generation;
-    let undeclared = role
-        .withdrawal()
-        .is_some_and(|withdrawal| withdrawal.cause == WithdrawalCause::Undeclared);
-    let declared_models: Vec<String> = declaration
-        .models
-        .iter()
-        .map(|model| model.name.clone())
-        .collect();
-    // The phase first: `would_rejoin` is false both when the role serves and when the
-    // generation is not higher.
-    let RolePhase::Withdrawn {
-        generation: withdrawn,
-        ..
-    } = role.phase()
-    else {
-        return Rejoin::NotWithdrawn;
-    };
-    if !role.would_rejoin(generation) {
-        return Rejoin::Stays(match (withdrawn, generation) {
-            (None, _) => "staying withdrawn: neither the withdrawn L2 pool declaration nor this \
-                          one has a generation, so only a restart announces the pool again"
-                .to_owned(),
-            (Some(withdrawn), None) => format!(
-                "staying withdrawn: the L2 pool declaration came back without a generation; a \
-                 rejoin needs one above the withdrawn generation {withdrawn}"
-            ),
-            (Some(withdrawn), Some(generation)) => format!(
-                "staying withdrawn: the L2 pool declaration came back with generation \
-                 {generation}, not above the withdrawn generation {withdrawn}"
-            ),
-        });
-    }
-    // After the withdrawn run stopped, the rejoin starts a new run. While pool-link's refusal
-    // wait keeps the run up, the rejoin keeps those tunnels: they announce the new
-    // declaration, and the wait ends with `NotWithdrawn`. A run that is already draining is
-    // waited for.
-    let applied = if runs.is_stopped() {
-        role.set_declaration(declaration)
-    } else {
-        match runs.apply_if_live(|| role.set_declaration(declaration)) {
-            Some(applied) => applied,
-            None => return Rejoin::AfterDrain,
-        }
-    };
-    if let Err(error) = applied {
-        return Rejoin::Stays(format!(
-            "staying withdrawn: the relay role refused the recreated declaration: {error}"
-        ));
-    }
-    if matches!(role.phase(), RolePhase::Withdrawn { .. }) {
-        return Rejoin::Stays(
-            "staying withdrawn: the relay role did not take the recreated declaration".to_owned(),
-        );
-    }
-    if undeclared {
-        info!(
-            path = %watch.path.display(),
-            generation = generation.unwrap_or_default(),
-            "L2 pool declaration appeared; joining the pool"
-        );
-        // D-PRL-05 (SRD PRL-07, PRL-09): as at startup, say which declared models this Pylon
-        // does not serve yet: Stargate does not offer them from this replica until it does.
-        let served = readiness.runtime_state.advertised_model_ids();
-        for model in declared_models
-            .iter()
-            .filter(|model| !served.contains(model))
-        {
-            warn!(
-                model = %model,
-                served = ?served,
-                path = %watch.path.display(),
-                "the L2 pool declaration names a model this Pylon does not serve yet; Stargate \
-                 does not offer it from this replica until it does"
-            );
-        }
-    } else {
-        info!(
-            path = %watch.path.display(),
-            generation = generation.unwrap_or_default(),
-            withdrawn_generation = withdrawn.unwrap_or_default(),
-            "L2 pool declaration recreated with a higher generation; rejoining the pool"
-        );
-    }
-    readiness.rejoin();
-    Rejoin::Rejoined
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use dynamo_pool_link::client::ConnectedStargates;
-    use dynamo_pool_link::control::RolePhase;
     use stargate_proto::pb::InferenceServerStatus;
 
     use super::*;
@@ -1626,57 +1517,76 @@ mod tests {
     const POOL_A: &str = r#"{"models": [{"name": "model-a"}]}"#;
     const POOL_B: &str = r#"{"models": [{"name": "model-b"}]}"#;
 
+    /// A readiness over no tunnels, for the watcher tests.
+    fn readiness(runtime_state: PylonRuntimeState) -> Arc<PoolReadiness> {
+        Arc::new(PoolReadiness::new(
+            ProxyLinks::Supervisor(ReplicaStatuses::default()),
+            ConnectedStargates::new(),
+            runtime_state,
+            StartupReadiness::default(),
+            false,
+        ))
+    }
+
     struct Watched {
         dir: tempfile::TempDir,
-        role: RelayRole,
+        declared: DeclaredModels,
+        declared_rx: watch::Receiver<bool>,
         readiness: Arc<PoolReadiness>,
         runs: Arc<TunnelRuns>,
-        /// The run the watcher's first withdraw ends.
+        /// The run the watcher's first deletion ends.
         first_run: CancellationToken,
         stop: CancellationToken,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl Watched {
-        /// A relay role that announces `announced` (the declaration startup read) and a watcher
-        /// of a file that now holds `file`.
-        fn start(announced: &str, file: &str) -> Self {
+        /// A watcher of a file that now holds `file`, for a replica that started with
+        /// `startup`'s models declared (`None`: started without a declaration).
+        fn start(startup: Option<&str>, file: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join("pool.json"), file).unwrap();
-            let declaration = PoolDeclaration::parse(announced, PYLON_BACKEND_KIND)
-                .unwrap()
-                .declaration;
-            let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
-            let role = RelayRole::builder(
-                declaration,
-                Arc::new(RuntimeLoadSource::new(runtime_state.clone())),
-                ConnectedStargates::new(),
-            )
-            .build()
-            .unwrap();
-            let readiness = Arc::new(PoolReadiness::new(
-                role.clone(),
-                runtime_state,
-                StartupReadiness::default(),
-            ));
+            if let Some(file) = file {
+                std::fs::write(dir.path().join("pool.json"), file).unwrap();
+            }
+            let names = startup
+                .map(|json| {
+                    model_names(
+                        &PoolDeclaration::parse(json, PYLON_BACKEND_KIND)
+                            .unwrap()
+                            .declaration,
+                    )
+                })
+                .unwrap_or_default();
+            let declared = DeclaredModels::new(names);
+            let runtime_state = PylonRuntimeState::new(
+                InferenceServerStatus::Active,
+                &["model-a".to_owned(), "model-b".to_owned()],
+            );
+            let readiness = readiness(runtime_state);
             let runs = Arc::new(TunnelRuns::new());
-            let first_run = runs.begin().unwrap();
+            let first_run = match runs.begin_if(|| startup.is_some(), || readiness.begin_run()) {
+                RunStart::Started(run) => run,
+                _ => CancellationToken::new(),
+            };
+            let (declared_tx, declared_rx) = watch::channel(startup.is_some());
             let stop = CancellationToken::new();
             let task = tokio::spawn(watch_declaration(
                 DeclarationWatch {
                     path: dir.path().join("pool.json"),
                     replica_id: "pod-1".to_owned(),
                     poll_interval: Duration::from_millis(20),
-                    withdraw_timeout: Duration::from_millis(100),
+                    declared: declared.clone(),
+                    declared_tx,
+                    feed: None,
                 },
-                role.clone(),
                 readiness.clone(),
                 runs.clone(),
                 stop.clone(),
             ));
             Self {
                 dir,
-                role,
+                declared,
+                declared_rx,
                 readiness,
                 runs,
                 first_run,
@@ -1689,8 +1599,12 @@ mod tests {
             std::fs::write(self.dir.path().join("pool.json"), contents).unwrap();
         }
 
-        fn announced_model(&self) -> String {
-            self.role.declaration().models[0].name.clone()
+        fn delete(&self) {
+            std::fs::remove_file(self.dir.path().join("pool.json")).unwrap();
+        }
+
+        fn is_declared(&self) -> bool {
+            *self.declared_rx.borrow()
         }
 
         async fn finish(self) {
@@ -1699,221 +1613,131 @@ mod tests {
         }
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): a change made while Pylon starts, after its startup read, is
-    // not taken for the baseline: the first poll announces it.
+    // D-PXY-15 (SRD PXY-07): a change made while Pylon starts, after its startup read, is not
+    // taken for the baseline: the first poll replaces the declared names the feed reports.
     #[tokio::test]
-    async fn a_change_made_during_startup_is_announced() {
-        let watched = Watched::start(POOL_A, POOL_B);
-        wait_for("the startup-time change announced", || {
-            watched.announced_model() == "model-b"
-        })
-        .await;
+    async fn a_changed_declaration_replaces_the_reported_models() {
+        let watched = Watched::start(Some(POOL_A), Some(POOL_B));
+        wait_for("the change", || watched.declared.names() == ["model-b"]).await;
+        assert!(watched.is_declared());
+        assert!(
+            !watched.first_run.is_cancelled(),
+            "a change keeps the tunnels"
+        );
         watched.finish().await;
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): the watcher reads with startup's bounded, strict reader: a
-    // change to a non-UTF-8, oversize or unannounceable file keeps the current declaration; a
-    // valid change after them is announced.
+    // D-PRL-02 (SRD PRL-02, DSC-07): the watcher reads with startup's bounded, strict reader: a
+    // non-UTF-8, oversize or invalid file keeps the current declaration; a valid change after
+    // them is taken.
     #[tokio::test]
     async fn the_watcher_refuses_what_startup_would_refuse() {
-        let watched = Watched::start(POOL_A, POOL_A);
+        let watched = Watched::start(Some(POOL_A), Some(POOL_A));
         let mut non_utf8 = br#"{"models": [{"name": "model-"#.to_vec();
         non_utf8.extend([0xff, b'"', b'}', b']', b'}']);
         watched.write(non_utf8);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(watched.announced_model(), "model-a");
+        assert_eq!(watched.declared.names(), ["model-a"]);
 
         watched.write(format!(
             "{POOL_B}{}",
             " ".repeat(crate::l2::MAX_DECLARATION_FILE_BYTES as usize)
         ));
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(watched.announced_model(), "model-a");
+        assert_eq!(watched.declared.names(), ["model-a"]);
+        watched.write(r#"{"backend_kind": "dynamo", "models": [{"name": "model-b"}]}"#);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(watched.declared.names(), ["model-a"]);
 
         watched.write(POOL_B);
-        wait_for("the valid change announced", || {
-            watched.announced_model() == "model-b"
+        wait_for("the valid change", || {
+            watched.declared.names() == ["model-b"]
         })
         .await;
-        assert_eq!(watched.role.phase(), RolePhase::Serving);
+        assert!(watched.is_declared());
         watched.finish().await;
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): a deleted declaration withdraws the pool, closes readiness
-    // and shuts the tunnels down.
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a deleted declaration ends the run
+    // (the tunnels drain), turns readiness off and empties the reported models; it comes back
+    // with any generation (the relay fences generations, not the proxy), and the next run starts
+    // the first-connection rule over.
     #[tokio::test]
-    async fn a_deleted_declaration_withdraws_the_pool() {
-        let watched = Watched::start(POOL_A, POOL_A);
-        std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
-        wait_for("the withdraw", || watched.first_run.is_cancelled()).await;
-        assert!(matches!(watched.role.phase(), RolePhase::Withdrawn { .. }));
-        assert!(watched.readiness.state.lock().withdrawn);
-        assert!(!watched.readiness.readiness.is_ready());
-        watched.finish().await;
-    }
-
-    fn generation_pool(generation: Option<u64>, model: &str) -> String {
-        match generation {
-            Some(generation) => {
-                format!(r#"{{"generation": {generation}, "models": [{{"name": "{model}"}}]}}"#)
-            }
-            None => format!(r#"{{"models": [{{"name": "{model}"}}]}}"#),
-        }
-    }
-
-    fn withdrawn_generation(watched: &Watched) -> Option<Option<u64>> {
-        match watched.role.phase() {
-            RolePhase::Withdrawn { generation, .. } => Some(generation),
-            RolePhase::Serving | RolePhase::ReplicaDraining => None,
-        }
-    }
-
-    // D-PRL-02 (SRD PRL-02, DSC-07): after a withdraw the watcher keeps reading the file. A
-    // declaration that comes back with an equal, lower or no generation leaves the pool
-    // withdrawn; one with a higher generation rejoins once the withdrawn run's tunnels have
-    // stopped: the relay role serves it again, and readiness waits for a new first join. A later
-    // deletion withdraws again, at the new generation.
-    #[tokio::test]
-    async fn a_recreated_declaration_rejoins_only_with_a_higher_generation() {
-        let pool = generation_pool(Some(5), "model-a");
-        let watched = Watched::start(&pool, &pool);
-        std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
-        wait_for("the withdraw", || watched.first_run.is_cancelled()).await;
-        assert_eq!(withdrawn_generation(&watched), Some(Some(5)));
-        assert!(!watched.runs.has_ended(), "a withdraw is not a shutdown");
-
-        for generation in [None, Some(5), Some(4)] {
-            watched.write(generation_pool(generation, "model-b"));
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert_eq!(
-                withdrawn_generation(&watched),
-                Some(Some(5)),
-                "{generation:?} stays withdrawn"
-            );
-            assert!(watched.readiness.state.lock().withdrawn);
-            assert_eq!(watched.announced_model(), "model-a");
-        }
-
-        // The withdrawn run's tunnels still drain: the rejoin waits for them.
-        watched.write(generation_pool(Some(6), "model-b"));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            withdrawn_generation(&watched),
-            Some(Some(5)),
-            "waits for the drain"
-        );
-        assert_eq!(watched.announced_model(), "model-a");
-        watched.runs.run_stopped();
-        wait_for("the rejoin", || watched.role.phase() == RolePhase::Serving).await;
-        assert_eq!(watched.announced_model(), "model-b");
-        {
-            let state = watched.readiness.state.lock();
-            assert!(!state.withdrawn);
-            assert!(!state.joined, "the first-join rule applies again");
-        }
-        assert!(!watched.readiness.readiness.is_ready());
-
-        std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
-        wait_for("the second withdraw", || {
-            withdrawn_generation(&watched) == Some(Some(6))
-        })
-        .await;
-        watched.finish().await;
-    }
-
-    // D-PRL-02 (SRD PRL-02, DSC-07): after a withdrawal without a generation, a declaration
-    // without one stays withdrawn until a restart; one with any generation rejoins (pool-link's
-    // and Stargate's rule: any generation is higher than none).
-    #[tokio::test]
-    async fn after_a_withdrawal_without_a_generation_any_generation_rejoins() {
-        let watched = Watched::start(POOL_A, POOL_A);
-        std::fs::remove_file(watched.dir.path().join("pool.json")).unwrap();
-        wait_for("the withdraw", || watched.first_run.is_cancelled()).await;
-        assert_eq!(withdrawn_generation(&watched), Some(None));
-        watched.runs.run_stopped();
-        watched.write(generation_pool(None, "model-b"));
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(
-            withdrawn_generation(&watched),
-            Some(None),
-            "none stays withdrawn"
-        );
-        assert_eq!(watched.announced_model(), "model-a");
-        watched.write(generation_pool(Some(9), "model-b"));
-        wait_for("the rejoin", || watched.role.phase() == RolePhase::Serving).await;
-        assert_eq!(watched.announced_model(), "model-b");
-        watched.finish().await;
-    }
-
-    // D-PRL-02 (SRD PRL-02, DSC-07): the refusal wait closes a run only if the role is still
-    // withdrawn, and a declaration reaches a live run only; both under the runs' lock.
-    #[test]
-    fn a_run_ends_only_while_withdrawn_and_takes_declarations_only_while_live() {
-        let runs = TunnelRuns::new();
-        let RunStart::Started(run) = runs.begin_if(|| true) else {
-            panic!("a run should start");
+    async fn a_deleted_declaration_closes_the_tunnels_until_it_comes_back() {
+        let generation = |generation: u64| {
+            format!(r#"{{"generation": {generation}, "models": [{{"name": "model-a"}}]}}"#)
         };
-        assert!(!runs.end_current_if(|| false), "rejoined: the run is kept");
-        assert!(!run.is_cancelled());
-        assert_eq!(runs.apply_if_live(|| 7), Some(7));
-        assert!(runs.end_current_if(|| true));
-        assert!(run.is_cancelled());
-        assert_eq!(
-            runs.apply_if_live(|| 7),
-            None,
-            "a draining run takes nothing"
+        let watched = Watched::start(Some(&generation(5)), Some(&generation(5)));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(!watched.first_run.is_cancelled());
+        watched.delete();
+        wait_for("the deletion", || watched.first_run.is_cancelled()).await;
+        assert!(!watched.is_declared());
+        assert!(!watched.readiness.declared());
+        assert!(!watched.readiness.readiness.is_ready());
+        assert!(
+            watched.declared.names().is_empty(),
+            "the feed reports nothing"
         );
-        runs.run_stopped();
-        assert_eq!(runs.apply_if_live(|| 7), None);
+        assert!(
+            !watched.runs.state.lock().ended,
+            "a deletion is not a shutdown"
+        );
+
+        // Back with a lower generation: Pylon dials again (Stargate and the relay fence it).
+        watched.write(generation(4));
+        wait_for("the declaration back", || watched.is_declared()).await;
+        assert_eq!(watched.declared.names(), ["model-a"]);
+        watched.finish().await;
     }
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): a run starts only while the role serves and before
-    // shutdown, checked under the runs' lock; a withdraw ends the current run.
-    #[test]
-    fn a_run_starts_only_while_serving_and_before_shutdown() {
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a replica that started without a
+    // declaration dials nothing and is not ready until a valid one appears.
+    #[tokio::test]
+    async fn a_replica_without_a_declaration_waits_for_one() {
+        let watched = Watched::start(None, None);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!watched.is_declared());
+        assert!(watched.runs.is_stopped(), "nothing dialed");
+        watched.write("{");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!watched.is_declared(), "an invalid file declares nothing");
+        watched.write(POOL_B);
+        wait_for("the first declaration", || watched.is_declared()).await;
+        assert_eq!(watched.declared.names(), ["model-b"]);
+        watched.finish().await;
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07): a run starts only while declared and before shutdown; a
+    // deletion ends the current run; the runner starts the next one only once the previous
+    // run's tunnels all ended, and each run starts the readiness gate over.
+    #[tokio::test]
+    async fn runs_follow_the_declaration_and_end_with_the_shutdown() {
         let runs = TunnelRuns::new();
         assert!(runs.is_stopped());
-        assert!(matches!(runs.begin_if(|| false), RunStart::NotServing));
+        assert!(matches!(
+            runs.begin_if(|| false, || {}),
+            RunStart::Undeclared
+        ));
         assert!(runs.is_stopped(), "nothing started");
-        let RunStart::Started(run) = runs.begin_if(|| true) else {
+        let RunStart::Started(run) = runs.begin_if(|| true, || {}) else {
             panic!("a run should start");
         };
         assert!(!runs.is_stopped());
-        runs.end_current();
+        runs.end_current_with(|| {});
         assert!(run.is_cancelled());
         runs.run_stopped();
         assert!(runs.is_stopped());
         runs.end_all();
-        assert!(matches!(runs.begin_if(|| true), RunStart::Ended));
-    }
+        assert!(matches!(runs.begin_if(|| true, || {}), RunStart::Ended));
 
-    // D-PRL-02 (SRD PRL-02, DSC-07): the declaration watcher's withdraw keeps the run up until it
-    // ends the run itself (after the `withdraw` went out); a withdraw that is not the watcher's
-    // (here directly, as pool-link does when Stargate refuses a hello because the pool was
-    // withdrawn) ends the run at once; a rejoin at a higher generation starts the next run.
-    #[tokio::test]
-    async fn a_withdrawn_role_ends_the_run_and_a_rejoin_starts_the_next() {
-        let declaration = |generation: u64| {
-            PoolDeclaration::parse(
-                &format!(r#"{{"generation": {generation}, "models": [{{"name": "model-a"}}]}}"#),
-                PYLON_BACKEND_KIND,
-            )
-            .unwrap()
-            .declaration
-        };
+        // The runner, with tunnels that dial nothing listening.
         let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
-        let role = RelayRole::builder(
-            declaration(5),
-            Arc::new(RuntimeLoadSource::new(runtime_state.clone())),
-            ConnectedStargates::new(),
-        )
-        .build()
-        .unwrap();
         let handler = PylonTunnelHandler::new(
             "pod-1",
             "http://127.0.0.1:9",
             TunnelForwardingConfig {
-                runtime_state,
+                runtime_state: runtime_state.clone(),
                 ..TunnelForwardingConfig::default()
             },
         );
@@ -1925,48 +1749,80 @@ mod tests {
             handler,
         )
         .unwrap();
+        let statuses = ReplicaStatuses::default();
         let tasks = TunnelTasks::Supervisor {
             client,
             backoff: BackoffConfig::default(),
-            // Nothing listens: the tunnel keeps redialing until its run ends.
             targets: vec![ReplicaTarget::new("127.0.0.1:9", "stargate")],
-            statuses: ReplicaStatuses::default(),
+            statuses: statuses.clone(),
         };
         let runs = Arc::new(TunnelRuns::new());
+        let (declared_tx, declared_rx) = watch::channel(false);
+        let readiness = readiness(runtime_state);
         let stop = CancellationToken::new();
         let task = tokio::spawn(run_tunnels(
             tasks,
             runs.clone(),
-            role.clone(),
-            Duration::from_millis(100),
+            declared_rx,
+            readiness.clone(),
             stop.clone(),
         ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(runs.is_stopped(), "no run while undeclared");
+        declared_tx.send_replace(true);
         wait_for("the first run", || !runs.is_stopped()).await;
+        assert!(readiness.declared());
+        wait_for("a tunnel dialed", || statuses.lock().len() == 1).await;
+        readiness.state.lock().joined = true;
 
-        // The watcher's withdraw: the run stays up until the watcher ends it.
-        runs.begin_withdraw();
-        assert!(role.withdraw("test", Duration::from_millis(100)).await);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(!runs.is_stopped(), "up until the withdraw went out");
-        runs.end_current();
+        // Deleted: the run ends; back: the next run, with the gate closed again.
+        declared_tx.send_replace(false);
+        runs.end_current_with(|| {});
         wait_for("the run ended", || runs.is_stopped()).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(runs.is_stopped(), "no run while withdrawn");
-
-        role.set_declaration(declaration(6)).unwrap();
-        assert_eq!(role.phase(), RolePhase::Serving);
+        declared_tx.send_replace(true);
         wait_for("the next run", || !runs.is_stopped()).await;
-
-        // A withdraw that is not the watcher's ends the run by itself.
-        assert!(role.withdraw("test", Duration::from_millis(100)).await);
-        wait_for("the run ended", || runs.is_stopped()).await;
-        role.set_declaration(declaration(7)).unwrap();
-        wait_for("the third run", || !runs.is_stopped()).await;
+        assert!(
+            !readiness.joined(),
+            "the first-connection rule applies again"
+        );
 
         runs.end_all();
         wait_for("the run ended", || runs.is_stopped()).await;
         stop.cancel();
         task.await.unwrap();
+    }
+
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a run's start and a deletion are
+    // ordered under the runs' lock, so whichever comes second wins: readiness never reads
+    // "declared" for a run a deletion ended, and a tunnel of that cancelled run cannot make the
+    // replica ready.
+    #[test]
+    fn a_deletion_and_a_run_start_are_ordered() {
+        let readiness = readiness(PylonRuntimeState::new(
+            InferenceServerStatus::Active,
+            &["model-a".to_owned()],
+        ));
+        let runs = TunnelRuns::new();
+        let RunStart::Started(run) = runs.begin_if(|| true, || readiness.begin_run()) else {
+            panic!("a run should start");
+        };
+        assert!(readiness.declared());
+        runs.end_current_with(|| readiness.undeclare());
+        assert!(run.is_cancelled());
+        assert!(!readiness.declared(), "the deletion, second, wins");
+        // A tunnel of the cancelled run connects: still not ready.
+        readiness.state.lock().joined = true;
+        readiness.refresh();
+        assert!(!readiness.readiness.is_ready());
+
+        // The deletion first: the runner then sees no declaration and starts nothing.
+        runs.run_stopped();
+        let declared = false;
+        assert!(matches!(
+            runs.begin_if(|| declared, || readiness.begin_run()),
+            RunStart::Undeclared
+        ));
+        assert!(!readiness.declared());
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1979,7 +1835,7 @@ mod tests {
         PoolDeclaration::parse(json, PYLON_BACKEND_KIND)
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): every field of the shared format, and `openai_http` as the
+    // D-DEP-01 (SRD PRC-03): Pylon reads every field of the shared format, `openai_http` as the
     // default kind. D-SG-23 (SRD DSC-11): the deprecated drain keys of older files are accepted
     // and ignored (drains come from Stargate).
     #[test]
@@ -2025,7 +1881,7 @@ mod tests {
         assert_eq!(minimal.routing_key, None);
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): each broken rule is refused, a Dynamo declaration included.
+    // D-DEP-01 (SRD PRC-03): each broken rule is refused, a Dynamo declaration included.
     #[test]
     fn pylon_refuses_each_broken_rule() {
         for (json, expected) in [
@@ -2081,7 +1937,7 @@ mod tests {
         );
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): the reader is bounded and strict, so the watcher can never
+    // D-PRL-02 (SRD PRL-02, DSC-07): the reader is bounded and strict, so the watcher can never
     // announce what startup would refuse.
     #[test]
     fn the_reader_refuses_oversize_and_non_utf8_files() {
@@ -2111,7 +1967,7 @@ mod tests {
         assert_eq!(read.declaration.models[0].name, "model-a");
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): a declaration that cannot be announced in one poolHello is
+    // D-DEP-01 (SRD PRC-03): a declaration that the relay could not announce in one poolHello is
     // refused when it is read.
     #[test]
     fn a_declaration_that_does_not_fit_one_pool_hello_is_refused() {
@@ -2150,35 +2006,35 @@ mod tests {
     // Readiness (D-PXY-05)
     // ---------------------------------------------------------------------------------------
 
-    // D-PXY-05 (SRD PXY-08, MDL-02): not ready before the first join (a rollout waits for it);
-    // from then on only Pylon's own state counts, so losing every Stargate replica changes
-    // nothing; a close is final.
+    // D-PXY-05 (SRD PXY-08, MDL-02): not ready before the first connected tunnel (a rollout
+    // waits for it); from then on only Pylon's own state counts, so losing every tunnel changes
+    // nothing; a deleted declaration turns it off and a new run starts over; a close is final.
     #[test]
-    fn readiness_waits_for_the_first_join_then_follows_pylon_state() {
+    fn readiness_waits_for_the_first_connected_tunnel_then_follows_pylon_state() {
         let mut state = ReadinessState::default();
-        // Rollout: the engine serves, but no Stargate replica counts the replica yet.
-        assert!(!state.update(false, true));
+        assert!(!state.update(true, true), "no declaration, never ready");
+        state.begin_run();
         assert!(!state.joined);
-        // A member while the engine does not serve: joined, not ready.
+        // Rollout: the engine serves, but no tunnel is connected yet.
+        assert!(!state.update(false, true));
+        // Connected while the engine does not serve: joined, not ready.
         assert!(!state.update(true, false));
         assert!(state.joined);
         assert!(state.update(true, true));
-        // Every Stargate replica, or the replica list, is lost: still ready.
+        // Every tunnel, or the replica list, is lost: still ready.
         assert!(state.update(false, true));
         // Pylon's own state: the engine stops serving, then serves again.
         assert!(!state.update(false, false));
         assert!(state.update(false, true));
-        // D-PRL-02: a withdraw turns readiness off; a rejoin starts over with the first-join
-        // rule.
-        state.withdrawn = true;
+        // D-PRL-02: the declaration is deleted; back, the first-connection rule applies again.
+        state.declared = false;
         assert!(!state.update(true, true));
-        state.rejoin();
+        state.begin_run();
         assert!(
             !state.update(false, true),
-            "not ready before a member again"
+            "not ready before a tunnel connects again"
         );
         assert!(state.update(true, true));
-        assert!(state.update(false, true));
         // Shutdown is final.
         state.shut_down = true;
         assert!(!state.update(true, true));

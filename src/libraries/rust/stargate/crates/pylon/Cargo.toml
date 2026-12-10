@@ -45,6 +45,8 @@ stargate-protocol = { workspace = true }
 stargate-runtime = { workspace = true }
 stargate-telemetry = { workspace = true }
 stargate-tls = { workspace = true }
+# The production check's replica ID rule (a pod UID is a UUID).
+uuid = { workspace = true }
 
 [dev-dependencies]
 axum = { workspace = true }

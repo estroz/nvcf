@@ -66,9 +66,10 @@ pub(super) struct ProxyRequestInputs {
     pub(super) continuing_turn: bool,
 }
 
-// D-API-02 (SRD ING-11): reads the model, routing key, priority and wait budget from the caller's
-// headers (the gateway's trust is checked before this, by `with_upstream_auth`); routing scope
-// and `x-stargate-last-pool-id` are not read yet.
+// D-API-02 (SRD ING-11): reads the model, routing key, priority, wait budget and deadline from the
+// caller's headers (the gateway's trust is checked before this, by `with_upstream_auth`); the
+// routing scope is read by `prepare_proxy_request` (`scope`), which knows whether the request was
+// authenticated. `x-stargate-last-pool-id` is not read yet (only the legacy last-cluster name).
 // D-SG-02 (SRD ING-04): `x-request-id` is used as given (trimmed, for logs and tracing). The
 // handler has already given a request without a usable one a UUIDv7 (`inputs::ensure_request_id`),
 // so it is never refused for a missing ID.

@@ -4082,3 +4082,55 @@ fn engine_deadlines_parse_against_the_wall_clock() {
     headers.insert("x-stargate-deadline-ms", "-1".parse().unwrap());
     assert!(super::core::EngineDeadline::from_headers(&headers, now).is_err());
 }
+
+// D-SG-17 (SRD SEC-L2-08): on the legacy raw QUIC path, a request head over the 1 MiB cap is
+// refused before it is decoded (the stream ends without a response and the engine is never
+// called); a head just under the cap is served.
+#[tokio::test]
+async fn oversize_request_heads_are_refused_before_decoding() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/embeddings",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"data": []}))
+            }
+        }),
+    );
+    let config = test_tunnel_config_for(engine).await;
+    let cap = stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES;
+    for (value_len, served) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+        let tunnel = start_quic_http_tunnel(config.clone()).await.unwrap();
+        let (_endpoint, mut send, mut recv) = open_test_tunnel_stream(tunnel.listen_addr()).await;
+        let mut headers = embeddings_tunnel_headers("req-large-head");
+        headers.insert(
+            "x-large",
+            HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
+        );
+        // The peer may reset the stream before the whole head is written.
+        let _ = send.send_header(headers).await;
+        let _ = send
+            .send_body(Bytes::from_static(b"{\"input\":\"hi\"}"))
+            .await;
+        let _ = send.finish();
+        let head = tokio::time::timeout(Duration::from_secs(5), recv.recv_header())
+            .await
+            .expect("the stream is answered or ended");
+        match head {
+            Ok(head) => {
+                assert!(served, "a {value_len}-byte header was served");
+                assert_eq!(head["x-status"], "200");
+            }
+            Err(_) => assert!(!served, "a {value_len}-byte header was refused"),
+        }
+        tunnel.shutdown().await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the capped head reached the engine"
+    );
+}

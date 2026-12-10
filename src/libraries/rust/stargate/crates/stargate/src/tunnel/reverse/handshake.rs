@@ -44,7 +44,8 @@ use tracing::{debug, info, warn};
 
 use stargate_protocol::{HandshakeRequest, TunnelTransportProtocol};
 
-use crate::auth::PoolPrincipal;
+use crate::auth::{AuthRefusal, AuthRefusalReason, PoolPrincipal, PoolRight};
+use crate::routing_state::ReplicaRole;
 
 use super::control::{ControlHandshake, run_control_session};
 use super::serve::{ServeHandshake, run_serve_session};
@@ -151,12 +152,15 @@ pub(super) async fn handle_reverse_handshake(
     }
 
     // D-SEC-05 (SRD PSA-10): a v1 tunnel serves requests, so a pool identity needs `serve` (a
-    // relay identity authenticated for its control stream only).
+    // relay identity authenticated for its control stream only). Counted like any refusal.
     if result
         .pool
         .as_ref()
-        .is_some_and(|pool| !pool.has_right(crate::auth::PoolRight::Serve))
+        .is_some_and(|pool| !pool.has_right(PoolRight::Serve))
     {
+        proxy
+            .authenticator
+            .record_refusal(&AuthRefusal::new(AuthRefusalReason::MissingRight), "serve");
         warn!(
             inference_server_id = %inference_server_id,
             "reverse handshake NACK: v1 tunnel from an identity without the serve right"
@@ -277,13 +281,42 @@ async fn accept_v2_handshake(
         .replica_id
         .clone()
         .context("validated v2 handshake has a replica_id")?;
+    // D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): versions 2 and 3 (the relay role embedded in
+    // every pool proxy) are refused; MIN_SUPPORTED_PROTOCOL_VERSION is 4. Negotiated first, so an
+    // old peer always learns why.
+    let Some(protocol_version) =
+        stargate_protocol::negotiate_protocol_version(handshake.protocol_version)
+    else {
+        let reason = format!(
+            "unsupported protocol version {}: this Stargate accepts {} and {} to {}",
+            handshake.protocol_version,
+            stargate_protocol::LEGACY_PROTOCOL_VERSION,
+            stargate_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
+            stargate_protocol::PROTOCOL_VERSION,
+        );
+        warn!(
+            pool_id = %pool.pool_id,
+            replica_id = %replica_id,
+            offered = handshake.protocol_version,
+            "reverse handshake NACK: {reason}"
+        );
+        send_handshake_nack(&mut quinn_send, &reason, proxy.config.connect_timeout).await?;
+        bail!("v2 handshake offers an unsupported version: {replica_id}");
+    };
     // D-SG-08 (SRD DSC-07): refuse a stale incarnation before the tunnel opens a control stream.
-    if let Err(refusal) =
-        dispatch
-            .state
-            .pools()
-            .check_incarnation(&pool.pool_id, &replica_id, handshake.incarnation)
-    {
+    // Relay and proxy replicas keep separate incarnation memory, so a serve identity cannot
+    // lock its pool's relay out with the relay's replica ID.
+    let role = if pool.is_relay() {
+        ReplicaRole::Relay
+    } else {
+        ReplicaRole::Proxy
+    };
+    if let Err(refusal) = dispatch.state.pools().check_incarnation(
+        &pool.pool_id,
+        role,
+        &replica_id,
+        handshake.incarnation,
+    ) {
         warn!(
             pool_id = %pool.pool_id,
             replica_id = %replica_id,
@@ -313,27 +346,9 @@ async fn accept_v2_handshake(
         .await?;
         bail!("v2 handshake from a pool on the registration path: {replica_id}");
     }
-    // D-API-04 (SRD SVC-04), D-PRL-09 (SRD PRL-01): versions 2 and 3 (the relay role embedded in
-    // every pool proxy) are refused; MIN_SUPPORTED_PROTOCOL_VERSION is 4.
-    let Some(protocol_version) =
-        stargate_protocol::negotiate_protocol_version(handshake.protocol_version)
-    else {
-        let reason = format!(
-            "unsupported protocol version {}: this Stargate accepts {} and {} to {}",
-            handshake.protocol_version,
-            stargate_protocol::LEGACY_PROTOCOL_VERSION,
-            stargate_protocol::MIN_SUPPORTED_PROTOCOL_VERSION,
-            stargate_protocol::PROTOCOL_VERSION,
-        );
-        warn!(
-            pool_id = %pool.pool_id,
-            replica_id = %replica_id,
-            offered = handshake.protocol_version,
-            "reverse handshake NACK: {reason}"
-        );
-        send_handshake_nack(&mut quinn_send, &reason, proxy.config.connect_timeout).await?;
-        bail!("v2 handshake offers an unsupported version: {replica_id}");
-    };
+    // D-SG-08 (SRD DSC-07): the handshake's accept order, taken before the ack, so a proxy's
+    // later tunnel always has a later one: of two tunnels of the same process, the later wins.
+    let accepted = dispatch.state.pools().next_tunnel_sequence();
     let ack = stargate_protocol::HandshakeAck {
         accepted: true,
         reason: String::new(),
@@ -346,7 +361,7 @@ async fn accept_v2_handshake(
         .await
         .context("send v2 ACK")?;
     quinn_send.finish().context("finish v2 ACK stream")?;
-    let relay = pool.is_relay();
+    let relay = role == ReplicaRole::Relay;
     info!(
         pool_id = %pool.pool_id,
         replica_id = %replica_id,
@@ -382,6 +397,7 @@ async fn accept_v2_handshake(
                     principal: pool,
                     replica_id,
                     incarnation: handshake.incarnation,
+                    accepted,
                 },
             ))
             .await;

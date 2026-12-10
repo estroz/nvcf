@@ -46,7 +46,7 @@ pub(crate) use pool_drains::{PoolDrain, PoolReport};
 pub(crate) use pool_view::{
     AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
     MemberAnnouncement, MemberEnd, PoolMember, PoolProxy, PoolView, ProxyAdmission, ProxySlot,
-    RegistrationBlock, TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
+    RegistrationBlock, ReplicaRole, TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
 pub use registration::DEFAULT_DEREGISTERED_MODEL_GRACE;
 #[cfg(test)]

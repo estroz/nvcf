@@ -118,6 +118,8 @@ struct PoolTokens {
     /// serving-tunnel session inside a revalidation tick, so a test can make a tick span a
     /// freshness transition.
     stall_next_proxy_revalidation: parking_lot::Mutex<Option<Duration>>,
+    /// Refusals recorded outside authentication, as `(reason, context)`.
+    recorded_refusals: parking_lot::Mutex<Vec<(String, String)>>,
 }
 
 impl PoolTokens {
@@ -134,6 +136,7 @@ impl PoolTokens {
             revoked: AtomicBool::new(false),
             ignore_purpose: AtomicBool::new(false),
             stall_next_proxy_revalidation: parking_lot::Mutex::new(None),
+            recorded_refusals: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -323,6 +326,12 @@ impl WorkerAuthenticator for PoolTokens {
 
     fn revalidation_interval(&self) -> Option<Duration> {
         *self.revalidation.lock()
+    }
+
+    fn record_refusal(&self, refusal: &AuthRefusal, context: &str) {
+        self.recorded_refusals
+            .lock()
+            .push((refusal.reason.as_str().to_owned(), context.to_owned()));
     }
 
     fn expiry_close_grace(&self) -> Duration {
@@ -2036,6 +2045,14 @@ async fn publishes_for_authorizes_the_relay_and_nothing_else() {
     .await;
     assert!(!ack.accepted);
     assert_eq!(ack.reason, "authentication failed");
+    assert!(
+        server
+            .tokens
+            .recorded_refusals
+            .lock()
+            .contains(&("missing_right".to_owned(), "serve".to_owned())),
+        "counted as a refusal"
+    );
     drop(proxies);
     server.shutdown();
 }
@@ -2291,6 +2308,26 @@ async fn go_away_on_graceful_shutdown() {
     tokio::time::timeout(WAIT, server.tasks.wait())
         .await
         .expect("shutdown completes");
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): a relay connection whose control stream Stargate has not
+// accepted yet (the relay sent no frame) also closes with StreamStopCode::GoAway on shutdown, so
+// the relay does not redial a replica that is leaving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_before_the_control_stream_closes_with_go_away() {
+    let server = Server::start().await;
+    let (_endpoint, connection, ack) = handshake(
+        server.addr,
+        &v2_request(&format!("relay:{POOL_A}"), "relay-a", 1),
+    )
+    .await;
+    assert!(ack.accepted, "{ack:?}");
+    server.shutdown();
+    let error = tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .expect("the relay connection closes");
+    assert_go_away_close(&error);
+    assert!(dynamo_pool_link::client::is_go_away_close(&error));
 }
 
 // D-SG-21 (SRD RES-08, SVC-03): with a request in flight at shutdown, the serving tunnel closes
@@ -3396,6 +3433,69 @@ async fn stale_incarnation_stays_refused_after_withdraw() {
             "{zombie:?}"
         );
     }
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07), D-PRL-09 (SRD PSA-10): relay and proxy replicas keep separate
+// incarnation memory: a serve identity that sends its relay's replica ID with a huge incarnation
+// cannot lock the relay out (replica IDs are self-declared).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_proxy_cannot_lock_its_relay_out() {
+    let server = Server::start().await;
+    let (_relay, _proxies) = routable_pool(&server, POOL_A, &["p1"]).await;
+    let _squatter = Proxy::connect(server.addr, POOL_A, "relay-a", u64::MAX - 1)
+        .await
+        .expect("a proxy tunnel under any replica ID");
+    server.wait_attached(POOL_A, 2).await;
+    let mut restarted = Relay::connect(server.addr, POOL_A, "relay-a", 101)
+        .await
+        .expect("the relay's next process is not locked out");
+    let ack = restarted.hello(&[MODEL]).await;
+    assert_eq!(ack.rejected_reason, None);
+    let stale = Relay::connect(server.addr, POOL_A, "relay-a", 100)
+        .await
+        .err();
+    assert!(
+        stale
+            .as_deref()
+            .is_some_and(|reason| reason.contains("stale incarnation")),
+        "the relay's own memory still holds: {stale:?}"
+    );
+    server.shutdown();
+}
+
+// D-SG-08 (SRD DSC-07): two serving tunnels of the same replica and incarnation wait for the
+// pool's announcement (a proxy reconnect before the old connection is seen to die); once the
+// relay announces the pool, the later one serves and the older one closes, whichever woke first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_later_of_two_waiting_tunnels_wins() {
+    let server = Server::start().await;
+    let older = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    let newer = Proxy::connect(server.addr, POOL_A, "p1", 100)
+        .await
+        .unwrap();
+    wait_until("both tunnels open and waiting", || {
+        server.state.pools().tunnels().count(POOL_A) == 2
+    })
+    .await;
+    let _relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    server.wait_attached(POOL_A, 1).await;
+    tokio::time::timeout(WAIT, older.connection.closed())
+        .await
+        .expect("the older tunnel closes");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        newer.connection.close_reason().is_none(),
+        "the live tunnel stays"
+    );
+    assert_eq!(server.state.pools().proxy_count(POOL_A), Some(1));
+    server
+        .wait_for(MODEL, "routed on the live tunnel", |cluster| {
+            cluster.is_some()
+        })
+        .await;
     server.shutdown();
 }
 

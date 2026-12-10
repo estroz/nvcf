@@ -30,8 +30,9 @@
 //!   announcement (D-DSC-05). It attaches as soon as the pool enters the view.
 //! - SDD 3.3, D-SG-08 (SRD DSC-06, DSC-07, PRL-02, DSC-14) and D-PRL-09: an attached tunnel
 //!   renews the pool's lease, so a relay outage alone does not remove a pool with live tunnels;
-//!   a same-or-higher incarnation of the replica supersedes its older tunnel, and a lower one is
-//!   refused.
+//!   a higher incarnation of the replica supersedes its older tunnel, and a lower one is
+//!   refused; of two tunnels of the same incarnation (the same process) the later handshake
+//!   wins, also when both waited for the announcement and the older one attaches first.
 //! - SDD 3.6, D-PRL-04 (SRD PRL-04), SDD 3.3, D-SG-07 (SRD SEL-04, PRL-04, RES-09): the backend's
 //!   state is the newest fresh relay entry for the replica, joined with this live tunnel
 //!   (`routing_state::relay_state`): a replica without a tunnel here is never chosen, and one
@@ -71,7 +72,7 @@ use stargate_protocol::control::{Ack, ControlFrame, read_control_frame, write_co
 use crate::auth::{AuthRefusal, AuthRefusalReason, PoolPrincipal};
 use crate::routing_state::{
     AdmitRefusal, BackendIdentity, MemberEnd, PoolDrain, PoolProxy, ProxyAdmission, ProxySlot,
-    RegistrationIdentity,
+    RegistrationIdentity, ReplicaRole,
 };
 
 use super::super::connection::TunnelConnection;
@@ -92,6 +93,8 @@ pub(super) struct ServeHandshake {
     pub(super) principal: Arc<PoolPrincipal>,
     pub(super) replica_id: String,
     pub(super) incarnation: u64,
+    /// The handshake's accept order (`ProxyAdmission::accepted`, D-SG-08).
+    pub(super) accepted: u64,
 }
 
 /// Why a serving tunnel's session stopped.
@@ -125,6 +128,8 @@ struct ServeSession {
     principal: Arc<PoolPrincipal>,
     replica_id: String,
     incarnation: u64,
+    /// The handshake's accept order (D-SG-08).
+    accepted: u64,
     url: String,
     attached: Option<Attachment>,
     /// When routability next changes without an event (a value going stale, the drain
@@ -151,6 +156,7 @@ pub(super) async fn run_serve_session(runtime: ControlRuntime, handshake: ServeH
         principal,
         replica_id,
         incarnation,
+        accepted,
     } = handshake;
     // D-DSC-05 (SRD DSC-05, OBS-11): the serving tunnel counts for its pool while it is open,
     // announced or not, so coverage can report tunnels without an announcement.
@@ -164,6 +170,7 @@ pub(super) async fn run_serve_session(runtime: ControlRuntime, handshake: ServeH
         principal,
         replica_id,
         incarnation,
+        accepted,
         attached: None,
         next_change: None,
         retry_at: None,
@@ -317,15 +324,31 @@ impl ServeSession {
         let state = self.runtime.state.clone();
         let _admission = state
             .pools()
-            .lock_admission(&self.principal.pool_id, &self.replica_id)
+            .lock_admission(
+                &self.principal.pool_id,
+                ReplicaRole::Proxy,
+                &self.replica_id,
+            )
             .await;
         let attached = match state.pools().attach_proxy(ProxyAdmission {
             pool_id: &self.principal.pool_id,
             replica_id: &self.replica_id,
             incarnation: self.incarnation,
             routing_key: self.principal.routing_key.as_deref(),
+            accepted: self.accepted,
         }) {
             Ok(attached) => attached,
+            // D-SG-08 (SRD DSC-07): a later tunnel of the same process attached first (both
+            // waited for the announcement); this older one is superseded.
+            Err(AdmitRefusal::NewerTunnel) => {
+                info!(
+                    pool_id = %self.pool_id(),
+                    replica_id = %self.replica_id,
+                    incarnation = self.incarnation,
+                    "a newer serving tunnel of this proxy replica is attached; closing this one"
+                );
+                return Err(Exit::Superseded);
+            }
             Err(AdmitRefusal::StaleIncarnation { highest }) => {
                 warn!(
                     pool_id = %self.pool_id(),

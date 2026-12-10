@@ -138,7 +138,7 @@ use crate::auth::{AuthPurpose, AuthRefusal, AuthRefusalReason, PoolPrincipal};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::{
     LeaseTicket, MemberAdmission, MemberAnnouncement, MemberEnd, PoolDrain, PoolMember, Receipt,
-    StargateState, TombstoneTicket, WithdrawFence, unix_ms,
+    ReplicaRole, StargateState, TombstoneTicket, WithdrawFence, unix_ms,
 };
 
 use super::super::QuicHttpProxy;
@@ -441,16 +441,31 @@ pub(super) async fn run_control_session(runtime: ControlRuntime, handshake: Cont
         accepted = tokio::time::timeout(
             runtime.proxy.config.connect_timeout,
             connection.accept_bi(),
-        ) => accepted.ok().and_then(Result::ok),
+        ) => Some(accepted.ok().and_then(Result::ok)),
     };
-    let Some((send, recv)) = accept else {
-        warn!(
-            pool_id = %principal.pool_id,
-            replica_id = %replica_id,
-            "pool relay connection opened no control stream; closing it"
-        );
-        connection.close(VarInt::from_u32(0), b"no control stream");
-        return;
+    let (send, recv) = match accept {
+        Some(Some(streams)) => streams,
+        // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate is leaving before the relay opened its
+        // control stream: nothing is in flight, so close at once with the GoAway code, which
+        // keeps the relay from redialing this replica.
+        None => {
+            info!(
+                pool_id = %principal.pool_id,
+                replica_id = %replica_id,
+                "Stargate is shutting down before the relay's control stream; closing with goAway"
+            );
+            connection.close(StreamStopCode::GoAway.into(), b"stargate shutting down");
+            return;
+        }
+        Some(None) => {
+            warn!(
+                pool_id = %principal.pool_id,
+                replica_id = %replica_id,
+                "pool relay connection opened no control stream; closing it"
+            );
+            connection.close(VarInt::from_u32(0), b"no control stream");
+            return;
+        }
     };
     let hello_deadline = Some(Instant::now() + runtime.proxy.config.connect_timeout);
     let session = ControlSession {
@@ -937,7 +952,11 @@ impl ControlSession {
         // supersedes a finished older one.
         let _admission = state
             .pools()
-            .lock_admission(&self.principal.pool_id, &self.replica_id)
+            .lock_admission(
+                &self.principal.pool_id,
+                ReplicaRole::Relay,
+                &self.replica_id,
+            )
             .await;
         let admitted = state
             .admit_pool_member(MemberAdmission {

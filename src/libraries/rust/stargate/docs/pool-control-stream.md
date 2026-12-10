@@ -98,12 +98,16 @@ v2 path:
 1. Authenticate for a tunnel (`AuthPurpose::Tunnel`): the identity holds `serve`
    (a proxy), or `publish` with a `publishes_for` mapping (a relay). Anything
    else is refused (`authentication failed`).
-2. Refuse `stale incarnation: ...` when the pool view has seen a higher
-   incarnation for this replica ID of this pool (D-SG-08).
-3. Refuse `pool registers over the registration stream` when the pool has live
+2. Refuse `unsupported protocol version N: ...` for an offer of 2 or 3 (the
+   relay role embedded in every proxy, removed). Checked first, so an old peer
+   always gets this reason.
+3. Refuse `stale incarnation: ...` when the pool view has seen a higher
+   incarnation for this replica ID among the pool's relay replicas (for a
+   relay identity) or its proxy replicas (for a proxy identity) (D-SG-08). The
+   two sets are kept apart: replica IDs are self-declared, so a proxy that
+   sends its relay's replica ID cannot lock the relay out.
+4. Refuse `pool registers over the registration stream` when the pool has live
    gRPC registrations (D-SG-30).
-4. Refuse `unsupported protocol version N: ...` for an offer of 2 or 3 (the
-   relay role embedded in every proxy, removed).
 5. Ack with `accepted`, `protocolVersion` (the lower of the offer and 4),
    `stargateId` (`--stargate-id`), `leaseMs` (`--pool-lease-ms`) and
    `heartbeatMs` (`--pool-heartbeat-ms`).
@@ -200,8 +204,11 @@ A proxy's serving tunnel (D-PRL-09, decided 2026-12-10):
   soon as a relay announces the pool;
 - renews the pool's lease while attached;
 - is routed by the relays' reports for its replica ID (see Pool View);
-- supersedes an older tunnel of the same replica ID with the same or a higher
-  incarnation (the older one closes once idle); a lower incarnation is refused;
+- supersedes an older tunnel of the same replica ID with a higher incarnation,
+  or with the same incarnation from an earlier handshake (the older one closes
+  once idle); a lower incarnation is refused. Of two tunnels of the same
+  process that both waited for the announcement, the later handshake wins
+  whichever attaches first;
 - refuses any control stream: the first frame on it is answered with an `ack`
   whose `rejectedReason` is `identity lacks the publish right for this pool:
   ...` (pool-link's permanent `not_authorized` refusal), and the stream ends
@@ -453,7 +460,9 @@ Then:
   the goAway drain (`--pool-go-away-drain-ms`, default five sixths of
   `--shutdown-drain-timeout-ms`, so 25 s, and always at least 250 ms below it),
   leaves the pool, and closes the relay's connection with
-  `StreamStopCode::GoAway` (3) once the relay closed it or at the deadline;
+  `StreamStopCode::GoAway` (3) once the relay closed it or at the deadline; a
+  relay connection whose control stream was not accepted yet closes at once
+  with the same code;
 - every proxy's serving tunnel removes its routes (no new requests), lets its
   in-flight requests finish, and closes with `StreamStopCode::GoAway` once no
   request is in flight, or at the deadline. A protocol 4 proxy reads that code

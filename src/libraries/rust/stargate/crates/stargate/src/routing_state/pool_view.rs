@@ -110,7 +110,15 @@
 //!
 //! Admissions of one replica are serialized ([`PoolView::lock_admission`]): a replica that
 //! reconnects with the same incarnation (the same process) always replaces the older control
-//! stream, in the order the hellos arrive, and never races it for the registration key.
+//! stream, in the order the hellos arrive, and never races it for the registration key. A proxy
+//! replica's serving tunnels attach in their handshakes' order instead (a tunnel may wait for its
+//! pool's announcement): of two tunnels of the same process, the later handshake wins, whichever
+//! attaches first ([`ProxyAdmission::accepted`]).
+//!
+//! Relay replicas and proxy replicas are kept apart by role ([`ReplicaRole`]): incarnation memory
+//! and admission locks are per role and replica ID. Replica IDs are self-declared (D-SEC-05 binds
+//! the pool, not the pod), so a serve identity that sends its relay's replica ID with a huge
+//! incarnation cannot lock the relay out (the publish and serve rights stay apart).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -144,6 +152,15 @@ pub(crate) const MAX_REMEMBERED_INCARNATIONS: usize = 1024;
 /// left first is forgotten first. Pool IDs come from the issuer registry, so this is a bound on
 /// churn, not on the fleet.
 pub(crate) const MAX_REMEMBERED_POOLS: usize = 4096;
+
+// D-PRL-09 (SRD PSA-10), D-SG-08 (SRD DSC-07): relays and proxies are separate replica sets.
+/// Which replica set of a pool a replica ID belongs to: its relay replicas (control streams) or
+/// its proxy replicas (serving tunnels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ReplicaRole {
+    Relay,
+    Proxy,
+}
 
 /// Why a member's membership, or an attached proxy's registration, ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +261,8 @@ pub(crate) struct PoolProxy {
     pub(crate) replica_id: String,
     /// Incarnation from the tunnel handshake (D-SG-08).
     pub(crate) incarnation: u64,
+    /// The tunnel handshake's accept order ([`ProxyAdmission::accepted`]).
+    accepted: u64,
     session: u64,
     slot: tokio::sync::Mutex<ProxySlot>,
     ended: CancellationToken,
@@ -266,6 +285,7 @@ impl PoolProxy {
             pool_id: admission.pool_id.to_owned(),
             replica_id: admission.replica_id.to_owned(),
             incarnation: admission.incarnation,
+            accepted: admission.accepted,
             session,
             slot: tokio::sync::Mutex::new(ProxySlot::Pending),
             ended: CancellationToken::new(),
@@ -383,14 +403,19 @@ pub(crate) struct ProxyAdmission<'a> {
     pub(crate) incarnation: u64,
     /// Routing key the connection is bound to.
     pub(crate) routing_key: Option<&'a str>,
+    /// When this replica of Stargate accepted the tunnel's handshake, in order
+    /// ([`PoolView::next_tunnel_sequence`]): of two tunnels of the same replica and incarnation,
+    /// the later handshake wins, whichever attaches first.
+    pub(crate) accepted: u64,
 }
 
 /// An accepted proxy attachment.
 pub(crate) struct AttachedProxy {
     /// The attached proxy replica; its slot is [`ProxySlot::Pending`].
     pub(crate) proxy: Arc<PoolProxy>,
-    /// The proxy replica's previous attachment (same replica ID, same or lower incarnation), for
-    /// the caller to end before creating the new registration.
+    /// The proxy replica's previous attachment (same replica ID, a lower incarnation, or the same
+    /// one from an earlier handshake), for the caller to end before creating the new
+    /// registration.
     pub(crate) superseded: Option<Arc<PoolProxy>>,
     /// The pool's drain, updated whenever the pool view re-evaluates it to a new value.
     pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
@@ -462,6 +487,9 @@ pub(crate) enum AdmitRefusal {
     // pool's relay announced it.
     #[error("pool not announced by its relay")]
     NotAnnounced,
+    // D-SG-08 (SRD DSC-07): of two tunnels of the same process, the later handshake wins.
+    #[error("a newer serving tunnel of this replica is attached")]
+    NewerTunnel,
 }
 
 /// The prefix of every refusal the withdrawal fence gives (D-PRL-02), on the control stream and
@@ -478,7 +506,8 @@ impl AdmitRefusal {
             Self::StaleIncarnation { .. }
             | Self::RegistrationPath
             | Self::RoutingKeyConflict
-            | Self::NotAnnounced => None,
+            | Self::NotAnnounced
+            | Self::NewerTunnel => None,
         }
     }
 }
@@ -604,8 +633,8 @@ struct PoolEntry {
     listed: HashMap<String, Instant>,
     /// Bumped when the announced models or a relay report change (see [`AttachedProxy`]).
     changes: watch::Sender<u64>,
-    /// Highest incarnation seen per replica ID while the pool is in the view.
-    incarnations: HashMap<String, u64>,
+    /// Highest incarnation seen per role and replica ID while the pool is in the view.
+    incarnations: HashMap<(ReplicaRole, String), u64>,
     lease: Option<(LeaseTicket, Instant)>,
     drain: watch::Sender<Option<PoolDrain>>,
     /// The pool's last known attributes for drain selectors (D-SG-23).
@@ -617,7 +646,7 @@ struct PoolEntry {
 impl PoolEntry {
     fn new(
         routing_key: Option<&str>,
-        incarnations: HashMap<String, u64>,
+        incarnations: HashMap<(ReplicaRole, String), u64>,
         known: KnownPool,
     ) -> Self {
         Self {
@@ -776,8 +805,11 @@ impl PoolEntry {
             .len()
     }
 
-    fn remember_incarnation(&mut self, replica_id: &str, incarnation: u64) {
-        let highest = self.incarnations.entry(replica_id.to_owned()).or_insert(0);
+    fn remember_incarnation(&mut self, role: ReplicaRole, replica_id: &str, incarnation: u64) {
+        let highest = self
+            .incarnations
+            .entry((role, replica_id.to_owned()))
+            .or_insert(0);
         *highest = (*highest).max(incarnation);
         if self.incarnations.len() > MAX_REMEMBERED_INCARNATIONS {
             let members = &self.members;
@@ -785,11 +817,12 @@ impl PoolEntry {
             if let Some(oldest) = self
                 .incarnations
                 .iter()
-                .filter(|(replica, _)| {
-                    !members.contains_key(*replica) && !proxies.contains_key(*replica)
+                .filter(|((role, replica), _)| match role {
+                    ReplicaRole::Relay => !members.contains_key(replica),
+                    ReplicaRole::Proxy => !proxies.contains_key(replica),
                 })
                 .min_by_key(|(_, incarnation)| **incarnation)
-                .map(|(replica, _)| replica.clone())
+                .map(|(key, _)| key.clone())
             {
                 self.incarnations.remove(&oldest);
             }
@@ -799,7 +832,7 @@ impl PoolEntry {
 
 /// Incarnation memory of a pool that left the view, kept until `until` (D-SG-08).
 struct Departed {
-    incarnations: HashMap<String, u64>,
+    incarnations: HashMap<(ReplicaRole, String), u64>,
     until: Instant,
 }
 
@@ -851,16 +884,23 @@ impl PoolTable {
         }
     }
 
-    /// Highest incarnation seen for `replica_id` of `pool_id`, in the view or remembered after
-    /// it left.
-    fn highest_incarnation(&self, pool_id: &str, replica_id: &str, now: Instant) -> Option<u64> {
+    /// Highest incarnation seen for `replica_id` among `pool_id`'s replicas of `role`, in the
+    /// view or remembered after it left.
+    fn highest_incarnation(
+        &self,
+        pool_id: &str,
+        role: ReplicaRole,
+        replica_id: &str,
+        now: Instant,
+    ) -> Option<u64> {
+        let key = (role, replica_id.to_owned());
         match self.pools.get(pool_id) {
-            Some(pool) => pool.incarnations.get(replica_id).copied(),
+            Some(pool) => pool.incarnations.get(&key).copied(),
             None => self
                 .departed
                 .get(pool_id)
                 .filter(|departed| now < departed.until)
-                .and_then(|departed| departed.incarnations.get(replica_id).copied()),
+                .and_then(|departed| departed.incarnations.get(&key).copied()),
         }
     }
 
@@ -937,15 +977,15 @@ pub(crate) struct CoverageReportInput {
     pub(crate) truncated: bool,
 }
 
-/// `(pool ID, replica ID)`.
-type ReplicaKey = (String, String);
+/// `(pool ID, role, replica ID)`.
+type ReplicaKey = (String, ReplicaRole, String);
 type AdmissionLock = Arc<tokio::sync::Mutex<()>>;
 
 /// The member table of this replica's pool view. See the module docs.
 #[derive(Default)]
 pub(crate) struct PoolView {
     table: Mutex<PoolTable>,
-    /// One async lock per `(pool ID, replica ID)` with an admission in progress.
+    /// One async lock per `(pool ID, role, replica ID)` with an admission in progress.
     admissions: Mutex<HashMap<ReplicaKey, AdmissionLock>>,
     next_id: AtomicU64,
     metrics: Option<Arc<StargateMetrics>>,
@@ -998,6 +1038,12 @@ impl PoolView {
 
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// The next serving tunnel's accept order ([`ProxyAdmission::accepted`]): increasing over
+    /// the replica's lifetime.
+    pub(crate) fn next_tunnel_sequence(&self) -> u64 {
+        self.next_id()
     }
 
     fn publish_members(&self, pool_id: &str, pool: Option<&PoolEntry>) {
@@ -1076,15 +1122,16 @@ impl PoolView {
     }
 
     // D-SG-08 (SRD DSC-07): the newest hello of a replica wins, in arrival order.
-    /// Serializes admissions of one replica of one pool: a session holds this from its
-    /// admission until its registration is active (or it gave up), so a second connection of
-    /// the same replica admits only after the first one finished, and then supersedes it.
+    /// Serializes admissions of one replica of one pool (relays and proxies apart): a session
+    /// holds this from its admission until its registration is active (or it gave up), so a
+    /// second connection of the same replica admits only after the first one finished.
     pub(crate) async fn lock_admission(
         &self,
         pool_id: &str,
+        role: ReplicaRole,
         replica_id: &str,
     ) -> AdmissionGuard<'_> {
-        let key = (pool_id.to_owned(), replica_id.to_owned());
+        let key = (pool_id.to_owned(), role, replica_id.to_owned());
         let lock = self
             .admissions
             .lock()
@@ -1099,18 +1146,19 @@ impl PoolView {
     }
 
     // D-SG-08 (SRD DSC-07): early check, so a stale incarnation is refused at the handshake.
-    /// Refuses `incarnation` when the view has seen a higher one for this replica of this pool,
-    /// including within one lease after the pool left the view.
+    /// Refuses `incarnation` when the view has seen a higher one for this replica of this pool
+    /// in `role`, including within one lease after the pool left the view.
     pub(crate) fn check_incarnation(
         &self,
         pool_id: &str,
+        role: ReplicaRole,
         replica_id: &str,
         incarnation: u64,
     ) -> Result<(), AdmitRefusal> {
         match self
             .table
             .lock()
-            .highest_incarnation(pool_id, replica_id, Instant::now())
+            .highest_incarnation(pool_id, role, replica_id, Instant::now())
         {
             Some(highest) if highest > incarnation => {
                 Err(AdmitRefusal::StaleIncarnation { highest })
@@ -1150,9 +1198,12 @@ impl PoolView {
             }
             return Err(refusal);
         }
-        if let Some(highest) =
-            table.highest_incarnation(admission.pool_id, admission.replica_id, now)
-            && highest > admission.incarnation
+        if let Some(highest) = table.highest_incarnation(
+            admission.pool_id,
+            ReplicaRole::Relay,
+            admission.replica_id,
+            now,
+        ) && highest > admission.incarnation
         {
             return Err(AdmitRefusal::StaleIncarnation { highest });
         }
@@ -1221,7 +1272,11 @@ impl PoolView {
         // would only be older.
         pool.retired.remove(admission.replica_id);
         pool.retired.retain(|_, report| report.has_fresh(now));
-        pool.remember_incarnation(admission.replica_id, admission.incarnation);
+        pool.remember_incarnation(
+            ReplicaRole::Relay,
+            admission.replica_id,
+            admission.incarnation,
+        );
         pool.learn_models();
         pool.changed();
         let members = pool.members.len();
@@ -1353,11 +1408,12 @@ impl PoolView {
     ///
     /// Refused when the pool is not in the view (never announced by a relay, withdrawn, or its
     /// lease expired: [`AdmitRefusal::NotAnnounced`]), when the view has seen a higher
-    /// incarnation of the replica (also within one lease after the pool left the view), and when
-    /// the tunnel is bound to another routing key than the pool's. A same-or-higher incarnation
-    /// of an attached replica supersedes it (returned for the caller to end). Attaching cancels a
-    /// running lease: live tunnels hold the pool. Callers hold [`Self::lock_admission`] for the
-    /// replica.
+    /// incarnation of the replica (also within one lease after the pool left the view), when the
+    /// attached tunnel of the same incarnation came from a later handshake
+    /// ([`AdmitRefusal::NewerTunnel`]), and when the tunnel is bound to another routing key than
+    /// the pool's. A higher incarnation, or the same one from a later handshake, supersedes the
+    /// attached tunnel (returned for the caller to end). Attaching cancels a running lease: live
+    /// tunnels hold the pool. Callers hold [`Self::lock_admission`] for the replica.
     pub(crate) fn attach_proxy(
         &self,
         admission: ProxyAdmission<'_>,
@@ -1367,9 +1423,12 @@ impl PoolView {
         if !table.pools.contains_key(admission.pool_id) {
             return Err(AdmitRefusal::NotAnnounced);
         }
-        if let Some(highest) =
-            table.highest_incarnation(admission.pool_id, admission.replica_id, now)
-            && highest > admission.incarnation
+        if let Some(highest) = table.highest_incarnation(
+            admission.pool_id,
+            ReplicaRole::Proxy,
+            admission.replica_id,
+            now,
+        ) && highest > admission.incarnation
         {
             return Err(AdmitRefusal::StaleIncarnation { highest });
         }
@@ -1381,12 +1440,28 @@ impl PoolView {
         if pool.routing_key.as_deref() != admission.routing_key {
             return Err(AdmitRefusal::RoutingKeyConflict);
         }
+        // D-SG-08 (SRD DSC-07): two tunnels of the same process waited for the announcement; the
+        // later handshake is the live one, whichever woke first.
+        if pool
+            .proxies
+            .get(admission.replica_id)
+            .is_some_and(|current| {
+                current.incarnation == admission.incarnation
+                    && current.accepted > admission.accepted
+            })
+        {
+            return Err(AdmitRefusal::NewerTunnel);
+        }
         pool.lease = None;
         let proxy = Arc::new(PoolProxy::new(&admission, session));
         let superseded = pool
             .proxies
             .insert(admission.replica_id.to_owned(), proxy.clone());
-        pool.remember_incarnation(admission.replica_id, admission.incarnation);
+        pool.remember_incarnation(
+            ReplicaRole::Proxy,
+            admission.replica_id,
+            admission.incarnation,
+        );
         let attached = AttachedProxy {
             proxy,
             superseded,
@@ -1838,6 +1913,7 @@ impl PoolView {
             replica_id,
             incarnation: 1,
             routing_key: routing_key.as_deref(),
+            accepted: self.next_tunnel_sequence(),
         })
         .expect("the pool is in the view")
         .proxy
@@ -2218,7 +2294,7 @@ mod tests {
             Some(AdmitRefusal::StaleIncarnation { highest: 20 })
         );
         assert_eq!(
-            view.check_incarnation("p", "r", 15),
+            view.check_incarnation("p", ReplicaRole::Relay, "r", 15),
             Err(AdmitRefusal::StaleIncarnation { highest: 20 })
         );
         assert_eq!(view.member_count("p"), Some(1));
@@ -2241,7 +2317,7 @@ mod tests {
         view.withdraw("p", LEASE, fence(None));
         assert!(!view.contains("p"));
         assert_eq!(
-            view.check_incarnation("p", "r", 10),
+            view.check_incarnation("p", ReplicaRole::Relay, "r", 10),
             Err(AdmitRefusal::StaleIncarnation { highest: 20 })
         );
         assert_eq!(
@@ -2253,7 +2329,7 @@ mod tests {
         let ticket = view.release(&back.member, LEASE).lease.unwrap();
         assert!(view.expire_lease("p", ticket, Duration::ZERO));
         assert_eq!(
-            view.check_incarnation("p", "r", 10),
+            view.check_incarnation("p", ReplicaRole::Relay, "r", 10),
             Ok(()),
             "the memory ends with its own lease"
         );
@@ -2612,6 +2688,7 @@ mod tests {
                 replica_id: "px",
                 incarnation: 1,
                 routing_key: None,
+                accepted: view.next_tunnel_sequence(),
             })
             .err(),
             Some(AdmitRefusal::NotAnnounced),
@@ -2648,6 +2725,7 @@ mod tests {
                 replica_id: "px",
                 incarnation: 2,
                 routing_key: None,
+                accepted: view.next_tunnel_sequence(),
             })
             .unwrap();
         assert!(
@@ -2662,6 +2740,7 @@ mod tests {
                 replica_id: "px",
                 incarnation: 1,
                 routing_key: None,
+                accepted: view.next_tunnel_sequence(),
             }),
             Err(AdmitRefusal::StaleIncarnation { highest: 2 })
         ));
@@ -2675,6 +2754,130 @@ mod tests {
             .expect("the last holder");
         assert!(view.expire_lease("p", ticket, LEASE));
         assert!(!view.contains("p"));
+    }
+
+    // D-SG-08 (SRD DSC-07), D-PRL-09 (SRD PSA-10): relay and proxy replicas keep separate
+    // incarnation memory, in the view and after the pool left it: a proxy tunnel that sends its
+    // relay's replica ID with a huge incarnation does not lock the relay out, nor the reverse.
+    #[test]
+    fn relays_and_proxies_keep_separate_incarnation_memory() {
+        let (view, _drains) = view_with_drains(None, &[]);
+        let relay = view
+            .admit(admission("p", "relay-a", 10), |_| false)
+            .unwrap();
+        announce_models(&view, &relay.member, "c1", &["m"]);
+        let squatter = view
+            .attach_proxy(ProxyAdmission {
+                pool_id: "p",
+                replica_id: "relay-a",
+                incarnation: u64::MAX,
+                routing_key: None,
+                accepted: view.next_tunnel_sequence(),
+            })
+            .expect("a proxy replica of that ID");
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Relay, "relay-a", 11),
+            Ok(())
+        );
+        let restarted = view
+            .admit(admission("p", "relay-a", 11), |_| false)
+            .expect("the relay's next process is not locked out");
+        assert!(
+            restarted
+                .superseded
+                .is_some_and(|member| Arc::ptr_eq(&member, &relay.member))
+        );
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Relay, "relay-a", 10),
+            Err(AdmitRefusal::StaleIncarnation { highest: 11 }),
+            "the relay's own memory still holds"
+        );
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Proxy, "relay-a", 11),
+            Err(AdmitRefusal::StaleIncarnation { highest: u64::MAX })
+        );
+        // A relay's incarnation does not refuse a proxy replica of the same ID either.
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Proxy, "relay-b", 1),
+            Ok(())
+        );
+        view.admit(admission("p", "relay-b", 50), |_| false)
+            .unwrap();
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Proxy, "relay-b", 1),
+            Ok(())
+        );
+        // After the pool left the view, for a lease.
+        view.withdraw("p", LEASE, fence(None));
+        assert!(!view.contains("p"));
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Relay, "relay-a", 12),
+            Ok(())
+        );
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Relay, "relay-a", 10),
+            Err(AdmitRefusal::StaleIncarnation { highest: 11 })
+        );
+        assert_eq!(
+            view.check_incarnation("p", ReplicaRole::Proxy, "relay-a", 12),
+            Err(AdmitRefusal::StaleIncarnation { highest: u64::MAX })
+        );
+        drop(squatter);
+    }
+
+    // D-SG-08 (SRD DSC-07): two serving tunnels of the same replica and incarnation (a proxy
+    // reconnect before the old connection is seen to die) both wait for the announcement; the
+    // later handshake wins whichever attaches first.
+    #[test]
+    fn the_later_of_two_tunnels_of_one_process_wins() {
+        let (view, _drains) = view_with_drains(None, &[]);
+        let relay = view.admit(admission("p", "relay-a", 1), |_| false).unwrap();
+        announce_models(&view, &relay.member, "c1", &["m"]);
+        let tunnel = |accepted: u64| ProxyAdmission {
+            pool_id: "p",
+            replica_id: "px",
+            incarnation: 7,
+            routing_key: None,
+            accepted,
+        };
+        let older = view.next_tunnel_sequence();
+        let newer = view.next_tunnel_sequence();
+
+        // The live (newer) tunnel attaches first: the older one is refused.
+        let live = view.attach_proxy(tunnel(newer)).unwrap();
+        assert!(live.superseded.is_none());
+        assert_eq!(
+            view.attach_proxy(tunnel(older)).err(),
+            Some(AdmitRefusal::NewerTunnel)
+        );
+        assert!(
+            view.proxy_routing(&live.proxy, Instant::now()).is_some(),
+            "the live tunnel stays attached"
+        );
+        assert!(view.release_proxy(&live.proxy, LEASE).lease.is_none());
+
+        // The older one attaches first: the newer one supersedes it.
+        let stale = view.attach_proxy(tunnel(older)).unwrap();
+        let live = view.attach_proxy(tunnel(newer)).unwrap();
+        assert!(
+            live.superseded
+                .is_some_and(|old| Arc::ptr_eq(&old, &stale.proxy))
+        );
+        assert!(view.proxy_routing(&stale.proxy, Instant::now()).is_none());
+        assert!(view.proxy_routing(&live.proxy, Instant::now()).is_some());
+
+        // A higher incarnation supersedes whatever its handshake order.
+        let restarted = view
+            .attach_proxy(ProxyAdmission {
+                incarnation: 8,
+                ..tunnel(older)
+            })
+            .unwrap();
+        assert!(
+            restarted
+                .superseded
+                .is_some_and(|old| Arc::ptr_eq(&old, &live.proxy))
+        );
     }
 
     // D-PRL-09 (SRD PRL-04), roster removal: across relay replicas the newest roster wins; a proxy
@@ -2743,6 +2946,7 @@ mod tests {
                 replica_id: "px",
                 incarnation: 1,
                 routing_key: None,
+                accepted: view.next_tunnel_sequence(),
             }),
             Err(AdmitRefusal::NotAnnounced)
         ));
@@ -2776,16 +2980,24 @@ mod tests {
     #[tokio::test]
     async fn admissions_of_one_replica_are_serialized() {
         let view = Arc::new(PoolView::default());
-        let first = view.lock_admission("p", "r").await;
+        let first = view.lock_admission("p", ReplicaRole::Relay, "r").await;
         let waiting = {
             let view = view.clone();
             tokio::spawn(async move {
-                let _second = view.lock_admission("p", "r").await;
+                let _second = view.lock_admission("p", ReplicaRole::Relay, "r").await;
             })
         };
-        let other = view.lock_admission("p", "other").await;
+        let other = view.lock_admission("p", ReplicaRole::Relay, "other").await;
+        // A proxy replica of the same ID is another replica (D-PRL-09: roles apart).
+        let proxy = tokio::time::timeout(
+            Duration::from_secs(1),
+            view.lock_admission("p", ReplicaRole::Proxy, "r"),
+        )
+        .await
+        .expect("relays and proxies do not share admission locks");
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished(), "the same replica waits");
+        drop(proxy);
         drop(other);
         drop(first);
         waiting.await.unwrap();
@@ -2807,7 +3019,8 @@ mod tests {
         let pool = table.pools.get("p").unwrap();
         assert!(pool.incarnations.len() <= MAX_REMEMBERED_INCARNATIONS);
         assert!(
-            pool.incarnations.contains_key("live"),
+            pool.incarnations
+                .contains_key(&(ReplicaRole::Relay, "live".to_owned())),
             "members keep their incarnation"
         );
         drop(table);

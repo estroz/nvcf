@@ -4106,8 +4106,10 @@ async fn oversize_request_heads_are_refused_before_decoding() {
         let tunnel = start_quic_http_tunnel(config.clone()).await.unwrap();
         let (_endpoint, mut send, mut recv) = open_test_tunnel_stream(tunnel.listen_addr()).await;
         let mut headers = embeddings_tunnel_headers("req-large-head");
+        // An internal header: it counts toward the head but is never forwarded, so the engine's
+        // own header limit does not decide the outcome.
         headers.insert(
-            "x-large",
+            "x-stargate-large",
             HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
         );
         // The peer may reset the stream before the whole head is written.

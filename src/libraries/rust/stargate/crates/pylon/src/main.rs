@@ -284,7 +284,8 @@ struct Args {
         env = "PYLON_PROPAGATE_RETRY_AFTER"
     )]
     pylon_propagate_retry_after: bool,
-    /// Mark local upstream connection failures as retryable
+    /// Mark local upstream connection failures as retryable (legacy path only; the L2 pool path
+    /// always marks them retryable)
     #[arg(
         long,
         action = clap::ArgAction::Set,

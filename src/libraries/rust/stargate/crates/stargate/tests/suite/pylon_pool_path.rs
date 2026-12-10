@@ -57,6 +57,13 @@
 //!   replica the list adds and drain one that turns draining.
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
+//! - D-PXY-03, D-SG-04, D-PRL-09, D-PXY-06 (PXY-04, OVL-03, ING-08, SEL-08, PRL-04, PXY-09),
+//!   refusals of a never-listed replica (`docs/l2-verify/refusals.md`, case 7): a real Pylon
+//!   whose tunnel is attached while no relay lists it, and that cannot serve (the model is not
+//!   served, its engine is down, failing or overloaded, it is draining), refuses before any
+//!   byte; the caller gets a complete stream from a healthy listed sibling or pool. Every
+//!   refusal either proxy can send, with the statuses each sends it with, is retried on another
+//!   pool.
 //!
 //! Run: `cargo test --locked -p stargate --test stargate_integration -- pylon_pool_path`.
 
@@ -74,13 +81,14 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::{get, post};
 use dynamo_pool_link::client::{
     HandlerError, TunnelClient, TunnelHandler, TunnelRequest, TunnelResponse, draining_refusal,
 };
 use dynamo_pool_link::feed::FeedClientConfig;
+use dynamo_pool_link::refusal::{Refusal, RetryReason};
 use dynamo_pool_link::relay::{InMemoryRoster, MemberState, Relay, RelayTiming};
 use pylon_lib::l2::{
     BackoffConfig, DiscoveryConfig, DiscoveryStatus, FeedServerConfig, FeedServerTls, PoolFeed,
@@ -271,6 +279,20 @@ struct EngineState {
     in_flight: Arc<AtomicUsize>,
     token_delay: Duration,
     request_headers: Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
+    /// Answers every chat request with this status and no stream (an engine that is failing or
+    /// overloaded), instead of the OpenAI stream.
+    failing_status: Option<u16>,
+}
+
+/// How a replica's engine behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineKind {
+    /// Streams complete OpenAI chat completions.
+    Healthy,
+    /// Nothing listens on its port: the connection is refused.
+    Down,
+    /// Answers every chat request with this status (503, 529).
+    Failing(u16),
 }
 
 struct Engine {
@@ -279,7 +301,7 @@ struct Engine {
 }
 
 impl Engine {
-    async fn start(token_delay: Duration) -> Self {
+    async fn start(token_delay: Duration, kind: EngineKind) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let state = EngineState {
@@ -287,7 +309,16 @@ impl Engine {
             in_flight: Arc::default(),
             token_delay,
             request_headers: Arc::default(),
+            failing_status: match kind {
+                EngineKind::Failing(status) => Some(status),
+                _ => None,
+            },
         };
+        if kind == EngineKind::Down {
+            // The port is closed again at once: the replica's engine refuses connections.
+            drop(listener);
+            return Self { addr, state };
+        }
         // The relay's engine checks read `/health` and `/v1/models` (D-PRL-09).
         let models = json!({
             "object": "list",
@@ -330,6 +361,13 @@ const ENGINE_TOKENS: [&str; 4] = ["Hello", " from", " the", " pool"];
 
 async fn engine_chat(State(state): State<EngineState>, headers: HeaderMap) -> Response {
     state.hits.fetch_add(1, Ordering::SeqCst);
+    if let Some(status) = state.failing_status {
+        return Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"error":"engine unavailable"}"#))
+            .unwrap();
+    }
     state.in_flight.fetch_add(1, Ordering::SeqCst);
     state.request_headers.lock().push(headers);
     let guard = InFlight(state.in_flight.clone());
@@ -677,6 +715,10 @@ struct ReplicaOptions {
     seed: Option<ReplicaTarget>,
     service_account: &'static str,
     token_delay: Duration,
+    /// The models the replica's runtime state serves (admitted); [`MODEL`] by default. Empty is a
+    /// replica that serves nothing, as one whose model was never admitted.
+    models: Vec<String>,
+    engine: EngineKind,
     configure: Box<dyn FnOnce(&mut PoolProxyConfig)>,
 }
 
@@ -686,6 +728,8 @@ impl Default for ReplicaOptions {
             seed: None,
             service_account: POOL_A_SA,
             token_delay: Duration::from_millis(5),
+            models: vec![MODEL.to_owned()],
+            engine: EngineKind::Healthy,
             configure: Box::new(|_| {}),
         }
     }
@@ -721,9 +765,11 @@ impl Replica {
         declaration: &Path,
         options: ReplicaOptions,
     ) -> Self {
-        let engine = Engine::start(options.token_delay).await;
-        let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[MODEL.into()]);
-        runtime_state.set_model_stats(MODEL, model_stats(0, 0));
+        let engine = Engine::start(options.token_delay, options.engine).await;
+        let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &options.models);
+        for model in &options.models {
+            runtime_state.set_model_stats(model, model_stats(0, 0));
+        }
         let token = fixture.token_file(&format!("{name}.token"), options.service_account);
         let mut client = TunnelClientConfig::new(name, TlsTrust::InsecureSkipVerify);
         client.token = Some(TokenProvider::File(token));
@@ -1929,5 +1975,603 @@ async fn draining_refusal_is_retried_on_a_sibling_then_on_another_pool() {
     stop_draining.cancel();
     relay_a.stop().await;
     relay_b.stop().await;
+    fixture.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Never-listed replicas: a refusal is retried elsewhere (refusals verification, case 7)
+// ---------------------------------------------------------------------------
+
+/// A Stargate that spreads requests round-robin (across replicas and pools), so a few requests
+/// reach every candidate; the temporary directory holds its policy file for the test's life.
+async fn round_robin_fixture(stargate_id: &str) -> (Fixture, tempfile::TempDir) {
+    let lb_dir = tempfile::tempdir().unwrap();
+    let lb_config = lb_dir.path().join("lb.json");
+    std::fs::write(&lb_config, r#"{"default": "round-robin"}"#).unwrap();
+    let fixture = Fixture::start_with(stargate_id, |config| {
+        config.lb_config_path = Some(lb_config.display().to_string());
+    })
+    .await;
+    (fixture, lb_dir)
+}
+
+/// Where the healthy replica that serves the request is, relative to the replica that refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Healthy {
+    /// A sibling replica of the refusing replica's pool, listed by the pool's relay.
+    SamePool,
+    /// The only replica of another pool, listed by that pool's relay.
+    OtherPool,
+}
+
+/// A pool whose relay lists `listed` and checks `engine_url`; `Healthy::OtherPool` gives the
+/// refusing replica's own pool a relay with an empty roster, so no relay has ever listed it.
+struct Pools {
+    relays: Vec<PoolRelay>,
+}
+
+impl Pools {
+    /// Starts the relays of the two topologies and waits until Stargate offers `offered`.
+    async fn start(
+        fixture: &Fixture,
+        declaration: &Path,
+        healthy: Healthy,
+        good: &Replica,
+        offered: &[&str],
+    ) -> Self {
+        let relays = match healthy {
+            Healthy::SamePool => vec![PoolRelay::start(
+                fixture,
+                "relay-a",
+                POOL_A_SA,
+                declaration,
+                &good.engine.url(),
+                at(fixture),
+                &[good],
+            )],
+            Healthy::OtherPool => vec![
+                // Pool A: its replica is never listed.
+                PoolRelay::start(
+                    fixture,
+                    "relay-a",
+                    POOL_A_SA,
+                    declaration,
+                    &good.engine.url(),
+                    at(fixture),
+                    &[],
+                ),
+                PoolRelay::start(
+                    fixture,
+                    "relay-b",
+                    POOL_B_SA,
+                    declaration,
+                    &good.engine.url(),
+                    at(fixture),
+                    &[good],
+                ),
+            ],
+        };
+        fixture
+            .wait_offered("the unlisted and the healthy replica", offered)
+            .await;
+        Self { relays }
+    }
+
+    async fn stop(&mut self) {
+        for relay in &mut self.relays {
+            relay.stop().await;
+        }
+    }
+}
+
+/// The unlisted replica's options for `engine` and `models`, in pool A.
+fn unlisted(models: &[&str], engine: EngineKind) -> ReplicaOptions {
+    ReplicaOptions {
+        models: models.iter().map(|model| (*model).to_owned()).collect(),
+        engine,
+        ..ReplicaOptions::default()
+    }
+}
+
+/// The healthy replica's options for `healthy`: pool A's sibling or pool B's only replica.
+fn healthy_options(healthy: Healthy) -> ReplicaOptions {
+    ReplicaOptions {
+        service_account: match healthy {
+            Healthy::SamePool => POOL_A_SA,
+            Healthy::OtherPool => POOL_B_SA,
+        },
+        ..ReplicaOptions::default()
+    }
+}
+
+/// Sends `count` requests; each must be a complete stream served by the healthy replica.
+async fn every_request_is_served_by(
+    fixture: &Fixture,
+    prefix: &str,
+    count: usize,
+    served_by: &str,
+) {
+    for index in 0..count {
+        let result = fixture.chat(&format!("{prefix}-{index}")).await;
+        result.assert_complete();
+        assert_eq!(result.served_by.as_deref(), Some(served_by), "{result:?}");
+    }
+}
+
+/// D-PXY-03, D-SG-04, D-PRL-09: a Pylon replica whose tunnel is attached but that no relay lists
+/// (routed with unknown load) refuses a request it cannot serve (`bad`), before any response
+/// byte, and the caller still gets a complete stream from the healthy replica; each request is
+/// retried at most once, and the refusing replica's engine is reached only when the refusal
+/// comes from the engine itself (`engine_reached`).
+async fn an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+    stargate_id: &str,
+    bad: ReplicaOptions,
+    healthy: Healthy,
+    reason: &str,
+    engine_reached: bool,
+) {
+    const REQUESTS: usize = 10;
+    let (fixture, _lb) = round_robin_fixture(stargate_id).await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let refusing = Replica::start(&fixture, "unlisted-a", &declaration, bad).await;
+    let good = Replica::start(
+        &fixture,
+        "replica-good",
+        &declaration,
+        healthy_options(healthy),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        healthy,
+        &good,
+        &["replica-good", "unlisted-a"],
+    )
+    .await;
+
+    every_request_is_served_by(&fixture, "unlisted", REQUESTS, "replica-good").await;
+
+    let retries = fixture.metric(
+        "proxy_retries_total",
+        &[("model", MODEL), ("reason", reason)],
+    );
+    assert!(
+        retries >= 1.0,
+        "round-robin reached the unlisted replica: {retries}"
+    );
+    assert!(
+        retries <= REQUESTS as f64,
+        "a request is refused at most once: {retries}"
+    );
+    assert_eq!(
+        good.engine.hits(),
+        REQUESTS,
+        "every request reached the healthy engine exactly once"
+    );
+    if engine_reached {
+        assert_eq!(
+            refusing.engine.hits() as f64,
+            retries,
+            "the engine refused each request it saw once, and none was retried on it"
+        );
+    } else {
+        assert_eq!(
+            refusing.engine.hits(),
+            0,
+            "the refusal came before the engine"
+        );
+    }
+    pools.stop().await;
+    fixture.shutdown().await;
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03), D-SG-04 (SRD ING-08, SEL-08), D-PRL-09 (SRD PRL-04), refusals
+// case 1 x case 7: an unlisted Pylon replica that does not serve the model (its runtime state
+// never admitted it) refuses with `model_generation_unavailable` before its engine; Stargate
+// tries the pool's other replica first, and another pool when the pool has no other replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_without_the_model_is_retried_on_its_sibling() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-model-sibling",
+        unlisted(&[], EngineKind::Healthy),
+        Healthy::SamePool,
+        "model_generation_unavailable",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_without_the_model_is_retried_on_another_pool() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-model-pool",
+        unlisted(&[], EngineKind::Healthy),
+        Healthy::OtherPool,
+        "model_generation_unavailable",
+        false,
+    )
+    .await;
+}
+
+// Refusals case 2 x case 7: an unlisted Pylon whose engine refuses connections answers
+// `local_connect_failure`, retryable on the pool path (it was not before this verification).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_with_its_engine_down_is_retried_on_its_sibling() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-down-sibling",
+        unlisted(&[MODEL], EngineKind::Down),
+        Healthy::SamePool,
+        "local_connect_failure",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_with_its_engine_down_is_retried_on_another_pool() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-down-pool",
+        unlisted(&[MODEL], EngineKind::Down),
+        Healthy::OtherPool,
+        "local_connect_failure",
+        false,
+    )
+    .await;
+}
+
+// Refusals cases 2 and 3 x case 7: an unlisted Pylon whose engine is failing (503) or overloaded
+// (529) relays it as a retryable refusal; these reasons are about the pool, so the request goes
+// to another pool (a pool with no other pool is the gap
+// `a_failing_engine_of_an_unlisted_pylon_in_a_single_pool_reaches_the_caller_today`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_with_a_failing_engine_is_retried_on_another_pool() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-503-pool",
+        unlisted(&[MODEL], EngineKind::Failing(503)),
+        Healthy::OtherPool,
+        "upstream_unavailable",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_pylon_with_an_overloaded_engine_is_retried_on_another_pool() {
+    an_unlisted_replica_refuses_and_the_request_is_served_elsewhere(
+        "sg-refuse-529-pool",
+        unlisted(&[MODEL], EngineKind::Failing(529)),
+        Healthy::OtherPool,
+        "upstream_overloaded",
+        true,
+    )
+    .await;
+}
+
+// GAP (refusals, case 2, 3 x case 7), characterised so the fix flips this test: `upstream_unavailable`
+// is pool-level, so with the healthy replica in the same pool Stargate does not try it; with no
+// other pool the caller gets the failing engine's own 503 for each request that reached the
+// unlisted replica. It is never a broken stream, and the requests that reached the healthy
+// replica are complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_engine_of_an_unlisted_pylon_in_a_single_pool_reaches_the_caller_today() {
+    let (fixture, _lb) = round_robin_fixture("sg-refuse-503-single").await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let refusing = Replica::start(
+        &fixture,
+        "unlisted-a",
+        &declaration,
+        unlisted(&[MODEL], EngineKind::Failing(503)),
+    )
+    .await;
+    let good = Replica::start(
+        &fixture,
+        "replica-good",
+        &declaration,
+        healthy_options(Healthy::SamePool),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        Healthy::SamePool,
+        &good,
+        &["replica-good", "unlisted-a"],
+    )
+    .await;
+    let (mut served, mut refused) = (0, 0);
+    for index in 0..10 {
+        let result = fixture.chat(&format!("single-{index}")).await;
+        match result.status {
+            200 => {
+                result.assert_complete();
+                served += 1;
+            }
+            503 => {
+                assert!(result.body.contains("engine unavailable"), "{result:?}");
+                refused += 1;
+            }
+            other => panic!("neither served nor the engine's own 503: {other} {result:?}"),
+        }
+    }
+    assert!(
+        served >= 1 && refused >= 1,
+        "{served} served, {refused} refused"
+    );
+    assert_eq!(refusing.engine.hits(), refused);
+    pools.stop().await;
+    fixture.shutdown().await;
+}
+
+/// D-PXY-06, D-PXY-03, D-SG-04, D-PRL-09 (refusals case 4 x case 7): a Pylon replica no relay
+/// lists gets SIGTERM, so nothing told Stargate it is draining (the draining report goes to the
+/// feed, which no relay reads). Its tunnels drain meanwhile, held open by requests in flight, and
+/// answer each new request with the retryable `draining` refusal before any byte. The in-flight
+/// streams complete, and every new request is a complete stream from the healthy replica.
+async fn an_unlisted_pylon_that_drains_refuses_new_requests_and_they_are_retried(
+    stargate_id: &str,
+    healthy: Healthy,
+) {
+    let (fixture, _lb) = round_robin_fixture(stargate_id).await;
+    let fixture = Arc::new(fixture);
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    // Streams of about 2 s keep the draining replica's tunnels open.
+    let mut leaving = Replica::start(
+        &fixture,
+        "unlisted-a",
+        &declaration,
+        ReplicaOptions {
+            token_delay: Duration::from_millis(400),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    let good = Replica::start(
+        &fixture,
+        "replica-good",
+        &declaration,
+        healthy_options(healthy),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        healthy,
+        &good,
+        &["replica-good", "unlisted-a"],
+    )
+    .await;
+
+    // In-flight requests, some of them on the replica that will drain.
+    let in_flight: Vec<_> = (0..6)
+        .map(|index| {
+            let fixture = fixture.clone();
+            tokio::spawn(async move { fixture.chat(&format!("in-flight-{index}")).await })
+        })
+        .collect();
+    let on_leaving = leaving.engine.state.in_flight.clone();
+    eventually("requests in flight on the replica that drains", || async {
+        if on_leaving.load(Ordering::SeqCst) > 0 {
+            Ok(())
+        } else {
+            Err("none yet".to_owned())
+        }
+    })
+    .await;
+    let good_hits_before = good.engine.hits();
+
+    let shutdown = tokio::spawn(async move {
+        let summary = leaving.shutdown().await;
+        (leaving, summary)
+    });
+    // The drain starts at once (no relay connection to wait for); give it a moment.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut sent = 0;
+    while fixture.metric(
+        "proxy_retries_total",
+        &[("model", MODEL), ("reason", "draining")],
+    ) < 1.0
+    {
+        assert!(sent < 12, "no request reached the draining replica");
+        let result = fixture.chat(&format!("during-drain-{sent}")).await;
+        result.assert_complete();
+        assert_eq!(
+            result.served_by.as_deref(),
+            Some("replica-good"),
+            "{result:?}"
+        );
+        sent += 1;
+    }
+    let refused = fixture.metric(
+        "proxy_retries_total",
+        &[("model", MODEL), ("reason", "draining")],
+    );
+    assert!(
+        refused <= sent as f64,
+        "{refused} refusals for {sent} requests"
+    );
+    assert_eq!(
+        good.engine.hits() - good_hits_before,
+        sent,
+        "each request reached the healthy engine exactly once"
+    );
+
+    // The streams that started before the drain finish.
+    for request in in_flight {
+        request.await.unwrap().assert_complete();
+    }
+    let (leaving, summary) = shutdown.await.unwrap();
+    let summary = summary.expect("a drain summary");
+    assert_eq!(summary.cut_off, 0, "{summary:?}");
+    assert_eq!(leaving.engine.in_flight(), 0);
+    pools.stop().await;
+    drop((leaving, good));
+    if let Ok(fixture) = Arc::try_unwrap(fixture) {
+        fixture.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_draining_pylon_is_retried_on_its_sibling() {
+    an_unlisted_pylon_that_drains_refuses_new_requests_and_they_are_retried(
+        "sg-refuse-drain-sibling",
+        Healthy::SamePool,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unlisted_draining_pylon_is_retried_on_another_pool() {
+    an_unlisted_pylon_that_drains_refuses_new_requests_and_they_are_retried(
+        "sg-refuse-drain-pool",
+        Healthy::OtherPool,
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// Every refusal either proxy sends, from an unlisted replica
+// ---------------------------------------------------------------------------
+
+/// A pool proxy replica that answers every request stream with one pool-link refusal, set by the
+/// test, before any response byte: what Pylon or the Dynamo frontend sends for each reason
+/// (`dynamo_pool_link::refusal::Refusal`, the builder both use), without their engines.
+#[derive(Clone)]
+struct RefusingHandler {
+    refusal: Arc<parking_lot::Mutex<Refusal>>,
+    refused: Arc<AtomicUsize>,
+}
+
+impl TunnelHandler for RefusingHandler {
+    fn handle(
+        &self,
+        request: TunnelRequest,
+        response: &mut TunnelResponse,
+    ) -> impl Future<Output = Result<(), HandlerError>> + Send {
+        let refusal = *self.refusal.lock();
+        let refused = self.refused.clone();
+        async move {
+            refused.fetch_add(1, Ordering::SeqCst);
+            let refusal = refusal.response(request.head.request_id(), Some(MODEL));
+            response.send_head(refusal.status, refusal.headers).await?;
+            response.send_body(refusal.body.into()).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Starts the refusing replica `name` of the pool of `service_account` (a serving tunnel only).
+fn start_refusing_replica(
+    fixture: &Fixture,
+    name: &str,
+    service_account: &str,
+    refusal: Refusal,
+) -> (RefusingHandler, CancellationToken) {
+    let token = fixture.token_file(&format!("{name}.token"), service_account);
+    let mut config = TunnelClientConfig::new(name, TlsTrust::InsecureSkipVerify);
+    config.token = Some(TokenProvider::File(token));
+    let handler = RefusingHandler {
+        refusal: Arc::new(parking_lot::Mutex::new(refusal)),
+        refused: Arc::default(),
+    };
+    let client = TunnelClient::new(config, handler.clone()).unwrap();
+    let (tunnel, _status) = client.replica(fixture.seed()).unwrap();
+    let shutdown = CancellationToken::new();
+    tokio::spawn(tunnel.run(shutdown.clone()));
+    (handler, shutdown)
+}
+
+/// Every refusal reason with the statuses the two proxies send it with: Pylon relays its engine's
+/// status or sends its own, the Dynamo frontend keeps its own (529, 429, 503, 404).
+fn refusals_of_both_proxies() -> Vec<Refusal> {
+    use StatusCode as S;
+    vec![
+        Refusal::new(S::SERVICE_UNAVAILABLE, RetryReason::LocalConnectFailure),
+        Refusal::new(
+            S::SERVICE_UNAVAILABLE,
+            RetryReason::ModelGenerationUnavailable,
+        ),
+        Refusal::new(S::TOO_MANY_REQUESTS, RetryReason::QueueEstimateMismatch)
+            .with_retry_after_ms(Some(125)),
+        Refusal::new(S::TOO_MANY_REQUESTS, RetryReason::UpstreamAdmissionRejected),
+        Refusal::new(
+            S::SERVICE_UNAVAILABLE,
+            RetryReason::ChatUsageRewriteSaturated,
+        ),
+        Refusal::new(
+            StatusCode::from_u16(529).unwrap(),
+            RetryReason::UpstreamOverloaded,
+        )
+        .with_retry_after_ms(Some(1000)),
+        Refusal::new(S::SERVICE_UNAVAILABLE, RetryReason::UpstreamUnavailable)
+            .with_retry_after_ms(Some(1000)),
+        Refusal::new(S::NOT_FOUND, RetryReason::UpstreamModelUnregistered),
+        Refusal::new(S::TOO_MANY_REQUESTS, RetryReason::QueueDeadline)
+            .with_retry_after_ms(Some(1000)),
+        Refusal::new(S::GATEWAY_TIMEOUT, RetryReason::QueueDeadline),
+        Refusal::new(S::SERVICE_UNAVAILABLE, RetryReason::Draining).with_retry_after_ms(Some(1000)),
+    ]
+}
+
+// D-PXY-03 (SRD PXY-04, OVL-03), D-API-10 (SRD ING-06, PXY-04, BKD-08), D-SG-04 (SRD ING-08,
+// SEL-08), D-PRL-09 (SRD PRL-04), refusals case 7 for every reason: an unlisted replica (no relay
+// has ever listed its pool's replicas: the pool's relay has an empty roster) refuses with each
+// reason either proxy can send, with the status that proxy uses, before any byte; Stargate
+// retries on the healthy pool, whatever the status (529, 429, 404, 504 included, which today's
+// status-based retry would not), and the caller gets a complete stream from it, never the
+// refusal. The scope (`evict` for the unregistered model) changes nothing: Stargate does not
+// read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_refusal_of_an_unlisted_replica_is_retried_on_another_pool() {
+    const PER_REASON: usize = 6;
+    let (fixture, _lb) = round_robin_fixture("sg-refuse-every-pool").await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let refusals = refusals_of_both_proxies();
+    let (refusing, stop_refusing) =
+        start_refusing_replica(&fixture, "unlisted-a", POOL_A_SA, refusals[0]);
+    let good = Replica::start(
+        &fixture,
+        "replica-b",
+        &declaration,
+        healthy_options(Healthy::OtherPool),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        Healthy::OtherPool,
+        &good,
+        &["replica-b", "unlisted-a"],
+    )
+    .await;
+    for refusal in refusals {
+        let reason = refusal.reason.as_str();
+        let label = format!("{reason} {}", refusal.status);
+        *refusing.refusal.lock() = refusal;
+        let refused_before = refusing.refused.load(Ordering::SeqCst);
+        let retries_before = fixture.metric(
+            "proxy_retries_total",
+            &[("model", MODEL), ("reason", reason)],
+        );
+        let hits_before = good.engine.hits();
+        every_request_is_served_by(&fixture, &label.replace(' ', "-"), PER_REASON, "replica-b")
+            .await;
+        let refused = refusing.refused.load(Ordering::SeqCst) - refused_before;
+        let retries = fixture.metric(
+            "proxy_retries_total",
+            &[("model", MODEL), ("reason", reason)],
+        ) - retries_before;
+        assert!(
+            refused >= 1,
+            "{label}: round-robin reached the unlisted replica"
+        );
+        assert_eq!(
+            retries, refused as f64,
+            "{label}: each refusal retried once"
+        );
+        assert_eq!(good.engine.hits() - hits_before, PER_REASON, "{label}");
+    }
+    stop_refusing.cancel();
+    pools.stop().await;
     fixture.shutdown().await;
 }

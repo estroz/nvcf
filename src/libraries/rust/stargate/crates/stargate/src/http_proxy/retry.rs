@@ -19,15 +19,25 @@
 //! response byte reached the caller, and the replay buffer supplies the body again. Where it
 //! moves depends on the refusal's reason ([`UpstreamRetry`]):
 //!
-//! - `queue_estimate_mismatch` (Pylon's local queue is behind Stargate's estimate) and `draining`
-//!   (the pool proxy replica is shutting down, pool-link `refusal::RETRY_REASON_DRAINING`) are
-//!   about one replica, not its pool: the attempt retries on a sibling replica of the same pool
-//!   (cluster) first, which keeps the pool's cache, and on another pool only when no sibling is
-//!   left (`run.rs`, `select_unfailed_backend`).
+//! - `queue_estimate_mismatch` (Pylon's local queue is behind Stargate's estimate), `draining`
+//!   (the pool proxy replica is shutting down, pool-link `refusal::RETRY_REASON_DRAINING`),
+//!   `local_connect_failure` (this replica cannot reach its own engine) and
+//!   `model_generation_unavailable` (this replica does not serve the model yet) are about one
+//!   replica, not its pool: the attempt retries on a sibling replica of the same pool (cluster)
+//!   first, which keeps the pool's cache, and on another pool only when no sibling is left
+//!   (`run.rs`, `select_unfailed_backend`).
 //! - Every other retryable refusal is about the pool: the attempt retries on another pool,
 //!   excluding the refusing one.
 //!
-//! Compatibility: released Pylons never send `draining`; for them nothing changes.
+//! D-PRL-09 (SRD PRL-04), D-PXY-03 (SRD PXY-04, OVL-03): a proxy replica no relay has listed yet is
+//! routed with unknown load, with no time limit (decided 2026-12-10), so it may be a replica that
+//! cannot serve at all. Its refusals reach the caller as a served response only because they are
+//! retried here; the replica-level reasons above are what let a pool with one such replica and
+//! healthy siblings serve the request without a second pool.
+//!
+//! Compatibility: released Pylons never send `draining`; for them nothing changes. A released
+//! Pylon marked `local_connect_failure` retryable only with `--pylon-local-connect-failures-retryable`
+//! and then sent it to another pool; it now goes to a sibling replica first.
 
 use std::time::{Duration, Instant};
 
@@ -35,7 +45,8 @@ use axum::http::{HeaderMap, HeaderName, StatusCode};
 use dynamo_pool_link::refusal::RETRY_REASON_DRAINING;
 use stargate_protocol::tunnel_contract::{
     HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
-    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
+    RETRY_REASON_CHAT_USAGE_REWRITE_SATURATED, RETRY_REASON_LOCAL_CONNECT_FAILURE,
+    RETRY_REASON_MODEL_GENERATION_UNAVAILABLE, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH,
     RETRY_REASON_UPSTREAM_MODEL_UNREGISTERED, RETRY_REASON_UPSTREAM_OVERLOADED,
     RETRY_REASON_UPSTREAM_UNAVAILABLE,
 };
@@ -131,12 +142,22 @@ pub(super) enum UpstreamRetry {
 
 // D-SG-04 (SRD ING-08, SEL-08): refusals about one replica stay in its pool first.
 /// Whether a refusal with `reason` concerns only the refusing replica, so a sibling replica of
-/// the same pool is tried before another pool: Pylon's local queue mismatch, and a draining
-/// pool proxy replica (D-PXY-06).
+/// the same pool is tried before another pool: Pylon's local queue mismatch, a draining pool
+/// proxy replica (D-PXY-06), a replica whose engine cannot be reached, and a replica that does
+/// not serve the model yet (D-PXY-03, D-PRL-09: what an unlisted replica refuses with).
+///
+/// Design note (D-SG-04, D-PXY-03): `upstream_unavailable` stays pool-level. Pylon sends it for
+/// its own engine's 503, but the Dynamo frontend sends it for "no routable worker", which is
+/// the pool's, and the same string also marks a declared model missing on one frontend replica.
+/// A reason that names the replica for the Dynamo frontend is a gap listed in
+/// `docs/l2-verify/refusals.md`.
 fn retries_same_pool_first(reason: &str) -> bool {
     matches!(
         reason,
-        RETRY_REASON_QUEUE_ESTIMATE_MISMATCH | RETRY_REASON_DRAINING
+        RETRY_REASON_QUEUE_ESTIMATE_MISMATCH
+            | RETRY_REASON_DRAINING
+            | RETRY_REASON_LOCAL_CONNECT_FAILURE
+            | RETRY_REASON_MODEL_GENERATION_UNAVAILABLE
     )
 }
 
@@ -678,10 +699,11 @@ mod tests {
                 RETRY_REASON_DRAINING.to_string()
             ))
         );
-        // Other pool proxy reasons still move to another pool.
+        // Other pool-level reasons still move to another pool.
         for reason in [
             "upstream_unavailable",
-            "model_generation_unavailable",
+            "upstream_overloaded",
+            "upstream_model_unregistered",
             "queue_deadline",
         ] {
             assert!(matches!(
@@ -701,6 +723,129 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             &draining
         ));
+    }
+
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-SG-04 (SRD ING-08, SEL-08), D-PRL-09 (SRD PRL-04): every
+    // refusal a pool proxy builds (pool-link's `Refusal`, as Pylon and the Dynamo frontend send
+    // it, with the statuses each of them uses) is retried on another replica or pool within the
+    // retry bound, whatever its status; replica-level reasons go to a sibling first. This is the
+    // contract a never-listed replica relies on. A refusal marked not retryable, and a response
+    // that is not a refusal, are passed to the caller.
+    #[test]
+    fn every_pool_proxy_refusal_is_retried_before_the_caller_sees_it() {
+        use dynamo_pool_link::refusal::{Refusal, RetryReason};
+
+        let retry = ProxyRetryConfig::default();
+        // Each reason with the statuses the two proxies send it with: Pylon relays the engine's
+        // status, the Dynamo frontend keeps its own (529, 429, 503, 404).
+        let sent = [
+            (RetryReason::LocalConnectFailure, vec![503]),
+            (RetryReason::ModelGenerationUnavailable, vec![503]),
+            (RetryReason::QueueEstimateMismatch, vec![429]),
+            (RetryReason::UpstreamAdmissionRejected, vec![429, 503]),
+            (RetryReason::ChatUsageRewriteSaturated, vec![503]),
+            (RetryReason::UpstreamOverloaded, vec![529, 503, 429]),
+            (RetryReason::UpstreamUnavailable, vec![503, 500]),
+            (RetryReason::UpstreamModelUnregistered, vec![404]),
+            (RetryReason::QueueDeadline, vec![429, 504]),
+            (RetryReason::Draining, vec![503]),
+        ];
+        assert_eq!(
+            sent.len(),
+            RetryReason::ALL.len(),
+            "every reason is covered"
+        );
+        for (reason, statuses) in sent {
+            for status in statuses {
+                let status = StatusCode::from_u16(status).unwrap();
+                let refusal = Refusal::new(status, reason).response(Some("req-1"), None);
+                let decision = decide_upstream_response_retry(
+                    refusal.status,
+                    &refusal.headers,
+                    &retry,
+                    true,
+                    0,
+                    ReplayReadiness::Ready,
+                );
+                let expected = if retries_same_pool_first(reason.as_str()) {
+                    UpstreamRetry::AlternateBackend(reason.as_str().to_owned())
+                } else {
+                    UpstreamRetry::AlternateCluster(reason.as_str().to_owned())
+                };
+                assert_eq!(
+                    decision,
+                    RetryDecision::Retry(expected),
+                    "{reason} {status}"
+                );
+                // Within the bound only: the third attempt's refusal is the last.
+                assert_eq!(
+                    decide_upstream_response_retry(
+                        refusal.status,
+                        &refusal.headers,
+                        &retry,
+                        true,
+                        retry.max_request_retries,
+                        ReplayReadiness::Ready,
+                    ),
+                    RetryDecision::Final(FinalRetryDisposition::Exhausted(
+                        reason.as_str().to_owned()
+                    )),
+                    "{reason} {status}"
+                );
+                // And not once Stargate's own deadline has passed.
+                assert_eq!(
+                    decide_upstream_response_retry(
+                        refusal.status,
+                        &refusal.headers,
+                        &retry,
+                        false,
+                        0,
+                        ReplayReadiness::Ready,
+                    ),
+                    RetryDecision::Final(FinalRetryDisposition::Exhausted(
+                        "retry_budget_exhausted".to_owned()
+                    )),
+                    "{reason} {status}"
+                );
+            }
+        }
+        // `evict` is not read by Stargate: the refusal's scope changes nothing here.
+        let evict = Refusal::new(
+            StatusCode::NOT_FOUND,
+            RetryReason::UpstreamModelUnregistered,
+        )
+        .response(None, None);
+        assert_eq!(evict.headers["x-stargate-refusal-scope"], "evict");
+
+        // A caller's error (pool-link's non-retryable 400) and a served response are final.
+        let invalid = dynamo_pool_link::refusal::l2_error_response(
+            dynamo_pool_link::refusal::ErrorCode::InvalidRequest,
+            Some("req-1"),
+            None,
+            Some("bad"),
+            None,
+        );
+        let mut headers = invalid.headers;
+        headers.insert(HEADER_STARGATE_RETRYABLE, HeaderValue::from_static("false"));
+        for (status, headers) in [
+            (invalid.status, headers),
+            (StatusCode::OK, HeaderMap::new()),
+            (StatusCode::INTERNAL_SERVER_ERROR, HeaderMap::new()),
+            (StatusCode::NOT_FOUND, HeaderMap::new()),
+        ] {
+            assert_eq!(
+                decide_upstream_response_retry(
+                    status,
+                    &headers,
+                    &retry,
+                    true,
+                    0,
+                    ReplayReadiness::Ready,
+                ),
+                RetryDecision::Final(FinalRetryDisposition::PassThrough),
+                "{status}"
+            );
+        }
     }
 
     #[test]

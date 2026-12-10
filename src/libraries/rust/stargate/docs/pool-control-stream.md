@@ -256,11 +256,13 @@ service account>` (D-SEC-05); it never comes from a frame.
 - **Readiness (D-SG-09, D-PRL-09, D-SG-23).** From the relay's fresh
   pool-wide status and the proxy's own fresh status for a model: inactive on
   either side blocks the proxy replica; the proxy's own draining (SIGTERM)
-  blocks it, and the pool's other replicas take its continuing turns; only a
-  pool-wide draining, which the relay reports in answer to this Stargate
-  replica's `drain`, admits continuing turns, and only while this replica
-  drains the pool; an absent pool-wide value does not block a proxy that
-  reports active.
+  always blocks it, and the pool's other replicas take its continuing turns;
+  a fresh pool-wide draining, which the relay reports in answer to this
+  Stargate replica's `drain` (at the pool level only: every proxy entry keeps
+  the proxy's own status), admits continuing turns, and only while this
+  replica drains the pool; an absent pool-wide value does not block a proxy
+  that reports active, so under a pool drain such a model follows the
+  proxies' own status.
 - **Reported proxies.** With a fresh entry of the tunnel's process, a model is
   offered when the entry lists it with a fresh status and fresh stats that
   carry `queue_size`, `queued_input_size` and `num_running_queries`; a model
@@ -308,8 +310,8 @@ service account>` (D-SEC-05); it never comes from a frame.
   draining pool takes no new conversation, and only a continuing turn reaches it
   until the deadline; at the deadline every proxy stops being offered. Each
   relay control session sends the pool's drain in a `drain` frame; the relay
-  reports the pool's models draining (to this Stargate replica only), and
-  proxies need no drain frame. Drain completion reads the attached proxies'
+  reports the pool's active models draining at the pool level (to this
+  Stargate replica only), and proxies need no drain frame. Drain completion reads the attached proxies'
   running requests from the relays' entries. The entry schema, flags, metrics
   and readiness gate are in [L2 top-down drains](l2-drains.md).
 - **One path per pool (D-SG-30).** A pool with live gRPC registrations cannot
@@ -608,14 +610,11 @@ A pool proxy replica (Pylon, the Dynamo frontend; pool-link `client` and
   list, or lists without fresh load counters or a fresh active status, is not
   offered on that replica.
 - Readiness combining (D-PRL-09, D-SG-23): pool-link's relay answers a
-  `drain` at the pool level and in every proxy entry alike (an active model
-  reads `draining` in both). Under a pool-wide `draining` a proxy's `draining`
-  therefore reads as that answer, not as its own: a proxy that drains on its
-  own while the pool drains still gets continuing turns and refuses them
-  retryably (one wasted hop). For the same reason, while the pool drains, a
-  model without a fresh pool-wide status takes no continuing turns: its
-  proxies' `draining` cannot be told from their own. A relay that answered the
-  drain at the pool level only would remove both.
+  `drain` at the pool level only, so a proxy entry's `draining` is always the
+  proxy's own shutdown and never the answer to this replica's drain. A relay
+  built before that change also marked every proxy entry `draining`; with it,
+  a pool drain blocks every proxy (no continuing turns) until the relay is
+  updated.
 - Newest roster (D-PRL-09): "newest" across relay replicas is by receipt at
   this Stargate replica (rosters carry no time of their own); a relay that
   lags behind the EndpointSlices can relist a dropped replica until the next

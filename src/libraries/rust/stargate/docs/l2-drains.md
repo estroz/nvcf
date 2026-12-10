@@ -602,11 +602,12 @@ acknowledge.
 `poolHello`'s `desiredState` and `drainDeadlineUnixMs` are ignored entirely. A
 relay that still announces `draining` has no effect on the pool. A proxy replica
 that reports its own status `draining` (SIGTERM, through its feed and the relay's
-entry for it) leaves the work to the pool's other replicas. While this replica
-drains the pool, the relay reports the pool's active models `draining`, at the
-pool level and in every proxy entry; that pool-wide `draining` admits the
-continuing turns until the deadline, and inactive on either side still blocks
-([pool control stream](pool-control-stream.md)).
+entry for it) always leaves the work to the pool's other replicas. While this
+replica drains the pool, the relay reports the pool's active models `draining`
+at the pool level only (every proxy entry keeps the proxy's own status); that
+pool-wide `draining` admits the continuing turns until the deadline, a model
+without a fresh pool-wide status follows the proxies' own status, and inactive
+on either side still blocks ([pool control stream](pool-control-stream.md)).
 
 ## The `drain` Frame
 
@@ -657,8 +658,8 @@ Relay (pool-link `relay`, so the Dynamo relay and the Pylon relay alike):
 - stores the latest `drain` per Stargate stream; the entry goes when the stream
   ends, so a relay keeps no drain state beyond what live Stargate streams sent;
 - each stream reports the pool's `Active` models as `Draining`, at the pool level
-  and in every proxy replica's entry, only to its own Stargate replica while that
-  replica says the pool drains. This keeps a one-region break-glass drain, which
+  only (every proxy replica's entry keeps the proxy's own status), only to its own
+  Stargate replica while that replica says the pool drains. This keeps a one-region break-glass drain, which
   only that region's Stargate replicas know, from ejecting the pool in other
   regions: Stargate offers a model reported `draining` only while its own drain
   set drains the pool;

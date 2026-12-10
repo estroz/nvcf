@@ -1491,10 +1491,10 @@ async fn tunnels_without_an_announcement_are_not_routed() {
 }
 
 // D-SG-09 (SRD SEL-01), D-PRL-09 (SRD PRL-03), D-SG-23 (SRD MDL-07), decided 2026-12-10 and
-// corrected: inactive on either side blocks a proxy replica for a model; its own draining blocks
-// it; only a pool-wide draining (the relay's answer to this replica's drain) admits continuing
-// turns, while this replica drains the pool; an absent pool-wide value does not block a proxy
-// that reports active.
+// corrected: inactive on either side blocks a proxy replica for a model; its own draining always
+// blocks it; a fresh pool-wide draining (the relay's answer to this replica's drain, at the pool
+// level only) admits continuing turns while this replica drains the pool; an absent pool-wide
+// value does not block a proxy that reports active, also under a pool drain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn readiness_combines_pool_wide_and_proxy_status() {
     let server = Server::start().await;
@@ -1586,28 +1586,40 @@ async fn readiness_combines_pool_wide_and_proxy_status() {
     );
     let cases = [
         (
-            ModelStatus::Draining,
+            ModelStatus::Active,
             Some(ModelStatus::Draining),
             true,
-            "the relay's answer to the drain, at both levels: continuing turns",
+            "the relay's answer to the drain, at the pool level: continuing turns",
         ),
         (
             ModelStatus::Draining,
-            Some(ModelStatus::Active),
+            Some(ModelStatus::Draining),
             false,
             "the proxy drains on its own while the pool drains",
         ),
         (
             ModelStatus::Active,
-            Some(ModelStatus::Draining),
+            None,
             true,
-            "pool-wide draining, the proxy active: continuing turns",
+            "no pool-wide status: the proxy's own active decides",
         ),
         (
             ModelStatus::Draining,
-            Some(ModelStatus::Inactive),
+            None,
             false,
-            "pool-wide inactive while the pool drains",
+            "its own drain, no pool-wide status",
+        ),
+        (
+            ModelStatus::Active,
+            Some(ModelStatus::Active),
+            true,
+            "both active (the relay has not answered the drain yet)",
+        ),
+        (
+            ModelStatus::Draining,
+            Some(ModelStatus::Active),
+            false,
+            "its own drain, the pool-wide status active",
         ),
         (
             ModelStatus::Active,
@@ -1622,16 +1634,16 @@ async fn readiness_combines_pool_wide_and_proxy_status() {
             "the proxy inactive while the pool drains",
         ),
         (
-            ModelStatus::Draining,
+            ModelStatus::Active,
             Some(ModelStatus::Draining),
             true,
             "continuing turns once more",
         ),
         (
-            ModelStatus::Draining,
-            None,
+            ModelStatus::Active,
+            Some(ModelStatus::Inactive),
             false,
-            "no pool-wide answer to the drain",
+            "pool-wide inactive while the pool drains",
         ),
     ];
     for (own, pool, offered, what) in cases {
@@ -2463,9 +2475,10 @@ async fn a_drain_entry_drains_a_connected_pool_until_it_is_removed() {
 }
 
 // D-SG-23 (SRD MDL-07, MDL-20, UC-3), D-PRL-09: continuing turns keep a draining pool until the
-// deadline; a proxy the relay reports `draining` (the relay echoes Stargate's drain) is still
-// offered while the pool drains; at the deadline the pool takes nothing. The only pool of the
-// model draining leaves it without capacity.
+// deadline; a proxy that reports itself active under the relay's pool-wide `draining` (its answer
+// to Stargate's drain, at the pool level only) is still offered while the pool drains; at the
+// deadline the pool takes nothing. The only pool of the model draining leaves it without
+// capacity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuing_turns_stay_until_the_deadline_then_the_pool_takes_nothing() {
     let server = Server::start().await;
@@ -2481,11 +2494,9 @@ async fn continuing_turns_stay_until_the_deadline_then_the_pool_takes_nothing() 
             ),
         )],
     );
-    let mut draining = share(MODEL, 2, 2, 100.0);
-    draining.status = Some(ModelStatus::Draining);
     relay
         .state(
-            vec![entry("p1", 100, vec![draining])],
+            vec![entry("p1", 100, vec![share(MODEL, 2, 2, 100.0)])],
             vec![pool_model(MODEL, Some(ModelStatus::Draining), None)],
         )
         .await;

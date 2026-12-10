@@ -338,18 +338,23 @@ impl ReadinessState {
 }
 
 impl PoolReadiness {
+    /// Readiness for a replica that has a declaration at start (`declared`) or not.
     fn new(
         links: ProxyLinks,
         connected: ConnectedStargates,
         runtime_state: PylonRuntimeState,
         readiness: StartupReadiness,
+        declared: bool,
     ) -> Self {
         Self {
             links,
             connected,
             runtime_state,
             readiness,
-            state: Mutex::new(ReadinessState::default()),
+            state: Mutex::new(ReadinessState {
+                declared,
+                ..ReadinessState::default()
+            }),
         }
     }
 
@@ -573,6 +578,7 @@ pub fn start_pool_proxy(
         connected.clone(),
         runtime_state.clone(),
         readiness,
+        declared_at_start,
     ));
     // D-DEP-12 (SRD MDL-16, OBS-11): the pool path's series, read at scrape time.
     if let Some(metrics) = runtime_state.metrics() {
@@ -1510,6 +1516,7 @@ mod tests {
             ConnectedStargates::new(),
             runtime_state,
             StartupReadiness::default(),
+            false,
         ))
     }
 

@@ -313,6 +313,7 @@ async fn readiness_waits_for_a_tunnel_and_the_feed_reports_the_declared_models()
         &["model-a", "model-c"],
         |_| {},
     );
+    assert!(handle.is_declared(), "declared from the start");
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!handle.is_ready(), "no tunnel connected yet");
     assert!(!readiness.is_ready());

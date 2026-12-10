@@ -29,8 +29,7 @@ use dynamo_pool_link::client::{
     TunnelHandler,
 };
 use dynamo_pool_link::control::{
-    DeclarationFileError, MemberState, PoolDeclaration, ReadDeclaration, RelayError, RelayRole,
-    RelayTiming, RolePhase, WithdrawalCause, WithdrawnWait, read_declaration,
+    DeclarationFileError, PoolDeclaration, ReadDeclaration, RelayError, read_declaration,
 };
 use dynamo_pool_link::discovery::{
     Discovery, DiscoveryConfig, DiscoveryError, DiscoveryStatus, ReplicaKey, TunnelSet, TunnelState,
@@ -51,6 +50,9 @@ use crate::runtime_state::PylonRuntimeState;
 use crate::stats::StartupReadiness;
 
 use super::load::RuntimeLoadSource;
+use super::relay_compat::{
+    MemberState, RelayRole, RelayTiming, RolePhase, WithdrawalCause, WithdrawnWait,
+};
 
 /// How often the declaration file is read for changes (1 s).
 pub const DEFAULT_DECLARATION_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -1498,8 +1500,8 @@ fn rejoin(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::super::relay_compat::RolePhase;
     use dynamo_pool_link::client::ConnectedStargates;
-    use dynamo_pool_link::control::RolePhase;
     use stargate_proto::pb::InferenceServerStatus;
 
     use super::*;
@@ -1764,7 +1766,7 @@ mod tests {
     fn withdrawn_generation(watched: &Watched) -> Option<Option<u64>> {
         match watched.role.phase() {
             RolePhase::Withdrawn { generation, .. } => Some(generation),
-            RolePhase::Serving | RolePhase::ReplicaDraining => None,
+            RolePhase::Serving => None,
         }
     }
 

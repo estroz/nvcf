@@ -48,7 +48,8 @@
 
 use std::collections::BTreeMap;
 
-use dynamo_pool_link::control::{MemberState, REFUSAL_CODES, Withdrawal, WithdrawalCause};
+use dynamo_pool_link::control::REFUSAL_CODES;
+use dynamo_pool_link::relay::{MemberState, Withdrawal, WithdrawalCause};
 
 use crate::PylonMetrics;
 

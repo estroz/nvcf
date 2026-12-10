@@ -47,7 +47,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use dynamo_pool_link::control::LoadSource;
+use dynamo_pool_link::feed::LoadSource;
 use dynamo_pool_link::state::{Admission, LegacyModelStats, LegacyStatus, ModelStatus, PoolShare};
 use stargate_proto::pb::{InferenceServerStatus, ModelStats};
 

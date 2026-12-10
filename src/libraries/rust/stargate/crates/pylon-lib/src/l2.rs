@@ -139,6 +139,7 @@
 mod load;
 mod metrics;
 mod proxy;
+mod relay_compat;
 
 pub use crate::quic_http_tunnel::PylonTunnelHandler;
 pub use dynamo_pool_link::auth::TokenProvider;
@@ -147,8 +148,8 @@ pub use dynamo_pool_link::client::{
     TunnelClientConfig,
 };
 pub use dynamo_pool_link::control::{
-    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES, MemberState,
-    PoolDeclaration, ReadDeclaration, RelayTiming, RolePhase,
+    ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES,
+    PoolDeclaration, ReadDeclaration,
 };
 pub use dynamo_pool_link::discovery::{
     DiscoveryConfig, DiscoveryStatus, ReplicaKey, SeedTrust, TunnelState,
@@ -158,3 +159,4 @@ pub use proxy::{
     PoolProxyConfig, PoolProxyError, PoolProxyHandle, StargateReplicas, load_pool_declaration,
     read_pool_declaration, start_pool_proxy,
 };
+pub use relay_compat::{MemberState, RelayTiming, RolePhase};

@@ -450,9 +450,15 @@ struct Args {
     /// `/v1/` routes. Requires `--issuer-registry-path`.
     #[arg(long, default_value_t = false, env = "STARGATE_REQUIRE_UPSTREAM_AUTH")]
     require_upstream_auth: bool,
+    /// Route every attempt only to pools in the request's routing scope (SDD D-SG-10): the
+    /// gateway's `x-routing-scope`, else `ec`; a pool's scopes are its cluster's `scopes` in
+    /// the issuer registry. Requires `--require-upstream-auth`. Required by
+    /// `--production-config-check`.
+    #[arg(long, default_value_t = false, env = "STARGATE_ENFORCE_ROUTING_SCOPE")]
+    enforce_routing_scope: bool,
     /// Refuse to start with insecure or development-only settings: open or
     /// missing pool authentication, a plaintext worker-auth endpoint or JWKS
-    /// URL, an unauthenticated ingress, `--quic-insecure`, a self-signed
+    /// URL, an unauthenticated ingress, no routing scope enforcement, `--quic-insecure`, a self-signed
     /// reverse listener certificate, plaintext remote Watch URLs or
     /// development peer forwarding.
     #[arg(
@@ -1269,14 +1275,16 @@ mod tests {
     }
 
     // D-SEC-06 (SRD PSA-04): the production check rejects open auth and
-    // insecure modes; D-SEC-01 (SRD SEC-L2-01): and an unauthenticated ingress.
+    // insecure modes; D-SEC-01 (SRD SEC-L2-01): and an unauthenticated ingress;
+    // D-SG-10 (SRD SEL-02, UC-5): and routing without scope enforcement.
     #[test]
     fn production_config_check_rejects_insecure_settings() {
         let open = parse_args("--production-config-check");
         let violations = super::startup::production_config_violations(&open);
-        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert_eq!(violations.len(), 3, "{violations:?}");
         assert!(violations[0].contains("no pool authenticator is configured"));
         assert!(violations[1].contains("--require-upstream-auth"));
+        assert!(violations[2].contains("--enforce-routing-scope"));
         assert_error_contains(
             &super::startup::check_production_config(&open).unwrap_err(),
             "production configuration check failed",
@@ -1284,6 +1292,7 @@ mod tests {
 
         let insecure = parse_args(
             "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+             --enforce-routing-scope \
              --quic-insecure --allow-insecure-remote-watch-http --enable-dev-peer-forwarding \
              --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
              --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051",
@@ -1299,13 +1308,14 @@ mod tests {
 
         let secure = parse_args(
             "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+             --enforce-routing-scope \
              --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
              --tls-cert-path /tls/tls.crt --tls-key-path /tls/tls.key",
         );
         super::startup::check_production_config(&secure).expect("secure config passes");
         let legacy_only = parse_args(
             "--worker-auth-endpoint https://gateway:50051 --issuer-registry-path /x \
-             --require-upstream-auth",
+             --require-upstream-auth --enforce-routing-scope",
         );
         assert!(super::startup::production_config_violations(&legacy_only).is_empty());
     }
@@ -1367,6 +1377,56 @@ clusters:
             .err()
             .expect("invalid registry fails startup");
         assert_error_contains(&format!("{error:#}"), "unsupported issuer registry version");
+    }
+
+    // D-SG-10 (SRD SEL-02, UC-5): under the production check, enforcing routing scopes that no
+    // registry cluster serves fails startup; without the check it is only reported.
+    #[test]
+    fn production_check_refuses_enforcement_without_scoped_clusters() {
+        let registry = |scopes: &str| {
+            let text = format!(
+                r#"version: 1
+clusters:
+  - cluster_id: c1
+    region: r1
+    {scopes}
+    issuer: https://issuer.c1
+    jwks:
+      pinned: {{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1",
+        "x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}}]}}
+"#
+            );
+            stargate::auth::issuer_registry::IssuerRegistry::from_config(
+                &stargate::auth::issuer_registry::IssuerRegistryConfig::parse(&text).unwrap(),
+            )
+            .unwrap()
+            .snapshot()
+        };
+        let unscoped = registry("");
+        let not_serving = registry(r#"scopes: { ec: "false" }"#);
+        let scoped = registry(r#"scopes: { ec: "true" }"#);
+        for snapshot in [&unscoped, &not_serving] {
+            assert_error_contains(
+                &super::startup::check_routing_scope_registry(true, snapshot).unwrap_err(),
+                "no issuer registry cluster serves a routing scope",
+            );
+            assert!(super::startup::check_routing_scope_registry(false, snapshot).is_ok());
+        }
+        assert!(super::startup::check_routing_scope_registry(true, &scoped).is_ok());
+    }
+
+    // D-SG-10 (SRD SEL-02): scope enforcement trusts the scope header only from a verified
+    // gateway, so it cannot start without upstream authentication.
+    #[tokio::test]
+    async fn routing_scope_enforcement_requires_upstream_auth() {
+        assert!(!parse_args("").enforce_routing_scope);
+        assert!(parse_args("--enforce-routing-scope").enforce_routing_scope);
+        let error = runtime_startup_error("--enforce-routing-scope").await;
+        assert_error_contains(
+            &error,
+            "--enforce-routing-scope requires --require-upstream-auth",
+        );
     }
 
     #[test]

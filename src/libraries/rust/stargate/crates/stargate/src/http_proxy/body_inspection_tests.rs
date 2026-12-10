@@ -360,24 +360,30 @@ impl Fleet {
             next_request: AtomicUsize::new(0),
         };
         for index in 0..pools {
-            let cluster_id = format!("pool-{index}");
-            let mock = MockPool::start(reply);
-            let running = fleet
-                .app
-                .state
-                .begin_registration(&RegistrationIdentity {
-                    inference_server_id: format!("{cluster_id}-replica"),
-                    cluster_id: cluster_id.clone(),
-                    inference_server_url: mock.url(),
-                    routing_key: None,
-                    reverse_tunnel: false,
-                    pool_id: None,
-                })
-                .expect("registration should begin");
-            fleet.pools.push((cluster_id, mock, running));
-            fleet.report(index, idle_stats()).await;
+            fleet.add_pool(&format!("pool-{index}"), reply).await;
         }
         fleet
+    }
+
+    /// Registers one more pool under `cluster_id`, serving every test model with idle stats.
+    /// An ID with `/` is an authenticated pool ID (`<cluster>/<namespace>/<service account>`),
+    /// registered as that pool's, as control-stream pools are; any other is a legacy cluster.
+    async fn add_pool(&mut self, cluster_id: &str, reply: Reply) {
+        let mock = MockPool::start(reply);
+        let running = self
+            .app
+            .state
+            .begin_registration(&RegistrationIdentity {
+                inference_server_id: format!("{cluster_id}-replica"),
+                cluster_id: cluster_id.to_owned(),
+                inference_server_url: mock.url(),
+                routing_key: None,
+                reverse_tunnel: false,
+                pool_id: cluster_id.contains('/').then(|| cluster_id.to_owned()),
+            })
+            .expect("registration should begin");
+        self.pools.push((cluster_id.to_owned(), mock, running));
+        self.report(self.pools.len() - 1, idle_stats()).await;
     }
 
     async fn report(&self, index: usize, stats: ModelStats) {
@@ -720,7 +726,14 @@ async fn golden_vectors_reach_the_scan_as_the_exact_request_body() {
             HeaderName::from_static(HEADER_CALLER_ACCOUNT),
             HeaderValue::from_str(&vector.caller_account).unwrap(),
         );
-        let key = placement_key(Some(endpoint), Some(prefetched), &headers, &vector.model);
+        let salt = super::body_inspection::caller_account_salt(&headers, None);
+        let key = placement_key(
+            Some(endpoint),
+            Some(prefetched),
+            &headers,
+            &vector.model,
+            &salt,
+        );
         assert_eq!(
             key.ck1.map(|key| key.to_string()),
             vector.expected,
@@ -1001,7 +1014,8 @@ async fn caller_conversation_key_is_stripped_and_replaced() {
 
 // D-API-02 (SRD ING-11, ING-17): every `x-stargate-*` header a caller sends is removed on entry
 // (the gateway's hints are consumed by Stargate, never forwarded), Stargate's own queue estimate
-// replaces a forged one, and the caller's session keys reach the pool unchanged.
+// and first-byte deadline (D-SG-03) replace forged ones, and the caller's session keys reach the
+// pool unchanged.
 #[tokio::test]
 async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
     let fleet = Fleet::start(1, Reply::AfterBody).await;
@@ -1024,10 +1038,25 @@ async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
     for name in received.headers.keys() {
         let name = name.as_str();
         assert!(
-            !name.starts_with("x-stargate-") || name == "x-stargate-expected-queue-ms",
+            !name.starts_with("x-stargate-")
+                || matches!(
+                    name,
+                    "x-stargate-expected-queue-ms" | "x-stargate-deadline-ms"
+                ),
             "a caller control header reached the pool: {name}"
         );
     }
+    let deadlines: Vec<_> = received
+        .headers
+        .get_all("x-stargate-deadline-ms")
+        .iter()
+        .collect();
+    assert_eq!(
+        deadlines.len(),
+        1,
+        "only Stargate's deadline: {deadlines:?}"
+    );
+    assert_ne!(deadlines[0], "1", "the caller's deadline was forwarded");
     if let Some(estimate) = received.headers.get("x-stargate-expected-queue-ms") {
         assert_ne!(
             estimate, "999999",
@@ -1864,4 +1893,5 @@ async fn requests_wait_for_the_drain_set_to_be_enforced() {
     fleet.shutdown().await;
 }
 
+mod request_contract_tests;
 mod selection_tests;

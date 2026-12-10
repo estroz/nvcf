@@ -994,7 +994,8 @@ async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     stargate.shutdown().await;
 }
 
-// D-SG-03 (SRD ING-09): without `x-max-wait-ms` a full first bucket is waited out, not refused: the
+// D-SG-03 (SRD ING-09): without a wait budget (no `x-max-wait-ms` and no model
+// `default_max_wait_ms`) a full first bucket is waited out, not refused: the
 // request is served from the later bucket. The bound on that wait is checked by the routing.rs unit tests.
 #[tokio::test]
 async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {

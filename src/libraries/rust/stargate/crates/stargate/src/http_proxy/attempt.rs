@@ -160,6 +160,7 @@ impl ProxyRequestRun<'_> {
             &self.request.forwarded_headers,
             &upstream_span,
             selected.expected_queue_ms,
+            self.request.first_byte_deadline.unix_ms,
         );
         let upstream_start = Instant::now();
         let mut request_body_started = false;
@@ -169,6 +170,7 @@ impl ProxyRequestRun<'_> {
             self.request.method.clone(),
             &self.request.path_and_query,
             attempt_headers,
+            self.request.first_byte_deadline.at,
             || {
                 // The tunnel calls this after opening the stream and sending
                 // the request head, so the soft expiry starts only once the
@@ -743,6 +745,9 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
+            routing_scope: Default::default(),
+            first_byte_deadline: crate::http_proxy::deadline::FirstByteDeadline::for_test(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -834,6 +839,9 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
+            routing_scope: Default::default(),
+            first_byte_deadline: crate::http_proxy::deadline::FirstByteDeadline::for_test(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };
@@ -877,8 +885,10 @@ mod tests {
                 request_id: "req-1".to_string(),
                 target,
                 input_tokens: 1,
+                input_tokens_source: crate::http_proxy::inputs::InputTokensSource::Header,
                 priority: 0,
                 max_wait_ms: None,
+                request_timeout_ms: None,
                 request_slo_ms: None,
                 cache_affinity_key: None,
                 routing_algorithm_override: None,
@@ -894,6 +904,9 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
+            routing_scope: Default::default(),
+            first_byte_deadline: crate::http_proxy::deadline::FirstByteDeadline::for_test(),
             replay_body: ReplayableRequestBody::new(&HeaderMap::new(), Body::empty(), 1024)
                 .unwrap(),
         };

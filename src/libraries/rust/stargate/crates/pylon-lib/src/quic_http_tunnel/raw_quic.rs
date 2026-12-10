@@ -114,9 +114,11 @@ pub(super) async fn handle_stream(
         send_stream: SendStream::new(quinn_send),
     };
 
+    // D-SG-17 (SRD SEC-L2-08): the request head is size-capped (1 MiB) before it is decoded, as
+    // on the pool path (pool-link's tunnel client); body frames keep the released reader limit.
     let request_headers = transport
         .recv_stream
-        .recv_header()
+        .recv_header_with_limit(stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES)
         .await
         .context("failed to read request headers")?;
 

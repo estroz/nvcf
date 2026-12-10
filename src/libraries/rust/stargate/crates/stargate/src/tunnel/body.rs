@@ -38,6 +38,25 @@ mod upload;
 pub(super) use upload::RequestBodySendTask;
 use upload::{ResponseHeadRaceBias, ResponseHeadRaceConfig, race_request_body_and_response_head};
 
+// D-SG-17 (SRD SEC-L2-08): a response head from a pool proxy is size-capped before it is decoded.
+/// Largest response head Stargate reads from a pool proxy, in bytes: 1 MiB, the same cap pool
+/// proxies apply to the request heads Stargate sends them (pool-link
+/// `protocol::MAX_REQUEST_HEAD_BYTES`, SDD D-SG-04 "Request and response heads on the tunnel are
+/// capped (Proposed 1 MiB) before allocation").
+///
+/// Raw QUIC heads are checked from the Cap'n Proto segment table before the frame is allocated
+/// (pool-link `RecvStream::recv_header_with_limit`); HTTP/3 heads through the h3 client's
+/// `max_field_section_size` (decoded field section size, RFC 9114 section 4.2.2); WebTransport
+/// heads already have the same 1 MiB cap in pool-link's head reader. A head over the cap fails
+/// the attempt like any other broken response (`502`).
+///
+/// Gap (D-SG-17): only heads are capped. Body and trailer frames keep pool-link's released
+/// 1 GB Cap'n Proto reader limit, so the SDD's "Response heads and body frames from pool proxies
+/// get the same treatment" is met for heads only; capping streamed body frames (a non-streaming
+/// response may arrive as one large frame) is left out of this slice.
+pub(crate) const MAX_RESPONSE_HEAD_BYTES: usize =
+    stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES;
+
 /// The tunnel peer sent no response headers before the request timeout.
 #[derive(Debug, thiserror::Error)]
 #[error("quic request timed out waiting for response headers")]
@@ -340,10 +359,13 @@ async fn recv_raw_quic_response_headers_until(
     deadline: tokio::time::Instant,
     recv_stream: &mut RecvStream,
 ) -> Result<HeaderMap> {
-    tokio::time::timeout_at(deadline, recv_stream.recv_header())
-        .await
-        .map_err(|_| ResponseHeaderTimeout)?
-        .context("failed to receive response headers")
+    tokio::time::timeout_at(
+        deadline,
+        recv_stream.recv_header_with_limit(MAX_RESPONSE_HEAD_BYTES),
+    )
+    .await
+    .map_err(|_| ResponseHeaderTimeout)?
+    .context("failed to receive response headers")
 }
 
 async fn recv_webtransport_response_head_until(

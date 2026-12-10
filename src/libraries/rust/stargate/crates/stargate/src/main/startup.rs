@@ -77,6 +77,11 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
              on WatchStargates, their lists cannot be read and they stay pending or stale"
         );
     }
+    // D-SG-10 (SRD SEL-02): the scope header is trusted only from the verified gateway.
+    ensure!(
+        !args.enforce_routing_scope || args.require_upstream_auth,
+        "--enforce-routing-scope requires --require-upstream-auth"
+    );
     let issuer_auth = issuer_auth_from_args(&args).await?;
     let proxy_transport = proxy_transport_config_from_args(&args)?;
     let reverse_tunnel = bind_reverse_tunnel_from_args(&args)?;
@@ -110,6 +115,12 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         // D-SEC-06 (SRD PSA-04) and D-SEC-08 (SRD PSA-13): with the registry
         // configured, pool auth fails closed and legacy tokens still work.
         (Some(issuer_auth), legacy) => {
+            // D-SG-10 (SRD SEL-02, UC-5): pools' scopes come from the same live registry.
+            if args.enforce_routing_scope {
+                let registry = issuer_auth.projected.verifier().registry().clone();
+                check_routing_scope_registry(args.production_config_check, &registry.snapshot())?;
+                runtime_config.routing_scope_registry = Some(registry);
+            }
             runtime_config.authenticator = Arc::new(PoolAuthenticator::new(
                 issuer_auth.projected,
                 legacy,
@@ -290,6 +301,7 @@ pub(super) fn runtime_config_from_args(
         forwarding: None,
         authenticator: default_pool_authenticator(args),
         upstream_authenticator: None,
+        routing_scope_registry: None,
         warmup: WarmupConfig {
             warmup_duration: millis(args.readiness_warmup_ms),
             sample_interval: millis(args.readiness_stabilization_sample_interval_ms),
@@ -597,6 +609,25 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
     }))
 }
 
+// D-SG-10 (SRD SEL-02, UC-5): enforcing scopes that no cluster serves refuses every request.
+/// With routing scope enforcement on, a registry in which no cluster serves any scope would
+/// refuse every request as not routable. Under `--production-config-check` that fails startup;
+/// otherwise `RoutingScopes` logs it as an error and exports `stargate_routing_scope_clusters`
+/// as 0. A later reload into that state is reported the same way, not refused.
+pub(super) fn check_routing_scope_registry(
+    production_config_check: bool,
+    registry: &stargate::auth::issuer_registry::RegistrySnapshot,
+) -> Result<()> {
+    if production_config_check && registry.routing_scoped_clusters() == 0 {
+        bail!(
+            "production configuration check failed:\n- --enforce-routing-scope is set but no \
+             issuer registry cluster serves a routing scope (set scopes, for example \
+             {{ ec: \"true\" }}): every request would be refused"
+        );
+    }
+    Ok(())
+}
+
 /// Settings the production configuration check rejects, as messages.
 // D-SEC-06 (SRD PSA-04): insecure modes are off by default and rejected by production checks.
 // D-SEC-01 (SRD SEC-L2-01): production requires an authenticated ingress.
@@ -622,6 +653,13 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     }
     if !args.require_upstream_auth {
         violations.push("the inference ingress is unauthenticated: set --require-upstream-auth");
+    }
+    // D-SG-10 (SRD SEL-02, UC-5): export-controlled traffic must not leave its scope.
+    if !args.enforce_routing_scope {
+        violations.push(
+            "routing scope is not enforced, so export-controlled requests may reach any pool: \
+             set --enforce-routing-scope",
+        );
     }
     if args.quic_insecure {
         violations.push("--quic-insecure skips TLS certificate verification");

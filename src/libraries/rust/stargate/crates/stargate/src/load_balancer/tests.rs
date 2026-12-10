@@ -3696,3 +3696,60 @@ fn routing_method_override_without_flag_ignores_last_cluster() {
         assert_eq!(hint.classification().map(|c| c.state), expected);
     }
 }
+
+// D-SG-03 (SRD ING-09): the wait-budget and first-byte defaults are model settings: read from the
+// model's configuration whatever the request's algorithm, absent for unlisted models, and refused
+// on a `request_algorithms` entry, where an override could drop them.
+#[test]
+fn request_time_defaults_are_model_settings() {
+    let config: LoadBalancerConfig = serde_json::from_str(
+        r#"{
+            "default": "power-of-n",
+            "request_algorithms": {"round-robin": "round-robin"},
+            "models": {
+                "model-a": {
+                    "algorithm": "wait-and-widen",
+                    "default_max_wait_ms": 0,
+                    "default_request_timeout_ms": 300000
+                },
+                "model-b": {"algorithm": "power-of-n", "default_request_timeout_ms": 1500}
+            }
+        }"#,
+    )
+    .unwrap();
+    let router = LoadBalancerRouter::from_config(&config).unwrap();
+    assert_eq!(
+        router.request_time_defaults("model-a"),
+        RequestTimeDefaults {
+            max_wait_ms: Some(0),
+            request_timeout_ms: Some(300_000),
+        }
+    );
+    assert_eq!(
+        router.request_time_defaults("model-b"),
+        RequestTimeDefaults {
+            max_wait_ms: None,
+            request_timeout_ms: Some(1_500),
+        }
+    );
+    assert_eq!(
+        router.request_time_defaults("unlisted"),
+        RequestTimeDefaults::default()
+    );
+
+    let override_sets_it: LoadBalancerConfig = serde_json::from_str(
+        r#"{"request_algorithms": {"round-robin": {"algorithm": "round-robin", "default_max_wait_ms": 0}}}"#,
+    )
+    .unwrap();
+    let error = LoadBalancerRouter::from_config(&override_sets_it)
+        .err()
+        .expect("a request_algorithms entry may not set a model setting");
+    assert!(error.to_string().contains("model settings"), "{error}");
+    assert!(
+        serde_json::from_str::<LoadBalancerConfig>(
+            r#"{"models": {"m": {"algorithm": "random", "default_max_wait_ms": -1}}}"#
+        )
+        .is_err(),
+        "a negative default is refused"
+    );
+}

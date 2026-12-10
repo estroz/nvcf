@@ -39,7 +39,10 @@ pub(super) async fn handle_h3_established_connection(
     task_tracker: TaskTracker,
     app: TunnelServerApp,
 ) -> Result<()> {
+    // D-SG-17 (SRD SEC-L2-08): request heads over 1 MiB (the decoded field section) are refused,
+    // as on raw QUIC; h3's default is unlimited.
     let mut h3_connection = h3::server::builder()
+        .max_field_section_size(stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES as u64)
         .build(h3_quinn::Connection::new(connection))
         .await
         .map_err(h3_error)

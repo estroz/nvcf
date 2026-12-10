@@ -86,7 +86,7 @@ rustls-webpki = "=0.103.16"
 rcgen = "=0.13.2"
 rustls-pemfile = "=2.2.0"
 url = "=2.5.8"
-uuid = { version = "=1.22.0", features = ["v4"] }
+uuid = { version = "=1.22.0", features = ["v4", "v7"] }
 k8s-openapi = { version = "=0.27.1", features = ["v1_33"] }
 kube = { version = "=3.1.0", default-features = false, features = ["aws-lc-rs", "client", "runtime", "rustls-tls"] }
 

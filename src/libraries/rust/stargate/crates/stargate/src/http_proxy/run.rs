@@ -34,15 +34,17 @@ use crate::routing_state::{
 
 use super::ProxyAppState;
 use super::attempt::{ProxyAttemptCounters, ProxyAttemptOutcome};
+use super::deadline::FirstByteDeadline;
 use super::request::ProxyRequestInputs;
 use super::retry::ReplayableRequestBody;
 use super::routing::{
-    NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalizationContext,
-    classify_no_routing_choice, eligible_cluster_candidate_count, finalize_no_routing_choice,
-    input_work_admission_rejection_reason, input_work_admission_rejection_response,
-    routing_retry_deadline, routing_wait_deadline, routing_wait_delay, should_retry_routing,
-    sleep_before_routing_retry,
+    NoRoutingChoiceAction, NoRoutingChoiceInputs, NoRoutingFinalization,
+    NoRoutingFinalizationContext, classify_no_routing_choice, eligible_cluster_candidate_count,
+    finalize_no_routing_choice, input_work_admission_rejection_reason,
+    input_work_admission_rejection_response, routing_retry_deadline, routing_wait_deadline,
+    routing_wait_delay, should_retry_routing, sleep_before_routing_retry,
 };
+use super::scope::{RequestScope, RoutingScopes};
 use super::trace::{RoutingTraceFields, record_routing_to_span};
 
 pub(super) struct PreparedProxyRequest {
@@ -52,6 +54,8 @@ pub(super) struct PreparedProxyRequest {
     pub(super) method: Method,
     pub(super) path_and_query: String,
     pub(super) forwarded_headers: HeaderMap,
+    /// No retry of a refused or failed attempt starts after this instant: the first-byte
+    /// deadline, or earlier by the legacy retry budget (`retry::retry_budget_deadline`).
     pub(super) retry_deadline: Option<Instant>,
     pub(super) request_start: Instant,
     /// D-PERF-01 (SRD PER-01): when the `x-max-wait-ms` routing budget starts:
@@ -60,6 +64,16 @@ pub(super) struct PreparedProxyRequest {
     /// charged to the wait for capacity.
     pub(super) wait_budget_start: Instant,
     pub(super) replay_body: ReplayableRequestBody,
+    /// The upstream that `auth::upstream` verified, `None` when upstream authentication is off.
+    /// D-API-02 (SRD ING-11): its identity salts the conversation key of a request without
+    /// `x-caller-account`.
+    pub(super) upstream_caller: Option<crate::auth::upstream::UpstreamCaller>,
+    /// D-SG-10 (SRD SEL-02): the request's routing scope; filters candidates on every attempt
+    /// when `ProxyAppState::routing_scopes` is set.
+    pub(super) routing_scope: RequestScope,
+    /// D-SG-03 (SRD ING-09): the request's first-byte deadline; every wait and attempt ends by
+    /// it, and each attempt sends it to the pool proxy (`deadline`).
+    pub(super) first_byte_deadline: FirstByteDeadline,
 }
 
 pub(super) struct ProxyRequestRun<'a> {
@@ -84,14 +98,19 @@ pub(super) struct ProxyRequestRun<'a> {
 
 impl<'a> ProxyRequestRun<'a> {
     pub(super) fn new(app: &'a ProxyAppState, request: PreparedProxyRequest) -> Self {
+        // D-SG-03 (SRD ING-09): placement waits end at the wait budget, and never after the
+        // first-byte deadline.
+        let first_byte_deadline = request.first_byte_deadline.at;
         let routing_retry_deadline = routing_retry_deadline(
             request.wait_budget_start,
             request.request_inputs.max_wait_ms,
-        );
+        )
+        .map(|deadline| deadline.min(first_byte_deadline));
         let routing_wait_deadline = routing_wait_deadline(
             request.wait_budget_start,
             request.request_inputs.max_wait_ms,
-        );
+        )
+        .min(first_byte_deadline);
         Self {
             app,
             request,
@@ -122,32 +141,57 @@ impl<'a> ProxyRequestRun<'a> {
 
     // D-SG-09 (SRD SEL-01), D-SG-23 (SRD MDL-07, UC-3): a draining pool takes no new
     // conversation from any placement path, and only continuing turns until its deadline.
+    // D-SG-10 (SRD SEL-02, UC-5): every attempt, retries included, excludes the pools outside
+    // the request's scope, so a retry never widens it.
     /// Recomputes the exclusions of this routing attempt from `candidates`: the failed clusters,
-    /// and every candidate a drain closes to this request (`drain_admits`). Every algorithm
-    /// honours exclusions, so no fallback or keyless path reaches a draining pool.
-    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) {
+    /// every candidate a drain closes to this request (`drain_admits`), and, with scope
+    /// enforcement on, every candidate outside the request's routing scope. Every algorithm
+    /// honours exclusions, so no fallback or keyless path reaches an excluded pool. Returns how
+    /// many candidates are in scope (all of them without enforcement).
+    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) -> usize {
         self.routing_exclusions.clone_from(&self.failed_cluster_ids);
         let continuing_turn = self.request.request_inputs.continuing_turn;
-        self.routing_exclusions.extend(
-            candidates
-                .iter()
-                .filter(|candidate| !drain_admits(candidate, continuing_turn))
-                .map(|candidate| candidate.cluster_id.clone()),
-        );
+        let registry = self
+            .app
+            .routing_scopes
+            .as_ref()
+            .map(|scopes| scopes.snapshot());
+        let scope = self.request.routing_scope.name.as_str();
+        let mut in_scope = 0;
+        for candidate in candidates {
+            let candidate_in_scope = registry.as_ref().is_none_or(|registry| {
+                RoutingScopes::pool_in_scope(registry, &candidate.cluster_id, scope)
+            });
+            in_scope += usize::from(candidate_in_scope);
+            if !candidate_in_scope || !drain_admits(candidate, continuing_turn) {
+                self.routing_exclusions.insert(candidate.cluster_id.clone());
+            }
+        }
+        in_scope
     }
 
     // `&mut self` keeps the request future `Send`: the run state is not `Sync`.
+    // D-SG-10 (SRD SEL-02): a pool outside the request's scope is never an untried cluster.
     pub(super) async fn has_untried_cluster(&mut self, current_cluster_id: &str) -> bool {
+        let registry = self
+            .app
+            .routing_scopes
+            .as_ref()
+            .map(|scopes| scopes.snapshot());
         self.app
             .state
             .routing_target_snapshot(&self.request.request_inputs.target)
             .await
             .is_some_and(|snapshot| {
                 let continuing_turn = self.request.request_inputs.continuing_turn;
+                let scope = self.request.routing_scope.name.as_str();
                 snapshot.clusters().iter().any(|candidate| {
                     candidate.cluster_id != current_cluster_id
                         && !self.failed_cluster_ids.contains(&candidate.cluster_id)
                         && drain_admits(candidate, continuing_turn)
+                        && registry.as_ref().is_none_or(|registry| {
+                            RoutingScopes::pool_in_scope(registry, &candidate.cluster_id, scope)
+                        })
                 })
             })
     }
@@ -184,7 +228,10 @@ impl<'a> ProxyRequestRun<'a> {
             .map(|snapshot| snapshot.clusters())
             .unwrap_or_default();
         let num_candidates = candidates.len();
-        self.refresh_routing_exclusions(candidates);
+        let in_scope = self.refresh_routing_exclusions(candidates);
+        if num_candidates > 0 && in_scope == 0 {
+            return Some(self.refuse_out_of_scope());
+        }
         let eligible_candidate_count =
             eligible_cluster_candidate_count(candidates, self.excluded_cluster_ids());
         if eligible_candidate_count == 0 {
@@ -320,6 +367,32 @@ impl<'a> ProxyRequestRun<'a> {
                 .insert(selected_cluster.cluster.snapshot().cluster_id.clone());
         }
         chosen
+    }
+
+    // D-SG-10 (SRD SEL-02, UC-5): no pool of the model in scope is a refusal, never a widening.
+    /// The answer when the model has pools but none is in the request's routing scope: the
+    /// model is not routable in that scope, `404 no_eligible_candidates` (the alias of the SDD's
+    /// `model_not_routable`), the same answer as a model with no pool at all, so the refusal
+    /// does not reveal pools outside the caller's scope. Counted and logged with the scope.
+    fn refuse_out_of_scope(&mut self) -> Result<Response<Body>, StatusCode> {
+        self.app.input_metrics.record_routing_scope_refusal();
+        tracing::warn!(
+            request_id = %self.request.request_inputs.request_id,
+            routing_key = ?self.request.request_inputs.target.routing_key,
+            model_id = %self.request.request_inputs.target.model_id,
+            routing_scope = %self.request.routing_scope.name,
+            "no pool of the model is in the request's routing scope"
+        );
+        finalize_no_routing_choice(NoRoutingFinalizationContext {
+            metrics: self.app.metrics.as_ref(),
+            target: &self.request.request_inputs.target,
+            finalization: NoRoutingFinalization::NoCandidatesNotFound,
+            failed_backend_count: self.failed_backend_ids.len(),
+            failed_cluster_count: self.failed_cluster_ids.len(),
+            routing_retry_attempts: self.routing_retry_attempts,
+            capacity_rejected: false,
+            routing_capacity_rejected: false,
+        })
     }
 
     async fn resolve_no_routing_choice(
@@ -474,8 +547,10 @@ mod tests {
             request_id: "req-1".to_string(),
             target: target(),
             input_tokens: 128,
+            input_tokens_source: crate::http_proxy::inputs::InputTokensSource::Header,
             priority: 0,
             max_wait_ms: None,
+            request_timeout_ms: None,
             request_slo_ms: None,
             cache_affinity_key: None,
             routing_algorithm_override: None,
@@ -540,6 +615,9 @@ mod tests {
             retry_deadline: None,
             request_start: Instant::now(),
             wait_budget_start: Instant::now(),
+            upstream_caller: None,
+            routing_scope: Default::default(),
+            first_byte_deadline: crate::http_proxy::deadline::FirstByteDeadline::for_test(),
             replay_body: ReplayableRequestBody::new(
                 &headers,
                 Body::empty(),
@@ -711,6 +789,7 @@ mod tests {
             &HeaderMap::new(),
             &tracing::info_span!("reservation_queue_header_test"),
             Some(expected_queue_ms),
+            1,
         );
 
         assert_eq!(

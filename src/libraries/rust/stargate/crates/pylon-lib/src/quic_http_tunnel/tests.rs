@@ -3946,3 +3946,332 @@ async fn tunnel_drops_engine_request_when_router_abandons_stream() {
         "engine requests still running 3 s after the router abandoned the stream: {still_running:?}"
     );
 }
+
+/// Unix milliseconds `offset_ms` from now (negative: in the past).
+fn unix_ms_from_now(offset_ms: i64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    u64::try_from(now + offset_ms).unwrap()
+}
+
+fn deadline_request_headers(request_id: &str, deadline: &str) -> HeaderMap {
+    let mut headers = tunnel_request_headers("/v1/responses", "model-responses", request_id, "11");
+    headers.insert("x-stargate-deadline-ms", deadline.parse().unwrap());
+    headers
+}
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): an engine that has not answered by Stargate's
+// deadline (`x-stargate-deadline-ms`) has its request cancelled at the deadline, though the
+// router keeps the stream open, and the attempt is answered with a retryable 504 refusal
+// (`queue_deadline`), so a Pylon whose clock runs ahead cannot strand the request. The engine is
+// not cancelled before the deadline.
+#[tokio::test]
+async fn the_engine_request_is_cancelled_at_stargates_deadline() {
+    let (engine_dropped_tx, mut engine_dropped_rx) = tokio::sync::oneshot::channel();
+    let config = test_tunnel_config_for(abandoned_engine(
+        AbandonedEngineState::QueuedNoHeaders,
+        engine_dropped_tx,
+    ))
+    .await;
+    let mut tunnel = RawTunnelTest::start(config).await;
+    let sent_at = std::time::Instant::now();
+    tunnel
+        .send(
+            deadline_request_headers("req-deadline", &unix_ms_from_now(400).to_string()),
+            br#"{"input":"hi","stream":true}"#,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        engine_dropped_rx.try_recv().is_err(),
+        "the engine request still runs before the deadline"
+    );
+    let head = tokio::time::timeout(
+        Duration::from_secs(3),
+        tunnel.response_head(StatusCode::GATEWAY_TIMEOUT),
+    )
+    .await
+    .expect("the attempt is answered at the deadline");
+    let elapsed = sent_at.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "answered early: {elapsed:?}"
+    );
+    assert_eq!(head["x-stargate-error-code"], "upstream_timeout");
+    assert_eq!(head["x-stargate-retryable"], "true");
+    assert_eq!(head["x-stargate-retry-reason"], "queue_deadline");
+    tokio::time::timeout(Duration::from_secs(1), engine_dropped_rx)
+        .await
+        .expect("the engine request is dropped at the deadline")
+        .unwrap();
+    tunnel.drain().await;
+    tunnel.shutdown().await;
+}
+
+// D-SG-03 (SRD ING-09): a request whose deadline has passed when it arrives (for example on a
+// Pylon whose clock runs ahead of Stargate's) is answered at once with a retryable 504 refusal,
+// counted per Pylon, and never reaches the engine; a malformed deadline is a 400; a future
+// deadline does not change a normal answer.
+#[tokio::test]
+async fn deadlines_that_passed_or_are_malformed_never_reach_the_engine() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/responses",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let (config, metrics) = metered_test_tunnel_config_for(engine).await;
+    for (deadline, status) in [
+        (
+            unix_ms_from_now(-1_000).to_string(),
+            StatusCode::GATEWAY_TIMEOUT,
+        ),
+        ("soon".to_owned(), StatusCode::BAD_REQUEST),
+        (unix_ms_from_now(60_000).to_string(), StatusCode::OK),
+    ] {
+        let mut tunnel = RawTunnelTest::start(config.clone()).await;
+        tunnel
+            .send(
+                deadline_request_headers("req-deadline-check", &deadline),
+                br#"{"input":"hi","stream":true}"#,
+            )
+            .await;
+        let response = tunnel.response(status).await;
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            assert_eq!(
+                response.headers["x-stargate-error-code"],
+                "upstream_timeout"
+            );
+            assert_eq!(response.headers["x-stargate-retryable"], "true");
+            assert_eq!(
+                response.headers["x-stargate-retry-reason"],
+                "queue_deadline"
+            );
+        }
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the request within its deadline ran"
+    );
+    let inference_server_id = config.inference_server_id.clone().unwrap_or_default();
+    assert_eq!(
+        metrics
+            .retryable_responses_total(&inference_server_id, "queue_deadline", "504")
+            .get(),
+        1,
+        "the refusal is counted for this Pylon"
+    );
+}
+
+// D-SG-03 (SRD ING-09): the deadline is placed on the local clock from the wall clock.
+#[test]
+fn engine_deadlines_parse_against_the_wall_clock() {
+    let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_millis(1_000_000);
+    let mut headers = HeaderMap::new();
+    assert_eq!(
+        super::core::EngineDeadline::from_headers(&headers, now),
+        Ok(None)
+    );
+    headers.insert("x-stargate-deadline-ms", "1000500".parse().unwrap());
+    let deadline = super::core::EngineDeadline::from_headers(&headers, now)
+        .unwrap()
+        .expect("a deadline");
+    assert!(!deadline.has_passed());
+    headers.insert("x-stargate-deadline-ms", "999999".parse().unwrap());
+    let passed = super::core::EngineDeadline::from_headers(&headers, now)
+        .unwrap()
+        .expect("a deadline");
+    assert!(passed.has_passed());
+    headers.insert("x-stargate-deadline-ms", "-1".parse().unwrap());
+    assert!(super::core::EngineDeadline::from_headers(&headers, now).is_err());
+}
+
+/// Sends one HTTP/3 request with `headers` to Pylon and returns the response status, or the
+/// error that ended the exchange (any step may fail for an oversize head).
+async fn try_http3_request(
+    tunnel_addr: SocketAddr,
+    path: &str,
+    headers: HeaderMap,
+    body: &'static [u8],
+) -> Result<StatusCode, String> {
+    let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(
+        stargate_tls::build_insecure_quic_client_config_with_alpn(
+            TunnelTransportProtocol::Http3.alpn_protocols(),
+        )
+        .unwrap(),
+    );
+    let connection = endpoint
+        .connect(tunnel_addr, "stargate")
+        .unwrap()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (mut driver, mut send_request) = h3::client::builder()
+        .build(h3_quinn::Connection::new(connection.clone()))
+        .await
+        .map_err(|error| error.to_string())?;
+    let driver_task =
+        tokio::spawn(async move { future::poll_fn(|cx| driver.poll_close(cx)).await });
+    // Let the server's SETTINGS arrive, as a real client would have them.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let uri: http::Uri = format!("https://stargate:{}{path}", tunnel_addr.port())
+        .parse()
+        .unwrap();
+    let mut request = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(uri)
+        .body(())
+        .unwrap();
+    *request.headers_mut() = headers;
+    let result = async {
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .send_data(Bytes::from_static(body))
+            .await
+            .map_err(|error| error.to_string())?;
+        stream.finish().await.map_err(|error| error.to_string())?;
+        let response = stream
+            .recv_response()
+            .await
+            .map_err(|error| error.to_string())?;
+        while stream
+            .recv_data()
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {}
+        Ok(response.status())
+    }
+    .await;
+    connection.close(0u32.into(), b"test complete");
+    driver_task.abort();
+    result
+}
+
+// D-SG-17 (SRD SEC-L2-08): on the HTTP/3 tunnel, Pylon's h3 server advertises and enforces the
+// 1 MiB request-head cap (h3's default is unlimited): a head over it never reaches the engine; a
+// head just under it is served.
+#[tokio::test]
+async fn oversize_http3_request_heads_are_refused() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/embeddings",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"data": []}))
+            }
+        }),
+    );
+    let mut config = test_tunnel_config_for(engine).await;
+    config.tunnel_protocol = TunnelTransportProtocol::Http3;
+    let tunnel = start_quic_http_tunnel(config).await.unwrap();
+    let cap = stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES;
+    for (value_len, served) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+        let mut headers = embeddings_tunnel_headers("req-large-h3-head");
+        headers.remove("x-method");
+        headers.remove("x-path");
+        // Internal, so never forwarded: the engine's own header limit cannot decide the outcome.
+        headers.insert(
+            "x-stargate-large",
+            HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            try_http3_request(
+                tunnel.listen_addr(),
+                "/v1/embeddings",
+                headers,
+                b"{\"input\":\"hi\"}",
+            ),
+        )
+        .await
+        .expect("the request is answered or refused");
+        if served {
+            assert_eq!(result, Ok(StatusCode::OK), "{value_len} bytes");
+        } else {
+            assert!(
+                result.is_err() || result == Ok(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE),
+                "{value_len} bytes: {result:?}"
+            );
+        }
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the capped head reached the engine"
+    );
+    tunnel.shutdown().await;
+}
+
+// D-SG-17 (SRD SEC-L2-08): on the legacy raw QUIC path, a request head over the 1 MiB cap is
+// refused before it is decoded (the stream ends without a response and the engine is never
+// called); a head just under the cap is served.
+#[tokio::test]
+async fn oversize_request_heads_are_refused_before_decoding() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let engine_hits = hits.clone();
+    let engine = Router::new().route(
+        "/v1/embeddings",
+        post(move || {
+            let hits = engine_hits.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"data": []}))
+            }
+        }),
+    );
+    let config = test_tunnel_config_for(engine).await;
+    let cap = stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES;
+    for (value_len, served) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+        let tunnel = start_quic_http_tunnel(config.clone()).await.unwrap();
+        let (_endpoint, mut send, mut recv) = open_test_tunnel_stream(tunnel.listen_addr()).await;
+        let mut headers = embeddings_tunnel_headers("req-large-head");
+        // An internal header: it counts toward the head but is never forwarded, so the engine's
+        // own header limit does not decide the outcome.
+        headers.insert(
+            "x-stargate-large",
+            HeaderValue::from_str(&"a".repeat(value_len)).unwrap(),
+        );
+        // The peer may reset the stream before the whole head is written.
+        let _ = send.send_header(headers).await;
+        let _ = send
+            .send_body(Bytes::from_static(b"{\"input\":\"hi\"}"))
+            .await;
+        let _ = send.finish();
+        let head = tokio::time::timeout(Duration::from_secs(5), recv.recv_header())
+            .await
+            .expect("the stream is answered or ended");
+        match head {
+            Ok(head) => {
+                assert!(served, "a {value_len}-byte header was served");
+                assert_eq!(head["x-status"], "200");
+            }
+            Err(_) => assert!(!served, "a {value_len}-byte header was refused"),
+        }
+        tunnel.shutdown().await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "only the capped head reached the engine"
+    );
+}

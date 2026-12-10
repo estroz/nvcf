@@ -82,9 +82,11 @@ Detailed objects support these common fields:
 | --- | --- | --- | --- |
 | `algorithm` | algorithm name | required | Algorithm created for this object. |
 | `require_cache_affinity_key` | boolean | `false` | Reject the request with HTTP `400` when `x-cache-affinity-key` is absent or blank. |
-| `require_input_tokens` | boolean | `false` | Declares that the algorithm needs input tokens. The HTTP proxy already requires `x-input-tokens` for every inference request. |
+| `require_input_tokens` | boolean | `false` | The model needs the caller's input-token count: a request without `x-input-tokens` is refused with `400` instead of being placed by Stargate's body-length estimate. |
 | `max_input_work_seconds` | number | unset | Reject with HTTP `503` when `(request input tokens + queued input tokens) / aggregate last mean input TPS` across algorithm-eligible candidates exceeds this value or valid capacity is unavailable. |
 | `stateful_requests` | `pass` or `refuse` | `pass` | Model setting for `/v1/responses` requests that need stored state. See [Stateful requests](#stateful-requests). Only on entries in `models`; a `request_algorithms` entry that sets `refuse` is rejected at startup. |
+| `default_max_wait_ms` | unsigned integer | unset | Model setting: the wait budget of a request that sends neither `x-max-wait-ms` nor `x-stargate-max-wait-ms`, capped at 60000. `0` refuses at once a request no pool can take (the L2 proposal). Unset keeps the behaviour without a budget: the load policy's own waits, up to 60 s. Only on entries in `models`. |
+| `default_request_timeout_ms` | unsigned integer | unset | Model setting: the first-byte deadline of a request without `x-request-timeout-ms`, counted from arrival and capped by `--quic-request-timeout-ms`, which is also the deadline when this is unset. Only on entries in `models`. |
 
 Stargate does not range-check `max_input_work_seconds`. Use a positive value
 for a useful upper bound. A nonpositive value can reject every request with

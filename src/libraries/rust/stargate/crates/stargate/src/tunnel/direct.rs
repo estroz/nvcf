@@ -258,9 +258,38 @@ impl QuicHttpProxy {
         path_and_query: &str,
         headers: HeaderMap,
     ) -> Result<OpenStreamingRequest> {
+        self.open_streaming_request_until(
+            registration,
+            method,
+            path_and_query,
+            headers,
+            std::time::Instant::now() + self.config.request_timeout,
+        )
+        .await
+    }
+
+    // D-SG-03 (SRD ING-09): the response head is awaited until the request's own deadline, never
+    // longer than `--quic-request-timeout-ms`.
+    /// [`Self::open_streaming_request`] for a request with its own first-byte `deadline`: the
+    /// stream open and the wait for the response head together take at most the time left
+    /// until `deadline`, and at most `--quic-request-timeout-ms`. Running out of that time fails
+    /// with [`super::ResponseHeaderTimeout`] whether it happens while the stream opens (the
+    /// tunnel has no free stream) or while the head is awaited, so the caller answers both
+    /// with `504`: either way no response head arrived in time.
+    pub(crate) async fn open_streaming_request_until(
+        &self,
+        registration: &RegistrationGeneration,
+        method: Method,
+        path_and_query: &str,
+        headers: HeaderMap,
+        deadline: std::time::Instant,
+    ) -> Result<OpenStreamingRequest> {
         let _span = info_span!("quic_http_proxy");
-        let request =
-            OpenTunnelRequest::new(method, path_and_query, headers, self.config.request_timeout);
+        let request_timeout = self
+            .config
+            .request_timeout
+            .min(deadline.saturating_duration_since(std::time::Instant::now()));
+        let request = OpenTunnelRequest::new(method, path_and_query, headers, request_timeout);
 
         let server_id = registration.inference_server_id();
         let connection_set = registration
@@ -276,12 +305,11 @@ impl QuicHttpProxy {
         // once this reaches zero.
         let in_flight = InFlightGuard::new(connection.in_flight().clone());
 
-        let mut open = tokio::time::timeout(
-            self.config.request_timeout,
-            connection.open_streaming_request(request),
-        )
-        .await
-        .map_err(|_| anyhow!("quic request timed out"))??;
+        // D-SG-03 (SRD ING-09): a stream open cut by the deadline is the same 504 as a late head.
+        let mut open =
+            tokio::time::timeout(request_timeout, connection.open_streaming_request(request))
+                .await
+                .map_err(|_| anyhow::Error::new(super::ResponseHeaderTimeout))??;
         open.in_flight = Some(in_flight);
         Ok(open)
     }

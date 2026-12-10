@@ -300,3 +300,216 @@ async fn bodies_up_to_the_gateway_limit_are_accepted_and_larger_ones_refused() {
     assert_eq!(fleet.total_received(), before, "refused before any attempt");
     fleet.shutdown().await;
 }
+
+const US_EC: &str = "us-ec/team-a/pool";
+const EU_OPEN: &str = "eu-open/team-b/pool";
+const LEGACY: &str = "legacy-pool";
+
+/// Three pools with scope enforcement on (`scope::TEST_REGISTRY`): `US_EC` serves `ec` and
+/// `global`, `EU_OPEN` serves `global` only, `LEGACY` (no pool ID) serves no scope.
+async fn scoped_fleet() -> Fleet {
+    let mut fleet = Fleet::start(0, Reply::AfterBody).await;
+    fleet.app.routing_scopes = Some(super::super::scope::test_routing_scopes(
+        super::super::scope::TEST_REGISTRY,
+        fleet.app.input_metrics.clone(),
+    ));
+    for pool in [US_EC, EU_OPEN, LEGACY] {
+        fleet.add_pool(pool, Reply::AfterBody).await;
+    }
+    fleet
+}
+
+/// A request from the authenticated gateway, with `x-routing-scope: scope` when given.
+fn scoped_request(
+    fleet: &Fleet,
+    model: &str,
+    scope: Option<&'static str>,
+    headers: &[(&str, &str)],
+    body: String,
+) -> Request {
+    let mut request = fleet.request(CHAT, model, headers, body.into());
+    if let Some(scope) = scope {
+        request
+            .headers_mut()
+            .insert("x-routing-scope", HeaderValue::from_static(scope));
+    }
+    request
+        .extensions_mut()
+        .insert(crate::auth::upstream::UpstreamCaller {
+            cluster_id: "us-ec".to_owned(),
+            namespace: "llm-gateway".to_owned(),
+            service_account: "gateway".to_owned(),
+        });
+    request
+}
+
+async fn send_scoped(fleet: &Fleet, request: Request) -> Sent {
+    let response = proxy_openai_request(fleet.app.clone(), request, CHAT).await;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    Sent { status, headers }
+}
+
+fn scope_counter(fleet: &Fleet, name: &str) -> u64 {
+    fleet
+        .app
+        .metrics
+        .registry()
+        .gather()
+        .iter()
+        .find(|family| family.name() == name)
+        .map_or(0, |family| {
+            family.get_metric()[0].get_counter().value() as u64
+        })
+}
+
+// D-SG-10 (SRD SEL-02, UC-5): with enforcement on, a request without a scope is EC and reaches
+// only pools whose cluster the registry marks `ec`; `x-routing-scope: global` reaches every pool
+// in that scope; a legacy pool, in no scope, is never reached; a scope header from an
+// unauthenticated caller is ignored, and a repeated one is not resolved (both EC). Defaults are
+// counted by reason.
+#[tokio::test]
+async fn requests_reach_only_pools_in_their_routing_scope() {
+    let fleet = scoped_fleet().await;
+    for conversation in 0..20 {
+        let sent = send_scoped(
+            &fleet,
+            scoped_request(&fleet, PLAIN, None, &[], first_turn(conversation)),
+        )
+        .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        assert_eq!(sent.pool(), US_EC, "no scope means EC");
+    }
+
+    let mut served = HashSet::new();
+    for conversation in 0..40 {
+        let sent = send_scoped(
+            &fleet,
+            scoped_request(&fleet, PLAIN, Some("global"), &[], first_turn(conversation)),
+        )
+        .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        served.insert(sent.pool());
+    }
+    assert_eq!(
+        served,
+        HashSet::from([US_EC.to_owned(), EU_OPEN.to_owned()]),
+        "every pool in scope serves, the legacy pool never"
+    );
+    assert_eq!(received_by(&fleet, LEGACY), 0);
+
+    for _ in 0..10 {
+        let request = scoped_request(&fleet, PLAIN, Some("global"), &[], first_turn(1));
+        let (mut parts, body) = request.into_parts();
+        parts.extensions = Default::default();
+        let sent = send_scoped(&fleet, Request::from_parts(parts, body)).await;
+        assert_eq!(
+            sent.pool(),
+            US_EC,
+            "an unauthenticated scope header is ignored"
+        );
+    }
+    // A repeated header is never resolved to one of its values: EC.
+    for _ in 0..10 {
+        let mut request = scoped_request(&fleet, PLAIN, Some("global"), &[], first_turn(1));
+        request
+            .headers_mut()
+            .append("x-routing-scope", HeaderValue::from_static("global"));
+        let sent = send_scoped(&fleet, request).await;
+        assert_eq!(sent.pool(), US_EC, "a repeated scope header means EC");
+    }
+    let defaulted = |reason: &str| {
+        fleet
+            .app
+            .metrics
+            .registry()
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "stargate_routing_scope_defaulted_total")
+            .flat_map(|family| family.get_metric())
+            .find(|metric| metric.get_label()[0].value() == reason)
+            .map_or(0, |metric| metric.get_counter().value() as u64)
+    };
+    assert_eq!(defaulted("absent"), 20);
+    assert_eq!(defaulted("untrusted"), 10);
+    assert_eq!(defaulted("repeated"), 10);
+    fleet.shutdown().await;
+}
+
+// D-SG-10 (SRD SEL-02, UC-5): a model with no pool in the request's scope is refused as not
+// routable (404, as for an unknown model), counted, and nothing is sent to any pool.
+#[tokio::test]
+async fn a_request_with_no_pool_in_scope_is_refused_not_widened() {
+    let fleet = scoped_fleet().await;
+    let sent = send_scoped(
+        &fleet,
+        scoped_request(&fleet, PLAIN, Some("restricted"), &[], first_turn(1)),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        sent.headers["x-stargate-error-code"],
+        "no_eligible_candidates"
+    );
+    assert_eq!(
+        scope_counter(&fleet, "stargate_routing_scope_refusals_total"),
+        1
+    );
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
+}
+
+// D-SG-10 (SRD SEL-02, UC-5): retries never widen the scope. When the only EC pool refuses, the
+// request is not retried on the other pools (out of scope) and ends with a refusal; the same
+// request in scope `global` moves on to the next pool in scope.
+#[tokio::test]
+async fn a_retry_never_leaves_the_routing_scope() {
+    let fleet = scoped_fleet().await;
+    fleet.set_refusing(US_EC, true);
+
+    let sent = send_scoped(
+        &fleet,
+        scoped_request(&fleet, PLAIN, None, &[], first_turn(1)),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(received_by(&fleet, US_EC), 1);
+    assert_eq!(received_by(&fleet, EU_OPEN), 0, "no retry outside EC");
+    assert_eq!(received_by(&fleet, LEGACY), 0);
+
+    let sent = send_scoped(
+        &fleet,
+        scoped_request(&fleet, PLAIN, Some("global"), &[], first_turn(2)),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    assert_eq!(sent.pool(), EU_OPEN);
+    assert_eq!(received_by(&fleet, LEGACY), 0);
+    fleet.shutdown().await;
+}
+
+// D-SG-10 (SRD SEL-02), D-API-02: the last-pool hint and first-turn placement never pick a pool
+// outside the request's scope: an EC conversation whose hint names the non-EC pool, under the
+// cache-affine policy, is placed on the EC pool.
+#[tokio::test]
+async fn the_last_pool_hint_cannot_leave_the_routing_scope() {
+    let fleet = scoped_fleet().await;
+    for conversation in 0..10 {
+        let sent = send_scoped(
+            &fleet,
+            scoped_request(
+                &fleet,
+                KEYED,
+                None,
+                &[("x-stargate-last-cluster-id", EU_OPEN)],
+                continuing_turn(conversation),
+            ),
+        )
+        .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        assert_eq!(sent.pool(), US_EC);
+    }
+    assert_eq!(received_by(&fleet, EU_OPEN), 0);
+    fleet.shutdown().await;
+}

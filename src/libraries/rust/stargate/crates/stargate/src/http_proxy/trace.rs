@@ -34,13 +34,22 @@ macro_rules! record_fields {
 pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
     let span = tracing::info_span!(
         "proxy_openai_request",
+        // D-SG-02 (SRD ING-04): the request ID, given or created, on every request span.
+        request.id = field::Empty,
         request.endpoint = field::Empty,
         request.routing_key = field::Empty,
         request.model_id = field::Empty,
         request.path = field::Empty,
         request.input_tokens = field::Empty,
+        // D-API-02 (SRD ING-11): `header`, or the source of Stargate's estimate.
+        request.input_tokens_source = field::Empty,
+        // D-SG-10 (SRD SEL-02): the request's routing scope (given or `ec`).
+        request.routing_scope = field::Empty,
         request.priority = field::Empty,
         request.max_wait_ms = field::Empty,
+        // D-SG-03 (SRD ING-09): the first-byte timeout after defaults and caps, and its source.
+        request.timeout_ms = field::Empty,
+        request.timeout_source = field::Empty,
         request.slo_ms = field::Empty,
         request.cache_affinity_key_present = field::Empty,
         request.body_prefetch = field::Empty,

@@ -460,3 +460,264 @@ async fn the_engine_gets_request_id_trace_and_session_key_and_no_control_headers
     );
     chain.shutdown().await;
 }
+
+// D-API-02 (SRD SEC-L2-07): a caller's credentials (`authorization`, `x-api-key`, `cookie`,
+// `proxy-authorization`) never reach the engine, on chat completions, Responses and embeddings.
+// Upstream authentication is off here, so Stargate itself is what removes them: the pool proxy
+// forwards credentials on these routes.
+#[tokio::test]
+async fn caller_credentials_never_reach_the_engine() {
+    let seen: Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>> = Arc::default();
+    let record = |seen: Arc<std::sync::Mutex<Vec<(String, HeaderMap)>>>| {
+        post(move |request: Request| {
+            let seen = seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                seen.lock()
+                    .unwrap()
+                    .push((parts.uri.path().to_owned(), parts.headers));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        })
+    };
+    let engine = Router::new()
+        .route("/health", health_route())
+        .route("/v1/chat/completions", record(seen.clone()))
+        .route("/v1/responses", record(seen.clone()))
+        .route("/v1/embeddings", record(seen.clone()));
+    let chain = Chain::start("test-sg-request-contract-credentials", engine).await;
+
+    for (path, body) in [
+        ("/v1/chat/completions", chat_body()),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": MODEL, "input": "hi", "stream": true}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": MODEL, "input": "hi"}),
+        ),
+    ] {
+        let response = with_proxy_headers(
+            reqwest::Client::new().post(format!("http://{}{path}", chain.http_addr)),
+            MODEL,
+            "req-credentials",
+        )
+        .header("authorization", "Bearer caller-secret")
+        .header("x-api-key", "engine-secret")
+        .header("cookie", "session=secret")
+        .header("proxy-authorization", "Basic c2VjcmV0")
+        .header("x-caller-visible", "kept")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let _ = response.text().await;
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "every route reached the engine");
+    for (path, headers) in seen {
+        for credential in [
+            "authorization",
+            "x-api-key",
+            "cookie",
+            "proxy-authorization",
+        ] {
+            assert!(
+                !headers.contains_key(credential),
+                "{credential} reached the engine on {path}"
+            );
+        }
+        assert_eq!(headers["x-caller-visible"], "kept", "{path}");
+        assert_eq!(headers["x-request-id"], "req-credentials", "{path}");
+    }
+    chain.shutdown().await;
+}
+
+// D-SG-02 (SRD ING-04): through Stargate and Pylon, a request without `x-request-id` is served:
+// the engine gets a UUIDv7 and the caller gets the same value back. A caller's ID reaches the
+// engine and is echoed even when the engine answers with its own `x-request-id`, and a response
+// Stargate generates (unknown model) carries the caller's ID too.
+#[tokio::test]
+async fn request_ids_are_created_when_absent_and_echoed_on_every_response() {
+    let seen: Arc<std::sync::Mutex<Vec<HeaderMap>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                seen.lock().unwrap().push(parts.headers);
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .header("x-request-id", "engine-generated-id")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-request-id", engine).await;
+    let url = format!("http://{}/v1/chat/completions", chain.http_addr);
+
+    let response = reqwest::Client::new()
+        .post(&url)
+        .header("x-model", MODEL)
+        .header("x-input-tokens", "1")
+        .json(&chat_body())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let echoed = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = response.text().await;
+    assert_eq!(
+        uuid::Uuid::parse_str(&echoed).unwrap().get_version_num(),
+        7,
+        "{echoed}"
+    );
+    assert_eq!(seen.lock().unwrap()[0]["x-request-id"], echoed.as_str());
+
+    let response = chain.chat("caller-request-id").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-request-id"], "caller-request-id");
+    let _ = response.text().await;
+    assert_eq!(seen.lock().unwrap()[1]["x-request-id"], "caller-request-id");
+
+    let response = with_proxy_headers(
+        reqwest::Client::new().post(&url),
+        "no-such-model",
+        "unknown-model-id",
+    )
+    .json(&chat_body())
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["x-request-id"], "unknown-model-id");
+    chain.shutdown().await;
+}
+
+// D-API-02 (SRD ING-11): through Stargate and Pylon, a request without `x-input-tokens` is served.
+// Stargate estimates a quarter of the body length (the declared length, or the bytes it reads
+// before placement for a chunked upload) and sends it as `x-input-tokens`, which Pylon's tunnel
+// contract requires; the body reaches the engine unchanged.
+#[tokio::test]
+async fn a_request_without_input_tokens_is_served_with_an_estimate() {
+    let seen: Arc<std::sync::Mutex<Vec<(HeaderMap, Bytes)>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
+                seen.lock().unwrap().push((parts.headers, body));
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from("data: [DONE]\n\n"))
+                    .unwrap()
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-input-tokens", engine).await;
+    let body = serde_json::to_vec(&chat_body()).unwrap();
+    let expected = body.len().div_ceil(4).to_string();
+
+    for chunked in [false, true] {
+        let request = reqwest::Client::new()
+            .post(format!("http://{}/v1/chat/completions", chain.http_addr))
+            .header("x-model", MODEL)
+            .header("x-request-id", "req-no-input-tokens")
+            .header("content-type", "application/json");
+        let request = if chunked {
+            let body = Bytes::from(body.clone());
+            request.body(reqwest::Body::wrap_stream(futures::stream::once(
+                async move { Ok::<_, std::io::Error>(body) },
+            )))
+        } else {
+            request.body(body.clone())
+        };
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "chunked: {chunked}");
+        let _ = response.text().await;
+    }
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    for (headers, received) in seen {
+        assert_eq!(headers["x-input-tokens"], expected.as_str());
+        assert_eq!(received, body);
+    }
+    chain.shutdown().await;
+}
+
+// D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): through Stargate and Pylon, `x-request-timeout-ms`
+// is the request's first-byte deadline: an engine that has not answered by then has its request
+// cancelled (Pylon cancels at `x-stargate-deadline-ms`, and Stargate drops the attempt) and the
+// caller gets 504 `upstream_timeout` at about the deadline, long before the 10 s
+// `--quic-request-timeout-ms` of this chain. The deadline header never reaches the engine.
+#[tokio::test]
+async fn the_request_deadline_ends_the_engine_request_through_the_pool_proxy() {
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let dropped_tx = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+    let seen: Arc<std::sync::Mutex<Option<HeaderMap>>> = Arc::default();
+    let engine_seen = seen.clone();
+    let engine = Router::new().route("/health", health_route()).route(
+        "/v1/chat/completions",
+        post(move |request: Request| {
+            let dropped_tx = dropped_tx.clone();
+            let seen = engine_seen.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let _ = axum::body::to_bytes(body, 1024 * 1024).await;
+                *seen.lock().unwrap() = Some(parts.headers);
+                // Queued: no response head until the request is dropped.
+                let _guard = NotifyOnDrop(dropped_tx.lock().unwrap().take());
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
+    let chain = Chain::start("test-sg-request-contract-deadline", engine).await;
+
+    let started = Instant::now();
+    let response = chain
+        .chat("req-deadline")
+        .header("x-request-timeout-ms", "500")
+        .send()
+        .await
+        .unwrap();
+    let answered = started.elapsed();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        response.headers()["x-stargate-error-code"],
+        "upstream_timeout"
+    );
+    assert_eq!(response.headers()["x-request-id"], "req-deadline");
+    assert!(
+        answered >= Duration::from_millis(400) && answered < Duration::from_secs(3),
+        "answered after {answered:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), dropped_rx)
+        .await
+        .expect("the engine request ends within 1 s of the deadline")
+        .unwrap();
+    let headers = seen
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the engine got the request");
+    assert!(!headers.contains_key("x-stargate-deadline-ms"));
+    chain.shutdown().await;
+}

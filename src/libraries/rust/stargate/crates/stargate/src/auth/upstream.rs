@@ -33,6 +33,8 @@
 //! `auth_keys_unavailable`, so the gateway sees an outage rather than bad
 //! credentials. Refusals are counted as `surface="upstream"` and logged with
 //! the presented identity (truncated), never the token or the request path.
+//! Each refusal carries `x-request-id`: the caller's value, or a new UUIDv7
+//! (SDD 3.2, D-SG-02; SRD ING-04).
 //! The verified `Authorization` header is removed before the request is
 //! forwarded, so the gateway's credential never reaches a pool.
 //!
@@ -47,7 +49,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use stargate_protocol::tunnel_contract::HEADER_STARGATE_ERROR_CODE;
+use stargate_protocol::tunnel_contract::{HEADER_REQUEST_ID, HEADER_STARGATE_ERROR_CODE};
 use tracing::debug;
 
 use super::projected::TokenVerifier;
@@ -57,6 +59,10 @@ use super::refusal::{AuthRefusal, AuthRefusalMetrics, AuthRefusalReason, AuthSur
 pub const OPEN_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
 /// A verified upstream caller.
+///
+/// [`with_upstream_auth`] attaches it to every request it lets through as a request extension,
+/// so the proxy can tell an authenticated upstream from an open ingress (SDD D-API-02: trusted
+/// headers are accepted only from an authenticated upstream).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamCaller {
     /// Cluster of the caller's issuer.
@@ -65,6 +71,19 @@ pub struct UpstreamCaller {
     pub namespace: String,
     /// Caller service account.
     pub service_account: String,
+}
+
+impl UpstreamCaller {
+    // D-API-02 (SRD ING-11), D-SG-11 (SRD SEL-15): the conversation key's salt when the caller
+    // sends no `x-caller-account`.
+    /// The caller's identity, `<cluster>/<namespace>/<service account>`, in the form of a pool
+    /// ID (`PoolIdentity::pool_id`). Stable across the gateway's pods and token renewals.
+    pub fn identity(&self) -> String {
+        format!(
+            "{}/{}/{}",
+            self.cluster_id, self.namespace, self.service_account
+        )
+    }
 }
 
 /// Verifies the gateway's bearer token.
@@ -142,11 +161,14 @@ async fn require_upstream_auth(
                 "upstream caller authenticated"
             );
             request.headers_mut().remove(header::AUTHORIZATION);
+            request.extensions_mut().insert(caller);
             next.run(request).await
         }
         Err(refusal) => {
             auth.metrics
                 .record(AuthSurface::Upstream, &refusal, "ingress");
+            // D-SG-02 (SRD ING-04): a refusal carries the request ID too.
+            let request_id = crate::http_proxy::request_id_for_refusal(request.headers());
             let (status, code) = match refusal.reason {
                 AuthRefusalReason::MissingRight => (StatusCode::FORBIDDEN, "forbidden"),
                 AuthRefusalReason::KeysUnavailable => {
@@ -154,14 +176,16 @@ async fn require_upstream_auth(
                 }
                 _ => (StatusCode::UNAUTHORIZED, "unauthenticated"),
             };
-            (
+            let mut response = (
                 status,
                 [
                     (HEADER_STARGATE_ERROR_CODE, code),
                     (header::WWW_AUTHENTICATE.as_str(), "Bearer"),
                 ],
             )
-                .into_response()
+                .into_response();
+            response.headers_mut().insert(HEADER_REQUEST_ID, request_id);
+            response
         }
     }
 }

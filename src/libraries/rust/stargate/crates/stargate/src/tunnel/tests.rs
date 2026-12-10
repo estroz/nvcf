@@ -1976,6 +1976,173 @@ async fn response_header_timeout_uses_remaining_budget_after_stream_setup() {
     server_task.abort();
 }
 
+/// A pool proxy on `tunnel_protocol` that answers one request with a `200` head carrying one
+/// header of `value_len` bytes, then keeps the stream open.
+fn start_large_response_head_peer(
+    tunnel_protocol: TunnelTransportProtocol,
+    value_len: usize,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let server = test_server_endpoint(tunnel_protocol, |_| {});
+    let addr = server.local_addr().unwrap();
+    let large = HeaderValue::from_str(&"a".repeat(value_len)).unwrap();
+    let task = tokio::spawn(async move {
+        let incoming = server.accept().await.expect("server should accept");
+        let connection = incoming.await.expect("server connection should complete");
+        match tunnel_protocol {
+            TunnelTransportProtocol::RawQuic => {
+                let (send, recv) = connection.accept_bi().await.expect("request stream");
+                let mut recv = RecvStream::new(recv);
+                recv.recv_header().await.expect("request head");
+                let mut head = HeaderMap::new();
+                head.insert("x-status", HeaderValue::from_static("200"));
+                head.insert("x-large", large);
+                let mut send = SendStream::new(send);
+                if send.send_header(head).await.is_ok() {
+                    let _ = send.finish();
+                }
+                future::pending::<()>().await;
+            }
+            TunnelTransportProtocol::Http3 => {
+                let (_h3_connection, mut stream) = accept_h3_request(connection).await;
+                let response = http::Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-large", large)
+                    .body(())
+                    .expect("build h3 response");
+                // h3 refuses to send a head over the client's advertised limit; the stream then
+                // ends without a head.
+                if stream.send_response(response).await.is_ok() {
+                    let _ = stream.finish().await;
+                    future::pending::<()>().await;
+                }
+            }
+            TunnelTransportProtocol::WebTransport => {
+                let (_h3_connection, _connect_stream, mut send, _recv) =
+                    accept_webtransport_request(connection).await;
+                let mut headers = HeaderMap::new();
+                headers.insert("x-large", large);
+                let head = WebTransportHttpResponseHead {
+                    status: StatusCode::OK,
+                    headers,
+                };
+                let _ = stargate_protocol::write_webtransport_http_response_head(&mut send, &head)
+                    .await;
+                let _ = stargate_protocol::finish_webtransport_http_stream(&mut send);
+                future::pending::<()>().await;
+            }
+        }
+    });
+    (addr, task)
+}
+
+// D-SG-17 (SRD SEC-L2-08): on every tunnel transport, a pool proxy's response head over the 1 MiB
+// cap fails the attempt instead of being decoded (raw QUIC: Stargate's segment-table check;
+// HTTP/3: the h3 client's `max_field_section_size`; WebTransport: pool-link's head reader), and
+// never as a timeout; a head just under the cap is read as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversize_response_head_from_a_pool_is_refused() {
+    let cap = super::body::MAX_RESPONSE_HEAD_BYTES;
+    assert_eq!(cap, 1024 * 1024);
+    for tunnel_protocol in [
+        TunnelTransportProtocol::RawQuic,
+        TunnelTransportProtocol::Http3,
+        TunnelTransportProtocol::WebTransport,
+    ] {
+        for (value_len, accepted) in [(cap - 64 * 1024, true), (cap + 1024, false)] {
+            let (addr, server_task) = start_large_response_head_peer(tunnel_protocol, value_len);
+            let proxy = test_quic_proxy_with(tunnel_protocol, |config| {
+                config.request_timeout = Duration::from_secs(5);
+            });
+            let registration = connect_direct_registration(&proxy, &format!("quic://{addr}")).await;
+            let headers = test_request_headers("req-large-head", "model-large-head", "7");
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                post_chat(&proxy, &registration, headers, Body::empty()),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{tunnel_protocol:?} {value_len}: the head is answered or refused, never waited on")
+            });
+            match result {
+                Ok(response) => {
+                    assert!(
+                        accepted,
+                        "{tunnel_protocol:?}: a {value_len}-byte header passed the cap"
+                    );
+                    assert_eq!(response.status, StatusCode::OK);
+                    assert_eq!(response.headers["x-large"].len(), value_len);
+                }
+                Err(error) => {
+                    assert!(
+                        !accepted,
+                        "{tunnel_protocol:?}: a {value_len}-byte header was refused: {error:#}"
+                    );
+                    assert!(
+                        !error.is::<super::ResponseHeaderTimeout>(),
+                        "{tunnel_protocol:?}: refused by the timeout, not the cap: {error:#}"
+                    );
+                }
+            }
+            server_task.abort();
+        }
+    }
+}
+
+// D-SG-03 (SRD ING-09): when the request's deadline runs out while the stream is still being
+// opened (the pool's only stream slot is taken), the failure is `ResponseHeaderTimeout`, which
+// the proxy answers 504 like a late head, not a transport error (502).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_that_ends_during_stream_open_is_a_header_timeout() {
+    let server = test_server_endpoint(TunnelTransportProtocol::RawQuic, |config| {
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_concurrent_bidi_streams(1_u8.into());
+        config.transport_config(Arc::new(transport));
+    });
+    let server_addr = server.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let incoming = server.accept().await.expect("server should accept");
+        let connection = incoming.await.expect("server connection should complete");
+        let (_send, _recv) = connection.accept_bi().await.expect("first stream");
+        future::pending::<()>().await;
+    });
+    let proxy = test_quic_proxy_with(TunnelTransportProtocol::RawQuic, |config| {
+        config.request_timeout = Duration::from_secs(5);
+    });
+    let registration = connect_direct_registration(&proxy, &format!("quic://{server_addr}")).await;
+    let connection = raw_connection(&registration, 0);
+    let mut first_stream = connection.open_bi().await.expect("open first stream");
+    // The server accepts a stream only once it carries data.
+    first_stream
+        .0
+        .write_all(b"x")
+        .await
+        .expect("occupy the only slot");
+
+    let started = std::time::Instant::now();
+    let error = proxy
+        .open_streaming_request_until(
+            &registration,
+            Method::POST,
+            "/v1/chat/completions",
+            test_request_headers("req-open-deadline", "model-open", "7"),
+            started + Duration::from_millis(200),
+        )
+        .await
+        .err()
+        .expect("no stream slot frees before the deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        error.is::<super::ResponseHeaderTimeout>(),
+        "unexpected error: {error:#}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(150) && elapsed < Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    drop(first_stream);
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn health_check_succeeds_through_reverse_tunnel() {
     let fixture =

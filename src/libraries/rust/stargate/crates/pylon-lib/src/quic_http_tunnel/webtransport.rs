@@ -42,11 +42,14 @@ async fn handle_webtransport_established_connection(
     app: TunnelServerApp,
 ) -> Result<()> {
     let mut builder = h3::server::builder();
+    // D-SG-17 (SRD SEC-L2-08): the CONNECT head is capped like every request head; request
+    // heads on the session's streams are capped by pool-link's WebTransport head reader (1 MiB).
     builder
         .enable_webtransport(true)
         .enable_extended_connect(true)
         .enable_datagram(true)
-        .max_webtransport_sessions(1);
+        .max_webtransport_sessions(1)
+        .max_field_section_size(stargate_protocol::protocol::MAX_REQUEST_HEAD_BYTES as u64);
     let mut h3_connection: h3::server::Connection<h3_quinn::Connection, bytes::Bytes> = builder
         .build(h3_quinn::Connection::new(connection.clone()))
         .await

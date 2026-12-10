@@ -36,7 +36,9 @@ mod attempt;
 mod body_inspection;
 #[cfg(test)]
 mod body_inspection_tests;
+mod deadline;
 mod diagnostics;
+mod inputs;
 mod request;
 #[cfg(test)]
 mod reservation_tests;
@@ -45,6 +47,7 @@ mod routing;
 #[cfg(test)]
 mod routing_method_drift_tests;
 mod run;
+mod scope;
 mod stateful;
 mod trace;
 mod unread_body;
@@ -53,13 +56,15 @@ pub(crate) use body_inspection::DEFAULT_PREFETCH_TIMEOUT;
 use body_inspection::inspect_request_body;
 pub(crate) use diagnostics::DebugConfig;
 use diagnostics::{debug_state, http_list_models};
+pub(crate) use inputs::{RequestInputMetrics, request_id_for_refusal};
 use request::{
     parse_proxy_request_inputs, reject_invalid_routing_algorithm,
     validate_load_balancer_request_requirements,
 };
 pub use retry::ProxyRetryConfig;
-use retry::{ReplayableRequestBody, retry_budget_deadline};
+use retry::{ReplayableRequestBody, retry_budget_deadline, retry_budget_ms};
 use run::{PreparedProxyRequest, ProxyRequestRun};
+pub(crate) use scope::RoutingScopes;
 use trace::{RequestTraceFields, proxy_openai_request_span, record_request_to_span};
 use unread_body::track_unread_body;
 use upstream::prepare_forwarded_headers;
@@ -228,6 +233,13 @@ pub struct ProxyAppState {
     /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05); `None`
     /// in tests without a control plane.
     pub(crate) discovery_debug: Option<crate::control_plane::DiscoveryDebugSource>,
+    /// Counters of the inputs Stargate fills in for callers that omit them (`inputs`): the
+    /// request ID (D-SG-02, SRD ING-04) and the input-token estimate and k1 salt (D-API-02, SRD
+    /// ING-11), plus the routing scope counters (D-SG-10, SRD SEL-02).
+    pub(crate) input_metrics: Arc<RequestInputMetrics>,
+    /// D-SG-10 (SRD SEL-02, UC-5): the pools' routing scopes from the issuer registry, when
+    /// `--enforce-routing-scope` is on; `None` filters nothing.
+    pub(crate) routing_scopes: Option<Arc<RoutingScopes>>,
 }
 
 pub fn make_router(app: ProxyAppState) -> Router {
@@ -278,10 +290,14 @@ async fn proxy_openai_request(
     endpoint: OpenAiProxyEndpoint,
 ) -> Response<Body> {
     let request_start = Instant::now();
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
+    // D-SG-02 (SRD ING-04): the caller's request ID, or a UUIDv7, before anything logs or
+    // forwards the request; echoed on whatever response this request gets.
+    let request_id = inputs::ensure_request_id(&mut parts.headers, &app.input_metrics);
     let (body, unread_body) = track_unread_body(body);
     let span = proxy_openai_request_span(&parts.headers);
-    async move {
+    span.record("request.id", request_id.to_str().unwrap_or_default());
+    let mut response = async move {
         // D-SG-23 (SRD RES-12): a replica that has not read the drain set and applied it to its
         // pools places nothing, also when probed directly past the Service (which `/readyz`
         // keeps away). Pools may still join meanwhile, so routing is ready the moment the drains
@@ -312,7 +328,9 @@ async fn proxy_openai_request(
         response
     }
     .instrument(span)
-    .await
+    .await;
+    inputs::echo_request_id(&mut response, &request_id);
+    response
 }
 
 /// Whether drains are on and the drain set is not enforced yet: not read, or read but not yet
@@ -335,7 +353,24 @@ fn prepare_proxy_request(
         .path_and_query()
         .map(|pq| pq.to_string())
         .unwrap_or_else(|| endpoint.path.to_string());
-    let request_inputs = parse_proxy_request_inputs(&parts.headers)?;
+    let mut request_inputs = parse_proxy_request_inputs(&parts.headers)?;
+    // D-SG-03 (SRD ING-09, OVL-04): the model's defaults, the one wait budget (the legacy
+    // `x-stargate-max-wait-ms` folded in) and the first-byte deadline.
+    let time_defaults = app
+        .lb_router
+        .request_time_defaults(&request_inputs.target.model_id);
+    let legacy_wait_budget_ms = retry_budget_ms(&parts.headers, &app.retry)?;
+    request_inputs.max_wait_ms = deadline::wait_budget_ms(
+        request_inputs.max_wait_ms,
+        legacy_wait_budget_ms,
+        time_defaults,
+    );
+    let first_byte_deadline = deadline::FirstByteDeadline::resolve(
+        request_start,
+        request_inputs.request_timeout_ms,
+        time_defaults,
+        app.quic_proxy.request_timeout(),
+    );
     let target = &request_inputs.target;
     let model_id = target.model_id.as_str();
 
@@ -352,6 +387,11 @@ fn prepare_proxy_request(
             request_slo_ms: request_inputs.request_slo_ms,
             cache_affinity_key_present: request_inputs.cache_affinity_key.is_some(),
         },
+    );
+    Span::current().record("request.timeout_ms", first_byte_deadline.timeout_ms);
+    Span::current().record(
+        "request.timeout_source",
+        first_byte_deadline.source.as_str(),
     );
 
     // Counted only once every request check below has passed.
@@ -394,7 +434,14 @@ fn prepare_proxy_request(
             })?
     };
     validate_load_balancer_request_requirements(lb_resolution.config(), &request_inputs)?;
-    let retry_deadline = retry_budget_deadline(&parts.headers, &app.retry, request_start)?;
+    // D-SG-03 (SRD ING-09), D-SG-14 (SRD SEL-09): no retry after the first-byte deadline, nor
+    // after the legacy retry budget.
+    let retry_deadline = Some(
+        retry_budget_deadline(&parts.headers, &app.retry, request_start)?
+            .map_or(first_byte_deadline.at, |legacy| {
+                legacy.min(first_byte_deadline.at)
+            }),
+    );
     let replay_body =
         ReplayableRequestBody::new(&parts.headers, body, app.retry.max_replay_body_bytes)?;
     if let Some((algorithm, outcome)) = accepted_expression {
@@ -402,18 +449,46 @@ fn prepare_proxy_request(
             .routing_expressions_total(&algorithm.to_string(), outcome.as_str())
             .inc();
     }
+    // D-SG-10 (SRD SEL-02), D-API-02 (SRD ING-11): the scope, from the authenticated upstream only.
+    let upstream_caller = parts
+        .extensions
+        .get::<crate::auth::upstream::UpstreamCaller>()
+        .cloned();
+    let routing_scope =
+        scope::RequestScope::from_request(&parts.headers, upstream_caller.is_some());
+    Span::current().record("request.routing_scope", routing_scope.name.as_str());
+    if app.routing_scopes.is_some()
+        && let Some(reason) = routing_scope.defaulted
+    {
+        app.input_metrics.record_routing_scope_defaulted(reason);
+    }
+    // D-API-02 (SRD ING-11): an estimate from `content-length` is counted here; one from the
+    // body is counted when `body_inspection` makes it.
+    app.input_metrics
+        .record_input_tokens(request_inputs.input_tokens_source);
+    Span::current().record(
+        "request.input_tokens_source",
+        request_inputs.input_tokens_source.as_str(),
+    );
 
+    let mut forwarded_headers = prepare_forwarded_headers(&parts.headers);
+    if request_inputs.input_tokens_source.is_estimate() {
+        inputs::forward_estimated_input_tokens(&mut forwarded_headers, request_inputs.input_tokens);
+    }
     Ok(PreparedProxyRequest {
         request_inputs,
         lb_resolution,
         endpoint_name: endpoint.name,
         method: parts.method,
         path_and_query,
-        forwarded_headers: prepare_forwarded_headers(&parts.headers),
+        forwarded_headers,
         retry_deadline,
         request_start,
         wait_budget_start: request_start,
         replay_body,
+        upstream_caller,
+        routing_scope,
+        first_byte_deadline,
     })
 }
 
@@ -500,7 +575,6 @@ pub(crate) mod test_support {
                 LoadBalancerRouter::from_config(&lb_config)
                     .expect("load balancer should initialize"),
             ),
-            metrics,
             pool_features: Default::default(),
             prefetch_timeout: super::body_inspection::DEFAULT_PREFETCH_TIMEOUT,
             routing_reservation_ttl_min: std::time::Duration::from_millis(1),
@@ -508,6 +582,10 @@ pub(crate) mod test_support {
             retry: ProxyRetryConfig::default(),
             debug_config: DebugConfig::default(),
             discovery_debug: None,
+            input_metrics: super::RequestInputMetrics::register(&metrics)
+                .expect("request input counters should register"),
+            routing_scopes: None,
+            metrics,
         }
     }
 

@@ -40,6 +40,11 @@
 //! - SDD 4.6, D-OBS-01 (SRD OBS-01, UC-6) and D-OBS-02 (SRD OBS-02): the
 //!   outcome is recorded on the request span and counted with bounded labels
 //!   (never a key, a session ID or a caller account).
+//! - SDD 3.1, D-API-02 (SRD ING-11): a request without `x-input-tokens` and
+//!   without `content-length` has its input tokens estimated from the body
+//!   read here (`inputs::InputTokensSource::Pending`), and a request without
+//!   `x-caller-account` has its key salted with the authenticated upstream
+//!   identity ([`caller_account_salt`]).
 //!
 //! The span field `routing.conversation_key.value` carries the request's
 //! `ck1` key (`ck1:<16 hex>`), the same value the pool receives as a header,
@@ -57,6 +62,7 @@
 //! | `first-turn-rendezvous`; chat completions, Responses, completions | up to 256 KiB + 1 byte | `ck1` (and stateful for Responses) |
 //! | `first-turn-rendezvous`; other endpoints | nothing | none; the session key comes from headers |
 //! | another algorithm, `stateful_requests: refuse`; Responses | up to 256 KiB + 1 byte | stateful only |
+//! | another algorithm, no `x-input-tokens` and no `content-length`; any endpoint | up to 256 KiB + 1 byte | none; the length is the input-token estimate |
 //! | another algorithm, `stateful_requests: pass` (the default); any endpoint | nothing | none |
 //!
 //! The algorithm is the resolved one: the model's configuration, an
@@ -85,11 +91,11 @@
 //!   Then the request is placed without inspection (`body_unavailable`,
 //!   unkeyed; the stateful scan is undetermined) and the rest of the body
 //!   streams in the first attempt as without a prefetch.
-//! - It never waits past the request's first-byte deadline: arrival plus the
-//!   response-head timeout (`--quic-request-timeout-ms`), which today also
-//!   ends an upload that stalls during an attempt. Reaching it answers
-//!   `504 upstream_timeout`, as that stalled attempt does, without placing
-//!   the request.
+//! - It never waits past the request's first-byte deadline (SDD D-SG-03,
+//!   `deadline`: arrival plus `x-request-timeout-ms`, the model default or
+//!   `--quic-request-timeout-ms`), which also ends an upload that stalls
+//!   during an attempt. Reaching it answers `504 upstream_timeout`, as that
+//!   stalled attempt does, without placing the request.
 //! - A body that fails to read (the client aborts, the framing breaks) is
 //!   answered with `502 upstream_unreachable`, what Stargate answers today
 //!   when the body fails during the attempt, and is never placed: Stargate
@@ -138,27 +144,30 @@
 //! caller account, the model and the body:
 //!
 //! - Endpoint: the route's path (`Endpoint::from_path`).
-//! - Caller account (the salt): the `x-caller-account` value as the spec
-//!   defines it, empty when absent. It is a trusted header from the
-//!   authenticated upstream (D-API-02) and the only source Stargate uses.
-//!   The routing key (`x-routing-key`) was not chosen: it scopes pools, not
+//! - Caller account (the salt, [`caller_account_salt`]): the
+//!   `x-caller-account` value as the spec defines it. It is a trusted header
+//!   from the authenticated upstream (D-API-02). Without it, the salt is the
+//!   authenticated upstream identity (D-SEC-01, `auth::upstream::UpstreamCaller`,
+//!   `<cluster>/<namespace>/<service account>`), as SDD D-API-02 decides, and
+//!   with upstream authentication off (development) the empty string. Both
+//!   defaults are counted (`stargate_caller_account_defaulted_total`). The
+//!   routing key (`x-routing-key`) was not chosen: it scopes pools, not
 //!   callers, many accounts share one, and it already enters the rendezvous
 //!   ranking of `first-turn-rendezvous`; as the salt it would also make
 //!   Stargate's keys differ from every other implementation of the spec
 //!   (D-SG-31: the gateway can compute the same key from the golden
-//!   vectors). The authenticated upstream caller of D-SEC-01
-//!   (`auth::upstream::UpstreamCaller`) was not chosen either: it is the
-//!   gateway's service account, one value for every request, and it is
-//!   absent when ingress authentication is off. A value that is not UTF-8
-//!   gives no key (`invalid_caller_account`), since the spec's salt is UTF-8.
+//!   vectors, given the salt above). A value that is not UTF-8 gives no key
+//!   (`invalid_caller_account`), since the spec's salt is UTF-8.
 //! - Model: the `x-model` value (`RoutingTargetKey::model_id`); the body's
 //!   `model` member is not read.
 //! - Body: the prefetched bytes, exactly as received.
 //!
-//! Design note (D-SG-11): until the gateway sends `x-caller-account`, every
-//! key has the empty salt, so callers with identical first turns of one
-//! model share a home pool. The bounded load of D-SG-12 limits the hot key;
-//! placement stays correct.
+//! Design note (D-SG-11, D-API-02): until the gateway sends
+//! `x-caller-account`, every key of one gateway identity has the same salt,
+//! so callers with identical first turns of one model share a home pool. The
+//! bounded load of D-SG-12 limits the hot key; placement stays correct. The
+//! upstream identity as the salt only separates the key spaces of different
+//! gateways (for example an EC and a non-EC gateway account).
 //!
 //! # Affinity precedence (D-SG-32)
 //!
@@ -269,6 +278,9 @@ use dynamo_pool_link::names::Feature;
 use tracing::{Span, debug};
 use xxhash_rust::xxh3::Xxh3;
 
+use super::inputs::{
+    CallerAccountSalt, InputTokensSource, estimate_input_tokens, forward_estimated_input_tokens,
+};
 use super::retry::PrefetchOutcome;
 use super::run::PreparedProxyRequest;
 use super::stateful::{self, StatefulScan, Undetermined};
@@ -422,16 +434,22 @@ impl PlacementKey {
 /// `ck1_endpoint` is the route's `ck1` endpoint (`None` for routes without
 /// a key); `body` is the prefetched body (`None` when it could not be read);
 /// `headers` are the headers forwarded to the pool; `model` is the `x-model`
-/// value. See the module docs for the inputs and the precedence.
+/// value; `salt` is [`caller_account_salt`] of the same headers. See the
+/// module docs for the inputs and the precedence.
 pub(super) fn placement_key(
     ck1_endpoint: Option<Endpoint>,
     body: Option<&[u8]>,
     headers: &HeaderMap,
     model: &str,
+    salt: &CallerAccountSalt<'_>,
 ) -> PlacementKey {
-    let caller_account = headers
-        .get(HEADER_CALLER_ACCOUNT)
-        .map_or(&b""[..], |value| value.as_bytes());
+    let caller_account = match salt {
+        CallerAccountSalt::Header => headers
+            .get(HEADER_CALLER_ACCOUNT)
+            .map_or(&b""[..], |value| value.as_bytes()),
+        CallerAccountSalt::UpstreamIdentity(identity) => identity.as_bytes(),
+        CallerAccountSalt::None => b"",
+    };
     let mut turn = Turn::Unknown;
     let result = match (ck1_endpoint, body, std::str::from_utf8(caller_account)) {
         (None, _, _) => KeyResult::UnsupportedEndpoint,
@@ -468,6 +486,25 @@ pub(super) fn placement_key(
             turn,
             ..PlacementKey::none(result)
         },
+    }
+}
+
+// D-API-02 (SRD ING-11), D-SG-11 (SRD SEL-15): the caller's account, else the authenticated
+// upstream identity, else nothing.
+/// The salt of the request's conversation key: `x-caller-account` when the caller sent one
+/// (even empty, as the `ck1` spec reads it), else `upstream_identity` (the identity of the
+/// upstream `auth::upstream` verified), else none (development, without upstream
+/// authentication).
+pub(super) fn caller_account_salt<'a>(
+    headers: &HeaderMap,
+    upstream_identity: Option<&'a str>,
+) -> CallerAccountSalt<'a> {
+    if headers.contains_key(HEADER_CALLER_ACCOUNT) {
+        CallerAccountSalt::Header
+    } else if let Some(identity) = upstream_identity {
+        CallerAccountSalt::UpstreamIdentity(identity)
+    } else {
+        CallerAccountSalt::None
     }
 }
 
@@ -533,18 +570,24 @@ pub(super) async fn inspect_request_body(
     // stateful request.
     let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path
         && (refuse_stateful || keyed_algorithm);
+    // D-API-02 (SRD ING-11): no `x-input-tokens` and no declared length: the input-token
+    // estimate needs the body.
+    let estimates_input_tokens =
+        request.request_inputs.input_tokens_source == InputTokensSource::Pending;
     // D-PERF-01 (SRD PER-01): everything else pays nothing and is handled exactly as
     // before: no read before placement, no scan.
-    if !keyed_algorithm && !stateful_check {
+    if !keyed_algorithm && !stateful_check && !estimates_input_tokens {
         return Ok(());
     }
     let ck1_endpoint = keyed_algorithm
         .then(|| Endpoint::from_path(endpoint.path))
         .flatten();
-    let reads_body = stateful_check || ck1_endpoint.is_some();
+    let scans_body = stateful_check || ck1_endpoint.is_some();
+    let reads_body = scans_body || estimates_input_tokens;
     let span = Span::current();
     if reads_body {
-        let (deadline, request_deadline) = prefetch_deadline(app, request.request_start);
+        let (deadline, request_deadline) =
+            prefetch_deadline(app, request.request_start, request.first_byte_deadline.at);
         let outcome = request.replay_body.prefetch(PREFETCH_BYTES, deadline).await;
         // D-PERF-01 (SRD PER-01): the upload is not charged to the wait for capacity.
         request.wait_budget_start = Instant::now();
@@ -577,6 +620,9 @@ pub(super) async fn inspect_request_body(
             );
             return Err(ProxyRequestError::Status(status).into_response());
         }
+    }
+    if estimates_input_tokens {
+        estimate_input_tokens_from_body(app, request, &span);
     }
     let scan_started = Instant::now();
 
@@ -642,33 +688,78 @@ pub(super) async fn inspect_request_body(
             // by a key, and it always continues a conversation.
             PlacementKey::stateful()
         } else {
-            placement_key(
+            let upstream_identity = request
+                .upstream_caller
+                .as_ref()
+                .map(crate::auth::upstream::UpstreamCaller::identity);
+            let salt =
+                caller_account_salt(&request.forwarded_headers, upstream_identity.as_deref());
+            let key = placement_key(
                 ck1_endpoint,
                 request.replay_body.prefetched(),
                 &request.forwarded_headers,
                 &request.request_inputs.target.model_id,
-            )
+                &salt,
+            );
+            // D-API-02 (SRD ING-11): a key made with a defaulted salt is counted.
+            if key.value.is_some() {
+                app.input_metrics.record_caller_account(&salt);
+            }
+            key
         };
         apply_placement_key(request, &key);
         record_placement_key(app, &request.request_inputs.target, &key, &span);
     }
-    if reads_body {
+    if scans_body {
         observe_scan_time(app, &request.request_inputs.target, scan_started, &span);
     }
     Ok(())
 }
 
+// D-API-02 (SRD ING-11): the input-token estimate from the body read before placement.
+/// Replaces a `Pending` input-token count with the estimate from the bytes the prefetch read:
+/// `Body` when they are the whole body, else `BodyPrefix` (the body goes on past the window,
+/// or the rest did not arrive before the prefetch deadline), a lower bound. Forwarded as
+/// `x-input-tokens`, counted and recorded on the request span.
+fn estimate_input_tokens_from_body(
+    app: &ProxyAppState,
+    request: &mut PreparedProxyRequest,
+    span: &Span,
+) {
+    // The head read so far: kept even when the replay buffer dropped it (a replay limit under
+    // the window), so the estimate is never 0 for a body that sent bytes.
+    let (bytes, source) = match request.replay_body.prefetched() {
+        Some(head) if head.len() < PREFETCH_BYTES => (head.len(), InputTokensSource::Body),
+        _ => (
+            request.replay_body.prefetched_len(),
+            InputTokensSource::BodyPrefix,
+        ),
+    };
+    let inputs = &mut request.request_inputs;
+    inputs.input_tokens = estimate_input_tokens(bytes as u64);
+    inputs.input_tokens_source = source;
+    forward_estimated_input_tokens(&mut request.forwarded_headers, inputs.input_tokens);
+    app.input_metrics.record_input_tokens(source);
+    span.record("request.input_tokens", inputs.input_tokens);
+    span.record("request.input_tokens_source", source.as_str());
+}
+
 // D-PERF-01 (SRD PER-01): the prefetch's own deadline, capped at the request's.
+// D-SG-03 (SRD ING-09): the request's deadline is its first-byte deadline.
 /// When the prefetch stops waiting for the body, and the request's
 /// first-byte deadline.
 ///
 /// The prefetch waits at most `ProxyAppState::prefetch_timeout` from the
-/// request's arrival, and never past `request_start` plus the response-head
-/// timeout (`--quic-request-timeout-ms`): today a request whose upload
+/// request's arrival, and never past `request_deadline`, the request's
+/// first-byte deadline (`deadline::FirstByteDeadline`: `x-request-timeout-ms`,
+/// the model default or `--quic-request-timeout-ms`): a request whose upload
 /// stalls during an attempt gets `504` at that point, and so does one whose
 /// upload stalls in the prefetch.
-pub(super) fn prefetch_deadline(app: &ProxyAppState, request_start: Instant) -> (Instant, Instant) {
-    let request_deadline = request_start + app.quic_proxy.request_timeout();
+pub(super) fn prefetch_deadline(
+    app: &ProxyAppState,
+    request_start: Instant,
+    request_deadline: Instant,
+) -> (Instant, Instant) {
     let own = request_start + app.prefetch_timeout;
     (own.min(request_deadline), request_deadline)
 }
@@ -783,6 +874,7 @@ mod tests {
             Some(body.as_bytes()),
             headers,
             MODEL,
+            &caller_account_salt(headers, None),
         )
     }
 
@@ -872,12 +964,25 @@ mod tests {
             (HEADER_CLAUDE_CODE_AGENT_ID, "agent-2"),
         ]);
         assert_eq!(
-            placement_key(None, None, &agent, MODEL).value,
+            placement_key(
+                None,
+                None,
+                &agent,
+                MODEL,
+                &caller_account_salt(&agent, None)
+            )
+            .value,
             Some(session_placement_key(b"", MODEL, "agent-2"))
         );
 
         // Endpoints without ck1 use the session key without reading the body.
-        let messages = placement_key(None, None, &session, MODEL);
+        let messages = placement_key(
+            None,
+            None,
+            &session,
+            MODEL,
+            &caller_account_salt(&session, None),
+        );
         assert_eq!(messages.source, KeySource::Session);
         assert_eq!(messages.result, KeyResult::UnsupportedEndpoint);
         assert_eq!(messages.value, key.value);
@@ -891,11 +996,23 @@ mod tests {
                 KeyResult::NoKey(NoKey::ToolCallBeforeUser),
             ),
             (
-                placement_key(None, None, &HeaderMap::new(), MODEL),
+                placement_key(
+                    None,
+                    None,
+                    &HeaderMap::new(),
+                    MODEL,
+                    &CallerAccountSalt::None,
+                ),
                 KeyResult::UnsupportedEndpoint,
             ),
             (
-                placement_key(Some(Endpoint::Responses), None, &HeaderMap::new(), MODEL),
+                placement_key(
+                    Some(Endpoint::Responses),
+                    None,
+                    &HeaderMap::new(),
+                    MODEL,
+                    &CallerAccountSalt::None,
+                ),
                 KeyResult::BodyUnavailable,
             ),
             (
@@ -906,6 +1023,64 @@ mod tests {
         ] {
             assert_eq!(key, PlacementKey::none(result));
         }
+    }
+
+    // D-API-02 (SRD ING-11), D-SG-11 (SRD SEL-15): the caller's account wins, even empty; without
+    // it the authenticated upstream identity is the salt, and without that the salt is empty.
+    #[test]
+    fn the_salt_is_the_caller_account_else_the_upstream_identity() {
+        let caller = headers(&[(HEADER_CALLER_ACCOUNT, "acct-1")]);
+        let empty = headers(&[(HEADER_CALLER_ACCOUNT, "")]);
+        let none = HeaderMap::new();
+        let gateway = Some("us-east-a/llm-gateway/gateway");
+        assert_eq!(
+            caller_account_salt(&caller, gateway),
+            CallerAccountSalt::Header
+        );
+        assert_eq!(
+            caller_account_salt(&empty, gateway),
+            CallerAccountSalt::Header
+        );
+        assert_eq!(
+            caller_account_salt(&none, gateway),
+            CallerAccountSalt::UpstreamIdentity("us-east-a/llm-gateway/gateway")
+        );
+        assert_eq!(caller_account_salt(&none, None), CallerAccountSalt::None);
+
+        let salted = placement_key(
+            Some(Endpoint::ChatCompletions),
+            Some(FIRST_TURN.as_bytes()),
+            &none,
+            MODEL,
+            &caller_account_salt(&none, gateway),
+        );
+        let as_header = chat_key(
+            FIRST_TURN,
+            &headers(&[(HEADER_CALLER_ACCOUNT, "us-east-a/llm-gateway/gateway")]),
+        );
+        assert_eq!(
+            salted.ck1, as_header.ck1,
+            "the identity is the salt, as the header would be"
+        );
+        assert_ne!(salted.ck1, chat_key(FIRST_TURN, &none).ck1);
+
+        let session = headers(&[(HEADER_SESSION_ID, "sess-1")]);
+        let session_key = placement_key(
+            None,
+            None,
+            &session,
+            MODEL,
+            &caller_account_salt(&session, gateway),
+        );
+        assert_eq!(
+            session_key.value,
+            Some(session_placement_key(
+                b"us-east-a/llm-gateway/gateway",
+                MODEL,
+                "sess-1"
+            )),
+            "session keys use the same salt"
+        );
     }
 
     // D-SG-31 (SRD SVC-04): the spec's salt is UTF-8; any other value gives no ck1, while the

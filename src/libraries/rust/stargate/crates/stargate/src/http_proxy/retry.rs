@@ -271,15 +271,13 @@ pub(super) fn should_release_queue_mismatch_reservation(
             == Some(RETRY_REASON_QUEUE_ESTIMATE_MISMATCH)
 }
 
-// D-SG-14 (SRD SEL-09): the request's deadline for retries, from `x-stargate-max-wait-ms`
-// counted from arrival. Design note: attempts are not given the remaining budget (the header is
-// a control header and is not forwarded), and without it retries have no deadline.
-/// The instant after which a failed attempt is not retried, or `None` without the header.
-pub(super) fn retry_budget_deadline(
+/// The legacy retry budget `x-stargate-max-wait-ms` (name set by
+/// `--request-retry-budget-header`), in milliseconds; `None` without the header. An unparsable
+/// value is a `400`.
+pub(super) fn retry_budget_ms(
     headers: &HeaderMap,
     retry: &ProxyRetryConfig,
-    request_start: Instant,
-) -> Result<Option<Instant>, StatusCode> {
+) -> Result<Option<u64>, StatusCode> {
     let Some(header_value) = retry
         .request_retry_budget_ms_header
         .as_ref()
@@ -287,16 +285,30 @@ pub(super) fn retry_budget_deadline(
     else {
         return Ok(None);
     };
-    let budget_ms = header_value
+    header_value
         .to_str()
         .map_err(|_| StatusCode::BAD_REQUEST)?
         .trim()
         .parse::<u64>()
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    request_start
-        .checked_add(Duration::from_millis(budget_ms))
         .map(Some)
-        .ok_or(StatusCode::BAD_REQUEST)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+// D-SG-14 (SRD SEL-09): the request's deadline for retries, from `x-stargate-max-wait-ms`
+// counted from arrival.
+// D-SG-03 (SRD ING-09, OVL-04): capped at the 60 s wait cap like every wait budget; the
+// first-byte deadline bounds retries too (`deadline`, applied by the caller).
+/// The instant after which a failed attempt is not retried because of the legacy retry budget,
+/// or `None` without the header.
+pub(super) fn retry_budget_deadline(
+    headers: &HeaderMap,
+    retry: &ProxyRetryConfig,
+    request_start: Instant,
+) -> Result<Option<Instant>, StatusCode> {
+    Ok(retry_budget_ms(headers, retry)?.map(|budget_ms| {
+        request_start
+            + Duration::from_millis(budget_ms.min(super::routing::ROUTING_RETRY_MAX_WAIT_MS))
+    }))
 }
 
 pub(super) fn retry_budget_has_remaining(deadline: Option<Instant>) -> bool {
@@ -568,6 +580,45 @@ mod tests {
 
     // D-SG-04 (SRD ING-08, SEL-08): a draining pool proxy replica's refusal is retried on a
     // sibling replica of the same pool before any other pool; other reasons still leave the pool.
+    // D-SG-03 (SRD ING-09): a pool proxy's deadline refusal (Pylon: retryable 504,
+    // `queue_deadline`, sent when its clock says the deadline passed) moves the request to another
+    // pool while Stargate's own deadline has time left, and ends it once that has passed.
+    #[test]
+    fn a_pool_deadline_refusal_fails_over_within_stargates_deadline() {
+        let retry = ProxyRetryConfig::default();
+        let refusal = dynamo_pool_link::refusal::Refusal::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            dynamo_pool_link::refusal::RetryReason::QueueDeadline,
+        )
+        .response(Some("req-1"), None);
+        assert_eq!(
+            decide_upstream_response_retry(
+                refusal.status,
+                &refusal.headers,
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Retry(UpstreamRetry::AlternateCluster(
+                "queue_deadline".to_string()
+            ))
+        );
+        assert_eq!(
+            decide_upstream_response_retry(
+                refusal.status,
+                &refusal.headers,
+                &retry,
+                false,
+                0,
+                ReplayReadiness::Ready,
+            ),
+            RetryDecision::Final(FinalRetryDisposition::Exhausted(
+                "retry_budget_exhausted".to_string()
+            ))
+        );
+    }
+
     #[test]
     fn draining_refusal_retries_a_sibling_before_another_pool() {
         let retry = ProxyRetryConfig::default();
@@ -780,6 +831,25 @@ mod tests {
 
         let deadline = retry_budget_deadline(&headers, &retry, Instant::now()).unwrap();
         assert!(retry_budget_has_remaining(deadline));
+    }
+
+    // D-SG-03 (SRD ING-09, OVL-04): the legacy budget is capped at the 60 s wait cap.
+    #[test]
+    fn retry_budget_header_is_capped_at_the_wait_cap() {
+        let retry = ProxyRetryConfig::default();
+        let start = Instant::now();
+        for (value, expected_ms) in [
+            ("250", 250),
+            ("60000", 60_000),
+            ("600000", 60_000),
+            ("18446744073709551615", 60_000),
+        ] {
+            assert_eq!(
+                retry_budget_deadline(&budget_headers(value), &retry, start),
+                Ok(Some(start + Duration::from_millis(expected_ms))),
+                "{value}"
+            );
+        }
     }
 
     #[test]

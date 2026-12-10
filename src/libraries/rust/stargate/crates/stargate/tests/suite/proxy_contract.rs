@@ -2059,30 +2059,38 @@ async fn embeddings_missing_model_header_returns_400() {
     .await;
 }
 
+// D-API-02 (SRD ING-11): a request without `x-input-tokens` is served with an estimate from its
+// declared length (43 bytes: 11 tokens), which reaches the engine through Pylon, whose tunnel
+// contract requires the header. Before L2 this was a 400.
 #[tokio::test]
-async fn embeddings_missing_input_tokens_returns_400_without_upstream() {
+async fn embeddings_without_input_tokens_are_served_with_an_estimate() {
     let mut fixture = ProxyFixture::start("test-sg-embeddings-no-input-tokens").await;
     let (_, capture) = fixture
-        .add_embeddings_backend("embedding-no-input-inst", r#"{"unexpected":true}"#)
+        .add_embeddings_backend("embedding-no-input-inst", r#"{"estimated":true}"#)
         .await;
 
     let http_client = reqwest::Client::new();
     let stargate_url = format!("http://{}/v1/embeddings", fixture.http_addr);
+    let body = r#"{"model":"embedding-model","input":"hello"}"#;
+    assert_eq!(body.len(), 43);
     let resp = http_client
         .post(&stargate_url)
         .header("x-model", "embedding-model")
         .header("x-request-id", "req-embedding-no-input-tokens")
         .header("content-type", "application/json")
-        .body(r#"{"model":"embedding-model","input":"hello"}"#)
+        .body(body)
         .send()
         .await
         .expect("embedding request failed");
 
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(
-        capture.lock().expect("capture mutex poisoned").is_none(),
-        "embeddings upstream must not run without x-input-tokens"
-    );
+    assert_eq!(resp.status(), StatusCode::OK);
+    let captured = capture
+        .lock()
+        .expect("capture mutex poisoned")
+        .clone()
+        .expect("the embeddings upstream runs with an estimate");
+    assert_eq!(captured.input_tokens_header.as_deref(), Some("11"));
+    assert_eq!(captured.body, Bytes::from_static(body.as_bytes()));
 
     fixture.shutdown().await;
 }
@@ -2184,6 +2192,9 @@ async fn assert_missing_model_rejected(
 
 // D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): the required inputs (request ID, model, input
 // tokens) are enforced on every supported endpoint.
+// D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): `x-model` is the only required header (400 without
+// it); a request without `x-request-id` or `x-input-tokens` is served with Stargate's defaults (a
+// UUIDv7, and an estimate from the body length). Both used to be 400.
 #[tokio::test]
 async fn supported_endpoint_required_proxy_headers_are_enforced() {
     let mut fixture = ProxyFixture::start("test-sg-required-headers").await;
@@ -2231,11 +2242,18 @@ async fn supported_endpoint_required_proxy_headers_are_enforced() {
                 .send()
                 .await
                 .expect("required header request failed");
+            let expected = if missing_header == "x-model" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::OK
+            };
             assert_eq!(
                 resp.status(),
-                StatusCode::BAD_REQUEST,
-                "{endpoint} missing {missing_header} should return 400"
+                expected,
+                "{endpoint} missing {missing_header}"
             );
+            assert!(resp.headers().contains_key("x-request-id"));
+            let _ = resp.bytes().await;
         }
     }
 
@@ -3838,6 +3856,8 @@ async fn pulsar_missing_cache_affinity_header_returns_400() {
         .await;
 }
 
+// D-API-02 (SRD ING-11): a model whose configuration sets `require_input_tokens` keeps refusing a
+// request without `x-input-tokens`; other models estimate it.
 #[tokio::test]
 async fn pulsar_missing_input_tokens_header_returns_400() {
     PulsarHeaderFixture::start("test-sg-pulsar-missing-input")
@@ -3846,7 +3866,8 @@ async fn pulsar_missing_input_tokens_header_returns_400() {
         .await;
 }
 
-// D-SG-03 (SRD ING-09): the first-byte deadline (`--quic-request-timeout-ms`) answers 504.
+// D-SG-03 (SRD ING-09): the first-byte deadline (here `--quic-request-timeout-ms`, without a
+// header or model default) answers 504.
 // D-SG-05 (SRD ING-10): the timed-out attempt is abandoned and the engine request cancelled
 // within the slow engine's remaining time (about 600 ms here).
 #[tokio::test]
@@ -4394,11 +4415,14 @@ async fn exercise_decision_route_contract(
     backend.task.abort();
 }
 
+// D-API-02 (SRD ING-11), D-SG-02 (SRD ING-04): on the decision routes too, only a missing
+// `x-model` is refused before the upstream; without `x-input-tokens` or `x-request-id` the request
+// is served with Stargate's defaults.
 #[tokio::test]
 async fn decision_routes_enforce_required_headers_without_upstream_call() {
     let mut fixture = ProxyFixture::start("test-sg-decision-headers").await;
     for (path, model) in DECISION_ROUTES {
-        let backend = start_decision_backend(path).await;
+        let mut backend = start_decision_backend(path).await;
         register_http_backend(
             &mut fixture,
             &format!("decision-headers-{}", &path[4..]),
@@ -4426,21 +4450,30 @@ async fn decision_routes_enforce_required_headers_without_upstream_call() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "{path} without {missing}"
-            );
-            assert_eq!(
-                response_header(&response, "x-stargate-error-code"),
-                Some("invalid_request"),
-                "{path} without {missing}"
-            );
+            if missing == "x-model" {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{path} without {missing}"
+                );
+                assert_eq!(
+                    response_header(&response, "x-stargate-error-code"),
+                    Some("invalid_request"),
+                    "{path} without {missing}"
+                );
+            } else {
+                assert!(
+                    response.status().is_success(),
+                    "{path} without {missing}: {}",
+                    response.status()
+                );
+                backend.captures.recv().await.unwrap();
+            }
         }
         assert_eq!(
             backend.hits.load(Ordering::SeqCst),
-            0,
-            "{path}: upstream must not run when a required header is missing"
+            2,
+            "{path}: upstream runs only for the requests with a model"
         );
         backend.task.abort();
     }

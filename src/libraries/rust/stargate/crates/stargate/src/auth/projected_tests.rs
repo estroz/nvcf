@@ -1017,6 +1017,8 @@ async fn routing_inputs_are_read_only_from_an_authenticated_upstream() {
         refused.headers()["x-stargate-error-code"],
         "unauthenticated"
     );
+    // D-SG-02 (SRD ING-04): the refusal and the routed answer both carry the request ID.
+    assert_eq!(refused.headers()["x-request-id"], "req-ingress");
     let routed = request(Some(&gateway)).await.unwrap();
     assert_eq!(routed.status(), StatusCode::NOT_FOUND);
     assert_eq!(
@@ -1024,6 +1026,7 @@ async fn routing_inputs_are_read_only_from_an_authenticated_upstream() {
         "no_eligible_candidates",
         "an authenticated request is routed"
     );
+    assert_eq!(routed.headers()["x-request-id"], "req-ingress");
 }
 
 // D-SEC-01 (SRD SEC-L2-01), D-API-02 (SRD SEC-L2-07): the ingress accepts only the gateway's
@@ -1086,6 +1089,13 @@ async fn upstream_auth_guards_inference_routes() {
     assert_eq!(
         missing.headers()["x-stargate-error-code"],
         "unauthenticated"
+    );
+    // D-SG-02 (SRD ING-04): a refused request that sent no ID gets a UUIDv7 on the refusal.
+    let created = missing.headers()["x-request-id"].to_str().unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(created).unwrap().get_version_num(),
+        7,
+        "{created}"
     );
     assert_eq!(
         call("/v1/chat/completions", Some(&pool_token))

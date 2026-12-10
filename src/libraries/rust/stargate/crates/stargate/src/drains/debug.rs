@@ -17,11 +17,13 @@
 //! its attributes, drain, completion and capacity, and per model the share drained.
 //!
 //! Implements the drain part of SDD 3.8, D-API-06 (SRD OBS-05) and the completion and impact
-//! reporting of SDD 3.4, D-SG-23 (SRD SLO-07, MDL-20, UC-3). `/debug/state` stands in for the
-//! operator read API in the POC; it is behind `--require-upstream-auth` when that is set
-//! (D-SEC-09). The `pools` list carries what a drain selector matches (cluster, region, routing
+//! reporting of SDD 3.4, D-SG-23 (SRD SLO-07, MDL-20, UC-3). `/debug/state` is the per-replica
+//! inspection part of the operator read API, on the restricted listener (`operator_api`,
+//! D-SEC-09). The `pools` list carries what a drain selector matches (cluster, region, routing
 //! key, models), so an impact check (SDD 5, D-DEP-17) can evaluate a proposed entry against it
-//! and add up the capacity it would remove.
+//! and add up the capacity it would remove; the same per-model impact ([`model_impact`]) is
+//! exported as metrics (`operator_api::pool_metrics`), which the impact check reads from the
+//! global metrics view.
 //!
 //! Semantics:
 //! - `pools` lists every pool in this replica's view (members, or its lease running) and the
@@ -65,7 +67,7 @@ use serde::Serialize;
 
 use super::entry::rfc3339;
 use super::{DrainSourceKind, unix_now_ms};
-use crate::routing_state::StargateState;
+use crate::routing_state::{PoolReport, StargateState};
 
 /// `/debug/state` `drains`.
 #[derive(Clone, Debug, Serialize)]
@@ -211,29 +213,12 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
             }
         })
         .collect();
-    let mut models: BTreeMap<String, ModelTotals> = BTreeMap::new();
-    let pools = state
-        .pools()
-        .pool_reports()
+    let reports = state.pools().pool_reports();
+    let models = model_impact(&reports);
+    let pools = reports
         .into_iter()
         .map(|report| {
             let draining = report.drain.is_some();
-            if report.members > 0 {
-                for model in &report.known.models {
-                    let totals = models.entry(model.clone()).or_default();
-                    let capacity = report
-                        .capacity_input_tps
-                        .get(model)
-                        .copied()
-                        .unwrap_or_default();
-                    totals.pools += 1;
-                    totals.capacity += capacity;
-                    if draining {
-                        totals.pools_draining += 1;
-                        totals.capacity_draining += capacity;
-                    }
-                }
-            }
             let complete = report
                 .drain
                 .as_ref()
@@ -258,7 +243,43 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
             }
         })
         .collect();
-    let models = models
+    DrainsDebug {
+        enabled: drains.is_enabled(),
+        synced: drains.is_synced(),
+        enforced: drains.is_enforced(),
+        sources,
+        entries,
+        pools,
+        models,
+        models_without_capacity: state.pools().models_without_capacity(),
+    }
+}
+
+// D-SG-23 (SRD MDL-20), D-API-06 (SRD OBS-05): the per-model impact, shared by `/debug/state`
+// and the operator metrics (`operator_api`), so both report the same numbers.
+/// Per model served by a pool with a connected member: those pools, the draining ones, their
+/// summed input capacity (pools without a fresh value count 0) and the drained shares. Sorted
+/// by model.
+pub(crate) fn model_impact(reports: &[PoolReport]) -> Vec<ModelDebug> {
+    let mut models: BTreeMap<String, ModelTotals> = BTreeMap::new();
+    for report in reports.iter().filter(|report| report.members > 0) {
+        let draining = report.drain.is_some();
+        for model in &report.known.models {
+            let totals = models.entry(model.clone()).or_default();
+            let capacity = report
+                .capacity_input_tps
+                .get(model)
+                .copied()
+                .unwrap_or_default();
+            totals.pools += 1;
+            totals.capacity += capacity;
+            if draining {
+                totals.pools_draining += 1;
+                totals.capacity_draining += capacity;
+            }
+        }
+    }
+    models
         .into_iter()
         .map(|(model, totals)| ModelDebug {
             model,
@@ -270,17 +291,7 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
             capacity_input_tps_draining: totals.capacity_draining,
             drained_capacity_share: share(totals.capacity_draining, totals.capacity),
         })
-        .collect();
-    DrainsDebug {
-        enabled: drains.is_enabled(),
-        synced: drains.is_synced(),
-        enforced: drains.is_enforced(),
-        sources,
-        entries,
-        pools,
-        models,
-        models_without_capacity: state.pools().models_without_capacity(),
-    }
+        .collect()
 }
 
 /// `part / whole`, `None` when `whole` is not positive.

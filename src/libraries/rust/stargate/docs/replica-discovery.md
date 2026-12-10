@@ -342,16 +342,51 @@ A report at that limit may have been cut short, so its pool is listed as
 `truncated: true` with no gap and a gauge of 0, instead of every unreported
 replica being reported missing.
 
+### Announcement and Tunnels
+
+The same evaluation compares, per pool, its announcement on this replica
+(members: replicas whose `poolHello` was accepted) with its open serving
+tunnels on this replica (counted from the v2 handshake until the tunnel
+closes, announced or not; `routing_state/pool_tunnels.rs`). When one has been
+present without the other for longer than the split grace, the pool is reported
+with a kind:
+
+- `announcement_without_tunnels`: members but no serving tunnel, so no request
+  reaches the pool from this replica (for example the relay reaches the replica
+  and the proxies do not);
+- `tunnels_without_announcement`: serving tunnels but no member, so the pool is
+  not routable here (for example the proxies reach the replica and the relay
+  does not, or the pool's hello is refused).
+
+Each reported pool and kind is the gauge
+`stargate_pool_coverage_split{pool_id, kind}` (1 while reported, removed when it
+clears), a `warn` log line when it is first reported (with the member and
+tunnel counts) and an `info` line when it clears. `/debug/state`
+`replica_discovery.coverage.splits` lists every disagreement with `members`,
+`tunnels`, `for_ms` and `reported`, also while it is still within the grace.
+
+The split grace is `--pool-coverage-grace-ms` plus `--pool-lease-ms` (60 s by
+default; `split_grace_ms` in `/debug/state`). A split may legitimately last up to
+one lease: after a withdrawal, a session that is no longer a member keeps its
+tunnel open for up to a lease before it closes. With the coverage grace alone,
+which equals the default lease, every withdrawal would be reported.
+
+While a pool proxy's serving tunnel also carries its control stream (protocols
+2 and 3), a member always has a tunnel, and a tunnel whose `poolHello` is not
+accepted within the connect timeout is closed, so a report needs a fault that
+outlasts the grace (a proxy that keeps redialing with a refused hello, for
+example). The check is built for the separate relay (protocol 4), where the
+relay's control connection and the proxies' tunnels are separate. Tunnels of
+registration-stream pools (v1 handshakes) are not counted.
+
 `/debug/state` also shows the list (`replica_discovery.list`: every replica
 with its source, this region's and each remote source's state, whether the
 environment view is served yet, and duplicate IDs).
 
-`/debug/state` lists pool IDs (in `replica_discovery.coverage`). That is
-acceptable because, with `--require-upstream-auth` (which the production check
-requires), it needs the gateway token like every route except the probes. In
-development without upstream auth it shows pool IDs to anyone who can reach
-the HTTP listener, as it already shows active models and as the metrics port
-already labels them. SDD D-API-06 moves it to a restricted listener.
+`/debug/state` lists pool IDs (in `replica_discovery.coverage`). It is served
+only on the restricted operator listener (`--debug-listen-addr`, loopback by
+default, SDD D-API-06), so only someone who may port-forward to the Pod reads
+it; the production check rejects a non-loopback address.
 
 ## Command-Line Options
 
@@ -366,7 +401,7 @@ already labels them. SDD D-API-06 moves it to a restricted listener.
 | `--watch-client-ca-cert-path` | `STARGATE_WATCH_CLIENT_CA_CERT_PATH` | platform roots | Trust roots for `https` seeds |
 | `--follow-peer-replica-state` | `STARGATE_FOLLOW_PEER_REPLICA_STATE` | `true` | Read local peers' own entries |
 | `--follow-remote-regions` | `STARGATE_FOLLOW_REMOTE_REGIONS` | `true` | Read the other regions' lists |
-| `--pool-coverage-grace-ms` | `STARGATE_POOL_COVERAGE_GRACE_MS` | `30000` | Coverage grace |
+| `--pool-coverage-grace-ms` | `STARGATE_POOL_COVERAGE_GRACE_MS` | `30000` | Coverage grace for unreached replicas; announcement and tunnel splits wait this plus `--pool-lease-ms` |
 | `--remote-region` | `STARGATE_REMOTE_REGIONS` | none | `REGION=URL`: another region's seed, followed for the v2 environment list; requires `--region` (repeatable) |
 | `--remote-regions-startup-wait-ms` | `STARGATE_REMOTE_REGIONS_STARTUP_WAIT_MS` | `10000` | Longest hold of the environment list for unread regions after startup; clamped to two `--watch-heartbeat-ms` |
 | `--max-unauthenticated-watches` | `STARGATE_MAX_UNAUTHENTICATED_WATCHES` | unset: uncapped without the registry, 1024 in the v1 migration mode | Concurrent unauthenticated streams, all callers |
@@ -388,6 +423,7 @@ followed for v2 without a `--remote-region` for it.
 | `stargate_watch_stargates_stale_remote_sources` | Gauge | none | Remote sources that cannot be read |
 | `stargate_watch_stargates_duplicate_replica_ids` | Gauge | none | Replica IDs listed for more than one region |
 | `stargate_pool_coverage_missing_stargates` | Gauge | `pool_id` | Listed replicas a pool has not reached within the grace |
+| `stargate_pool_coverage_split` | Gauge | `pool_id`, `kind` (`announcement_without_tunnels`, `tunnels_without_announcement`) | 1 while a pool's announcement and its serving tunnels here have disagreed for longer than the split grace; absent otherwise |
 
 All label values are bounded; pool IDs are bounded by the issuer registry.
 Counters start at zero for every label value.

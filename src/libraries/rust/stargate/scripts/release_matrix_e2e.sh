@@ -80,6 +80,7 @@ sg_http=$((port_base + 1))
 sg_metrics=$((port_base + 2))
 sg_discovery=$((port_base + 3))
 sg_reverse=$((port_base + 4))
+sg_debug=$((port_base + 5))
 mock_port() { echo $((port_base + 10 + $1)); }
 pylon_metrics_port() { echo $((port_base + 15 + $1)); }
 pylon_ids=(pylon-release pylon-candidate)
@@ -140,6 +141,11 @@ start() {
 # without one unless this development opt-in is set. Released binaries
 # ignore the variable, so it is safe in both directions.
 export STARGATE_ALLOW_UNAUTHENTICATED_POOLS=true
+
+# Stargate's restricted operator listener (/debug/state, SDD D-API-06) defaults
+# to 127.0.0.1:8001; give it this run's own port so concurrent runs on one host
+# do not collide. Released binaries ignore the variable.
+export STARGATE_DEBUG_LISTEN_ADDR="127.0.0.1:${sg_debug}"
 
 start_stargate() {
     local binary_dir="$1" log="$2"

@@ -55,7 +55,9 @@ mod upstream;
 pub(crate) use body_inspection::DEFAULT_PREFETCH_TIMEOUT;
 use body_inspection::inspect_request_body;
 pub(crate) use diagnostics::DebugConfig;
-use diagnostics::{debug_state, http_list_models};
+use diagnostics::http_list_models;
+// D-API-06 (SRD OBS-05, SEC-L2-09): served by `operator_api` on the restricted listener only.
+pub(crate) use diagnostics::debug_state;
 pub(crate) use inputs::{RequestInputMetrics, request_id_for_refusal};
 use request::{
     parse_proxy_request_inputs, reject_invalid_routing_algorithm,
@@ -230,8 +232,9 @@ pub struct ProxyAppState {
     pub routing_reservation_ttl_max: std::time::Duration,
     pub retry: ProxyRetryConfig,
     pub debug_config: DebugConfig,
-    /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05); `None`
-    /// in tests without a control plane.
+    /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05), which the
+    /// restricted operator listener serves (`operator_api`, D-API-06); `None` in tests without
+    /// a control plane.
     pub(crate) discovery_debug: Option<crate::control_plane::DiscoveryDebugSource>,
     /// Counters of the inputs Stargate fills in for callers that omit them (`inputs`): the
     /// request ID (D-SG-02, SRD ING-04) and the input-token estimate and k1 salt (D-API-02, SRD
@@ -247,7 +250,6 @@ pub fn make_router(app: ProxyAppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/v1/models", get(http_list_models))
-        .route("/debug/state", get(debug_state))
         .route(
             OpenAiProxyEndpoint::CHAT_COMPLETIONS.path,
             post(|State(app), req| {

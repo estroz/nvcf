@@ -109,11 +109,17 @@ sg_discovery=$((port_base + 3))
 sg_reverse=$((port_base + 4))
 worker_auth=$((port_base + 5))
 worker_auth_http=$((port_base + 6))
+sg_debug=$((port_base + 7))
 gw_http=$((port_base + 30))
 gw_metrics=$((port_base + 31))
 mock_port() { echo $((port_base + 10 + 10 * $1)); }
 pylon_metrics_port() { echo $((port_base + 11 + 10 * $1)); }
 cluster_names=(a b)
+
+# Stargate's restricted operator listener (/debug/state, SDD D-API-06) defaults
+# to 127.0.0.1:8001; give it this run's own port so concurrent runs on one host
+# do not collide. Released binaries ignore the variable.
+export STARGATE_DEBUG_LISTEN_ADDR="127.0.0.1:${sg_debug}"
 
 pids=()
 cleanup() {

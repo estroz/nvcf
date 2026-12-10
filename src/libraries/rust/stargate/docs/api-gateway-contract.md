@@ -115,8 +115,10 @@ may retry according to its normal policy.
 
 ## Operator Debug State
 
-`GET /debug/state` on the `stargate-proxy` HTTP listener returns a JSON
-snapshot for live diagnosis. It includes safe static configuration (identity,
+`GET /debug/state` on the operator listener (`--debug-listen-addr`, default
+`127.0.0.1:8001`, loopback inside the Pod; `off` disables it) returns a JSON
+snapshot for live diagnosis. It is not on the `stargate-proxy` HTTP listener
+(SDD 3.8, D-API-06): read it with `kubectl port-forward pod/<pod> 8001`. It includes safe static configuration (identity,
 listener addresses, tunnel selection, and reverse-tunnel enablement) plus the
 serving Stargate's current active model IDs, and, when drains are on, the
 `drains` section (entries, each pool's drain and completion; see
@@ -125,7 +127,9 @@ best-effort: routing can change while the response is being assembled.
 
 This endpoint intentionally exposes only explicit non-secret fields; it does
 not serialize credentials, TLS material, backend URLs, or routing topology.
-Restrict it to trusted operator networks; it is not a public gateway API.
+It has no authentication of its own, so keep the listener on loopback (the
+production configuration check rejects any other address); it is not a public
+gateway API.
 
 ## Proxy Endpoints
 

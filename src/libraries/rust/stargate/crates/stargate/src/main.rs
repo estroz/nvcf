@@ -301,6 +301,30 @@ struct Args {
     /// Prefix prepended to all Prometheus metric names.
     #[arg(long, default_value = stargate::metrics::DEFAULT_PREFIX, value_name = "PREFIX")]
     metrics_prefix: String,
+    /// Local TCP socket of the operator read API (`GET /debug/state`), a restricted listener
+    /// separate from proxy traffic (SDD D-API-06). Loopback by default, so it is reachable only
+    /// from inside the Pod (`kubectl port-forward`); it has no authentication of its own, and
+    /// `--production-config-check` rejects a non-loopback address. `off` disables it. Two
+    /// Stargate processes on one host need different values (or `off`).
+    #[arg(
+        long,
+        default_value = stargate::operator_api::DEFAULT_DEBUG_LISTEN_ADDR,
+        env = "STARGATE_DEBUG_LISTEN_ADDR",
+        value_name = "ADDR|off"
+    )]
+    debug_listen_addr: String,
+    /// Where the pool and model series (`l2_pool_*`, `l2_model_*`, SDD D-API-06) are served:
+    /// `metrics` (with every other series, on `--metrics-port`) or `operator` (only at
+    /// `GET /metrics` on the restricted `--debug-listen-addr` listener, for a collector inside
+    /// the Pod). They name pools, models and routing keys; with `metrics`, restrict the metrics
+    /// port to the collector (SRD SEC-L2-09).
+    #[arg(
+        long,
+        default_value = "metrics",
+        env = "STARGATE_POOL_METRICS_LISTENER",
+        value_name = "metrics|operator"
+    )]
+    pool_metrics_listener: String,
     /// Tunnel connection direction: direct makes Stargate dial pylon; reverse makes pylon dial Stargate.
     #[arg(long, default_value_t = BackendConnectivity::Direct, value_name = "MODE")]
     backend_connectivity: BackendConnectivity,
@@ -446,6 +470,16 @@ struct Args {
         env = "STARGATE_ALLOW_UNAUTHENTICATED_POOLS"
     )]
     allow_unauthenticated_pools: bool,
+    /// Test environments only (SDD D-SEC-07): accept every model a known pool announces,
+    /// without its namespace's `models` allowlist in the issuer registry. Identities, rights
+    /// and routing keys are still checked. Logs a warning at startup; rejected by
+    /// `--production-config-check`. Has no effect without `--issuer-registry-path`.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_ALLOW_UNDECLARED_MODELS"
+    )]
+    allow_undeclared_models: bool,
     /// Require the LLM Gateway's bearer token (audience `stargate-ingress`) on
     /// `/v1/` routes. Requires `--issuer-registry-path`.
     #[arg(long, default_value_t = false, env = "STARGATE_REQUIRE_UPSTREAM_AUTH")]
@@ -459,8 +493,9 @@ struct Args {
     /// Refuse to start with insecure or development-only settings: open or
     /// missing pool authentication, a plaintext worker-auth endpoint or JWKS
     /// URL, an unauthenticated ingress, no routing scope enforcement, `--quic-insecure`, a self-signed
-    /// reverse listener certificate, plaintext remote Watch URLs or
-    /// development peer forwarding.
+    /// reverse listener certificate, plaintext remote Watch URLs,
+    /// development peer forwarding, `--allow-undeclared-models` or a
+    /// `--debug-listen-addr` that is not loopback.
     #[arg(
         long,
         default_value_t = false,
@@ -569,7 +604,9 @@ struct Args {
     )]
     max_unauthenticated_watches: Option<usize>,
     /// How long a listed Stargate replica may stay unreached by a pool with a control-stream
-    /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s).
+    /// member here before it is reported as a coverage gap (SDD D-DSC-05, Proposed 30 s). A
+    /// pool's announcement and its serving tunnels here may disagree for this plus
+    /// `--pool-lease-ms` before that is reported.
     #[arg(
         long,
         default_value_t = stargate::replica_discovery::DEFAULT_POOL_COVERAGE_GRACE.as_millis() as u64,
@@ -945,6 +982,8 @@ mod tests {
         assert_eq!(config.max_watches_per_principal, 256);
         assert!(config.follow_peer_replica_state && config.follow_remote_regions);
         assert_eq!(config.pool_coverage_grace, Duration::from_secs(30));
+        // D-DSC-05 (SRD OBS-11): splits wait the grace plus one lease (30 s).
+        assert_eq!(config.pool_split_grace, Duration::from_secs(60));
         assert!(config.client_token.is_none() && config.client_tls_ca_pem.is_none());
         assert!(config.remote_regions.is_empty());
         assert_eq!(config.remote_startup_wait, Duration::from_secs(10));
@@ -957,7 +996,8 @@ mod tests {
             "--region us-east-1 --replica-sni-name sg-0.a.example \
              --replica-ingress-address quic.a.example:50072 --max-watches-per-principal 8 \
              --follow-peer-replica-state false --follow-remote-regions false \
-             --pool-coverage-grace-ms 5000 --watch-client-token-path /var/run/token \
+             --pool-coverage-grace-ms 5000 --pool-lease-ms 2000 \
+             --watch-client-token-path /var/run/token \
              --pod-name sg-0 --pod-namespace ns --advertised-hostname-template {pod_name}.a.example",
         ))
         .expect("custom values");
@@ -977,6 +1017,7 @@ mod tests {
         assert_eq!(config.max_watches_per_principal, 8);
         assert!(!config.follow_peer_replica_state && !config.follow_remote_regions);
         assert_eq!(config.pool_coverage_grace, Duration::from_secs(5));
+        assert_eq!(config.pool_split_grace, Duration::from_secs(7));
         assert!(config.client_token.is_some());
 
         assert_parse_error(
@@ -1295,14 +1336,21 @@ mod tests {
              --enforce-routing-scope \
              --quic-insecure --allow-insecure-remote-watch-http --enable-dev-peer-forwarding \
              --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
-             --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051",
+             --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051 \
+             --allow-undeclared-models",
         );
         let violations = super::startup::production_config_violations(&insecure);
-        assert_eq!(violations.len(), 6, "{violations:?}");
+        assert_eq!(violations.len(), 7, "{violations:?}");
         assert!(
             violations
                 .iter()
                 .any(|v| v.contains("--allow-unauthenticated-pools"))
+        );
+        // D-SEC-07 (SRD PSA-11): the model allowlist's escape hatch is rejected too.
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("--allow-undeclared-models"))
         );
         assert!(violations.iter().any(|v| v.contains("https://")));
 
@@ -1318,6 +1366,91 @@ mod tests {
              --require-upstream-auth --enforce-routing-scope",
         );
         assert!(super::startup::production_config_violations(&legacy_only).is_empty());
+    }
+
+    // D-API-06, D-SEC-09 (SRD OBS-05, SEC-L2-09): `/debug/state` has its own listener,
+    // loopback by default, `off` to disable; an invalid value fails startup, and the production
+    // check rejects a listener that is not loopback.
+    #[test]
+    fn debug_listen_addr_is_loopback_by_default_and_restricted_in_production() {
+        let addr = |extra: &str| {
+            let args = parse_args(extra);
+            runtime_config_from_args(&args, proxy_transport(&args)).map(|c| c.debug_listen_addr)
+        };
+        assert_eq!(
+            addr("").unwrap(),
+            Some("127.0.0.1:8001".parse().unwrap()),
+            "on, loopback, by default"
+        );
+        assert_eq!(addr("--debug-listen-addr off").unwrap(), None);
+        assert_eq!(addr("--debug-listen-addr=").unwrap(), None);
+        assert_eq!(
+            addr("--debug-listen-addr [::1]:9101").unwrap(),
+            Some("[::1]:9101".parse().unwrap())
+        );
+        assert_error_contains(
+            &addr("--debug-listen-addr localhost").unwrap_err(),
+            "invalid --debug-listen-addr",
+        );
+
+        let secure = "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+            --enforce-routing-scope";
+        for restricted in [
+            "",
+            "--debug-listen-addr off",
+            "--debug-listen-addr [::1]:8001",
+        ] {
+            super::startup::check_production_config(&parse_args(&format!("{secure} {restricted}")))
+                .expect("a loopback or disabled operator listener passes");
+        }
+        let error = super::startup::check_production_config(&parse_args(&format!(
+            "{secure} --debug-listen-addr 0.0.0.0:8001"
+        )))
+        .unwrap_err();
+        assert_error_contains(&error, "--debug-listen-addr is not a loopback address");
+    }
+
+    // D-API-06 (SRD SEC-L2-09): the pool and model series are on the metrics port by default,
+    // or only on the operator listener; another value fails startup.
+    #[test]
+    fn pool_metrics_listener_flag() {
+        use stargate::operator_api::PoolMetricsListener;
+
+        let listener = |extra: &str| {
+            let args = parse_args(extra);
+            runtime_config_from_args(&args, proxy_transport(&args)).map(|c| c.pool_metrics_listener)
+        };
+        assert_eq!(listener("").unwrap(), PoolMetricsListener::Metrics);
+        assert_eq!(
+            listener("--pool-metrics-listener operator").unwrap(),
+            PoolMetricsListener::Operator
+        );
+        assert_error_contains(
+            &listener("--pool-metrics-listener debug").unwrap_err(),
+            "invalid --pool-metrics-listener",
+        );
+    }
+
+    // D-SEC-07 (SRD PSA-11): the escape hatch is off by default, set by flag or environment,
+    // and alone it fails the production check.
+    #[test]
+    fn allow_undeclared_models_flag_and_production_check() {
+        assert!(!parse_args("").allow_undeclared_models);
+        let args = parse_args("--allow-undeclared-models");
+        assert!(args.allow_undeclared_models);
+        let secure = "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
+            --enforce-routing-scope";
+        super::startup::check_production_config(&parse_args(secure)).expect("secure config passes");
+        let error = super::startup::check_production_config(&parse_args(&format!(
+            "{secure} --allow-undeclared-models"
+        )))
+        .unwrap_err();
+        assert_error_contains(&error, "--allow-undeclared-models");
+        let help = <Args as clap::CommandFactory>::command()
+            .get_arguments()
+            .find(|arg| arg.get_id() == "allow_undeclared_models")
+            .and_then(|arg| arg.get_env().map(|env| env.to_string_lossy().into_owned()));
+        assert_eq!(help.as_deref(), Some("STARGATE_ALLOW_UNDECLARED_MODELS"));
     }
 
     // D-SEC-04 (SRD PSA-03): the registry flag builds the fail-closed pool
@@ -2033,7 +2166,7 @@ clusters:
         let startup = runtime_from_args(parse_args(
             "--disable-dns-discovery --listen-addr 127.0.0.1:0 \
              --model-discovery-listen-addr 127.0.0.1:0 --http-listen-addr 127.0.0.1:0 \
-             --metrics-port 0 --shutdown-drain-timeout-ms 1234",
+             --metrics-port 0 --debug-listen-addr 127.0.0.1:0 --shutdown-drain-timeout-ms 1234",
         ))
         .await
         .expect("runtime startup should build without DNS when discovery is disabled");
@@ -2051,7 +2184,7 @@ clusters:
         let error = runtime_startup_error(&format!(
             "--disable-dns-discovery --listen-addr 127.0.0.1:0 \
              --model-discovery-listen-addr 127.0.0.1:0 --http-listen-addr 127.0.0.1:0 \
-             --metrics-port {metrics_port}"
+             --metrics-port {metrics_port} --debug-listen-addr 127.0.0.1:0"
         ))
         .await;
         assert_error_contains(&error, "metrics");

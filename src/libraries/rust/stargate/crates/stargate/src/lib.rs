@@ -20,6 +20,7 @@ pub mod drains;
 pub(crate) mod http_proxy;
 pub mod load_balancer;
 pub mod metrics;
+pub mod operator_api;
 pub(crate) mod routing_state;
 pub mod runtime;
 pub(crate) mod tunnel;
@@ -91,7 +92,7 @@ pub mod replica_discovery {
     pub use crate::control_plane::{
         DEFAULT_MAX_UNAUTHENTICATED_WATCHES, DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
         DEFAULT_POOL_COVERAGE_GRACE, DEFAULT_REMOTE_STARTUP_WAIT, PeerSniTemplate,
-        ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+        ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig, pool_split_grace,
     };
 }
 

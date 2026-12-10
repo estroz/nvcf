@@ -573,6 +573,10 @@ pub fn base_config(
         model_discovery_listen_addr: "127.0.0.1:0".parse().unwrap(),
         http_listen_addr: http_addr,
         metrics_listen_addr: None,
+        // D-API-06 (SRD SEC-L2-09): `/debug/state` is on its own loopback listener; tests read
+        // its address from `StargateHandle::debug_addr`.
+        debug_listen_addr: Some("127.0.0.1:0".parse().unwrap()),
+        pool_metrics_listener: Default::default(),
         advertise_addr: grpc_addr,
         stargate_discovery_dns_name: "localhost".to_string(),
         remote_watch_stargate_urls: Vec::new(),

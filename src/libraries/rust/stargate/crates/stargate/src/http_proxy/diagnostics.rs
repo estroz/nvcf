@@ -33,6 +33,8 @@ pub(crate) struct DebugConfig {
     pub(crate) model_discovery_listen_addr: String,
     pub(crate) http_listen_addr: String,
     pub(crate) metrics_listen_addr: Option<String>,
+    /// The restricted operator listener serving `/debug/state` (D-API-06); `None` when off.
+    pub(crate) debug_listen_addr: Option<String>,
     pub(crate) advertise_addr: String,
     pub(crate) stargate_discovery_dns_name: String,
     pub(crate) tunnel_protocol: String,
@@ -40,8 +42,9 @@ pub(crate) struct DebugConfig {
     pub(crate) direct_quic_connections: usize,
 }
 
+/// `GET /debug/state`, served on the restricted operator listener (`operator_api`, D-API-06).
 #[derive(Serialize)]
-pub(super) struct DebugStateResponse {
+pub(crate) struct DebugStateResponse {
     config: DebugConfig,
     active_model_ids: Vec<String>,
     /// D-DSC-01, D-DSC-05: the WatchStargates list and each member pool's coverage.
@@ -64,13 +67,15 @@ pub(super) async fn http_list_models(
     .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
-pub(super) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugStateResponse> {
+// D-API-06 (SRD OBS-05): the replica's view for operators; only the restricted listener routes
+// here (`operator_api::make_debug_router`).
+pub(crate) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugStateResponse> {
     let active_model_ids = app.state.list_active_models_for_debug().await;
     Json(DebugStateResponse {
         config: app.debug_config,
         active_model_ids,
-        // D-DSC-05 (SRD OBS-11): coverage gaps are an operator signal. `/debug/state` is
-        // behind `--require-upstream-auth` when it is set (D-SEC-09).
+        // D-DSC-05 (SRD OBS-11): coverage gaps are an operator signal. `/debug/state` is on
+        // the restricted operator listener only (D-API-06, D-SEC-09).
         replica_discovery: app.discovery_debug.as_ref().map(|source| source.snapshot()),
         // D-API-06 (SRD OBS-05), D-SG-23 (SRD SLO-07): drains and their completion.
         drains: crate::drains::debug::drains_debug(app.state.as_ref()),

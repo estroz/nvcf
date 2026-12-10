@@ -10,14 +10,16 @@ What exists and what does not:
 | Part | Status |
 | --- | --- |
 | Stargate watching the two ConfigMaps, enforcing them (placement and the `drain` frame), readiness, metrics, `/debug/state` with pool attributes and capacity | Built and tested ([L2 top-down drains](l2-drains.md)) |
+| The pool and model metrics the impact job reads (`stargate_l2_pool_*`, `stargate_l2_model_*`), and `/debug/state` on a loopback-only listener | Built and tested ([operator read API](operator-read-api.md)) |
 | Helm chart values and RBAC for Stargate | Built (`llmRequestRouter.drains`) |
 | Everything on this page: the repository, Argo CD objects, webhook, GitLab settings, CI scripts, runbook, RBAC for people and Argo, alerts | A recommendation. Nothing here is shipped or tested as product code; the scripts were exercised only against sample data. Adapt names, hosts and policies, and review the GitLab and Argo CD options against your versions before relying on them. |
 
 Where this page states what Stargate does, it follows the contract page and the
 code it cites.
 
-Design items (L2 SDD 0.63): D-DEP-17 (SDD 5), D-SG-23 (SDD 3.4). Requirements:
-SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3.
+Design items (L2 SDD 0.68): D-DEP-17 (SDD 5), D-SG-23 (SDD 3.4), D-API-06 (SDD
+3.8). Requirements: SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3, OBS-05,
+SEC-L2-09.
 
 ## Source Checked
 
@@ -26,8 +28,10 @@ SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3.
   (entry rules, keep-last-valid, first-seen and first-match times, the list-watch
   loop and its freshness stamp, readiness, `/debug/state`),
   `metrics.rs` (the `l2_drain_*` series), `http_proxy/diagnostics.rs`
-- `crates/stargate/src/auth/upstream.rs`: `/debug/state` needs a Bearer token
-  of an `ingress_callers` identity under `--require-upstream-auth`
+- `crates/stargate/src/operator_api.rs` and `operator_api/pool_metrics.rs`: the
+  pool and model series the impact job queries, and `/debug/state` on the
+  loopback operator listener (`--debug-listen-addr`, port 8001 in the Pod), which
+  needs no token and is not on the HTTP Service
 - `deploy/helm/llm-request-router/llm-request-router`: the Role rule for the two
   ConfigMaps, the service ports (HTTP 8000, metrics 9090)
 - Argo CD behaviour used here (cluster Secrets, ApplicationSet cluster
@@ -39,7 +43,7 @@ SRD MDL-07, MDL-20, RES-12, SRE-L2-01, PER-07, UC-3.
 
 ```text
  MR in GitLab project nvcf/l2-drains
-   |  CI: validate (schema), impact (per region, /debug/state), kustomize build
+   |  CI: validate (schema), impact (per region, global metrics view), kustomize build
    |  review: CODEOWNERS on drains/ = on-call SRE group
    v  merge to main
  GitLab push webhook --> Argo CD /api/webhook --> refresh at once
@@ -397,7 +401,7 @@ stringData:
 - Protect `drain/*` too (allowed to push: the SRE group and the platform
   group; allowed to merge: no one). Drain merge requests must come from
   `drain/<slug>` branches. Reason: protected CI/CD variables (the token the
-  impact job uses to read `/debug/state`) are exposed only to pipelines on
+  impact job uses to query the global metrics view) are exposed only to pipelines on
   protected refs, and a merge request pipeline gets them when its source branch
   is protected. Verify this on your GitLab version. Do not use merged results
   pipelines for this project: they need the target and source branch protected.
@@ -456,7 +460,7 @@ default:
   image: $PYTHON_IMAGE             # a mirror of python:3.12-bookworm (it has git)
   before_script:
     - pip install --quiet --disable-pip-version-check pyyaml==6.0.2
-  tags: [l2-drains]                # runners that can reach the regional read-only paths
+  tags: [l2-drains]                # runners that can reach the global metrics view
 
 variables:
   GIT_DEPTH: "0"
@@ -499,7 +503,7 @@ impact:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: ["drains/**/*"]
   environment:
-    name: drains-impact              # scopes GITLAB_READ_TOKEN, L2_DEBUG_*
+    name: drains-impact              # scopes GITLAB_READ_TOKEN, L2_METRICS_*
     action: access
   script:
     - |
@@ -536,8 +540,12 @@ Verify the scoping on your GitLab version.
 
 | Variable | Masked | Protected | Environment scope | Meaning |
 | --- | --- | --- | --- | --- |
-| `L2_DEBUG_ENDPOINTS` | no | yes | `drains-impact` | One `region=https://host` per line, one line per Stargate replica (each shows its own view): the read-only path to that replica's `GET /debug/state` |
-| `L2_DEBUG_TOKEN` | yes | yes | `drains-impact` | Bearer token sent to those endpoints: a service-account token whose `<namespace>/<service account>` is in the cluster's `ingress_callers` when Stargate runs with `--require-upstream-auth` |
+| `L2_METRICS_URL` | no | yes | `drains-impact` | Base URL of the global metrics view's Prometheus-compatible query API (the job calls `<url>/api/v1/query`), holding every Stargate replica of every region |
+| `L2_METRICS_TOKEN` | yes | yes | `drains-impact` | Bearer token for that API, if it needs one: read-only, and limited to the Stargate series where the backend allows (its series name pools, models and routing keys) |
+| `L2_REGION_LABEL` | no | no | all | The label the metrics pipeline puts on each replica's series for its region (default `stargate_region`; not `region` or `cluster`, which are the pool's own labels) |
+| `L2_STARGATE_SELECTOR` | no | no | all | Label matchers for the Stargate replicas' series, inside `{}` (default `job="llm-request-router"`) |
+| `L2_EXPECTED_REGIONS` | no | no | all | Comma-separated Stargate regions (values of `L2_REGION_LABEL`); the job fails when one has no replica in the metrics view. Unset: only the regions the view has are checked |
+| `L2_METRICS_PREFIX` | no | no | all | Stargate's `--metrics-prefix` (default `stargate_`) |
 | `GITLAB_READ_TOKEN` | yes | yes | `drains-impact` | Project access token, role Reporter, scope `read_api` (the least that reads a merge request): the impact job reads the merge request's current labels |
 | `GITLAB_ISSUE_TOKEN` | yes | yes | `drains-expired` | Project access token, role Reporter, scope `api`: GitLab has no narrower scope that can create or edit an issue, so confine it by role, by protected refs and by environment scope, and keep it out of every other job |
 | `PYTHON_IMAGE`, `KUSTOMIZE_IMAGE` | no | no | all | Image mirrors your runners can pull |
@@ -814,76 +822,143 @@ if __name__ == "__main__":
 
 Before a drain merges, the job answers: which pools does it select, in each
 region, and what share of each model's capacity does that remove (MDL-20)? It
-runs on merge requests that change `drains/`:
+runs on merge requests that change `drains/`, and reads the global metrics view
+(Thanos Query, Mimir or any Prometheus-compatible query API over every
+region's Prometheus), not the replicas themselves (SDD D-API-06, D-DEP-17):
 
 1. Finds the entries the merge request adds, changes or removes
-   (`git diff origin/<target>...HEAD -- drains/`).
-2. Reads `GET /debug/state` through the read-only path from every Stargate
-   replica in `L2_DEBUG_ENDPOINTS`, one line per replica. Each replica shows its
-   own view: the pools connected to it, with their attributes (`cluster`,
-   `region`, `routing_key`, `models`), `members`, `draining` and the entry
-   `names`, and `capacity_input_tps` per model
-   ([contract](l2-drains.md#debugstate)). The job merges the replicas of a
-   region by pool ID: the most any replica reports for members and capacity, and
-   draining if any replica says so. Only pools with a connected member count.
+   (`git diff origin/<target>...HEAD -- drains/`), and reads the target branch's
+   other entries in force (`git show origin/<target>:drains/<file>`).
+2. Queries the pool series every Stargate replica exports
+   ([operator read API](operator-read-api.md#pool-and-model-metrics)):
+   `stargate_l2_pool_info` (each pool's `cluster`, `region`, `routing_key` and
+   models), `stargate_l2_pool_members`, `stargate_l2_pool_draining` and
+   `stargate_l2_pool_capacity_input_tps`. It reads every replica's series and
+   merges the replicas of a Stargate region by pool ID: the most any replica
+   reports for members and capacity, draining if any replica says so. Only pools
+   with a member count.
 3. Selects the pools the changed entries drain, with Stargate's selector rules
    (values ORed within a field, fields ANDed, any listed model, `""` for
-   unscoped). It adds the pools that are already draining for other entries
-   (the live state, minus the entries this merge request changes or removes).
+   unscoped). It adds the pools that stay drained: the pools the target
+   branch's other entries select, and the pools draining now, except those
+   drained only by the old versions of the entries this merge request touches.
+   When a break-glass entry is in force in the region
+   (`stargate_l2_drain_entries{source="breakglass", state="in_force"}`), it
+   keeps every pool draining now, since it cannot see break-glass selectors.
 4. Per model, computes the share that would drain, by input-token capacity
    (by pool count when a serving pool reports no capacity), and fails when it is
-   100 percent (no capacity: the `l2_models_without_capacity` condition) or above
+   100 percent (no capacity: the `l2_model_without_capacity` condition) or above
    `DRAIN_MAX_SHARE`. It also fails when every pool in a region's view would drain.
-5. Fails closed: a replica that cannot be read, or that has drains off or not
-   synced, is a problem; so is a changed file that is invalid and an empty
-   endpoint list.
+5. Fails closed. These are problems:
+   - a query that fails, or a view with no Stargate replica or no pool;
+   - a replica that is down (`up` is 0) or that has drains off or not synced
+     (`stargate_l2_drain_synced` absent or 0);
+   - any series without the region label (`L2_REGION_LABEL`): the regions would
+     merge into one view;
+   - a pool series whose own `pool_id`, `cluster`, `region` or `model` is empty,
+     or that carries an `exported_*` label (a scrape label of the same name
+     renamed it; see [labels](operator-read-api.md#labels)): its pool would match
+     no selector;
+   - a region in `L2_EXPECTED_REGIONS` with no replica in the view;
+   - an invalid changed file.
 6. With the `drain-force` label on the merge request (read live from the API, so
    adding the label and re-running only this job is enough), it prints the problems
    and passes.
 
-`/debug/state` lists a pool's entry names without their source. When a name
-also exists in the break-glass ConfigMap (the entry list says which source each
-name has), the job treats it as not touched by the merge request, so the pool
-stays in the baseline; this is the conservative reading of the ambiguity.
-
 Evaluation is per Stargate region, because each Stargate enforces drains on its
-own view; a pool can appear in several regions' views. Listing every replica
-matters: a replica that is missing from the list is a view the check never saw.
-Produce the list from the replica inventory (for example the Pods of each
-region's Stargate, each behind the read-only route) rather than by hand. The
-list is configuration of the CI project and nothing generates it today.
+own view; a pool can appear in several regions' views. The job tells regions
+apart by the label the metrics pipeline puts on each replica's series for its
+region, `L2_REGION_LABEL` (default `stargate_region`). It must not be `region`
+or `cluster`: those are the pool's own labels on `stargate_l2_pool_info`
+([labels](operator-read-api.md#labels)). Every replica the metrics view scrapes
+is checked, so no list of replicas is kept in the CI project. A region whose
+replicas are not in the metrics view at all is not seen: set
+`L2_EXPECTED_REGIONS` to the Stargate regions so that the job fails when one is
+missing (a region the view has and the list does not is checked and noted).
+
+Metrics lag one scrape interval (30 s in the chart's ServiceMonitor). A drain
+merged seconds earlier may not show as draining yet; the job still counts it,
+because it reads the target branch's entries from git. A pool that joined in
+the last interval is not seen yet.
 
 ```python
 #!/usr/bin/env python3
 """Impact of the drain files an MR adds, changes or removes, per Stargate region.
 
-L2_DEBUG_ENDPOINTS lists every Stargate replica, one "region=https://host" per line. Each
-replica shows its own view in GET /debug/state, so the script reads them all and merges the
-replicas of a region by pool_id. It then selects the pools the changed entries drain
-(Stargate's selector rules), adds the pools already draining for other entries, and fails
-when a model would be left with no capacity, or more than DRAIN_MAX_SHARE of its capacity
-would drain, unless the MR has the `drain-force` label. It also fails when a replica cannot
-be read or does not have drains synced (fail closed).
+L2_METRICS_URL is the Prometheus-compatible query API of the global metrics view, which holds
+every Stargate replica of every region. Each replica exports its own view of the pools
+(stargate_l2_pool_*); the script reads every replica's series and merges the replicas of a
+region (L2_REGION_LABEL) by pool_id. It selects the pools the changed entries drain (Stargate's
+selector rules), adds the pools that stay drained (the target branch's other entries, and the
+pools draining now except those drained only by the entries this MR touches), and fails when a
+model would be left with no capacity, or more than DRAIN_MAX_SHARE of its capacity would drain,
+unless the MR has the `drain-force` label. It fails closed: a query that fails, a replica that
+is down or does not have drains synced, a series without the region label, a pool series with an
+empty or renamed (`exported_*`) label, and a region of L2_EXPECTED_REGIONS with no replica.
 """
 import json
 import os
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 from validate_drains import parse_entry
 
 MAX_SHARE = float(os.environ.get("DRAIN_MAX_SHARE", "0.5"))
 FORCE_LABEL = "drain-force"
+REGION = os.environ.get("L2_REGION_LABEL", "stargate_region")
+SELECTOR = os.environ.get("L2_STARGATE_SELECTOR", 'job="llm-request-router"')
+PREFIX = os.environ.get("L2_METRICS_PREFIX", "stargate_")
+EXPECTED = {r.strip() for r in os.environ.get("L2_EXPECTED_REGIONS", "").split(",") if r.strip()}
 
 
-def get_json(url, token=None):
+def query(promql):
+    """Instant query against the global metrics view: [(labels, value)]."""
+    url = (os.environ["L2_METRICS_URL"].rstrip("/") + "/api/v1/query?"
+           + urllib.parse.urlencode({"query": promql}))
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
+    token = os.environ.get("L2_METRICS_TOKEN")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return json.load(response)
+    with urllib.request.urlopen(request, timeout=30) as response:
+        body = json.load(response)
+    if body.get("status") != "success":
+        raise RuntimeError(f"query {promql!r} failed: {body.get('error')}")
+    return [(s["metric"], float(s["value"][1])) for s in body["data"]["result"]]
+
+
+def raw(name, matchers=""):
+    """Every replica's series of a Stargate metric."""
+    return query(f"{PREFIX}{name}{{{SELECTOR}{matchers}}}")
+
+
+def checked(name, series, problems, required=(), stargate=True):
+    """The series of `name` with a region label and every `required` label set. Any other series
+    is a problem (fail closed): without the region label the regions would merge into one view,
+    and a pool series whose own label is empty or renamed `exported_<label>` (a scrape label of
+    the same name) would match no selector."""
+    kept, unlabelled, empty, renamed = [], 0, 0, set()
+    for labels, value in series:
+        exported = {label for label in labels if label.startswith("exported_")}
+        if stargate and exported:
+            renamed |= exported
+        elif not labels.get(REGION):
+            unlabelled += 1
+        elif any(not labels.get(label) for label in required):
+            empty += 1
+        else:
+            kept.append((labels, value))
+    if unlabelled:
+        problems.append(f"{name}: {unlabelled} series without the {REGION} label; "
+                        "regions cannot be told apart")
+    if empty:
+        problems.append(f"{name}: {empty} series with an empty {'/'.join(required)} label")
+    if renamed:
+        problems.append(f"{name}: series carry {sorted(renamed)}: a scrape label collided with "
+                        "the series' own label (use other names, or honor_labels: true)")
+    return kept
 
 
 def has_force_label():
@@ -898,11 +973,12 @@ def has_force_label():
     return FORCE_LABEL in os.environ.get("CI_MERGE_REQUEST_LABELS", "").split(",")
 
 
-def changed_entries():
-    target = os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
-    diff = subprocess.run(
-        ["git", "diff", "--name-status", f"origin/{target}...HEAD", "--", "drains/"],
-        check=True, capture_output=True, text=True).stdout
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
+
+
+def changed_entries(target):
+    diff = git("diff", "--name-status", f"origin/{target}...HEAD", "--", "drains/")
     changed, removed = {}, set()
     for line in diff.splitlines():
         status, *paths = line.split("\t")
@@ -916,42 +992,98 @@ def changed_entries():
     return changed, removed
 
 
+def target_entries(target, now_ms):
+    """The entries in force on the target branch, by name (invalid ones are skipped)."""
+    entries = {}
+    for path in git("ls-tree", "--name-only", f"origin/{target}", "drains/").split():
+        name = os.path.basename(path)
+        if not name.endswith(".yaml") or name == "kustomization.yaml":
+            continue
+        try:
+            entry = parse_entry(git("show", f"origin/{target}:{path}"))
+        except ValueError:
+            continue
+        if entry["endsAt"] is None or entry["endsAt"] > now_ms:
+            entries[name[:-5]] = entry
+    return entries
+
+
 def selects(select, pool):
-    """Stargate's DrainSelector::matches on a /debug/state pool."""
+    """Stargate's DrainSelector::matches on a pool from the metrics view."""
     def field(values, value):
         return not values or value in values
 
     return (field(select["pools"], pool["pool_id"])
             and field(select["clusters"], pool["cluster"])
             and field(select["regions"], pool["region"])
-            and field(select["routingKeys"], pool.get("routing_key") or "")
-            and (not select["models"] or bool(select["models"] & set(pool["models"]))))
+            and field(select["routingKeys"], pool["routing_key"])
+            and (not select["models"] or bool(select["models"] & pool["models"])))
 
 
-def merge(states):
-    """Merge the replicas' views of one region by pool_id. A replica sees only the pools
-    connected to it, so take the most any replica reports (members, capacity) and treat a
-    pool as draining when any replica says so. A pool lists entry names without their
-    source; a name that also exists in the break-glass ConfigMap is ambiguous, and the
-    caller treats it as not touched by the merge request (the pool stays drained)."""
-    pools = {}
-    for state in states:
-        for pool in state["pools"]:
-            merged = pools.setdefault(pool["pool_id"], {
-                **pool, "models": set(), "names": set(), "members": 0,
-                "draining": False, "capacity_input_tps": {}})
-            merged["models"] |= set(pool["models"])
-            merged["names"] |= set(pool["names"])
-            merged["members"] = max(merged["members"], pool["members"])
-            merged["draining"] = merged["draining"] or pool["draining"]
-            for model, tps in pool["capacity_input_tps"].items():
-                merged["capacity_input_tps"][model] = max(
-                    merged["capacity_input_tps"].get(model, 0.0), tps)
-    return {pid: pool for pid, pool in pools.items() if pool["members"] > 0}
+def selected(entries, pools):
+    return {pid for pid, pool in pools.items()
+            if any(selects(entry["select"], pool) for entry in entries.values())}
+
+
+def region_views(problems):
+    """{Stargate region: {pool_id: pool}} for pools with a member, merged over the region's
+    replicas: the most any replica reports for members and capacity, draining if any says so.
+    A registry pool always has a cluster and a region; routing_key is absent when unscoped."""
+    regions = {}
+    info = checked("l2_pool_info", raw("l2_pool_info"), problems,
+                   ("pool_id", "cluster", "region", "model"))
+    for labels, _ in info:
+        pools = regions.setdefault(labels[REGION], {})
+        pool = pools.setdefault(labels["pool_id"], {
+            "pool_id": labels["pool_id"], "cluster": labels["cluster"],
+            "region": labels["region"], "routing_key": labels.get("routing_key", ""),
+            "models": set(), "members": 0, "draining": False, "capacity_input_tps": {}})
+        pool["models"].add(labels["model"])
+
+    def pool_series(name):
+        for labels, value in checked(name, raw(name), problems, ("pool_id", "model")):
+            pool = regions.get(labels[REGION], {}).get(labels["pool_id"])
+            if pool is not None:
+                yield pool, labels["model"], value
+
+    for pool, _, value in pool_series("l2_pool_members"):
+        pool["members"] = max(pool["members"], int(value))
+    for pool, _, value in pool_series("l2_pool_draining"):
+        pool["draining"] = pool["draining"] or value > 0
+    for pool, model, value in pool_series("l2_pool_capacity_input_tps"):
+        pool["capacity_input_tps"][model] = max(pool["capacity_input_tps"].get(model, 0.0), value)
+    return {region: {pid: p for pid, p in pools.items() if p["members"] > 0}
+            for region, pools in regions.items()}
+
+
+def replica_problems(problems):
+    """Replicas that are down, or up without drains synced, and expected regions without a
+    replica (fail closed)."""
+    scraped = query(f"up{{{SELECTOR}}}")
+    if not scraped:
+        problems.append(f"no Stargate replica matches {SELECTOR} in the metrics view")
+    up = checked("up", scraped, problems, ("instance",), stargate=False)
+    synced = {(l[REGION], l["instance"]): v
+              for l, v in checked("l2_drain_synced", raw("l2_drain_synced"), problems,
+                                  ("instance",))}
+    for labels, value in up:
+        key = (labels[REGION], labels["instance"])
+        if value == 0:
+            problems.append(f"{key[0]}: replica {key[1]} is down; its view is unchecked")
+        elif key not in synced:
+            problems.append(f"{key[0]}: replica {key[1]} has drains off (no l2_drain_synced)")
+        elif synced[key] == 0:
+            problems.append(f"{key[0]}: replica {key[1]} has not synced the drain set")
+    seen = {labels[REGION] for labels, _ in up}
+    for region in sorted(EXPECTED - seen):
+        problems.append(f"{region}: no Stargate replica in the metrics view; its view is unchecked")
+    for region in sorted(seen - EXPECTED) if EXPECTED else ():
+        print(f"{region}: not in L2_EXPECTED_REGIONS; checked anyway")
 
 
 def main():
-    changed, removed = changed_entries()
+    target = os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
+    changed, removed = changed_entries(target)
     if not changed and not removed:
         print("no drain files changed")
         return 0
@@ -968,27 +1100,30 @@ def main():
             continue
         entries[name] = entry
     touched = set(changed) | removed
-    breakglass = set()
-    token = os.environ.get("L2_DEBUG_TOKEN")
-    regions = {}
-    for line in os.environ.get("L2_DEBUG_ENDPOINTS", "").split():
-        region, _, base = line.partition("=")
+    on_target = target_entries(target, now_ms)
+    untouched = {n: e for n, e in on_target.items() if n not in touched}
+    old = {n: e for n, e in on_target.items() if n in touched}
+    if REGION in ("cluster", "region"):
+        problems.append(f"L2_REGION_LABEL is {REGION!r}, a label of the pool series")
+        regions, breakglass = {}, set()
+    else:
         try:
-            state = get_json(base.rstrip("/") + "/debug/state", token)["drains"]
-            if not state["enabled"] or not state["synced"]:
-                raise RuntimeError("drains are not enabled or not synced on this replica")
-        except Exception as error:  # fail closed: an unreadable replica is unchecked
-            problems.append(f"{region}: cannot use {base}: {error}")
-            continue
-        breakglass |= {e["name"] for e in state["entries"] if e["source"] == "breakglass"}
-        regions.setdefault(region, []).append(state)
-    if not regions:
-        problems.append("no Stargate replica could be read")
-    for region, states in sorted(regions.items()):
-        pools = merge(states)
-        print(f"{region}: {len(states)} replica(s), {len(pools)} pool(s) with members")
-        baseline = {pid for pid, p in pools.items()
-                    if p["draining"] and not p["names"] <= touched - breakglass}
+            replica_problems(problems)
+            regions = region_views(problems)
+            breakglass = {labels[REGION] for labels, value in checked(
+                "l2_drain_entries", raw("l2_drain_entries",
+                                        ', source="breakglass", state="in_force"'), problems)
+                if value > 0}
+        except Exception as error:  # fail closed: an unreadable view is unchecked
+            problems.append(f"cannot query the metrics view: {error}")
+            regions, breakglass = {}, set()
+    if not regions and not problems:
+        problems.append("no pool in the metrics view")
+    for region, pools in sorted(regions.items()):
+        print(f"{region}: {len(pools)} pool(s) with members")
+        draining = {pid for pid, p in pools.items() if p["draining"]}
+        removable = set() if region in breakglass else selected(old, pools) - selected(untouched, pools)
+        baseline = (draining - removable) | selected(untouched, pools)
         new = {}
         for name, entry in entries.items():
             for pid, pool in pools.items():
@@ -1305,16 +1440,20 @@ argocd app get l2-drains-<cluster> --refresh
 kubectl --context <region> -n <ns> get cm l2-drains -o yaml
 kubectl --context <region> -n <ns> get cm l2-drains-breakglass -o yaml
 
-# What Stargate made of it (any replica; HTTP port 8000 in the chart)
-kubectl --context <region> -n <ns> port-forward svc/llm-request-router 8000:8000 &
-curl -s -H "Authorization: Bearer $TOKEN" localhost:8000/debug/state \
+# What Stargate made of it (one replica: /debug/state is on its loopback operator port 8001,
+# not on the Service; see operator-read-api.md)
+kubectl --context <region> -n <ns> port-forward pod/<stargate pod> 8001 &
+curl -s localhost:8001/debug/state \
   | jq '.drains | {synced, sources, entries, pools: [.pools[] | select(.draining)], models, models_without_capacity}'
 ```
 
 In `entries`, each drain file should be `in_force` with the expected
 `deadline`; `invalid` carries the error. `sources[].last_sync` shows the last
-read. Port-forwarding through the Service reaches one replica; repeat for more,
-or query each Pod.
+read. Each Pod shows its own view; repeat per Pod. Across every replica and
+region at once, query the global metrics view instead, for example
+`max by (stargate_region, pool_id) (stargate_l2_pool_draining) == 1` for the
+draining pools and `max by (stargate_region, model) (stargate_l2_model_drained_capacity_share)`
+for the share of each model's capacity they hold.
 
 Metrics (Prometheus, per replica, prefix `stargate_`) and example alerts. The
 rules are a recommendation; adapt labels and routing to your Prometheus setup:
@@ -1341,10 +1480,10 @@ groups:
         annotations:
           summary: "Drain ConfigMap watch errors; replicas keep their last drain set (RES-12)"
       - alert: L2ModelsWithoutCapacity
-        expr: stargate_l2_models_without_capacity > 0
+        expr: max by (stargate_region, model) (stargate_l2_model_without_capacity) == 1
         for: 1m
         annotations:
-          summary: "Every pool of a model drains: no capacity for new conversations (MDL-20)"
+          summary: "Every pool of {{ $labels.model }} drains: no capacity for new conversations (MDL-20)"
       - alert: L2DrainInvalidEntry
         expr: stargate_l2_drain_entries{state="invalid"} > 0
         for: 2m
@@ -1390,13 +1529,12 @@ above that; 10 minutes is the suggested value.
 - Any of this as shipped code: the repository, the Argo CD objects, the CI
   scripts and the alerts are a recommended setup, not tested here beyond the
   scripts' sample runs.
-- The list of Stargate replicas for the impact job: it is configuration in the CI
-  project, and nothing generates it. `/debug/state` shows one replica's view, so
-  an operator read API (D-API-06) that aggregates a region would remove the need
-  to query every replica.
+- The impact job's view of break-glass entries: their selectors are not in the
+  metrics, so with one in force in a region the job keeps every pool draining
+  there in its baseline (conservative), and it cannot tell a pool drained only by
+  a touched git entry from one also drained by break-glass.
 - A merge request variant of the expired-drain check, and automatic removal.
 - Progressive or region-by-region rollout of managed drains: they apply
   everywhere at once.
-- Authentication details of the read-only `/debug/state` path in each region (a
-  gateway route, a service-account token and the `ingress_callers` entry are
-  assumed).
+- Access control of the global metrics view for CI (a read-only token limited to
+  the Stargate series is assumed).

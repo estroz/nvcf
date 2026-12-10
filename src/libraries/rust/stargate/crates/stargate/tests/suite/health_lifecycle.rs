@@ -256,8 +256,9 @@ async fn readyz_waits_for_both_drain_configmaps() {
         Some("drains_not_synced"),
         "synced: the request is routed (no pool serves the model here)"
     );
+    let debug_addr = handle.debug_addr().expect("operator listener");
     let state: serde_json::Value = client
-        .get(format!("http://{http_addr}/debug/state"))
+        .get(format!("http://{debug_addr}/debug/state"))
         .send()
         .await
         .expect("debug state request failed")

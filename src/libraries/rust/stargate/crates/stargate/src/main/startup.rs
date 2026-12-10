@@ -30,12 +30,15 @@ use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
 use stargate::drains::{DrainConfig, DrainSourceConfig};
+use stargate::operator_api::{
+    PoolMetricsListener, is_restricted_debug_listen_addr, parse_debug_listen_addr,
+};
 use stargate::proxy::{
     PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
     ReverseTunnelLiveness,
 };
 use stargate::replica_discovery::{
-    PeerSniTemplate, ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig,
+    PeerSniTemplate, ReplicaListConfig, WatchStargatesAuth, WatchStargatesConfig, pool_split_grace,
 };
 use stargate::runtime::{
     BoundStargateListeners, ReverseTunnelConfig, StargateRuntime, StargateRuntimeConfig,
@@ -278,6 +281,9 @@ pub(super) fn runtime_config_from_args(
         model_discovery_listen_addr: args.model_discovery_listen_addr.parse()?,
         http_listen_addr: args.http_listen_addr.parse()?,
         metrics_listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], args.metrics_port))),
+        debug_listen_addr: debug_listen_addr_from_args(args)?,
+        pool_metrics_listener: PoolMetricsListener::parse(&args.pool_metrics_listener)
+            .map_err(|error| anyhow::anyhow!("invalid --pool-metrics-listener: {error}"))?,
         advertise_addr: args.advertise_addr,
         stargate_discovery_dns_name: args.stargate_discovery_dns_name.clone(),
         // `--remote-region` URLs are remote Watch URLs too.
@@ -311,6 +317,13 @@ pub(super) fn runtime_config_from_args(
         watch_stargates: watch_stargates_config_from_args(args)?,
         drains: drain_config_from_args(args)?,
     })
+}
+
+/// Reads `--debug-listen-addr`: the restricted operator listener for `/debug/state`, or `None`
+/// when it is `off` (SDD 3.8, D-API-06).
+pub(super) fn debug_listen_addr_from_args(args: &Args) -> Result<Option<SocketAddr>> {
+    parse_debug_listen_addr(&args.debug_listen_addr)
+        .map_err(|error| anyhow::anyhow!("invalid --debug-listen-addr: {error}"))
 }
 
 /// Reads the top-down drain settings (SDD 3.4, D-SG-23): off without `--drain-configmaps`;
@@ -397,6 +410,11 @@ pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStarg
         follow_peer_replica_state: args.follow_peer_replica_state,
         follow_remote_regions: args.follow_remote_regions,
         pool_coverage_grace: Duration::from_millis(args.pool_coverage_grace_ms),
+        // D-DSC-05 (SRD DSC-05, OBS-11): a split may legitimately last one lease.
+        pool_split_grace: pool_split_grace(
+            Duration::from_millis(args.pool_coverage_grace_ms),
+            Duration::from_millis(args.pool_lease_ms),
+        ),
         remote_regions: args
             .remote_region
             .iter()
@@ -571,6 +589,12 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
             !args.require_upstream_auth,
             "--require-upstream-auth requires --issuer-registry-path"
         );
+        if args.allow_undeclared_models {
+            warn!(
+                "--allow-undeclared-models has no effect without --issuer-registry-path: there \
+                 is no model allowlist to bypass"
+            );
+        }
         return Ok(None);
     };
     let registry = IssuerRegistry::load_with(
@@ -592,6 +616,13 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         clock,
     ));
     let metrics = AuthRefusalMetrics::new();
+    // D-SEC-07 (SRD PSA-11): the test escape hatch is loud.
+    if args.allow_undeclared_models {
+        warn!(
+            "--allow-undeclared-models is set: pools may announce any model, without their \
+             namespace's models allowlist (test environments only)"
+        );
+    }
     let upstream = args.require_upstream_auth.then(|| {
         Arc::new(UpstreamAuthenticator::new(
             verifier.clone(),
@@ -602,7 +633,8 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         projected: Arc::new(
             ProjectedTokenAuthenticator::new(verifier, metrics.clone())
                 .with_revalidation_interval(millis(args.pool_revalidation_interval_ms))
-                .with_expiry_close_grace(millis(args.pool_expiry_close_grace_ms)),
+                .with_expiry_close_grace(millis(args.pool_expiry_close_grace_ms))
+                .with_allow_undeclared_models(args.allow_undeclared_models),
         ),
         upstream,
         metrics,
@@ -675,6 +707,25 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     }
     if args.enable_dev_peer_forwarding {
         violations.push("--enable-dev-peer-forwarding is development-only");
+    }
+    // D-API-06, D-SEC-09 (SRD SEC-L2-09): the operator read API has no authentication of its
+    // own, so in production it stays on loopback (reachable through `kubectl port-forward`).
+    if debug_listen_addr_from_args(args)
+        .ok()
+        .flatten()
+        .is_some_and(|addr| !is_restricted_debug_listen_addr(&addr))
+    {
+        violations.push(
+            "--debug-listen-addr is not a loopback address: /debug/state has no authentication \
+             of its own and must stay inside the Pod",
+        );
+    }
+    // D-SEC-07 (SRD PSA-11): the model allowlist's test escape hatch never runs in production.
+    if args.allow_undeclared_models {
+        violations.push(
+            "--allow-undeclared-models accepts every model a known pool announces, without the \
+             namespace's models allowlist",
+        );
     }
     violations
 }

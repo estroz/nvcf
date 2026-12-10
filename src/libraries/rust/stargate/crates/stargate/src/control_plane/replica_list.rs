@@ -649,8 +649,8 @@ impl ReplicaList {
             .count()
     }
 
-    /// Operator view for `/debug/state` (SDD 3.8, D-API-06 is the restricted listener this
-    /// belongs on; today it is the HTTP listener, protected by `--require-upstream-auth`).
+    /// Operator view for `/debug/state`, served on the restricted operator listener (SDD 3.8,
+    /// D-API-06; `operator_api`).
     pub(crate) fn debug(&self) -> ReplicaListDebug {
         let entry = |info: &StargateInfo, source: &str| ReplicaDebug {
             stargate_id: info.stargate_id.clone(),

@@ -862,6 +862,37 @@ async fn pylon_joins_over_handshake_v2_and_serves_streams() {
         "the pool ID comes from the token"
     );
     assert_eq!(fixture.metric("pool_members", &[("pool_id", POOL_A)]), 1.0);
+    // D-API-06 (SRD OBS-05, SEC-L2-09): the operator metrics describe the pool with its
+    // principal's attributes (cluster and region from the issuer registry, the bound routing
+    // key) and its declared model, its member, tunnel and view age.
+    let pool_model = [("pool_id", POOL_A), ("model", MODEL)];
+    assert_eq!(
+        fixture.metric(
+            "l2_pool_info",
+            &[
+                ("pool_id", POOL_A),
+                ("cluster", "c1"),
+                ("region", "test-region"),
+                ("routing_key", ""),
+                ("model", MODEL),
+            ],
+        ),
+        1.0
+    );
+    assert_eq!(fixture.metric("l2_pool_members", &pool_model), 1.0);
+    assert_eq!(fixture.metric("l2_pool_tunnels", &pool_model), 1.0);
+    assert_eq!(fixture.metric("l2_pool_draining", &pool_model), 0.0);
+    assert_eq!(fixture.metric("l2_model_pools", &[("model", MODEL)]), 1.0);
+    let view_age_series = fixture
+        .handle
+        .metrics()
+        .registry()
+        .gather()
+        .into_iter()
+        .filter(|family| family.name() == "stargate_l2_pool_view_age_seconds")
+        .map(|family| family.get_metric().len())
+        .sum::<usize>();
+    assert_eq!(view_age_series, 2, "readiness and load");
 
     for index in 0..3 {
         let result = fixture.chat(&format!("join-{index}")).await;

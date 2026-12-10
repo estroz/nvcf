@@ -17,6 +17,7 @@ tests. This page is navigation, not a second architecture specification.
 | Run Pylon as an L2 pool proxy (projected token, pool declaration, readiness, drain) | [Pylon pool path](pylon-pool-path.md) | `crates/pylon-lib/src/l2.rs`, `crates/pylon/src/startup.rs`, `crates/stargate/tests/suite/pylon_pool_path.rs` | [Pool control stream](pool-control-stream.md), [pool authentication](pool-authentication.md) |
 | Change the handshake v2, the pool control stream, pool membership, leases or freshness | [Pool control stream and pool view](pool-control-stream.md) | `crates/stargate/src/tunnel/reverse/control.rs`, `crates/stargate/src/routing_state/pool_view.rs`, `crates/stargate/src/tunnel/control_tests.rs` | [Pool and upstream authentication](pool-authentication.md), [multi-backend cluster routing](multi-backend-clusters.md) |
 | Drain pools top-down (drain ConfigMaps, entry schema, `drain` frame) or set up the GitLab and Argo CD drain source | [L2 top-down drains](l2-drains.md), [GitLab and Argo CD setup](l2-drains-gitops.md) | `crates/stargate/src/drains.rs` and `drains/`, `crates/stargate/src/tunnel/reverse/control.rs`, `deploy/helm/llm-request-router/llm-request-router` | [Pool control stream](pool-control-stream.md), [Pylon pool path](pylon-pool-path.md) |
+| Read pool and model state as an operator (metrics, `/debug/state` on the restricted listener) | [Operator read API](operator-read-api.md) | `crates/stargate/src/operator_api.rs`, `crates/stargate/src/operator_api/pool_metrics.rs` | [L2 top-down drains](l2-drains.md), [replica discovery](replica-discovery.md) |
 | Change WatchStargates, the replica list, replica states, other regions, or pool coverage | [Stargate replica discovery](replica-discovery.md) | `crates/stargate/src/control_plane/replica_list.rs`, `crates/stargate/src/control_plane/watch_stargates.rs`, `crates/stargate/tests/suite/watch_stargates_v2.rs` | [Pool and upstream authentication](pool-authentication.md), [pool control stream](pool-control-stream.md) |
 | Change QUIC, HTTP/3, WebTransport, or backend connectivity | [Tunnel transport selection](tunnel-transports.md) | `crates/protocol/` (re-export; the wire code is `src/wire/` in dynamo-pool-link), `crates/pylon-lib/src/quic_http_tunnel/`, `crates/stargate-k8s-router/` | [Deployment shape](operations/deployment-shape.md) |
 | Deploy or operate Stargate and pylon in Kubernetes | [Deployment shape](operations/deployment-shape.md) | `kustomize/`, `scripts/run_k8s_integ.py`, `scripts/run_tilt.py` | [Pylon onboarding](operations/pylon-onboarding.md), [troubleshooting](operations/troubleshooting.md) |
@@ -38,6 +39,7 @@ or automated checks consume their exact behavior:
 - [Pool control stream and pool view](pool-control-stream.md)
 - [Pylon as an L2 pool proxy](pylon-pool-path.md)
 - [L2 top-down drains](l2-drains.md) and its internal [GitLab and Argo CD setup](l2-drains-gitops.md)
+- [Operator read API](operator-read-api.md)
 - [Stargate replica discovery](replica-discovery.md)
 - [Multi-backend cluster routing](multi-backend-clusters.md)
 - [Load balancer configuration](load-balancer-configuration.md)

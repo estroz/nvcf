@@ -1253,6 +1253,75 @@ async fn absent_model_list_denies_all() {
     assert_eq!(pool.routing_key, None);
 }
 
+// D-SEC-07 (SRD PSA-11): the test escape hatch `--allow-undeclared-models` lifts only the
+// model allowlist: any model is allowed, also in a namespace without a `models` list and after
+// revalidation, while unknown identities, missing rights and unbindable routing keys are still
+// refused. Without it the namespace list applies.
+#[tokio::test]
+async fn allow_undeclared_models_lifts_only_the_model_allowlist() {
+    let extra = "      - name: team-none\n        routing_keys: [\"\"]\n        identities:\n          - service_account: pool\n            rights: [serve, publish]\n";
+    let h = Harness::with_registry(&registry_yaml(ec_key_b(), extra)).await;
+    let hatch = ProjectedTokenAuthenticator::new(h.verifier.clone(), h.metrics.clone())
+        .with_allow_undeclared_models(true);
+    let pool = |token: String, purpose| {
+        let hatch = &hatch;
+        async move {
+            hatch
+                .authenticate_for(Some(&token), purpose)
+                .await
+                .map(|result| result.pool.expect("a pool principal"))
+                .map_err(|error| AuthRefusal::from_error(&error).cloned().expect("refusal"))
+        }
+    };
+
+    let principal = pool(h.pool_token("pool"), AuthPurpose::ServeAndPublish)
+        .await
+        .unwrap();
+    assert!(principal.is_model_allowed("model-x"));
+    assert!(principal.is_model_allowed("model-z"), "undeclared, allowed");
+    assert_eq!(principal.routing_key.as_deref(), Some("tenant-a"));
+    let revalidated = hatch.revalidate(&principal).unwrap();
+    assert!(
+        revalidated.is_model_allowed("model-z"),
+        "kept on revalidation"
+    );
+    let declared = h.projected.revalidate(&principal).unwrap();
+    assert!(
+        !declared.is_model_allowed("model-z"),
+        "without the hatch, revalidation narrows to the namespace list"
+    );
+
+    let none = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "team-none", "pool"));
+    assert!(
+        pool(none, AuthPurpose::Serve)
+            .await
+            .unwrap()
+            .is_model_allowed("model-x"),
+        "a namespace without a models list allows every model too"
+    );
+
+    // Identities, rights and routing keys are still checked.
+    assert_eq!(
+        pool(h.pool_token("undeclared"), AuthPurpose::Any)
+            .await
+            .unwrap_err()
+            .reason,
+        AuthRefusalReason::UnknownIdentity
+    );
+    assert_eq!(
+        pool(h.pool_token("announcer"), AuthPurpose::Serve)
+            .await
+            .unwrap_err()
+            .reason,
+        AuthRefusalReason::MissingRight
+    );
+    let multi = rsa_keys()[0].sign(&h.claims(ISSUER_A, "stargate", "team-multi", "pool"));
+    assert_eq!(
+        pool(multi, AuthPurpose::Serve).await.unwrap_err().reason,
+        AuthRefusalReason::AmbiguousRoutingKey
+    );
+}
+
 #[test]
 fn warned_claims_are_bounded() {
     let mut warned = WarnedClaims::default();

@@ -113,6 +113,8 @@ use super::RunningRegistration;
 use super::pool_drains::{
     Contribution, DrainCounts, KnownPool, KnownPoolAttributes, PoolDrain, PoolReport,
 };
+use super::pool_tunnels::PoolTunnels;
+use super::view_age::ViewObservations;
 use crate::drains::{DrainSnapshot, Drains, EffectiveDrain, unix_now_ms};
 use crate::metrics::StargateMetrics;
 
@@ -171,6 +173,8 @@ pub(crate) struct PoolMember {
     in_flight: AtomicU64,
     /// The replica's reported input capacity per model, tokens per second (D-SG-23 impact).
     capacity: Mutex<BTreeMap<String, f64>>,
+    /// The oldest value the replica's session holds per signal (D-API-06 view age).
+    observed: Mutex<ViewObservations>,
 }
 
 /// [`PoolMember::in_flight`] when the replica has no current report for every model.
@@ -188,6 +192,7 @@ impl PoolMember {
             end_reason: Mutex::new(None),
             in_flight: AtomicU64::new(UNKNOWN_IN_FLIGHT),
             capacity: Mutex::new(BTreeMap::new()),
+            observed: Mutex::new(ViewObservations::default()),
         }
     }
 
@@ -204,6 +209,17 @@ impl PoolMember {
     /// The replica's last recorded input capacity per model.
     pub(crate) fn capacity(&self) -> BTreeMap<String, f64> {
         self.capacity.lock().clone()
+    }
+
+    // D-API-06 (SRD OBS-05), D-OBS-04 (SRD SLO-05): the view age per pool and signal.
+    /// Records the oldest value the replica's session holds per signal.
+    pub(crate) fn set_observed(&self, observed: ViewObservations) {
+        *self.observed.lock() = observed;
+    }
+
+    /// The oldest value the replica's session holds per signal.
+    pub(crate) fn observed(&self) -> ViewObservations {
+        *self.observed.lock()
     }
 
     // D-SG-23 (SRD SLO-07): drain completion reads the replicas' in-flight counts.
@@ -698,6 +714,8 @@ impl PoolTable {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CoverageReportInput {
     pub(crate) pool_id: String,
+    /// Members of the pool here: replicas whose announcement (`poolHello`) was accepted.
+    pub(crate) members: usize,
     /// Union of the members' `connectedStargates`.
     pub(crate) reached: BTreeSet<String>,
     /// A member's report holds the wire's limit of IDs (pool-link
@@ -720,6 +738,8 @@ pub(crate) struct PoolView {
     metrics: Option<Arc<StargateMetrics>>,
     /// The replica's drain set (D-SG-23); disabled unless the state is built with one.
     drains: Drains,
+    /// Open serving tunnels per pool (D-DSC-05, D-API-06), apart from membership.
+    tunnels: PoolTunnels,
 }
 
 impl fmt::Debug for PoolView {
@@ -780,6 +800,13 @@ impl PoolView {
     /// Uses `drains` as the replica's drain set.
     pub(super) fn set_drains(&mut self, drains: Drains) {
         self.drains = drains;
+    }
+
+    // D-DSC-05 (SRD DSC-05, OBS-11), D-API-06 (SRD OBS-05): serving tunnels, apart from
+    // membership.
+    /// The pools' open serving tunnels on this replica.
+    pub(crate) fn tunnels(&self) -> &PoolTunnels {
+        &self.tunnels
     }
 
     // D-SG-23 (SRD MDL-07, MDL-20, SLO-07): after any change of a pool's members, models or
@@ -1054,13 +1081,25 @@ impl PoolView {
     }
 
     // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05): every known pool with its attributes,
-    // drain, members, in-flight count and capacity, for the operator view and the impact check.
+    // drain, members (per model too), in-flight count, capacity and view age, for the operator
+    // view, the operator metrics and the impact check.
     /// Every pool in the view (members or lease), then the remembered ones that left it, by pool
     /// ID. A remembered pool's drain is evaluated now from its last known attributes, after the
     /// table lock is released: the lock is held only to copy what the reports need, so a
     /// `/debug/state` call never holds admissions and hellos for up to
     /// [`MAX_REMEMBERED_POOLS`] evaluations.
     pub(crate) fn pool_reports(&self) -> Vec<PoolReport> {
+        self.reports(true)
+    }
+
+    // D-API-06 (SRD OBS-05): the operator metrics export the pools in the view only, so a
+    // scrape skips the remembered pools' drain evaluations.
+    /// [`Self::pool_reports`] without the remembered pools: every pool in the view, by pool ID.
+    pub(crate) fn pool_reports_in_view(&self) -> Vec<PoolReport> {
+        self.reports(false)
+    }
+
+    fn reports(&self, with_remembered: bool) -> Vec<PoolReport> {
         let (mut reports, remembered) = {
             let table = self.table.lock();
             let reports: Vec<PoolReport> = table
@@ -1068,10 +1107,28 @@ impl PoolView {
                 .iter()
                 .map(|(pool_id, pool)| {
                     let mut capacity: BTreeMap<String, f64> = BTreeMap::new();
+                    let mut members_by_model: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut view = ViewObservations::default();
+                    let mut view_missing = [0usize; 2];
                     for record in pool.members.values() {
                         for (model, tps) in record.member.capacity() {
                             *capacity.entry(model).or_default() += tps;
                         }
+                        // D-API-06 (SRD OBS-05): members per model, and the pool's oldest value
+                        // per signal.
+                        for model in &record.models {
+                            *members_by_model.entry(model.clone()).or_default() += 1;
+                        }
+                        // D-OBS-04 (SRD SLO-05): a member or model without a value is counted,
+                        // so the age of the values held does not hide it.
+                        let observed = record.member.observed();
+                        for (sum, missing) in view_missing
+                            .iter_mut()
+                            .zip(observed.missing(record.models.len()))
+                        {
+                            *sum += missing;
+                        }
+                        view = view.oldest(observed);
                     }
                     PoolReport {
                         pool_id: pool_id.clone(),
@@ -1088,12 +1145,16 @@ impl PoolView {
                                 .map(|in_flight| sum.saturating_add(in_flight))
                         }),
                         capacity_input_tps: capacity,
+                        members_by_model,
+                        view,
+                        view_missing,
                     }
                 })
                 .collect();
             let remembered: Vec<(String, KnownPool)> = table
                 .remembered
                 .iter()
+                .filter(|_| with_remembered)
                 .map(|(pool_id, (known, _))| (pool_id.clone(), known.clone()))
                 .collect();
             (reports, remembered)
@@ -1113,6 +1174,9 @@ impl PoolView {
                 drain,
                 in_flight: Some(0),
                 capacity_input_tps: BTreeMap::new(),
+                members_by_model: BTreeMap::new(),
+                view: ViewObservations::default(),
+                view_missing: [0; 2],
             });
         }
         reports.sort_by(|left, right| left.pool_id.cmp(&right.pool_id));
@@ -1141,6 +1205,7 @@ impl PoolView {
             .filter(|(_, pool)| !pool.members.is_empty())
             .map(|(pool_id, pool)| CoverageReportInput {
                 pool_id: pool_id.clone(),
+                members: pool.members.len(),
                 reached: pool
                     .members
                     .values()

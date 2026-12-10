@@ -40,7 +40,7 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
 - `crates/stargate/src/http_proxy.rs`: `ReadinessState` (`drains_synced`),
   `readyz`, and the request gate (`drains_pending`,
   `routing::drains_not_synced_response`); `http_proxy/diagnostics.rs`:
-  `/debug/state`
+  `/debug/state`, served by `operator_api.rs` on the restricted listener
 - `crates/stargate/src/tunnel/reverse/control.rs`: `sync_drain_frame`;
   `routing_state/pool_view.rs`: per-pool evaluation, remembered pools,
   `pool_reports`
@@ -419,6 +419,11 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that has a connected member drains (the MDL-20 alert input) |
 | `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a proxy sent a `drain` frame, which is a protocol violation) |
 
+Per pool and per model, the drain state, the drained shares and the capacity
+are also series (`l2_pool_draining`, `l2_model_drained_capacity_share` and the
+others in the [operator read API](operator-read-api.md#pool-and-model-metrics));
+the impact check reads them from the global metrics view.
+
 `l2_pools_draining` and `l2_models_without_capacity` exist, at 0, also with the
 feature off; the `l2_drain_*` series are created when the feature is on. The
 `pool_control_frames_total{frame="drain"}` series for `sent`, `error` and
@@ -428,11 +433,16 @@ aggregate with `max by (...)` or alert per pod. Example alerts are in the
 
 ## `/debug/state`
 
-`GET /debug/state` on the proxy HTTP listener (default port 8000) has a `drains`
-object next to `config`, `active_model_ids` and `replica_discovery`. It stands in
-for the operator read API (D-API-06) in this POC and is behind
-`--require-upstream-auth` when that is set: a Bearer token of an identity listed
-in the cluster's `ingress_callers`. Times are RFC 3339 in UTC. Each replica
+`GET /debug/state` on the restricted operator listener (`--debug-listen-addr`,
+env `STARGATE_DEBUG_LISTEN_ADDR`, default `127.0.0.1:8001`: loopback inside the
+Pod, read with `kubectl port-forward pod/<pod> 8001`; `off` disables it) has a
+`drains` object next to `config`, `active_model_ids` and `replica_discovery`.
+It is the per-replica inspection part of the operator read API (SDD 3.8,
+D-API-06); it is no longer served on the proxy HTTP listener (port 8000), and
+it needs no token (neither the gateway's nor a pool's grants access to it).
+The metrics part of the API, with the same pools, per-model shares and
+capacity, is in the [operator read API](operator-read-api.md#pool-and-model-metrics).
+Times are RFC 3339 in UTC. Each replica
 shows its own view: only the pools connected to it (or remembered by it), and
 its own first-seen and first-match times.
 
@@ -756,8 +766,7 @@ side); it is not what drains the pool.
 
 ## Not Covered Yet
 
-- Completion as a metric, and the operator read API (D-API-06) on a restricted
-  listener: `/debug/state` stands in for it, per replica.
+- Completion as a metric: it is in `/debug/state` only, per replica.
 - Drain entries in Stargate regions other than the one whose cluster holds the
   ConfigMap: there is no cross-region propagation; each cluster has its own
   ConfigMaps.

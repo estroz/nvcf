@@ -459,7 +459,7 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     init_crypto();
     let region = start_fake_region(RegionState::Serving(region_b(&["sg-b-0", "sg-b-1"]))).await;
     let url = region.url.clone();
-    let (grpc_addr, http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
+    let (grpc_addr, _http_addr, runtime) = make_stargate_runtime_configured("sg-a", |config| {
         config.dns_poll_interval = Duration::from_millis(100);
         config.remote_watch_stargate_urls = vec![url.clone()];
         config
@@ -517,7 +517,8 @@ async fn v2_environment_list_has_the_new_fields_and_other_regions() {
     assert_eq!(ids(&next(&mut region_view).await), ["region-a/sg-a"]);
 
     // D-DSC-01, D-DSC-05 (SRD OBS-11): the operator view shows the list and its sources.
-    let debug: serde_json::Value = reqwest::get(format!("http://{http_addr}/debug/state"))
+    let debug_addr = handle.debug_addr().expect("operator listener");
+    let debug: serde_json::Value = reqwest::get(format!("http://{debug_addr}/debug/state"))
         .await
         .expect("debug state")
         .json()

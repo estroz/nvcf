@@ -161,7 +161,7 @@ define_stargate_metrics! {
         active_inference_servers("active_inference_servers", "Active inference servers available for a routing target", ["routing_key", "model"]);
         routing_reservations_active("routing_reservations_active", "Routing reservations not yet released or pruned; a reservation counts until its backend reports at or after the soft TTL, or until the backend is removed", ["routing_key", "model"]);
         tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
-        pool_members("pool_members", "Pool proxy replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
+        pool_members("pool_members", "Pool relay replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
         // D-PRL-02 (SRD PRL-02, DSC-07): withdrawal tombstones held by this replica.
         pool_withdraw_tombstones("pool_withdraw_tombstones", "Withdrawal tombstones held by this replica: one per pool withdrawn within the tombstone hold", []);
         pool_coverage_stargates("pool_coverage_stargates", "Distinct Stargate replicas a pool's members report being connected to", ["pool_id"]);

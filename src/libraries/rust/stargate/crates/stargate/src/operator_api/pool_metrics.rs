@@ -159,7 +159,7 @@ impl PoolMetricsCollector {
             pool_members: IntGaugeVec::new(
                 opts(
                     "l2_pool_members",
-                    "Pool proxy replicas holding an accepted control stream here that announce \
+                    "Pool relay replicas holding an accepted control stream here that announce \
                      the model",
                 ),
                 &POOL_MODEL,

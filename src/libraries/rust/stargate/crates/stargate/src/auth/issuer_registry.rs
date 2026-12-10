@@ -582,6 +582,22 @@ impl RegistrySnapshot {
         self.clusters_by_id.get(cluster_id)
     }
 
+    /// How many clusters serve at least one routing scope: some `scopes` attribute is `"true"`
+    /// (without case). With routing scope enforcement on, zero means every request is refused.
+    // D-SG-10 (SRD SEL-02, UC-5): the guard against enforcing scopes no cluster serves.
+    pub fn routing_scoped_clusters(&self) -> usize {
+        self.clusters_by_id
+            .values()
+            .filter(|cluster| {
+                cluster
+                    .config
+                    .scopes
+                    .values()
+                    .any(|value| value.eq_ignore_ascii_case("true"))
+            })
+            .count()
+    }
+
     /// Every trusted cluster.
     pub fn clusters(&self) -> impl Iterator<Item = &Arc<TrustedCluster>> {
         self.clusters_by_issuer.values()

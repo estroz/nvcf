@@ -51,7 +51,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::Response;
-use prometheus::{IntCounter, IntCounterVec, Opts};
+use prometheus::{IntCounter, IntCounterVec, IntGauge, Opts};
 use stargate_protocol::tunnel_contract::{HEADER_INPUT_TOKENS, HEADER_REQUEST_ID};
 
 use crate::metrics::StargateMetrics;
@@ -63,8 +63,9 @@ pub(crate) struct RequestInputMetrics {
     request_ids_created: IntCounter,
     input_tokens_estimated: IntCounterVec,
     caller_account_defaulted: IntCounterVec,
-    routing_scope_defaulted: IntCounter,
+    routing_scope_defaulted: IntCounterVec,
     routing_scope_refusals: IntCounter,
+    routing_scope_clusters: IntGauge,
 }
 
 impl RequestInputMetrics {
@@ -98,12 +99,27 @@ impl RequestInputMetrics {
             &["salt"],
         )?;
         registry.register(Box::new(caller_account_defaulted.clone()))?;
-        let routing_scope_defaulted = IntCounter::with_opts(Opts::new(
-            format!("{prefix}routing_scope_defaulted_total"),
-            "Inference requests without a trusted x-routing-scope, routed in the \
-             export-controlled scope ec while scope enforcement is on (D-SG-10)",
-        ))?;
+        let routing_scope_defaulted = IntCounterVec::new(
+            Opts::new(
+                format!("{prefix}routing_scope_defaulted_total"),
+                "Inference requests without one trusted, usable x-routing-scope, routed in the \
+                 export-controlled scope ec while scope enforcement is on, by reason: absent, \
+                 untrusted, unusable, repeated (D-SG-10)",
+            ),
+            &["reason"],
+        )?;
         registry.register(Box::new(routing_scope_defaulted.clone()))?;
+        for reason in super::scope::ScopeDefault::ALL {
+            routing_scope_defaulted
+                .with_label_values(&[reason.as_str()])
+                .inc_by(0);
+        }
+        let routing_scope_clusters = IntGauge::with_opts(Opts::new(
+            format!("{prefix}routing_scope_clusters"),
+            "Issuer registry clusters that serve at least one routing scope, while scope \
+             enforcement is on; 0 means every request is refused (D-SG-10)",
+        ))?;
+        registry.register(Box::new(routing_scope_clusters.clone()))?;
         let routing_scope_refusals = IntCounter::with_opts(Opts::new(
             format!("{prefix}routing_scope_refusals_total"),
             "Inference requests refused because no pool of the model is in the request's \
@@ -126,12 +142,21 @@ impl RequestInputMetrics {
             caller_account_defaulted,
             routing_scope_defaulted,
             routing_scope_refusals,
+            routing_scope_clusters,
         }))
     }
 
-    /// Counts a request routed in the default scope because it gave none (D-SG-10).
-    pub(crate) fn record_routing_scope_defaulted(&self) {
-        self.routing_scope_defaulted.inc();
+    /// Counts a request routed in the default scope, by why it got it (D-SG-10).
+    pub(crate) fn record_routing_scope_defaulted(&self, reason: super::scope::ScopeDefault) {
+        self.routing_scope_defaulted
+            .with_label_values(&[reason.as_str()])
+            .inc();
+    }
+
+    /// Sets how many registry clusters serve at least one routing scope (D-SG-10).
+    pub(crate) fn set_routing_scope_clusters(&self, clusters: usize) {
+        self.routing_scope_clusters
+            .set(i64::try_from(clusters).unwrap_or(i64::MAX));
     }
 
     /// Counts a request refused because no pool of its model is in its scope (D-SG-10).

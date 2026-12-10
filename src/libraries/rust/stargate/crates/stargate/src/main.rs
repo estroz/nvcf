@@ -1379,6 +1379,43 @@ clusters:
         assert_error_contains(&format!("{error:#}"), "unsupported issuer registry version");
     }
 
+    // D-SG-10 (SRD SEL-02, UC-5): under the production check, enforcing routing scopes that no
+    // registry cluster serves fails startup; without the check it is only reported.
+    #[test]
+    fn production_check_refuses_enforcement_without_scoped_clusters() {
+        let registry = |scopes: &str| {
+            let text = format!(
+                r#"version: 1
+clusters:
+  - cluster_id: c1
+    region: r1
+    {scopes}
+    issuer: https://issuer.c1
+    jwks:
+      pinned: {{"keys":[{{"kty":"EC","crv":"P-256","kid":"k1",
+        "x":"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU",
+        "y":"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0"}}]}}
+"#
+            );
+            stargate::auth::issuer_registry::IssuerRegistry::from_config(
+                &stargate::auth::issuer_registry::IssuerRegistryConfig::parse(&text).unwrap(),
+            )
+            .unwrap()
+            .snapshot()
+        };
+        let unscoped = registry("");
+        let not_serving = registry(r#"scopes: { ec: "false" }"#);
+        let scoped = registry(r#"scopes: { ec: "true" }"#);
+        for snapshot in [&unscoped, &not_serving] {
+            assert_error_contains(
+                &super::startup::check_routing_scope_registry(true, snapshot).unwrap_err(),
+                "no issuer registry cluster serves a routing scope",
+            );
+            assert!(super::startup::check_routing_scope_registry(false, snapshot).is_ok());
+        }
+        assert!(super::startup::check_routing_scope_registry(true, &scoped).is_ok());
+    }
+
     // D-SG-10 (SRD SEL-02): scope enforcement trusts the scope header only from a verified
     // gateway, so it cannot start without upstream authentication.
     #[tokio::test]

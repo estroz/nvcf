@@ -233,8 +233,9 @@ pub struct ProxyAppState {
     /// The replica list and pool coverage for `/debug/state` (D-DSC-01, D-DSC-05); `None`
     /// in tests without a control plane.
     pub(crate) discovery_debug: Option<crate::control_plane::DiscoveryDebugSource>,
-    /// D-API-02, D-SG-02 (SRD ING-04, ING-11): counters of the inputs Stargate fills in for
-    /// callers that omit them (`inputs`).
+    /// Counters of the inputs Stargate fills in for callers that omit them (`inputs`): the
+    /// request ID (D-SG-02, SRD ING-04) and the input-token estimate and k1 salt (D-API-02, SRD
+    /// ING-11), plus the routing scope counters (D-SG-10, SRD SEL-02).
     pub(crate) input_metrics: Arc<RequestInputMetrics>,
     /// D-SG-10 (SRD SEL-02, UC-5): the pools' routing scopes from the issuer registry, when
     /// `--enforce-routing-scope` is on; `None` filters nothing.
@@ -456,8 +457,10 @@ fn prepare_proxy_request(
     let routing_scope =
         scope::RequestScope::from_request(&parts.headers, upstream_caller.is_some());
     Span::current().record("request.routing_scope", routing_scope.name.as_str());
-    if app.routing_scopes.is_some() && routing_scope.defaulted {
-        app.input_metrics.record_routing_scope_defaulted();
+    if app.routing_scopes.is_some()
+        && let Some(reason) = routing_scope.defaulted
+    {
+        app.input_metrics.record_routing_scope_defaulted(reason);
     }
     // D-API-02 (SRD ING-11): an estimate from `content-length` is counted here; one from the
     // body is counted when `body_inspection` makes it.

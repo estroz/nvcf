@@ -496,14 +496,17 @@ impl StargateRuntime {
 
         let input_metrics = crate::http_proxy::RequestInputMetrics::register(&metrics)
             .context("failed to register request input metrics")?;
+        // D-SG-10 (SRD SEL-02, UC-5): scope enforcement (`--enforce-routing-scope`); checks the
+        // registry for scoped clusters at once.
+        let routing_scopes = self.config.routing_scope_registry.clone().map(|registry| {
+            Arc::new(crate::http_proxy::RoutingScopes::new(
+                registry,
+                input_metrics.clone(),
+            ))
+        });
         let proxy_router = make_router(ProxyAppState {
             input_metrics,
-            // D-SG-10 (SRD SEL-02, UC-5): scope enforcement (`--enforce-routing-scope`).
-            routing_scopes: self
-                .config
-                .routing_scope_registry
-                .clone()
-                .map(|registry| Arc::new(crate::http_proxy::RoutingScopes::new(registry))),
+            routing_scopes,
             dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {

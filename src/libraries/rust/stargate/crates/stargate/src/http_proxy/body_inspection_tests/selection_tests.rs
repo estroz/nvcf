@@ -309,7 +309,10 @@ const LEGACY: &str = "legacy-pool";
 /// `global`, `EU_OPEN` serves `global` only, `LEGACY` (no pool ID) serves no scope.
 async fn scoped_fleet() -> Fleet {
     let mut fleet = Fleet::start(0, Reply::AfterBody).await;
-    fleet.app.routing_scopes = Some(super::super::scope::test_routing_scopes());
+    fleet.app.routing_scopes = Some(super::super::scope::test_routing_scopes(
+        super::super::scope::TEST_REGISTRY,
+        fleet.app.input_metrics.clone(),
+    ));
     for pool in [US_EC, EU_OPEN, LEGACY] {
         fleet.add_pool(pool, Reply::AfterBody).await;
     }
@@ -363,8 +366,9 @@ fn scope_counter(fleet: &Fleet, name: &str) -> u64 {
 
 // D-SG-10 (SRD SEL-02, UC-5): with enforcement on, a request without a scope is EC and reaches
 // only pools whose cluster the registry marks `ec`; `x-routing-scope: global` reaches every pool
-// in that scope; a legacy pool, in no scope, is never reached; and a scope header from an
-// unauthenticated caller is ignored (EC). Defaults are counted.
+// in that scope; a legacy pool, in no scope, is never reached; a scope header from an
+// unauthenticated caller is ignored, and a repeated one is not resolved (both EC). Defaults are
+// counted by reason.
 #[tokio::test]
 async fn requests_reach_only_pools_in_their_routing_scope() {
     let fleet = scoped_fleet().await;
@@ -377,10 +381,6 @@ async fn requests_reach_only_pools_in_their_routing_scope() {
         assert_eq!(sent.status, StatusCode::OK);
         assert_eq!(sent.pool(), US_EC, "no scope means EC");
     }
-    assert_eq!(
-        scope_counter(&fleet, "stargate_routing_scope_defaulted_total"),
-        20
-    );
 
     let mut served = HashSet::new();
     for conversation in 0..40 {
@@ -410,6 +410,30 @@ async fn requests_reach_only_pools_in_their_routing_scope() {
             "an unauthenticated scope header is ignored"
         );
     }
+    // A repeated header is never resolved to one of its values: EC.
+    for _ in 0..10 {
+        let mut request = scoped_request(&fleet, PLAIN, Some("global"), &[], first_turn(1));
+        request
+            .headers_mut()
+            .append("x-routing-scope", HeaderValue::from_static("global"));
+        let sent = send_scoped(&fleet, request).await;
+        assert_eq!(sent.pool(), US_EC, "a repeated scope header means EC");
+    }
+    let defaulted = |reason: &str| {
+        fleet
+            .app
+            .metrics
+            .registry()
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "stargate_routing_scope_defaulted_total")
+            .flat_map(|family| family.get_metric())
+            .find(|metric| metric.get_label()[0].value() == reason)
+            .map_or(0, |metric| metric.get_counter().value() as u64)
+    };
+    assert_eq!(defaulted("absent"), 20);
+    assert_eq!(defaulted("untrusted"), 10);
+    assert_eq!(defaulted("repeated"), 10);
     fleet.shutdown().await;
 }
 

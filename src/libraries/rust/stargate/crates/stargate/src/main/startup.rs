@@ -117,8 +117,9 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         (Some(issuer_auth), legacy) => {
             // D-SG-10 (SRD SEL-02, UC-5): pools' scopes come from the same live registry.
             if args.enforce_routing_scope {
-                runtime_config.routing_scope_registry =
-                    Some(issuer_auth.projected.verifier().registry().clone());
+                let registry = issuer_auth.projected.verifier().registry().clone();
+                check_routing_scope_registry(args.production_config_check, &registry.snapshot())?;
+                runtime_config.routing_scope_registry = Some(registry);
             }
             runtime_config.authenticator = Arc::new(PoolAuthenticator::new(
                 issuer_auth.projected,
@@ -606,6 +607,25 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         upstream,
         metrics,
     }))
+}
+
+// D-SG-10 (SRD SEL-02, UC-5): enforcing scopes that no cluster serves refuses every request.
+/// With routing scope enforcement on, a registry in which no cluster serves any scope would
+/// refuse every request as not routable. Under `--production-config-check` that fails startup;
+/// otherwise `RoutingScopes` logs it as an error and exports `stargate_routing_scope_clusters`
+/// as 0. A later reload into that state is reported the same way, not refused.
+pub(super) fn check_routing_scope_registry(
+    production_config_check: bool,
+    registry: &stargate::auth::issuer_registry::RegistrySnapshot,
+) -> Result<()> {
+    if production_config_check && registry.routing_scoped_clusters() == 0 {
+        bail!(
+            "production configuration check failed:\n- --enforce-routing-scope is set but no \
+             issuer registry cluster serves a routing scope (set scopes, for example \
+             {{ ec: \"true\" }}): every request would be refused"
+        );
+    }
+    Ok(())
 }
 
 /// Settings the production configuration check rejects, as messages.

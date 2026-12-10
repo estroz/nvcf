@@ -544,6 +544,7 @@ Verify the scoping on your GitLab version.
 | `L2_METRICS_TOKEN` | yes | yes | `drains-impact` | Bearer token for that API, if it needs one: read-only, and limited to the Stargate series where the backend allows (its series name pools, models and routing keys) |
 | `L2_REGION_LABEL` | no | no | all | The label the metrics pipeline puts on each replica's series for its region (default `stargate_region`; not `region` or `cluster`, which are the pool's own labels) |
 | `L2_STARGATE_SELECTOR` | no | no | all | Label matchers for the Stargate replicas' series, inside `{}` (default `job="llm-request-router"`) |
+| `L2_EXPECTED_REGIONS` | no | no | all | Comma-separated Stargate regions (values of `L2_REGION_LABEL`); the job fails when one has no replica in the metrics view. Unset: only the regions the view has are checked |
 | `L2_METRICS_PREFIX` | no | no | all | Stargate's `--metrics-prefix` (default `stargate_`) |
 | `GITLAB_READ_TOKEN` | yes | yes | `drains-impact` | Project access token, role Reporter, scope `read_api` (the least that reads a merge request): the impact job reads the merge request's current labels |
 | `GITLAB_ISSUE_TOKEN` | yes | yes | `drains-expired` | Project access token, role Reporter, scope `api`: GitLab has no narrower scope that can create or edit an issue, so confine it by role, by protected refs and by environment scope, and keep it out of every other job |
@@ -832,9 +833,10 @@ region's Prometheus), not the replicas themselves (SDD D-API-06, D-DEP-17):
    ([operator read API](operator-read-api.md#pool-and-model-metrics)):
    `stargate_l2_pool_info` (each pool's `cluster`, `region`, `routing_key` and
    models), `stargate_l2_pool_members`, `stargate_l2_pool_draining` and
-   `stargate_l2_pool_capacity_input_tps`. It merges the replicas of a Stargate
-   region by pool ID (`max by`): the most any replica reports for members and
-   capacity, draining if any replica says so. Only pools with a member count.
+   `stargate_l2_pool_capacity_input_tps`. It reads every replica's series and
+   merges the replicas of a Stargate region by pool ID: the most any replica
+   reports for members and capacity, draining if any replica says so. Only pools
+   with a member count.
 3. Selects the pools the changed entries drain, with Stargate's selector rules
    (values ORed within a field, fields ANDed, any listed model, `""` for
    unscoped). It adds the pools that stay drained: the pools the target
@@ -847,9 +849,18 @@ region's Prometheus), not the replicas themselves (SDD D-API-06, D-DEP-17):
    (by pool count when a serving pool reports no capacity), and fails when it is
    100 percent (no capacity: the `l2_model_without_capacity` condition) or above
    `DRAIN_MAX_SHARE`. It also fails when every pool in a region's view would drain.
-5. Fails closed: a query that fails, a Stargate replica that is down (`up` is 0)
-   or that has drains off or not synced (`stargate_l2_drain_synced` absent or
-   0), an invalid changed file, and a view with no region are problems.
+5. Fails closed. These are problems:
+   - a query that fails, or a view with no Stargate replica or no pool;
+   - a replica that is down (`up` is 0) or that has drains off or not synced
+     (`stargate_l2_drain_synced` absent or 0);
+   - any series without the region label (`L2_REGION_LABEL`): the regions would
+     merge into one view;
+   - a pool series whose own `pool_id`, `cluster`, `region` or `model` is empty,
+     or that carries an `exported_*` label (a scrape label of the same name
+     renamed it; see [labels](operator-read-api.md#labels)): its pool would match
+     no selector;
+   - a region in `L2_EXPECTED_REGIONS` with no replica in the view;
+   - an invalid changed file.
 6. With the `drain-force` label on the merge request (read live from the API, so
    adding the label and re-running only this job is enough), it prints the problems
    and passes.
@@ -860,7 +871,10 @@ apart by the label the metrics pipeline puts on each replica's series for its
 region, `L2_REGION_LABEL` (default `stargate_region`). It must not be `region`
 or `cluster`: those are the pool's own labels on `stargate_l2_pool_info`
 ([labels](operator-read-api.md#labels)). Every replica the metrics view scrapes
-is checked, so no list of replicas is kept in the CI project.
+is checked, so no list of replicas is kept in the CI project. A region whose
+replicas are not in the metrics view at all is not seen: set
+`L2_EXPECTED_REGIONS` to the Stargate regions so that the job fails when one is
+missing (a region the view has and the list does not is checked and noted).
 
 Metrics lag one scrape interval (30 s in the chart's ServiceMonitor). A drain
 merged seconds earlier may not show as draining yet; the job still counts it,
@@ -873,13 +887,14 @@ the last interval is not seen yet.
 
 L2_METRICS_URL is the Prometheus-compatible query API of the global metrics view, which holds
 every Stargate replica of every region. Each replica exports its own view of the pools
-(stargate_l2_pool_*); the script merges the replicas of a region (L2_REGION_LABEL) by pool_id.
-It selects the pools the changed entries drain (Stargate's selector rules), adds the pools that
-stay drained (the target branch's other entries, and the pools draining now except those
-drained only by the entries this MR touches), and fails when a model would be left with no
-capacity, or more than DRAIN_MAX_SHARE of its capacity would drain, unless the MR has the
-`drain-force` label. It also fails when a replica is down or does not have drains synced, or a
-query fails (fail closed).
+(stargate_l2_pool_*); the script reads every replica's series and merges the replicas of a
+region (L2_REGION_LABEL) by pool_id. It selects the pools the changed entries drain (Stargate's
+selector rules), adds the pools that stay drained (the target branch's other entries, and the
+pools draining now except those drained only by the entries this MR touches), and fails when a
+model would be left with no capacity, or more than DRAIN_MAX_SHARE of its capacity would drain,
+unless the MR has the `drain-force` label. It fails closed: a query that fails, a replica that
+is down or does not have drains synced, a series without the region label, a pool series with an
+empty or renamed (`exported_*`) label, and a region of L2_EXPECTED_REGIONS with no replica.
 """
 import json
 import os
@@ -896,6 +911,7 @@ FORCE_LABEL = "drain-force"
 REGION = os.environ.get("L2_REGION_LABEL", "stargate_region")
 SELECTOR = os.environ.get("L2_STARGATE_SELECTOR", 'job="llm-request-router"')
 PREFIX = os.environ.get("L2_METRICS_PREFIX", "stargate_")
+EXPECTED = {r.strip() for r in os.environ.get("L2_EXPECTED_REGIONS", "").split(",") if r.strip()}
 
 
 def query(promql):
@@ -913,9 +929,36 @@ def query(promql):
     return [(s["metric"], float(s["value"][1])) for s in body["data"]["result"]]
 
 
-def series(name, by, matchers=""):
-    """`max by (REGION, by)` of a Stargate series, merged over the replicas of a region."""
-    return query(f"max by ({REGION}, {by}) ({PREFIX}{name}{{{SELECTOR}{matchers}}})")
+def raw(name, matchers=""):
+    """Every replica's series of a Stargate metric."""
+    return query(f"{PREFIX}{name}{{{SELECTOR}{matchers}}}")
+
+
+def checked(name, series, problems, required=(), stargate=True):
+    """The series of `name` with a region label and every `required` label set. Any other series
+    is a problem (fail closed): without the region label the regions would merge into one view,
+    and a pool series whose own label is empty or renamed `exported_<label>` (a scrape label of
+    the same name) would match no selector."""
+    kept, unlabelled, empty, renamed = [], 0, 0, set()
+    for labels, value in series:
+        exported = {label for label in labels if label.startswith("exported_")}
+        if stargate and exported:
+            renamed |= exported
+        elif not labels.get(REGION):
+            unlabelled += 1
+        elif any(not labels.get(label) for label in required):
+            empty += 1
+        else:
+            kept.append((labels, value))
+    if unlabelled:
+        problems.append(f"{name}: {unlabelled} series without the {REGION} label; "
+                        "regions cannot be told apart")
+    if empty:
+        problems.append(f"{name}: {empty} series with an empty {'/'.join(required)} label")
+    if renamed:
+        problems.append(f"{name}: series carry {sorted(renamed)}: a scrape label collided with "
+                        "the series' own label (use other names, or honor_labels: true)")
+    return kept
 
 
 def has_force_label():
@@ -982,50 +1025,60 @@ def selected(entries, pools):
             if any(selects(entry["select"], pool) for entry in entries.values())}
 
 
-def region_views():
-    """{Stargate region: {pool_id: pool}} for pools with a member, merged over replicas."""
+def region_views(problems):
+    """{Stargate region: {pool_id: pool}} for pools with a member, merged over the region's
+    replicas: the most any replica reports for members and capacity, draining if any says so.
+    A registry pool always has a cluster and a region; routing_key is absent when unscoped."""
     regions = {}
-    for labels, _ in series("l2_pool_info", "pool_id, cluster, region, routing_key, model"):
-        pools = regions.setdefault(labels.get(REGION, ""), {})
+    info = checked("l2_pool_info", raw("l2_pool_info"), problems,
+                   ("pool_id", "cluster", "region", "model"))
+    for labels, _ in info:
+        pools = regions.setdefault(labels[REGION], {})
         pool = pools.setdefault(labels["pool_id"], {
-            "pool_id": labels["pool_id"], "cluster": labels.get("cluster", ""),
-            "region": labels.get("region", ""), "routing_key": labels.get("routing_key", ""),
+            "pool_id": labels["pool_id"], "cluster": labels["cluster"],
+            "region": labels["region"], "routing_key": labels.get("routing_key", ""),
             "models": set(), "members": 0, "draining": False, "capacity_input_tps": {}})
         pool["models"].add(labels["model"])
 
-    def pool_of(labels):
-        return regions.get(labels.get(REGION, ""), {}).get(labels["pool_id"])
+    def pool_series(name):
+        for labels, value in checked(name, raw(name), problems, ("pool_id", "model")):
+            pool = regions.get(labels[REGION], {}).get(labels["pool_id"])
+            if pool is not None:
+                yield pool, labels["model"], value
 
-    for labels, value in series("l2_pool_members", "pool_id, model"):
-        if (pool := pool_of(labels)) is not None:
-            pool["members"] = max(pool["members"], int(value))
-    for labels, value in series("l2_pool_draining", "pool_id, model"):
-        if (pool := pool_of(labels)) is not None:
-            pool["draining"] = pool["draining"] or value > 0
-    for labels, value in series("l2_pool_capacity_input_tps", "pool_id, model"):
-        if (pool := pool_of(labels)) is not None:
-            pool["capacity_input_tps"][labels["model"]] = value
+    for pool, _, value in pool_series("l2_pool_members"):
+        pool["members"] = max(pool["members"], int(value))
+    for pool, _, value in pool_series("l2_pool_draining"):
+        pool["draining"] = pool["draining"] or value > 0
+    for pool, model, value in pool_series("l2_pool_capacity_input_tps"):
+        pool["capacity_input_tps"][model] = max(pool["capacity_input_tps"].get(model, 0.0), value)
     return {region: {pid: p for pid, p in pools.items() if p["members"] > 0}
             for region, pools in regions.items()}
 
 
-def replica_problems():
-    """Replicas that are down, or up without drains synced (fail closed)."""
-    problems = []
-    up = query(f"max by ({REGION}, instance) (up{{{SELECTOR}}})")
-    synced = {(l.get(REGION, ""), l["instance"]): v
-              for l, v in series("l2_drain_synced", "instance")}
+def replica_problems(problems):
+    """Replicas that are down, or up without drains synced, and expected regions without a
+    replica (fail closed)."""
+    scraped = query(f"up{{{SELECTOR}}}")
+    if not scraped:
+        problems.append(f"no Stargate replica matches {SELECTOR} in the metrics view")
+    up = checked("up", scraped, problems, ("instance",), stargate=False)
+    synced = {(l[REGION], l["instance"]): v
+              for l, v in checked("l2_drain_synced", raw("l2_drain_synced"), problems,
+                                  ("instance",))}
     for labels, value in up:
-        key = (labels.get(REGION, ""), labels["instance"])
+        key = (labels[REGION], labels["instance"])
         if value == 0:
             problems.append(f"{key[0]}: replica {key[1]} is down; its view is unchecked")
         elif key not in synced:
             problems.append(f"{key[0]}: replica {key[1]} has drains off (no l2_drain_synced)")
         elif synced[key] == 0:
             problems.append(f"{key[0]}: replica {key[1]} has not synced the drain set")
-    if not up:
-        problems.append(f"no Stargate replica matches {SELECTOR} in the metrics view")
-    return problems
+    seen = {labels[REGION] for labels, _ in up}
+    for region in sorted(EXPECTED - seen):
+        problems.append(f"{region}: no Stargate replica in the metrics view; its view is unchecked")
+    for region in sorted(seen - EXPECTED) if EXPECTED else ():
+        print(f"{region}: not in L2_EXPECTED_REGIONS; checked anyway")
 
 
 def main():
@@ -1050,15 +1103,21 @@ def main():
     on_target = target_entries(target, now_ms)
     untouched = {n: e for n, e in on_target.items() if n not in touched}
     old = {n: e for n, e in on_target.items() if n in touched}
-    try:
-        problems += replica_problems()
-        regions = region_views()
-        breakglass = {l.get(REGION, "") for l, v in series(
-            "l2_drain_entries", "source", ', source="breakglass", state="in_force"') if v > 0}
-    except Exception as error:  # fail closed: an unreadable view is unchecked
-        problems.append(f"cannot query the metrics view: {error}")
+    if REGION in ("cluster", "region"):
+        problems.append(f"L2_REGION_LABEL is {REGION!r}, a label of the pool series")
         regions, breakglass = {}, set()
-    if not regions and not any("cannot query" in p for p in problems):
+    else:
+        try:
+            replica_problems(problems)
+            regions = region_views(problems)
+            breakglass = {labels[REGION] for labels, value in checked(
+                "l2_drain_entries", raw("l2_drain_entries",
+                                        ', source="breakglass", state="in_force"'), problems)
+                if value > 0}
+        except Exception as error:  # fail closed: an unreadable view is unchecked
+            problems.append(f"cannot query the metrics view: {error}")
+            regions, breakglass = {}, set()
+    if not regions and not problems:
         problems.append("no pool in the metrics view")
     for region, pools in sorted(regions.items()):
         print(f"{region}: {len(pools)} pool(s) with members")

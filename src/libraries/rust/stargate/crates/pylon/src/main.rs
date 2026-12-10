@@ -226,7 +226,7 @@ struct Args {
     /// L2 pool path: the header the pool declares for its backend's session router (D-PXY-08). Pylon puts the session key in it: the caller's own value there, else the caller's session key, else Stargate's conversation key. None by default; Pylon never picks an engine replica
     #[arg(long, env = "PYLON_L2_SESSION_HEADER", value_name = "HEADER")]
     l2_session_header: Option<String>,
-    /// Refuse insecure settings at startup (D-SEC-02): --quic-insecure, a plaintext http --l2-discovery-seed, and --l2-feed-static-token-file
+    /// Refuse development-only settings at startup (D-SEC-02): --quic-insecure, a plaintext http --l2-discovery-seed, --l2-feed-static-token-file, and on the L2 pool path a replica ID that is not this pod's UID
     #[arg(long, default_value_t = false, env = "PYLON_PRODUCTION_CONFIG_CHECK")]
     production_config_check: bool,
     /// Address for Prometheus metrics HTTP server

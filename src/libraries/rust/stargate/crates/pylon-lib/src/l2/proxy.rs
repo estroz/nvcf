@@ -69,8 +69,9 @@ const MISSING_READS_BEFORE_WITHDRAW: u32 = 2;
 /// file may omit it; any other kind is refused.
 pub const PYLON_BACKEND_KIND: BackendKind = BackendKind::OpenAiHttp;
 
-// D-PRL-01 (SRD PRL-01, DSC-04), D-DEP-01 (SRD PRC-03): one reader for both pool proxies and both
-// relays, pool-link's.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-15 (SRD PXY-07, PRL-07), D-DEP-01 (SRD PRC-03): Pylon
+// follows the file (presence and declared models) with the one reader both pool proxies and
+// both relays use, pool-link's.
 /// Reads the pool declaration file at `path` for this replica with pool-link's shared reader
 /// (`control::read_declaration`, also the Dynamo frontend's and both relays'): at most the
 /// control-frame cap (256 KiB), strictly UTF-8, parsed for [`PYLON_BACKEND_KIND`] (unknown fields
@@ -1033,9 +1034,13 @@ impl TunnelRuns {
         }
     }
 
-    /// Starts a run if shutdown has not begun and `declared()`, checked under the lock that a
-    /// deletion's [`Self::end_current`] takes: a deletion after the check ends the new run.
-    fn begin_if(&self, declared: impl FnOnce() -> bool) -> RunStart {
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a run's start and a deletion are
+    // ordered, so readiness never says "declared" for a run a deletion already ended.
+    /// Starts a run if shutdown has not begun and `declared()`, then calls `on_start` (the
+    /// readiness gate's new run), both under the lock a deletion's [`Self::end_current_with`]
+    /// takes: a deletion either comes first (no run starts) or ends the new run after
+    /// `on_start`, and its own update wins.
+    fn begin_if(&self, declared: impl FnOnce() -> bool, on_start: impl FnOnce()) -> RunStart {
         let mut state = self.state.lock();
         if state.ended {
             return RunStart::Ended;
@@ -1045,6 +1050,7 @@ impl TunnelRuns {
         }
         state.current = CancellationToken::new();
         self.stopped.send_replace(false);
+        on_start();
         RunStart::Started(state.current.clone())
     }
 
@@ -1059,9 +1065,12 @@ impl TunnelRuns {
         self.stopped.send_replace(true);
     }
 
-    /// The declaration was deleted: the current run's tunnels drain.
-    fn end_current(&self) {
-        self.state.lock().current.cancel();
+    /// The declaration was deleted: calls `on_end` (readiness off, the runner told), then the
+    /// current run's tunnels drain, both under the lock [`Self::begin_if`] takes.
+    fn end_current_with(&self, on_end: impl FnOnce()) {
+        let state = self.state.lock();
+        on_end();
+        state.current.cancel();
     }
 
     /// Shutdown: the current run's tunnels drain and no run starts again.
@@ -1095,7 +1104,7 @@ async fn run_tunnels(
 ) {
     let mut first = true;
     loop {
-        let run = match runs.begin_if(|| *declared.borrow_and_update()) {
+        let run = match runs.begin_if(|| *declared.borrow_and_update(), || readiness.begin_run()) {
             RunStart::Started(run) => run,
             RunStart::Ended => break,
             RunStart::Undeclared => {
@@ -1115,7 +1124,6 @@ async fn run_tunnels(
             info!("L2 pool declaration present; dialing the Stargate replicas again");
         }
         first = false;
-        readiness.begin_run();
         match &tasks {
             TunnelTasks::Supervisor {
                 client,
@@ -1185,8 +1193,7 @@ async fn supervise_replicas<R: ReplicaRunner>(
     }
 }
 
-// D-PRL-03 (SRD PRL-03, PRL-06), D-PXY-15 (SRD PRL-10): change-driven reports from Pylon's
-// accounting. The runtime state signals every change of status or stats, as it does for the
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): change-driven reports from Pylon's accounting. The runtime state signals every change of status or stats, as it does for the
 // legacy registration stream; the feed coalesces them (50 ms) and reports at least every second.
 async fn forward_load_changes(
     runtime_state: PylonRuntimeState,
@@ -1247,8 +1254,8 @@ struct DeclarationWatch {
     feed: Option<FeedServer>,
 }
 
-// D-PRL-01 (SRD PRL-01, DSC-04), D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-15 (SRD PXY-07): the
-// mounted declaration, watched by polling.
+// D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-15 (SRD PXY-07, PRL-07): the mounted declaration,
+// watched by polling: its presence decides the tunnels, its models what the feed reports.
 /// Reads the declaration file every poll interval, starting at once, with the same bounded,
 /// strict reader as startup, for as long as the replica runs.
 ///
@@ -1336,9 +1343,10 @@ async fn watch_declaration(
                         path = %watch.path.display(),
                         "L2 pool declaration deleted; closing the tunnels until it comes back"
                     );
-                    readiness.undeclare();
-                    watch.declared_tx.send_replace(false);
-                    runs.end_current();
+                    runs.end_current_with(|| {
+                        readiness.undeclare();
+                        watch.declared_tx.send_replace(false);
+                    });
                     if watch.declared.replace(Vec::new())
                         && let Some(feed) = &watch.feed
                     {
@@ -1556,11 +1564,8 @@ mod tests {
             );
             let readiness = readiness(runtime_state);
             let runs = Arc::new(TunnelRuns::new());
-            let first_run = match runs.begin_if(|| startup.is_some()) {
-                RunStart::Started(run) => {
-                    readiness.begin_run();
-                    run
-                }
+            let first_run = match runs.begin_if(|| startup.is_some(), || readiness.begin_run()) {
+                RunStart::Started(run) => run,
                 _ => CancellationToken::new(),
             };
             let (declared_tx, declared_rx) = watch::channel(startup.is_some());
@@ -1622,7 +1627,7 @@ mod tests {
         watched.finish().await;
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): the watcher reads with startup's bounded, strict reader: a
+    // D-PRL-02 (SRD PRL-02, DSC-07): the watcher reads with startup's bounded, strict reader: a
     // non-UTF-8, oversize or invalid file keeps the current declaration; a valid change after
     // them is taken.
     #[tokio::test]
@@ -1710,18 +1715,21 @@ mod tests {
     async fn runs_follow_the_declaration_and_end_with_the_shutdown() {
         let runs = TunnelRuns::new();
         assert!(runs.is_stopped());
-        assert!(matches!(runs.begin_if(|| false), RunStart::Undeclared));
+        assert!(matches!(
+            runs.begin_if(|| false, || {}),
+            RunStart::Undeclared
+        ));
         assert!(runs.is_stopped(), "nothing started");
-        let RunStart::Started(run) = runs.begin_if(|| true) else {
+        let RunStart::Started(run) = runs.begin_if(|| true, || {}) else {
             panic!("a run should start");
         };
         assert!(!runs.is_stopped());
-        runs.end_current();
+        runs.end_current_with(|| {});
         assert!(run.is_cancelled());
         runs.run_stopped();
         assert!(runs.is_stopped());
         runs.end_all();
-        assert!(matches!(runs.begin_if(|| true), RunStart::Ended));
+        assert!(matches!(runs.begin_if(|| true, || {}), RunStart::Ended));
 
         // The runner, with tunnels that dial nothing listening.
         let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
@@ -1769,7 +1777,7 @@ mod tests {
 
         // Deleted: the run ends; back: the next run, with the gate closed again.
         declared_tx.send_replace(false);
-        runs.end_current();
+        runs.end_current_with(|| {});
         wait_for("the run ended", || runs.is_stopped()).await;
         declared_tx.send_replace(true);
         wait_for("the next run", || !runs.is_stopped()).await;
@@ -1784,6 +1792,39 @@ mod tests {
         task.await.unwrap();
     }
 
+    // D-PRL-02 (SRD PRL-02, DSC-07), D-PXY-05 (SRD PXY-08): a run's start and a deletion are
+    // ordered under the runs' lock, so whichever comes second wins: readiness never reads
+    // "declared" for a run a deletion ended, and a tunnel of that cancelled run cannot make the
+    // replica ready.
+    #[test]
+    fn a_deletion_and_a_run_start_are_ordered() {
+        let readiness = readiness(PylonRuntimeState::new(
+            InferenceServerStatus::Active,
+            &["model-a".to_owned()],
+        ));
+        let runs = TunnelRuns::new();
+        let RunStart::Started(run) = runs.begin_if(|| true, || readiness.begin_run()) else {
+            panic!("a run should start");
+        };
+        assert!(readiness.declared());
+        runs.end_current_with(|| readiness.undeclare());
+        assert!(run.is_cancelled());
+        assert!(!readiness.declared(), "the deletion, second, wins");
+        // A tunnel of the cancelled run connects: still not ready.
+        readiness.state.lock().joined = true;
+        readiness.refresh();
+        assert!(!readiness.readiness.is_ready());
+
+        // The deletion first: the runner then sees no declaration and starts nothing.
+        runs.run_stopped();
+        let declared = false;
+        assert!(matches!(
+            runs.begin_if(|| declared, || readiness.begin_run()),
+            RunStart::Undeclared
+        ));
+        assert!(!readiness.declared());
+    }
+
     // ---------------------------------------------------------------------------------------
     // The declaration file, read with pool-link's shared reader. These are the tests of Pylon's
     // former copy of the parser, unchanged in what they expect: the shared reader keeps every
@@ -1794,7 +1835,7 @@ mod tests {
         PoolDeclaration::parse(json, PYLON_BACKEND_KIND)
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): every field of the shared format, and `openai_http` as the
+    // D-DEP-01 (SRD PRC-03): Pylon reads every field of the shared format, `openai_http` as the
     // default kind. D-SG-23 (SRD DSC-11): the deprecated drain keys of older files are accepted
     // and ignored (drains come from Stargate).
     #[test]
@@ -1840,7 +1881,7 @@ mod tests {
         assert_eq!(minimal.routing_key, None);
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): each broken rule is refused, a Dynamo declaration included.
+    // D-DEP-01 (SRD PRC-03): each broken rule is refused, a Dynamo declaration included.
     #[test]
     fn pylon_refuses_each_broken_rule() {
         for (json, expected) in [
@@ -1896,7 +1937,7 @@ mod tests {
         );
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): the reader is bounded and strict, so the watcher can never
+    // D-PRL-02 (SRD PRL-02, DSC-07): the reader is bounded and strict, so the watcher can never
     // announce what startup would refuse.
     #[test]
     fn the_reader_refuses_oversize_and_non_utf8_files() {
@@ -1926,7 +1967,7 @@ mod tests {
         assert_eq!(read.declaration.models[0].name, "model-a");
     }
 
-    // D-PRL-01 (SRD PRL-01, DSC-04): a declaration that cannot be announced in one poolHello is
+    // D-DEP-01 (SRD PRC-03): a declaration that the relay could not announce in one poolHello is
     // refused when it is read.
     #[test]
     fn a_declaration_that_does_not_fit_one_pool_hello_is_refused() {

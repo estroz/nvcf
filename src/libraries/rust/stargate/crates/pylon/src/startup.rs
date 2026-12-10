@@ -87,7 +87,7 @@ pub(super) async fn run(args: Args) -> Result<()> {
     install_crypto_provider();
     let plan = PylonStartupPlan::from_args(&args)?;
     // D-SEC-02 (SRD SEC-L2-02, PSA-01): a misconfigured replica fails before anything connects.
-    check_production_config(&args, &plan)?;
+    check_production_config(&args, &plan, &|name| std::env::var(name).ok())?;
     let _telemetry_guard = stargate_telemetry::init_telemetry(
         args.otel_endpoint.as_deref(),
         &args.otel_service_name,
@@ -838,40 +838,94 @@ fn replica_id_from_args(
 }
 
 // D-SEC-02 (SRD SEC-L2-02, PSA-01): the pool side's production configuration check.
-/// The insecure settings `--production-config-check` refuses, in words for the error.
-pub(crate) fn production_config_violations(args: &Args, plan: &PylonStartupPlan) -> Vec<String> {
+/// The development-only settings `--production-config-check` refuses, in words for the error:
+/// `--quic-insecure` (either path); on the pool path a plaintext `http://` discovery seed, the
+/// development feed token, and a replica ID that is not this pod's UID. `lookup` is the
+/// environment (`POD_UID`).
+///
+/// The list is the Dynamo frontend's (`--l2-production-config-check`: an http seed, insecure
+/// TLS, no pool token, a replica ID that is not the pod UID) plus the development feed token,
+/// which only Pylon has. The pool token is required by the pool path itself. Like the Dynamo
+/// frontend's, the check does not refuse:
+/// - `--l2-seed`: a fixed Stargate replica is dialed with TLS verified against the L2 CA (it is
+///   unverified only with `--quic-insecure`, which is refused); a fixed list is an operational
+///   choice, not an insecure link;
+/// - a pool path without the feed: Stargate then sees no load for the replica, a degraded pool,
+///   not an insecure link (startup warns).
+pub(crate) fn production_config_violations(
+    args: &Args,
+    plan: &PylonStartupPlan,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let mut violations = Vec::new();
     if args.quic_insecure {
         violations.push(
-            "--quic-insecure skips the verification of Stargate's certificate (TLS \
-             InsecureSkipVerify)"
+            "--quic-insecure (STARGATE_QUIC_INSECURE) skips the verification of Stargate's \
+             certificate (TLS InsecureSkipVerify)"
                 .to_owned(),
         );
     }
     if let Some(pool) = plan.backend_tunnel.pool() {
         if let Some(seed) = pool.plaintext_discovery_seed() {
             violations.push(format!(
-                "--l2-discovery-seed {seed} is plaintext http: the pool token would be sent \
-                 without TLS"
+                "--l2-discovery-seed (PYLON_L2_DISCOVERY_SEED) {seed} is plaintext http: the pool \
+                 token would be sent without TLS"
             ));
         }
         if pool.feed.as_ref().is_some_and(|feed| feed.static_token) {
             violations.push(
-                "--l2-feed-static-token-file accepts a fixed token on the accounting feed instead \
-                 of the Kubernetes TokenReview API"
+                "--l2-feed-static-token-file (PYLON_L2_FEED_STATIC_TOKEN_FILE) accepts a fixed \
+                 token on the accounting feed instead of the Kubernetes TokenReview API"
                     .to_owned(),
             );
+        }
+        if let Some(violation) = replica_id_violation(non_empty(&args.l2_replica_id), lookup) {
+            violations.push(violation);
         }
     }
     violations
 }
 
-/// Fails startup when `--production-config-check` is set and an insecure setting is present.
-fn check_production_config(args: &Args, plan: &PylonStartupPlan) -> Result<()> {
+// D-SEC-02 (SRD SEC-L2-02, PSA-01), D-PXY-15 (SRD PXY-07, PRL-07): the relay's roster and
+// Stargate's join key on the pod UID.
+/// Why the replica ID is not this pod's UID, if it is not: neither `POD_UID` nor
+/// `--l2-replica-id` set (the ID falls back to the hostname), an explicit ID other than
+/// `POD_UID`, or an ID that is not a UUID (the Dynamo frontend's rule).
+fn replica_id_violation(
+    explicit: Option<&str>,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let pod_uid = nonblank_env(lookup, POD_UID_ENV);
+    match (explicit, pod_uid.as_deref()) {
+        (None, None) => Some(format!(
+            "no pod UID: neither {POD_UID_ENV} nor --l2-replica-id (PYLON_L2_REPLICA_ID) is set, so \
+             the replica ID falls back to the hostname; set {POD_UID_ENV} from the downward API \
+             (metadata.uid)"
+        )),
+        (Some(id), Some(pod_uid)) if id != pod_uid => Some(format!(
+            "--l2-replica-id (PYLON_L2_REPLICA_ID) {id:?} is not this pod's UID ({POD_UID_ENV} \
+             {pod_uid:?}): the Pylon relay keys its roster on the pod UID"
+        )),
+        (Some(id), _) | (None, Some(id)) => uuid::Uuid::try_parse(id).is_err().then(|| {
+            format!(
+                "the replica ID {id:?} is not a pod UID (a UUID): set {POD_UID_ENV} or \
+                 --l2-replica-id (PYLON_L2_REPLICA_ID) from the downward API (metadata.uid)"
+            )
+        }),
+    }
+}
+
+/// Fails startup when `--production-config-check` is set and a development-only setting is
+/// present, naming every violation.
+fn check_production_config(
+    args: &Args,
+    plan: &PylonStartupPlan,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<()> {
     if !args.production_config_check {
         return Ok(());
     }
-    let violations = production_config_violations(args, plan);
+    let violations = production_config_violations(args, plan, lookup);
     if violations.is_empty() {
         return Ok(());
     }
@@ -2283,11 +2337,16 @@ mod tests {
         }
     }
 
+    /// A Kubernetes pod UID, as the downward API gives it.
+    const POD_UID_VALUE: &str = "6f1c0b4e-2d7a-4c1e-9b8f-3a5d2e7c9f01";
+
     // D-SEC-02 (SRD SEC-L2-02, PSA-01): --production-config-check refuses an insecure tunnel
-    // trust, a plaintext discovery seed and the development feed token; a secure configuration
-    // passes, and without the flag nothing is checked.
+    // trust, a plaintext discovery seed, the development feed token and a replica ID that is not
+    // the pod's UID, all at once; a production configuration passes (fixed seeds and a pool path
+    // without the feed included, as on the Dynamo frontend), and without the flag nothing is
+    // checked.
     #[test]
-    fn the_production_check_refuses_insecure_settings() {
+    fn the_production_check_refuses_development_settings() {
         let files = PoolFiles::new();
         let parse = |extra: &[String]| {
             let mut argv = strings(&[
@@ -2300,16 +2359,30 @@ mod tests {
             argv.extend_from_slice(extra);
             <Args as Parser>::try_parse_from(argv).unwrap()
         };
-        let mut secure = files.args();
-        secure.extend(strings(&[
-            "--l2-discovery-seed",
-            "https://stargate.l2.test",
-            "--production-config-check",
-        ]));
-        let args = parse(&secure);
-        let plan = try_plan(&secure, &[]).unwrap();
-        assert!(production_config_violations(&args, &plan).is_empty());
-        assert!(check_production_config(&args, &plan).is_ok());
+        const POD: &[(&str, &str)] = &[("POD_UID", POD_UID_VALUE)];
+        let pod = POD;
+        let lookup = |env: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        };
+        for extra in [
+            &["--l2-discovery-seed", "https://stargate.l2.test"][..],
+            &["--l2-seed", "127.0.0.1:50072"][..],
+        ] {
+            let mut secure = files.args();
+            secure.extend(strings(extra));
+            secure.push("--production-config-check".to_owned());
+            let args = parse(&secure);
+            let plan = try_plan(&secure, pod).unwrap();
+            assert!(
+                production_config_violations(&args, &plan, &lookup(pod)).is_empty(),
+                "{extra:?}"
+            );
+            assert!(check_production_config(&args, &plan, &lookup(pod)).is_ok());
+        }
 
         let mut insecure = strings(&[
             "--l2-pool-config",
@@ -2322,30 +2395,55 @@ mod tests {
             "--production-config-check",
         ]);
         insecure.extend(feed_args(&files));
-        let env = [("POD_UID", "uid-1")];
+        const NOT_A_UUID: &[(&str, &str)] = &[("POD_UID", "uid-1")];
         let args = parse(&insecure);
-        let plan = try_plan(&insecure, &env).unwrap();
-        let violations = production_config_violations(&args, &plan);
-        assert_eq!(violations.len(), 3, "{violations:?}");
-        let error = check_production_config(&args, &plan)
+        let plan = try_plan(&insecure, NOT_A_UUID).unwrap();
+        let violations = production_config_violations(&args, &plan, &lookup(NOT_A_UUID));
+        assert_eq!(violations.len(), 4, "{violations:?}");
+        let error = check_production_config(&args, &plan, &lookup(NOT_A_UUID))
             .unwrap_err()
             .to_string();
         for expected in [
             "--quic-insecure",
-            "--l2-discovery-seed http://127.0.0.1:50071",
+            "--l2-discovery-seed (PYLON_L2_DISCOVERY_SEED) http://127.0.0.1:50071",
             "--l2-feed-static-token-file",
+            "not a pod UID (a UUID)",
         ] {
             assert!(error.contains(expected), "{expected}: {error}");
         }
         insecure.retain(|arg| arg != "--production-config-check");
         let args = parse(&insecure);
-        assert!(check_production_config(&args, &plan).is_ok(), "opt-in");
+        assert!(
+            check_production_config(&args, &plan, &lookup(NOT_A_UUID)).is_ok(),
+            "opt-in"
+        );
+
+        // The replica ID rule alone: the pod UID, set either way, passes.
+        let rule = |explicit: Option<&str>, env: &'static [(&'static str, &'static str)]| {
+            replica_id_violation(explicit, &lookup(env))
+        };
+        assert!(rule(None, pod).is_none());
+        assert!(rule(Some(POD_UID_VALUE), pod).is_none());
+        assert!(rule(Some(POD_UID_VALUE), &[]).is_none());
+        assert!(
+            rule(None, &[])
+                .unwrap()
+                .contains("falls back to the hostname")
+        );
+        assert!(
+            rule(Some("pylon-a-0"), pod)
+                .unwrap()
+                .contains("is not this pod's UID")
+        );
 
         // The legacy path: an insecure QUIC trust is refused there too.
         let legacy = strings(&["--quic-insecure", "--production-config-check"]);
         let args = parse(&legacy);
         let plan = try_plan(&legacy, &[]).unwrap();
-        assert_eq!(production_config_violations(&args, &plan).len(), 1);
+        assert_eq!(
+            production_config_violations(&args, &plan, &lookup(&[])).len(),
+            1
+        );
     }
 
     // D-SEC-02 (SRD SEC-L2-02): Pylon's TLS clients, tonic's included, use aws-lc-rs, not the

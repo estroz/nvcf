@@ -365,20 +365,82 @@ async fn readiness_waits_for_a_tunnel_and_the_feed_reports_the_declared_models()
     assert!(!readiness.is_ready());
 }
 
+/// An engine that answers every decision request (a non-streaming route) with one fixed body.
+async fn decision_engine() -> crate::test_support::TestHttpServer {
+    let router = axum::Router::new().route(
+        "/v1/decisions",
+        axum::routing::post(|| async {
+            axum::Json(serde_json::json!({"answer": "served in the grace"}))
+        }),
+    );
+    crate::test_support::TestHttpServer::spawn(router).await
+}
+
+/// Sends one decision request on `connection` as Stargate's raw QUIC path does; returns the
+/// response status and body.
+async fn decision_request(connection: &quinn::Connection) -> (u16, String) {
+    let (send, recv) = within(connection.open_bi()).await.unwrap();
+    let (mut send, mut recv) = (wire::SendStream::new(send), wire::RecvStream::new(recv));
+    let head: reqwest::header::HeaderMap = [
+        ("x-method", "POST"),
+        ("x-path", "/v1/decisions"),
+        ("x-request-id", "req-grace"),
+        ("x-model", "model-a"),
+        ("x-input-tokens", "12"),
+        ("content-type", "application/json"),
+    ]
+    .into_iter()
+    .map(|(name, value)| {
+        (
+            reqwest::header::HeaderName::from_static(name),
+            reqwest::header::HeaderValue::from_static(value),
+        )
+    })
+    .collect();
+    send.send_header(head).await.unwrap();
+    send.send_body(bytes::Bytes::from_static(br#"{"questions": []}"#))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let mut headers = within(recv.recv_header()).await.unwrap();
+    let status = headers
+        .remove("x-status")
+        .expect("x-status")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = Vec::new();
+    loop {
+        match within(recv.recv_body()).await.unwrap() {
+            wire::RecvBodyFrame::Body(chunk) => body.extend_from_slice(&chunk),
+            wire::RecvBodyFrame::End => break,
+            wire::RecvBodyFrame::TrailersReady => {
+                let _ = within(recv.recv_trailer()).await;
+            }
+        }
+    }
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
 // D-PXY-06 (SRD PXY-09, MDL-09), D-PXY-15 (SRD PXY-07, PRL-10): on SIGTERM the feed reports
-// every model draining while the tunnel still serves, and the tunnel drains and closes only after
-// the relays had the publish grace to pass the report on.
+// every model draining first; a request Stargate sends after that, during the publish grace, is
+// still served by the engine (not refused `draining`); and the tunnel drains and closes only
+// after the grace, so the order is: draining reported, request served, tunnel closed.
 #[tokio::test]
 async fn sigterm_reports_draining_on_the_feed_before_the_tunnels_drain() {
     let stargate = TestStargate::start();
-    let grace = Duration::from_millis(400);
+    let engine = decision_engine().await;
+    let grace = Duration::from_millis(1_500);
+    let engine_url = engine.as_str().to_owned();
     let Pylon {
         handle,
         trust,
         readiness,
         _dir,
-    } = start_pylon(&stargate, &["model-a"], &["model-a"], |config| {
+    } = start_pylon(&stargate, &["model-a"], &["model-a"], move |config| {
         config.relay_publish_grace = grace;
+        config.upstream_http_base_url = engine_url;
     });
     let connection = stargate.accept().await;
     wait_until("ready", || handle.is_ready()).await;
@@ -390,12 +452,26 @@ async fn sigterm_reports_draining_on_the_feed_before_the_tunnels_drain() {
     .await;
 
     let stopping = tokio::spawn(handle.shutdown());
+    wait_until("the draining report", || {
+        recorder.first_with(ModelStatus::Draining).is_some()
+    })
+    .await;
+    let (_, draining_at) = recorder.first_with(ModelStatus::Draining).unwrap();
+    assert!(!readiness.is_ready(), "readiness turns off first");
+    assert!(
+        connection.close_reason().is_none(),
+        "the tunnel is open after the draining report"
+    );
+
+    // D-PXY-06 (SRD PXY-09): a request sent during the grace reaches the engine.
+    let (status, body) = decision_request(&connection).await;
+    let served_at = Instant::now();
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("served in the grace"), "{body}");
+
     let closed = within(connection.closed()).await;
     let closed_at = Instant::now();
-    assert!(!readiness.is_ready(), "readiness turns off first");
-    let (_, draining_at) = recorder
-        .first_with(ModelStatus::Draining)
-        .expect("the draining report reached the relay before the tunnel closed");
+    assert!(draining_at < served_at && served_at < closed_at);
     assert!(
         closed_at >= draining_at + grace - Duration::from_millis(50),
         "the tunnel served through the publish grace: closed {:?} after the report ({closed:?})",
@@ -404,4 +480,5 @@ async fn sigterm_reports_draining_on_the_feed_before_the_tunnels_drain() {
     let summary = within(stopping).await.unwrap();
     assert!(summary.is_some());
     shutdown.cancel();
+    engine.shutdown().await;
 }

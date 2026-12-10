@@ -312,6 +312,13 @@ totals stay absent. For local development without a Kubernetes API,
   Stargate or discovery outage never makes the pool's replicas unready
   (D-DSC-04). The tunnels and the list keep reconnecting in the background.
 
+An unready Pylon (after its readiness probe's failure threshold) turns
+`serving: false` on its endpoint and leaves the relay's roster; Stargate routes
+to a Pylon the relay once listed only while the relay's newest roster still
+lists it, so the unready Pylon gets no traffic although its tunnel may be up
+([Pylon pool relay](pylon-relay.md#proxy-roster)). Its feed reports its models
+inactive or draining before that.
+
 Without a control stream a proxy no longer sees membership; the relay's own
 readiness waits for it. A new pool's first Pylon replicas can therefore turn
 ready before the relay's announcement is accepted; Stargate routes to them
@@ -400,7 +407,18 @@ startup, listing every finding, when any of these is set:
 - `--quic-insecure` (Stargate's certificate not verified; on either path);
 - a plaintext `http://` `--l2-discovery-seed` (the pool token without TLS);
 - `--l2-feed-static-token-file` (a fixed feed token instead of the TokenReview
-  API).
+  API);
+- on the pool path, a replica ID that is not this pod's UID: neither
+  `POD_UID` nor `--l2-replica-id` set (the ID falls back to the hostname), an
+  explicit ID other than `POD_UID`, or an ID that is not a UUID.
+
+The list is the Dynamo frontend's (an http seed, insecure TLS, no pool token,
+a replica ID that is not the pod UID; the pool token is required by the pool
+path itself) plus the development feed token. As on the Dynamo frontend, the
+check does not refuse `--l2-seed` (a fixed Stargate replica is dialed with TLS
+verified against the L2 CA unless `--quic-insecure`, which is refused) or a
+pool path without the feed (Stargate then sees no load for the replica: a
+degraded pool, not an insecure link; startup warns).
 
 The pylon-operator should set it on every production Pylon. The Pylon relay
 has the same flag ([Pylon pool relay](pylon-relay.md)).

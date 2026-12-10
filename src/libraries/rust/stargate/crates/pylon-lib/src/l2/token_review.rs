@@ -169,9 +169,9 @@ impl TokenReviewValidator {
         ca: Option<(&[u8], &Path)>,
         credential: &Path,
     ) -> Result<Self, TokenReviewError> {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(TOKEN_REVIEW_TIMEOUT);
+        // No client-level timeout: the review's own bound (`with_timeout`) covers the whole
+        // exchange, reading Pylon's token and the answer included, whatever its length.
+        let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
         if let Some((pem, path)) = ca {
             let certs = reqwest::Certificate::from_pem_bundle(pem).map_err(|error| {
                 TokenReviewError::Ca {
@@ -199,7 +199,10 @@ impl TokenReviewValidator {
         })
     }
 
-    /// The same validator with `timeout` as the bound on one review.
+    /// The same validator with `timeout` as the bound on one whole review (reading Pylon's
+    /// token, the request and the answer); longer or shorter than the default
+    /// [`TOKEN_REVIEW_TIMEOUT`] alike. Past it the relay's connection is refused as "could not be
+    /// checked" (the feed's open timeout, 5 s by default, also bounds an open).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -421,6 +424,77 @@ mod tests {
         assert!(
             matches!(&missing, Err(FeedAuthError::Unavailable(reason)) if reason.contains("none")),
             "{missing:?}"
+        );
+    }
+
+    // D-PXY-15 (SRD PXY-07), D-SG-17 (SRD SEC-L2-08): an API server that does not answer within
+    // the review's bound, or answers with more than 64 KiB, leaves the token unchecked (the
+    // relay retries); the bound is the validator's, longer than the default when set so.
+    #[tokio::test]
+    async fn a_slow_or_oversize_answer_leaves_the_token_unchecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = dir.path().join("token");
+        std::fs::write(&credential, "pylon-own-token").unwrap();
+        let answer = |delay: Duration, body: String| {
+            Router::new().route(
+                token_review::PATH,
+                post(move || {
+                    let body = body.clone();
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        (
+                            StatusCode::CREATED,
+                            [("content-type", "application/json")],
+                            body,
+                        )
+                    }
+                }),
+            )
+        };
+        let authenticated = serde_json::json!({
+            "status": {
+                "authenticated": true,
+                "audiences": ["l2-feed"],
+                "user": {"username": "system:serviceaccount:team-a:pylon-pool-a-relay"},
+            },
+        })
+        .to_string();
+
+        let slow =
+            TestHttpServer::spawn(answer(Duration::from_millis(400), authenticated.clone())).await;
+        let result = TokenReviewValidator::new(slow.as_str(), None, &credential)
+            .unwrap()
+            .with_timeout(Duration::from_millis(100))
+            .validate("relay-token")
+            .await;
+        assert!(
+            matches!(&result, Err(FeedAuthError::Unavailable(reason))
+                if reason.contains("did not answer within")),
+            "{result:?}"
+        );
+        // A bound longer than the answer's delay: answered.
+        assert_eq!(
+            TokenReviewValidator::new(slow.as_str(), None, &credential)
+                .unwrap()
+                .with_timeout(Duration::from_secs(10))
+                .validate("relay-token")
+                .await,
+            Ok(ServiceAccountName::new("team-a", "pylon-pool-a-relay"))
+        );
+
+        let padding = "x".repeat(MAX_REVIEW_BYTES);
+        let oversize = TestHttpServer::spawn(answer(
+            Duration::ZERO,
+            serde_json::json!({"padding": padding, "status": {"authenticated": true}}).to_string(),
+        ))
+        .await;
+        let result = TokenReviewValidator::new(oversize.as_str(), None, &credential)
+            .unwrap()
+            .validate("relay-token")
+            .await;
+        assert!(
+            matches!(&result, Err(FeedAuthError::Unavailable(reason)) if reason.contains("too large")),
+            "{result:?}"
         );
     }
 

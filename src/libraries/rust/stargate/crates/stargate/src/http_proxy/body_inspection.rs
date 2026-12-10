@@ -726,10 +726,12 @@ fn estimate_input_tokens_from_body(
     request: &mut PreparedProxyRequest,
     span: &Span,
 ) {
+    // The head read so far: kept even when the replay buffer dropped it (a replay limit under
+    // the window), so the estimate is never 0 for a body that sent bytes.
     let (bytes, source) = match request.replay_body.prefetched() {
         Some(head) if head.len() < PREFETCH_BYTES => (head.len(), InputTokensSource::Body),
         _ => (
-            request.replay_body.buffered_len(),
+            request.replay_body.prefetched_len(),
             InputTokensSource::BodyPrefix,
         ),
     };

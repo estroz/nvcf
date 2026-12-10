@@ -229,6 +229,16 @@ impl ReplayableRequestBody {
         outcome
     }
 
+    /// How many bytes of the body were read before placement, whatever the prefetch's outcome
+    /// (0 without a prefetch). Unlike [`Self::buffered_len`], it does not depend on the replay
+    /// buffer, which drops a head over its limit.
+    pub(in crate::http_proxy) fn prefetched_len(&self) -> usize {
+        match &self.first_body {
+            Some(FirstBody::Prefetched { head, .. }) => head.len(),
+            _ => 0,
+        }
+    }
+
     /// The prefetched start of the body, for inspection before placement.
     ///
     /// `Some` only after a [`PrefetchOutcome::Complete`] prefetch. When the
@@ -728,6 +738,7 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
         assert_eq!(replay_body.prefetched(), None);
         assert_eq!(replay_body.buffered_len(), 3);
+        assert_eq!(replay_body.prefetched_len(), 3);
         assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
 
         let first = replay_body.body_for_attempt().unwrap();
@@ -747,6 +758,9 @@ mod tests {
         replay_body.prefetch(7, far()).await;
 
         assert_eq!(replay_body.prefetched(), Some(&b"abcdefgh"[..]));
+        // D-API-02 (SRD ING-11): the input-token estimate reads this, not the dropped buffer.
+        assert_eq!(replay_body.buffered_len(), 0);
+        assert_eq!(replay_body.prefetched_len(), 8);
         let first = read_all(replay_body.body_for_attempt().unwrap()).await;
         assert_eq!(first, "abcdefghij");
         assert_eq!(

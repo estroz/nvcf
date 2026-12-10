@@ -13,8 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Proxy-level tests of the request contract's defaults and limits: SDD 3.1 D-API-02 and SDD 3.2
-//! D-SG-02, D-SG-03 (SRD ING-04, ING-09, ING-11, SEC-L2-07).
+//! Proxy-level tests of the request contract's defaults and limits:
+//!
+//! - SDD 3.2, D-SG-02 (SRD ING-04): request ID creation and echo;
+//! - SDD 3.2, D-SG-03 (SRD ING-09): the first-byte deadline and the one wait budget;
+//! - SDD 3.1, D-API-02 (SRD ING-11): the input-token estimate and the k1 salt fallback.
 //!
 //! They reuse the `Fleet` of the parent module (pools registered with one proxy app, each a raw
 //! QUIC endpoint that records what it receives) and send requests through

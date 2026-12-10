@@ -28,15 +28,19 @@
 //! Semantics:
 //! - `pools` lists every pool in this replica's view (members, or its lease running) and the
 //!   pools remembered after they left it (`in_view: false`, at most 4096), with their last
-//!   known attributes. A pool without members keeps its drain.
-//! - A pool's drain is complete when every member reports zero running requests, or once its
-//!   deadline has passed. A pool with no member has nothing in flight here.
-//! - `capacity_input_tps`: per model, the members' reported input capacity in input tokens per
-//!   second (fresh `max_input_tps`, else `last_mean_input_tps`, the weight placement ranks pools
-//!   by), summed over the pool's connected members. A model without a fresh value is absent.
-//! - `models`: per model served by a pool with a connected member: those pools, the draining
-//!   ones, and their capacity; `drained_pool_share` and `drained_capacity_share` are the
-//!   drained fraction, 0 to 1 (`null` when no capacity is reported).
+//!   known attributes. A pool without members keeps its drain. `members` counts the pool's relay
+//!   replicas holding a control stream here, `proxies` its proxy replicas whose serving tunnel
+//!   is attached here (wire protocol 4, D-PRL-09).
+//! - A pool's drain is complete when every attached proxy replica reports zero running requests
+//!   (in its relays' newest fresh entry), or once its deadline has passed. A pool with no
+//!   attached proxy has nothing in flight here.
+//! - `capacity_input_tps`: per model, the attached proxies' reported input capacity in input
+//!   tokens per second (fresh `max_input_tps`, else `last_mean_input_tps`, the weight placement
+//!   ranks pools by), summed. A model without a fresh value is absent.
+//! - `models`: per model served by a pool held by a relay member or an attached proxy: those
+//!   pools, the draining ones, and their capacity; `drained_pool_share` and
+//!   `drained_capacity_share` are the drained fraction, 0 to 1 (`null` when no capacity is
+//!   reported).
 //! - Times are RFC 3339 in UTC, as the entries state them. Lists are sorted (pools by ID,
 //!   models by name); fields are only added, never renamed, so the shape stays stable.
 //!
@@ -51,7 +55,8 @@
 //!                "deadline": "...", "default_deadline_ms": null, "endsAt": null,
 //!                "first_seen": "...", "state": "in_force", "applies": true}],
 //!   "pools": [{"pool_id": "c1/team-a/pool", "cluster": "c1", "region": "us-west-2",
-//!              "routing_key": null, "models": ["m"], "members": 2, "in_view": true,
+//!              "routing_key": null, "models": ["m"], "members": 2, "proxies": 3,
+//!              "in_view": true,
 //!              "draining": true, "deadline": "...", "names": ["cluster-a-upgrade"],
 //!              "in_flight": 3, "complete": false, "capacity_input_tps": {"m": 1500.0}}],
 //!   "models": [{"model": "m", "pools": 2, "pools_draining": 1, "drained_pool_share": 0.5,
@@ -131,7 +136,10 @@ pub(crate) struct PoolDebug {
     pub(crate) routing_key: Option<String>,
     /// The members' models; the last known ones while it has no member.
     pub(crate) models: Vec<String>,
+    /// Relay replicas holding an accepted control stream here (D-PRL-09).
     pub(crate) members: usize,
+    /// Proxy replicas whose serving tunnel is attached here, routed by the relays' reports.
+    pub(crate) proxies: usize,
     /// `false` for a pool remembered after it left the view.
     pub(crate) in_view: bool,
     pub(crate) draining: bool,
@@ -230,6 +238,7 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
                 routing_key: report.known.routing_key,
                 models: report.known.models.into_iter().collect(),
                 members: report.members,
+                proxies: report.proxies,
                 in_view: report.in_view,
                 draining,
                 deadline: report
@@ -262,7 +271,11 @@ pub(crate) fn drains_debug(state: &StargateState) -> DrainsDebug {
 /// by model.
 pub(crate) fn model_impact(reports: &[PoolReport]) -> Vec<ModelDebug> {
     let mut models: BTreeMap<String, ModelTotals> = BTreeMap::new();
-    for report in reports.iter().filter(|report| report.members > 0) {
+    // D-PRL-09 (SRD PRL-01): a pool its proxies' tunnels hold through a relay outage still serves.
+    for report in reports
+        .iter()
+        .filter(|report| report.members > 0 || report.proxies > 0)
+    {
         let draining = report.drain.is_some();
         for model in &report.known.models {
             let totals = models.entry(model.clone()).or_default();
@@ -369,13 +382,14 @@ mod tests {
             ])),
         );
         let drained = join(&state, "c1/ns/pool", &["m", "n"]);
-        let other = join(&state, "c2/ns/pool", &["m"]);
-        drained.member.set_in_flight(Some(2));
-        drained
-            .member
-            .set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 500.0)].into());
-        other.member.set_in_flight(Some(1));
-        other.member.set_capacity([("m".to_owned(), 3000.0)].into());
+        let _other = join(&state, "c2/ns/pool", &["m"]);
+        // D-PRL-09 (SRD PRL-04): in-flight counts and capacity come from the attached proxies.
+        let drained_proxy = state.pools().attach_test_proxy("c1/ns/pool", "proxy-1");
+        let other_proxy = state.pools().attach_test_proxy("c2/ns/pool", "proxy-1");
+        drained_proxy.set_in_flight(Some(2));
+        drained_proxy.set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 500.0)].into());
+        other_proxy.set_in_flight(Some(1));
+        other_proxy.set_capacity([("m".to_owned(), 3000.0)].into());
 
         let json = serde_json::to_value(drains_debug(&state)).unwrap();
         assert_eq!(json["enabled"], true);
@@ -422,6 +436,7 @@ mod tests {
         assert_eq!(pool["routing_key"], serde_json::Value::Null);
         assert_eq!(pool["models"], serde_json::json!(["m", "n"]));
         assert_eq!(pool["members"], 1);
+        assert_eq!(pool["proxies"], 1);
         assert_eq!(pool["in_view"], true);
         assert_eq!(pool["draining"], true);
         assert_eq!(pool["deadline"], rfc3339(deadline));
@@ -447,12 +462,20 @@ mod tests {
         assert_eq!(models[1]["drained_pool_share"], 1.0);
         assert_eq!(json["models_without_capacity"], serde_json::json!(["n"]));
 
-        drained.member.set_in_flight(Some(0));
+        drained_proxy.set_in_flight(Some(0));
         let json = serde_json::to_value(drains_debug(&state)).unwrap();
         assert_eq!(json["pools"][0]["complete"], true, "nothing in flight");
 
-        // The drained pool's member leaves and its lease expires: it is remembered, and still
-        // reported as selected, with nothing in flight.
+        // The drained pool's proxy and member leave and its lease expires: it is remembered, and
+        // still reported as selected, with nothing in flight.
+        assert!(
+            state
+                .pools()
+                .release_proxy(&drained_proxy, Duration::from_secs(30))
+                .lease
+                .is_none(),
+            "the relay member still holds the pool"
+        );
         let released = state
             .pools()
             .release(&drained.member, Duration::from_secs(30));

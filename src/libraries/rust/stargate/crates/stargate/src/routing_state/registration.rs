@@ -57,7 +57,8 @@ struct RegistrationMembership {
 pub(crate) enum RegistrationSource {
     /// The gRPC `RegisterInferenceServer` stream (legacy and projected Pylons).
     Registration,
-    /// A pool proxy replica's control stream after a v2 handshake (D-API-05).
+    /// The control-stream path (wire protocol 4): a pool proxy replica's serving tunnel,
+    /// attached once the pool's relay announced it on its control stream (D-API-05, D-PRL-09).
     ControlStream,
 }
 

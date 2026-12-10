@@ -23,13 +23,13 @@
 //! | Series | Labels | Value |
 //! |---|---|---|
 //! | `l2_pool_info` | `pool_id`, `cluster`, `region`, `routing_key`, `model` | 1 for every pool in the view (members, or its lease running) and each of its models |
-//! | `l2_pool_capacity_input_tps` | `pool_id`, `model` | The members' input capacity, tokens per second, summed (fresh `max_input_tps`, else `last_mean_input_tps`); absent while no member reports a fresh value |
+//! | `l2_pool_capacity_input_tps` | `pool_id`, `model` | The attached proxy replicas' input capacity, tokens per second, summed (fresh `max_input_tps`, else `last_mean_input_tps`, from the relays' newest fresh entry); absent while none has a fresh value |
 //! | `l2_pool_draining` | `pool_id`, `model` | 1 while a drain entry in force selects the pool (drains apply to the whole pool), else 0 |
-//! | `l2_pool_members` | `pool_id`, `model` | Members (control streams) announcing the model |
+//! | `l2_pool_members` | `pool_id`, `model` | Members (relay replicas' control streams) announcing the model |
 //! | `l2_pool_tunnels` | `pool_id`, `model` | The pool's open serving tunnels on this replica (tunnels carry every model of the pool) |
-//! | `l2_pool_view_age_seconds` | `pool_id`, `signal` (`readiness`, `load`) | Age of the oldest value held for the pool, over its members and models; absent with no value |
-//! | `l2_pool_view_missing` | `pool_id`, `signal` | Member and announced-model pairs holding no value for the signal; 0 when every one does |
-//! | `l2_model_pools` | `model` | Pools with a member that serve the model |
+//! | `l2_pool_view_age_seconds` | `pool_id`, `signal` (`readiness`, `load`) | Age of the oldest value used for the pool, over its attached proxy replicas and models; absent with no value |
+//! | `l2_pool_view_missing` | `pool_id`, `signal` | Attached proxy and announced-model pairs holding no value for the signal (a proxy without a fresh relay entry holds none); 0 when every one does |
+//! | `l2_model_pools` | `model` | Pools held by a relay member or an attached proxy that serve the model |
 //! | `l2_model_pools_draining` | `model` | Of those, the draining ones |
 //! | `l2_model_drained_pool_share` | `model` | Draining over serving pools, 0 to 1 |
 //! | `l2_model_capacity_input_tps` | `model` | Input capacity of the serving pools, tokens per second (a pool without a fresh value counts 0) |
@@ -70,8 +70,8 @@
 //! select by these labels (the drain impact job) fail closed on an empty or `exported_*` one.
 //!
 //! Design note (D-OBS-04): a value never received has no age, so `l2_pool_view_age_seconds`
-//! alone would make a pool with a silent member or model look fresh; `l2_pool_view_missing`
-//! counts the member and model pairs without a value, and an SLO-05 sample is fresh only when
+//! alone would make a pool with a silent proxy or model look fresh; `l2_pool_view_missing`
+//! counts the proxy and model pairs without a value, and an SLO-05 sample is fresh only when
 //! it is 0 and the age is below the freshness window (`routing_state::view_age`).
 //!
 //! These series name pools, models and routing keys, and the metrics port has no
@@ -159,7 +159,7 @@ impl PoolMetricsCollector {
             pool_members: IntGaugeVec::new(
                 opts(
                     "l2_pool_members",
-                    "Pool proxy replicas holding an accepted control stream here that announce \
+                    "Pool relay replicas holding an accepted control stream here that announce \
                      the model",
                 ),
                 &POOL_MODEL,
@@ -504,20 +504,23 @@ mod tests {
         );
         drains.apply_read(DrainSourceKind::BreakGlass, None);
 
-        let r1 = join(&state, "c1/ns/pool", "r1", Some("tenant-a"), &["m", "n"]);
-        let r2 = join(&state, "c1/ns/pool", "r2", Some("tenant-a"), &["m"]);
+        let _r1 = join(&state, "c1/ns/pool", "r1", Some("tenant-a"), &["m", "n"]);
+        let _r2 = join(&state, "c1/ns/pool", "r2", Some("tenant-a"), &["m"]);
         let other = join(&state, "c2/ns/pool", "r1", None, &["m"]);
-        r1.member
-            .set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 500.0)].into());
-        r2.member.set_capacity([("m".to_owned(), 500.0)].into());
-        other.member.set_capacity([("m".to_owned(), 3000.0)].into());
-        r1.member.set_observed(ViewObservations {
+        // D-PRL-09 (SRD PRL-04): capacity and view age come from the attached proxy replicas.
+        let p1 = state.pools().attach_test_proxy("c1/ns/pool", "p1");
+        let p2 = state.pools().attach_test_proxy("c1/ns/pool", "p2");
+        let other_proxy = state.pools().attach_test_proxy("c2/ns/pool", "p1");
+        p1.set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 500.0)].into());
+        p2.set_capacity([("m".to_owned(), 500.0)].into());
+        other_proxy.set_capacity([("m".to_owned(), 3000.0)].into());
+        p1.set_observed(ViewObservations {
             readiness: observed(2),
             load: observed(5),
             readiness_held: 2,
             load_held: 1,
         });
-        r2.member.set_observed(ViewObservations {
+        p2.set_observed(ViewObservations {
             readiness: observed(1),
             load: None,
             readiness_held: 1,
@@ -582,13 +585,14 @@ mod tests {
             "the oldest member's"
         );
         assert!((5.0..6.0).contains(&ages["c1/ns/pool|load"]));
-        // D-OBS-04 (SRD SLO-05): values a member or model never reported are counted: r1 holds
-        // no load for n, r2 none for m; c2's member reported nothing.
+        // D-OBS-04 (SRD SLO-05): values a proxy replica never got for a pool model are counted:
+        // p1 holds no load for one of c1's two models, p2 no readiness for one and no load for
+        // either; c2's proxy holds nothing.
         assert_eq!(
             series(&metrics, "l2_pool_view_missing"),
             values(&[
-                ("c1/ns/pool|load", 2.0),
-                ("c1/ns/pool|readiness", 0.0),
+                ("c1/ns/pool|load", 3.0),
+                ("c1/ns/pool|readiness", 1.0),
                 ("c2/ns/pool|load", 1.0),
                 ("c2/ns/pool|readiness", 1.0),
             ])
@@ -623,8 +627,11 @@ mod tests {
             values(&[("m", 0.0), ("n", 1.0)])
         );
 
-        // c2's only member leaves and its lease expires: none of its series remain, and m is
-        // served by the draining pool only.
+        // c2's only proxy and member leave and its lease expires: none of its series remain, and
+        // m is served by the draining pool only.
+        state
+            .pools()
+            .release_proxy(&other_proxy, Duration::from_secs(30));
         let released = state
             .pools()
             .release(&other.member, Duration::from_secs(30));
@@ -672,12 +679,17 @@ mod tests {
             )])),
         );
         drains.apply_read(DrainSourceKind::BreakGlass, None);
-        let c1 = join(&state, "c1/ns/pool", "r1", None, &["m", "n"]);
-        let c2 = join(&state, "c2/ns/pool", "r1", None, &["m"]);
+        let _c1 = join(&state, "c1/ns/pool", "r1", None, &["m", "n"]);
+        let _c2 = join(&state, "c2/ns/pool", "r1", None, &["m"]);
         let _c3 = join(&state, "c3/ns/pool", "r1", None, &["n", "o"]);
-        c1.member
+        state
+            .pools()
+            .attach_test_proxy("c1/ns/pool", "p1")
             .set_capacity([("m".to_owned(), 1000.0), ("n".to_owned(), 400.0)].into());
-        c2.member.set_capacity([("m".to_owned(), 3000.0)].into());
+        state
+            .pools()
+            .attach_test_proxy("c2/ns/pool", "p1")
+            .set_capacity([("m".to_owned(), 3000.0)].into());
 
         let debug = serde_json::to_value(crate::drains::debug::drains_debug(&state)).unwrap();
         let models = debug["models"].as_array().unwrap();

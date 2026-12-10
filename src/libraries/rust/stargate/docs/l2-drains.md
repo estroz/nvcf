@@ -4,18 +4,19 @@ This page is the contract for L2 pool drains. A drain takes a pool out of
 rotation for new conversations, on purpose, whatever the pool or its cluster is
 doing. The L2 control plane owns the drain state: operators write drain
 entries into two ConfigMaps in the Stargate namespace, each Stargate replica
-watches them and enforces the effective set, and pool proxies only learn about
-it (protocol 3). A pool's own declaration no longer drains it.
+watches them and enforces the effective set, and the pool's relay only learns
+about it (wire protocol 4: the `drain` frame goes to the relay's control
+streams; the proxies need none). A pool's own declaration no longer drains it.
 
 For the GitLab and Argo CD setup that fills the ConfigMaps, and the runbooks,
 see [L2 drains with GitLab and Argo CD](l2-drains-gitops.md). The Stargate side
 of the control stream is in [pool control stream](pool-control-stream.md); the
-Pylon side is in [Pylon pool path](pylon-pool-path.md). The Helm chart values
+relay side is pool-link's `relay` module (`docs/relay.md` in the dynamo repo). The Helm chart values
 are in the chart README (`deploy/helm/llm-request-router/README.md`, "Top-Down
 Drains").
 
-Design items (L2 SDD 0.63): D-SG-23 (SDD 3.4), D-API-05 (SDD 3.8), D-PXY-06
-(SDD 3.5), D-DEP-17 (SDD 5, documented here and in the GitOps page, not built
+Design items (L2 SDD 0.69): D-SG-23 (SDD 3.4), D-API-05 (SDD 3.8), D-PXY-06
+(SDD 3.5), D-PRL-09 (SDD 3.6), D-DEP-17 (SDD 5, documented here and in the GitOps page, not built
 as Stargate code), D-SG-08 (membership, SDD 3.3), D-API-06 (read API, SDD 3.8),
 D-PERF-03 (SDD 4.3). Requirements: SRD MDL-07, MDL-09, MDL-20, DSC-11, RES-12,
 SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
@@ -41,9 +42,10 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
   `readyz`, and the request gate (`drains_pending`,
   `routing::drains_not_synced_response`); `http_proxy/diagnostics.rs`:
   `/debug/state`, served by `operator_api.rs` on the restricted listener
-- `crates/stargate/src/tunnel/reverse/control.rs`: `sync_drain_frame`;
-  `routing_state/pool_view.rs`: per-pool evaluation, remembered pools,
-  `pool_reports`
+- `crates/stargate/src/tunnel/reverse/control.rs`: `sync_drain_frame` (the
+  relay's control stream); `tunnel/reverse/serve.rs`: the drain deadline on each
+  proxy's backend; `routing_state/pool_view.rs`: per-pool evaluation,
+  remembered pools, `pool_reports`
 - `crates/stargate/src/http_proxy/run.rs`: `refresh_routing_exclusions`;
   `crates/stargate/src/load_balancer/first_turn_rendezvous.rs`: `drain_admits`,
   `pool_drain_state`
@@ -51,8 +53,8 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
   (`llmRequestRouter.drains`), `templates/rbac.yaml`, `templates/deployment.yaml`,
   `templates/_helpers.tpl` (`llm-request-router.drainConfigMaps`)
 - Pool-link (dynamo repo, `lib/global/pool-link`): `schema/pool_link.capnp`
-  and the `control` module (`session.rs` `publish`, `role.rs` `pool_drain`),
-  protocol 3.
+  and the `relay` module (`session.rs`, `role.rs` `Relay::pool_drain`),
+  protocol 4.
 
 ## How It Fits Together
 
@@ -67,9 +69,9 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
                                                                          |
                   +------------------------------------------------------+
                   v                                                      v
-   routing snapshot drain deadline                       `drain` frame to protocol 3 proxies
-   (placement: no new conversations on any path;         (the proxy reports Draining; it
-    continuing turns until the deadline)                  does not refuse anything itself)
+   routing snapshot drain deadline                       `drain` frame to the pool's relays
+   (placement: no new conversations on any path;         (the relay reports the models
+    continuing turns until the deadline)                  Draining; nothing refuses itself)
 ```
 
 Each Stargate replica reads the ConfigMaps of its own L2 cluster through the
@@ -206,7 +208,7 @@ endsAt: "2026-12-09T13:00:00Z"   # at most 4 h after this replica first sees it
   `regions: [us-west-2]` with `models: [m]` selects pools in that region that
   serve `m`.
 - `models` matches a pool that serves any listed model, where the pool's models
-  are the ones its members announced and the namespace declares (D-SEC-07). The
+  are the ones its relay members announced and the namespace declares (D-SEC-07). The
   whole pool drains, including its other models.
 - `routingKeys` matches the routing key the pool's connection is bound to;
   `""` matches a pool with none.
@@ -218,7 +220,7 @@ Effective drain of a pool: it drains while any in-force entry from either
 ConfigMap selects it. The deadline is the earliest deadline among the entries
 that select it. A pool that joins while an entry is in force is drained from
 its first `poolHello`. The pool view evaluates the union per pool, from the
-pool's last known attributes (the union of its members' models).
+pool's last known attributes (the union of its relay members' models).
 
 ## Deadlines and endsAt
 
@@ -226,8 +228,8 @@ pool's last known attributes (the union of its members' models).
   At `endsAt` it stops applying without any ConfigMap change (a timer
   re-evaluates the set at the next `endsAt`); its state becomes `expired`.
 - Deadline. The time until which continuing turns still reach the pool.
-  Before it, the pool takes no new conversations; at it, every member stops
-  being offered, so no load balancer algorithm uses the pool. A `deadline` at or
+  Before it, the pool takes no new conversations; at it, every proxy replica
+  stops being offered, so no load balancer algorithm uses the pool. A `deadline` at or
   before now is immediate (the eject case).
 - Default grace, per pool. Without `deadline`, each pool the entry selects gets
   5 minutes (`PoolControlConfig::DEFAULT_DRAIN_DEADLINE`) from when this replica
@@ -416,8 +418,8 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_drain_synced` | Gauge | none | 0 until both ConfigMaps were read, then 1 (readiness and the request gate also wait for the set to be applied to every pool, `enforced` in `/debug/state`) |
 | `l2_drain_gate_refusals_total` | Counter | none | Inference requests answered `503 drains_not_synced` because the set was not yet enforced (direct traffic to an unsynced replica); exists, at 0, also with the feature off |
 | `l2_drain_sync_overdue` | Gauge | none | 1 while the first read is later than `--drain-sync-alert-ms` |
-| `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that has a connected member drains (the MDL-20 alert input) |
-| `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a proxy sent a `drain` frame, which is a protocol violation) |
+| `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that a relay member or an attached proxy holds drains (the MDL-20 alert input) |
+| `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a relay sent a `drain` frame, which is a protocol violation) |
 
 Per pool and per model, the drain state, the drained shares and the capacity
 are also series (`l2_pool_draining`, `l2_model_drained_capacity_share` and the
@@ -471,14 +473,14 @@ its own first-seen and first-match times.
     "pools": [
       {"pool_id": "cluster-a/team-a/pool", "cluster": "cluster-a", "region": "us-west-2",
        "routing_key": null, "models": ["meta/llama-3.1-8b-instruct"],
-       "members": 2, "in_view": true, "draining": true,
+       "members": 2, "proxies": 3, "in_view": true, "draining": true,
        "deadline": "2026-12-09T09:50:02.100Z",
        "names": ["2026-12-09-cluster-a-driver-upgrade"],
        "in_flight": 3, "complete": false,
        "capacity_input_tps": {"meta/llama-3.1-8b-instruct": 1500.0}},
       {"pool_id": "cluster-b/team-a/pool", "cluster": "cluster-b", "region": "us-west-2",
        "routing_key": null, "models": ["meta/llama-3.1-8b-instruct"],
-       "members": 2, "in_view": true, "draining": false, "deadline": null,
+       "members": 2, "proxies": 4, "in_view": true, "draining": false, "deadline": null,
        "names": [], "in_flight": 11, "complete": false,
        "capacity_input_tps": {"meta/llama-3.1-8b-instruct": 3000.0}}
     ],
@@ -511,26 +513,29 @@ ID and models by name.)
   it is null when the entry has none, and then `default_deadline_ms` is the
   grace each pool gets from this replica's first match of it (null otherwise).
   `applies` is whether the entry drains the pools it selects now.
-- `pools`: every pool in this replica's view (with members, or in its lease)
-  and the pools remembered after they left it (`in_view: false`, at most 4096),
-  with their last known attributes: `cluster`, `region`, `routing_key` (null for
-  unscoped), `models` (the members' models, the last known ones while it has no
-  member), `members`, `draining`, `deadline` and the `names` of the entries that
-  select the pool, `in_flight` (the members' reported running queries, summed;
-  null when a member's count is not known), `complete`, and `capacity_input_tps`.
-- `complete`: the pool is draining and either every member reports zero in
-  flight or its deadline has passed. A pool with no member has nothing in flight.
-  Completion is shown here and not as a metric.
-- `capacity_input_tps`: per model, the members' reported input capacity in
-  input tokens per second (fresh `max_input_tps`, else `last_mean_input_tps`, the
-  weight placement ranks pools by), summed over the pool's connected members. A
-  model without a fresh value is absent.
-- `models`: per model served by a pool with a connected member: the number of
-  those pools and of the draining ones, their capacity and the drained capacity,
-  and `drained_pool_share` and `drained_capacity_share`, the drained fractions
-  from 0 to 1 (`drained_capacity_share` is null when no capacity is reported).
-- `models_without_capacity`: models every pool (with a connected member) of
-  which drains.
+- `pools`: every pool in this replica's view (with relay members, attached
+  proxies, or in its lease) and the pools remembered after they left it
+  (`in_view: false`, at most 4096), with their last known attributes: `cluster`,
+  `region`, `routing_key` (null for unscoped), `models` (the relays' announced
+  models, the last known ones while it has no member), `members` (relay
+  replicas holding a control stream here), `proxies` (proxy replicas whose
+  serving tunnel is attached here), `draining`, `deadline` and the `names` of
+  the entries that select the pool, `in_flight` (the attached proxies' running
+  queries from the relays' newest fresh entries, summed; null when a proxy's
+  count is not known), `complete`, and `capacity_input_tps`.
+- `complete`: the pool is draining and either every attached proxy reports zero
+  in flight or its deadline has passed. A pool with no attached proxy has
+  nothing in flight here. Completion is shown here and not as a metric.
+- `capacity_input_tps`: per model, the attached proxies' reported input capacity
+  in input tokens per second (fresh `max_input_tps`, else `last_mean_input_tps`,
+  the weight placement ranks pools by), summed. A model without a fresh value is
+  absent.
+- `models`: per model served by a pool held by a relay member or an attached
+  proxy: the number of those pools and of the draining ones, their capacity and
+  the drained capacity, and `drained_pool_share` and `drained_capacity_share`,
+  the drained fractions from 0 to 1 (`drained_capacity_share` is null when no
+  capacity is reported).
+- `models_without_capacity`: models every such pool of which drains.
 
 This is what an impact check needs: every selector field of a pool, its
 capacity, and what already drains. Because each replica shows its own view, a
@@ -552,22 +557,25 @@ git history; of a break-glass entry, in the Kubernetes audit log.
 
 The pool view evaluates each pool's drain from the drain set and the pool's
 last known attributes: the principal's cluster ID and region (the pool ID is its
-identity), the routing key, and the union of the members' models. It evaluates:
+identity), the routing key, and the union of the relay members' models. It
+evaluates:
 
-- one pool, when its members announce, join or leave (so a pool that joins while
-  an entry is in force is drained before its first route);
+- one pool, when its relay members announce, join or leave, or a proxy attaches
+  or detaches (so a pool that joins while an entry is in force is drained before
+  its first route);
 - every pool, in one pass, when the drain set changes or an `endsAt` passes
-  (O(pools x entries) per change), with no frame from any proxy. Changes
+  (O(pools x entries) per change), with no frame from the pool. Changes
   published in quick succession coalesce into one pass.
 
 The set carries a version that rises with each published change, and the pool
 view never applies a set older than one it applied, so a late evaluation cannot
 undo a newer one.
 
-A pool keeps its attributes and its drain while it has no member, and they are
-remembered after it leaves the view (up to 4096 pools; the one that left first is
-forgotten first), so a pool that comes back is drained before its first route.
-Before a pool's first member has announced, selectors match nothing.
+A pool keeps its attributes and its drain while it has no relay member (its
+proxies' tunnels holding it, or its lease), and they are remembered after it
+leaves the view (up to 4096 pools; the one that left first is forgotten first),
+so a pool that comes back is drained before its first route. Before a pool's
+first relay member has announced, selectors match nothing.
 
 The pool's drain is published to its routing snapshots (`drain_deadline`), and
 every placement path applies it (`refresh_routing_exclusions`, `drain_admits`):
@@ -587,22 +595,27 @@ every placement path applies it (`refresh_routing_exclusions`, `drain_admits`):
 - the exclusions also apply to retries, and the pool is skipped before any load
   balancer sees the candidates.
 
-Each control session sends the pool's drain to its proxy in a `drain` frame
-([below](#the-drain-frame-and-protocol-3)). Selection does not wait for any proxy
-to acknowledge.
+Each relay control session sends the pool's drain to its relay in a `drain`
+frame ([below](#the-drain-frame)). Selection does not wait for any relay to
+acknowledge.
 
 `poolHello`'s `desiredState` and `drainDeadlineUnixMs` are ignored entirely. A
-proxy that still announces `draining` has no effect on the pool; a replica that
-reports its own status `draining` (SIGTERM) is offered only while its pool
-drains, and otherwise leaves the work to the pool's other replicas
+relay that still announces `draining` has no effect on the pool. A proxy replica
+that reports its own status `draining` (SIGTERM, through its feed and the relay's
+entry for it) leaves the work to the pool's other replicas. While this replica
+drains the pool, the relay reports the pool's active models `draining`, at the
+pool level and in every proxy entry; that pool-wide `draining` admits the
+continuing turns until the deadline, and inactive on either side still blocks
 ([pool control stream](pool-control-stream.md)).
 
-## The `drain` Frame and Protocol 3
+## The `drain` Frame
 
-The pool-link side (dynamo repo, `lib/global/pool-link`) is protocol 3.
+The pool-link side (dynamo repo, `lib/global/pool-link`) is protocol 4: the
+frame was added in protocol 3, and from protocol 4 only the pool's relay
+replicas hold control streams.
 
 Wire (`schema/pool_link.capnp`): a member of the `ControlFrame` union, Stargate
-to proxy:
+to relay:
 
 ```capnp
 drain @6 :Drain;   # in ControlFrame
@@ -621,47 +634,41 @@ deduplicates, and keeps the first 64. A `deadlineUnixMs` of 0 means none, so an
 eject (a deadline in the past, even 0) is sent as 1, and a `draining: false`
 frame must carry 0.
 
-`PROTOCOL_VERSION` and `DRAIN_PROTOCOL_VERSION` are 3
-(`MIN_SUPPORTED_PROTOCOL_VERSION` is unchanged). The handshake ack carries the
-lower of the proxy's offer and 3.
+`PROTOCOL_VERSION` is 4, `DRAIN_PROTOCOL_VERSION` 3 and
+`MIN_SUPPORTED_PROTOCOL_VERSION` 4: every L2 control stream reads `drain`
+(versions 2 and 3 are refused at the handshake).
 
 Stargate (`sync_drain_frame`):
 
-- sends `drain` only to a proxy that negotiated version 3 or later: right after
-  the ack of the `poolHello` that makes the session a member, then whenever the
-  pool's drain differs from the last one sent during this membership (it started,
-  its deadline or its entry names changed, or it ended: `draining: false`, no
-  deadline);
-- never sends it to a v2 proxy, whose pool still drains in placement; a `drain`
-  frame is never acked;
+- sends `drain` on each relay's control stream: right after the ack of the
+  `poolHello` that makes the session a member, then whenever the pool's drain
+  differs from the last one sent during this membership (it started, its
+  deadline or its entry names changed, or it ended: `draining: false`, no
+  deadline); a `drain` frame is never acked;
 - counts it as `pool_control_frames_total{frame="drain",result="sent"}`, or
   `result="error"` when the write fails, which ends the session;
-- treats an inbound `drain` frame from a proxy as a protocol violation, like `ack`
-  and `goAway`, and counts it with `result="rejected"`.
+- treats an inbound `drain` frame from a relay as a protocol violation, like
+  `ack` and `goAway`, and counts it with `result="rejected"`;
+- applies the drain to every attached proxy's backend (the routing snapshot's
+  deadline); proxies' tunnels carry no control stream and get no frame.
 
-Proxy (the relay role in pool-link `control`, so Pylon and the Dynamo frontend
-alike):
+Relay (pool-link `relay`, so the Dynamo relay and the Pylon relay alike):
 
-- stores the latest `drain` per Stargate stream, without touching the ack queue;
-  the entry goes when the stream ends, so a proxy keeps no drain state beyond
-  what live Stargate streams sent;
-- each stream reports every announced model that is `Active` as `Draining` only
-  while its own Stargate replica says the pool drains. A model in any other state
-  keeps it (Stargate routes continuing turns to a draining model during a pool
-  drain). This keeps a one-region break-glass drain, which only that region's
-  Stargate replicas know, from ejecting the pool in other regions, and a v2
-  Stargate from dropping the pool: Stargate offers a replica that reports
-  `draining` only while its own drain set drains the pool;
-- `RelayRole::pool_drain()` and its watch merge the live streams' drains
-  (draining if any stream says so, earliest deadline); they are for observers and
-  logs, not for what a stream reports;
-- admission is unchanged: there is no proxy-side refusal of new conversations,
-  because a proxy cannot tell a new conversation from a continuing turn.
-  Stargate enforces (a design note of D-PXY-06). Whatever reaches the proxy is
-  served, direct clients included;
-- `RelayStats.drains_received` counts the frames;
-- logs at info when the pool drain starts, changes or ends, with the names and
-  deadline.
+- stores the latest `drain` per Stargate stream; the entry goes when the stream
+  ends, so a relay keeps no drain state beyond what live Stargate streams sent;
+- each stream reports the pool's `Active` models as `Draining`, at the pool level
+  and in every proxy replica's entry, only to its own Stargate replica while that
+  replica says the pool drains. This keeps a one-region break-glass drain, which
+  only that region's Stargate replicas know, from ejecting the pool in other
+  regions: Stargate offers a model reported `draining` only while its own drain
+  set drains the pool;
+- `Relay::pool_drain()` and its watch merge the live streams' drains (draining if
+  any stream says so, earliest deadline), for observers, logs and metrics;
+- `RelayStats.drains_received` counts the frames.
+
+Proxies need no drain frame: admission is unchanged, because a proxy cannot tell
+a new conversation from a continuing turn. Stargate enforces (a design note of
+D-PXY-06). Whatever reaches the proxy is served, direct clients included.
 
 Deprecated, and ignored by both sides:
 
@@ -674,8 +681,8 @@ Deprecated, and ignored by both sides:
   valid. The operators (the Pylon operator and the Dynamo operator) no longer
   write them.
 
-Everything else on this page holds without the frame: the frame lets the proxy
-report the pool's drain state (operators, `kubectl`, dashboards on the proxy
+Everything else on this page holds without the frame: the frame lets the relay
+report the pool's drain state (operators, `kubectl`, dashboards on the pool
 side); it is not what drains the pool.
 
 ## Compatibility and Upgrade
@@ -698,12 +705,11 @@ side); it is not what drains the pool.
 - Entry format. Unknown fields are invalid, so an entry that uses a field a
   future format adds is ignored by replicas that predate the format. Upgrade every
   replica before using a new field.
-- Old proxies (protocol 2). They never receive `drain`. Drains still take
-  effect, because Stargate enforces them in placement; what the proxy reports
-  is unchanged. Their `desiredState` and deadline are ignored, and they stop
-  carrying them when they move to protocol 3. A protocol 3 proxy against an older
-  Stargate negotiates 2 and gets no `drain`; a protocol 2 proxy against this
-  Stargate negotiates 2 as well.
+- Protocols 2 and 3 (the relay role embedded in every proxy). This build
+  refuses them at the handshake: a pool moves to protocol 4 (a separate relay,
+  proxies without a control stream) with this Stargate. No mixed-version
+  operation is supported for L2 tunnels; the legacy v1 registration path is
+  unchanged and outside drains.
 - Declaration keys. `desired_state`, `drain_started_unix_ms` and
   `drain_deadline_unix_ms` stay accepted, as ignored input, in the declaration
   file; the operators no longer write them. Files rendered by an older operator
@@ -729,7 +735,7 @@ side); it is not what drains the pool.
   conversations for it get `503` with `no_ready_backends`, and the impact job in
   CI is there to stop it before merge.
 - A drained pool is not unhealthy. It keeps serving its continuing turns
-  until the deadline and its replicas stay members. `complete` tells when
+  until the deadline and its proxies stay attached. `complete` tells when
   nothing is in flight.
 - Check every replica. Each replica shows its own view and has its own
   first-match times. After a change, check a few replicas of each region
@@ -737,7 +743,7 @@ side); it is not what drains the pool.
   check `l2_drain_synced` is 1 everywhere.
 - Break-glass is per region. Entries in `l2-drains-breakglass` exist only in
   the cluster where they were applied. They affect only that cluster's Stargate
-  replicas (and, with protocol 3, only the proxy streams to them).
+  replicas (and only the relay streams to them).
 - Clocks. `deadline` and `endsAt` are compared with each replica's
   wall clock. Keep node clocks synchronized; skew moves deadlines by the skew.
 - Restarting a replica keeps the drains (it reads the ConfigMaps before it is
@@ -771,7 +777,7 @@ side); it is not what drains the pool.
   ConfigMap: there is no cross-region propagation; each cluster has its own
   ConfigMaps.
 - A drain frame ack: the frame is never acked, and Stargate does not wait for a
-  proxy to report Draining before it enforces.
+  relay to report Draining before it enforces.
 - The GitOps pipeline (D-DEP-17) as shipped code: the
   [GitOps page](l2-drains-gitops.md) is a setup guide with recommended
   configuration, not something this repository builds or tests.

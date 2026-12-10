@@ -211,6 +211,7 @@ fn principal(pool_id: &str) -> PoolPrincipal {
         expires_at: SystemTime::now() + Duration::from_secs(3600),
         pod_name: None,
         registry_revision: 1,
+        publishes_for: None,
     }
 }
 

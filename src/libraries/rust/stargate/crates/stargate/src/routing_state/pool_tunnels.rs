@@ -23,12 +23,11 @@
 //! (`control_plane::coverage`): an announcement with no tunnels, and tunnels with no
 //! announcement.
 //!
-//! Today the serving tunnel of a v2 pool proxy replica also carries its control stream, so the
-//! guard lives with the v2 session (`tunnel::reverse::handshake`). With a separate pool relay
-//! (protocol 4: proxies' tunnels carry requests only, the relay's connection carries only the
-//! control stream), the acceptor of each proxy tunnel holds a guard and the relay's connection
-//! holds none; nothing here changes. Tunnels of registration-stream pools (v1 handshakes) are not
-//! counted: their membership path is the registration (SDD D-SG-30).
+//! With the separate pool relay (wire protocol 4: proxies' tunnels carry requests only, the
+//! relay's connection carries only the control stream), each proxy's serving-tunnel session holds
+//! a guard (`tunnel::reverse::serve`), announced or not, and the relay's connection holds none.
+//! Tunnels of registration-stream pools (v1 handshakes) are not counted: their membership path is
+//! the registration (SDD D-SG-30).
 //!
 //! Pool IDs come from authenticated principals (the issuer registry bounds them), never from a
 //! frame or a request.

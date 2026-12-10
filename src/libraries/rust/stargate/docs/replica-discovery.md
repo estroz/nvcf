@@ -132,8 +132,9 @@ apart.
 | `DRAINING` | Graceful shutdown started | Open no new connection; existing tunnels get `goAway` |
 
 `READY` is computed every discovery poll (`--dns-poll-ms`) from the routing
-state: some routing target has an active backend, which for a pool means a
-connected member with a fresh share (D-SG-07). It is live, so a replica whose
+state: some routing target has an active backend, which for a protocol 4 pool
+means an attached proxy replica of an announced pool that is offered for a model
+(D-SG-07, D-PRL-09). It is live, so a replica whose
 last pool left goes back to `WARMING`. `DRAINING` is never undone.
 
 ## How the List Is Built (D-DSC-01)
@@ -314,16 +315,17 @@ grants nothing but the list.
 ## Graceful Shutdown (D-SG-21)
 
 `StargateHandle::begin_shutdown` first publishes this replica as `DRAINING`,
-synchronously, and only then starts the shutdown that makes every control
-stream send `goAway`. Every open stream sends the `DRAINING` list before it
+synchronously, and only then starts the shutdown that makes every relay control
+stream send `goAway` and every proxy serving tunnel close with the GoAway code
+after draining ([pool control stream](pool-control-stream.md#graceful-shutdown-d-sg-21)). Every open stream sends the `DRAINING` list before it
 ends with the shutdown. Local peers that follow this replica list it as
 `DRAINING` until DNS drops it.
 
 ## Coverage (D-DSC-05)
 
-For every pool with a control-stream member on this replica, the replicas the
-pool reaches are the union of its members' `connectedStargates`, plus this
-replica. A listed replica that is not draining and that the pool has not
+For every pool with a control-stream member on this replica (from wire protocol
+4, a relay replica), the replicas the pool reaches are the union of its members'
+`connectedStargates`, plus this replica. A listed replica that is not draining and that the pool has not
 reached for longer than `--pool-coverage-grace-ms` (default 30 s) is reported:
 
 - `stargate_pool_coverage_missing_stargates{pool_id}`: number of such replicas;
@@ -345,18 +347,21 @@ replica being reported missing.
 ### Announcement and Tunnels
 
 The same evaluation compares, per pool, its announcement on this replica
-(members: replicas whose `poolHello` was accepted) with its open serving
-tunnels on this replica (counted from the v2 handshake until the tunnel
-closes, announced or not; `routing_state/pool_tunnels.rs`). When one has been
+(members: relay replicas whose `poolHello` was accepted) with its proxies' open
+serving tunnels on this replica (counted from the v2 handshake until the tunnel
+closes, announced or not; a relay's connection does not count;
+`routing_state/pool_tunnels.rs`). When one has been
 present without the other for longer than the split grace, the pool is reported
 with a kind:
 
 - `announcement_without_tunnels`: members but no serving tunnel, so no request
   reaches the pool from this replica (for example the relay reaches the replica
   and the proxies do not);
-- `tunnels_without_announcement`: serving tunnels but no member, so the pool is
-  not routable here (for example the proxies reach the replica and the relay
-  does not, or the pool's hello is refused).
+- `tunnels_without_announcement`: serving tunnels but no member. Either the
+  pool was never announced here (the proxies reach the replica and the relay
+  does not, or the relay's hello is refused), so its tunnels are accepted and
+  never routed; or its relays are away while the proxies' tunnels hold the pool,
+  which then keeps serving with aging values (D-PRL-09).
 
 Each reported pool and kind is the gauge
 `stargate_pool_coverage_split{pool_id, kind}` (1 while reported, removed when it
@@ -367,17 +372,16 @@ tunnel counts) and an `info` line when it clears. `/debug/state`
 
 The split grace is `--pool-coverage-grace-ms` plus `--pool-lease-ms` (60 s by
 default; `split_grace_ms` in `/debug/state`). A split may legitimately last up to
-one lease: after a withdrawal, a session that is no longer a member keeps its
-tunnel open for up to a lease before it closes. With the coverage grace alone,
-which equals the default lease, every withdrawal would be reported.
+one lease: after a withdrawal, a relay session that is no longer a member keeps
+its connection open for up to a lease before it closes, and a relay replica that
+restarts is away for a moment. With the coverage grace alone, which equals the
+default lease, every withdrawal would be reported.
 
-While a pool proxy's serving tunnel also carries its control stream (protocols
-2 and 3), a member always has a tunnel, and a tunnel whose `poolHello` is not
-accepted within the connect timeout is closed, so a report needs a fault that
-outlasts the grace (a proxy that keeps redialing with a refused hello, for
-example). The check is built for the separate relay (protocol 4), where the
-relay's control connection and the proxies' tunnels are separate. Tunnels of
-registration-stream pools (v1 handshakes) are not counted.
+With the separate relay (protocol 4) the relay's control connections and the
+proxies' tunnels are separate, so these reports are the main split signal: a
+withdrawn pool's proxies keep their tunnels open (unrouted), and a relay outage
+leaves tunnels without a member; either lasting past the split grace is
+reported. Tunnels of registration-stream pools (v1 handshakes) are not counted.
 
 `/debug/state` also shows the list (`replica_discovery.list`: every replica
 with its source, this region's and each remote source's state, whether the

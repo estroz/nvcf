@@ -634,6 +634,107 @@ async fn rights_are_separate() {
     );
 }
 
+// D-SEC-05 (SRD PSA-08, PSA-10), D-PRL-09 (SRD PSA-10): a relay identity (`publish` with
+// `publishes_for`) takes the pool ID of the account it publishes for and may open a tunnel (for
+// the pool's control stream) and read the replica list, nothing else; a serve identity opens a
+// tunnel as a proxy; `publish` without a mapping opens none. An entry without `publishes_for`
+// keeps its meaning: the account is its own pool.
+#[tokio::test]
+async fn publishes_for_maps_a_relay_identity_to_its_pool() {
+    let extra = "          - service_account: pool-relay\n            rights: [publish]\n            publishes_for: server\n";
+    let h = Harness::with_registry(&registry_yaml(ec_key_b(), extra)).await;
+    let relay = h.pool_token("pool-relay");
+    let principal = h
+        .pool(&relay, AuthPurpose::Tunnel)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert_eq!(principal.pool_id, "cluster-a/team-a/server");
+    assert_eq!(principal.identity.service_account, "pool-relay");
+    assert_eq!(principal.publishes_for.as_deref(), Some("server"));
+    assert!(principal.is_relay());
+    assert_eq!(principal.routing_key.as_deref(), Some("tenant-a"));
+    assert!(h.pool(&relay, AuthPurpose::Discover).await.is_ok());
+    for purpose in [
+        AuthPurpose::Serve,
+        AuthPurpose::Publish,
+        AuthPurpose::ServeAndPublish,
+    ] {
+        assert_eq!(
+            h.refused(&relay, purpose).await,
+            AuthRefusalReason::MissingRight,
+            "{purpose:?}: a relay identity publishes only on a control stream"
+        );
+    }
+    let server = h
+        .pool(&h.pool_token("server"), AuthPurpose::Tunnel)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert_eq!(server.pool_id, principal.pool_id, "the proxies' pool");
+    assert!(!server.is_relay());
+    assert_eq!(
+        h.refused(&h.pool_token("announcer"), AuthPurpose::Tunnel)
+            .await,
+        AuthRefusalReason::MissingRight,
+        "publish without a mapping opens no tunnel"
+    );
+    let own = h
+        .pool(&h.pool_token("pool"), AuthPurpose::Tunnel)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert_eq!(own.pool_id, "cluster-a/team-a/pool");
+    assert!(
+        !own.is_relay(),
+        "serve and publish without a mapping: a proxy"
+    );
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-05 (SRD PSA-10): a relay identity whose `publishes_for` changed or
+// was removed no longer publishes for the pool its streams are bound to: revalidation refuses it.
+#[tokio::test]
+async fn revalidate_detects_a_changed_relay_mapping() {
+    let mapped = |target: &str| {
+        registry_yaml(
+            ec_key_b(),
+            &format!(
+                "          - service_account: pool-relay\n            rights: [publish]\n            publishes_for: {target}\n"
+            ),
+        )
+    };
+    let h = Harness::with_registry(&mapped("server")).await;
+    let principal = h
+        .pool(&h.pool_token("pool-relay"), AuthPurpose::Tunnel)
+        .await
+        .unwrap()
+        .pool
+        .unwrap();
+    assert!(h.projected.revalidate(&principal).is_ok());
+    std::fs::write(&h.path, mapped("pool")).unwrap();
+    h.registry.reload();
+    assert_eq!(
+        h.projected.revalidate(&principal).unwrap_err().reason,
+        AuthRefusalReason::MissingRight
+    );
+    std::fs::write(
+        &h.path,
+        registry_yaml(
+            ec_key_b(),
+            "          - service_account: pool-relay\n            rights: [publish]\n",
+        ),
+    )
+    .unwrap();
+    h.registry.reload();
+    assert_eq!(
+        h.projected.revalidate(&principal).unwrap_err().reason,
+        AuthRefusalReason::MissingRight
+    );
+}
+
 // D-DSC-01 (SRD DSC-10): WatchStargates accepts a valid pool token whose identity
 // holds any right, without binding a routing key, and refuses an invalid one. A
 // discovery stream revalidates without the routing key binding, but still ends

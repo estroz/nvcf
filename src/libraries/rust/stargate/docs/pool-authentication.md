@@ -1,13 +1,15 @@
 # Pool and Upstream Authentication
 
-This page describes how Stargate authenticates pools (pool proxies and legacy
-Pylons) and the LLM Gateway with projected Kubernetes service-account tokens.
+This page describes how Stargate authenticates pools (pool proxies, pool
+relays and legacy Pylons) and the LLM Gateway with projected Kubernetes
+service-account tokens.
 It covers the issuer registry, the command-line options, binding and
 revalidation, the fail-closed default, migration, and the production
 configuration check.
 
 Design items: SDD 4.7 D-SEC-01, D-SEC-03 (Stargate side), D-SEC-04, D-SEC-05,
-D-SEC-06, D-SEC-07, D-SEC-08; SDD 3.3 D-SG-19. Requirements: SRD PSA-02 to
+D-SEC-06, D-SEC-07, D-SEC-08; SDD 3.3 D-SG-19; SDD 3.6 D-PRL-09 (the relay's
+identity). Requirements: SRD PSA-02 to
 PSA-13, SEC-L2-01, DSC-10, SVC-02, SVC-09.
 
 ## Source Checked
@@ -109,11 +111,51 @@ clusters:
         models: [meta/llama-3.1-70b-instruct]   # absent denies all; ["*"] allows all
         routing_keys: [tenant-a]                # absent denies all; [""] is unscoped
         identities:
-          - service_account: pool-proxy
-            rights: [serve, publish]
+          - service_account: pool-proxy   # the pool's proxies: pool ID us-east-a/team-a/pool-proxy
+            rights: [serve]
+          - service_account: pool-relay   # the pool's relay (wire protocol 4)
+            rights: [publish]
+            publishes_for: pool-proxy     # same cluster and namespace
     ingress_callers:
       - namespace: llm-gateway
         service_account: gateway
+```
+
+### Pool Relays: `publishes_for`
+
+From wire protocol 4 (SDD 3.6, D-PRL-09) a pool is announced, leased and
+published by its relay, which runs as its own service account with only
+`publish`; the pool's proxies run with only `serve`. The relay's identity entry
+names the pool it publishes for with `publishes_for: <proxy service account>`
+(same cluster and namespace). Its principal then takes that pool's ID, so the
+pool ID stays `<cluster>/<namespace>/<proxy service account>`.
+
+- A relay identity holds exactly `[publish]`, and `publishes_for` names a
+  service account listed in the same namespace with `serve` and no
+  `publishes_for` of its own (the proxies' account may also hold `publish`,
+  as registries written before protocol 4 granted).
+- A relay identity may open a tunnel (for the pool's control stream) and read
+  the replica list. It never serves requests and cannot use the registration
+  stream.
+- Only a relay identity may open a control stream; one on a serve identity's
+  tunnel is refused (`identity lacks the publish right for this pool`, the
+  `not_authorized` refusal code relays report).
+- An entry without `publishes_for` keeps its earlier meaning (the account is
+  its own pool), so registries written before protocol 4 still parse. With
+  protocol 4 such an identity can serve, but its control stream is refused:
+  add a relay entry for each pool.
+- Revalidation refuses a relay principal whose `publishes_for` changed or was
+  removed (`missing_right`), so its control stream ends.
+
+The entries an operator writes for one pool:
+
+```yaml
+identities:
+  - service_account: <proxy service account>   # the proxies' tunnels
+    rights: [serve]
+  - service_account: <relay service account>   # the relay's control streams
+    rights: [publish]
+    publishes_for: <proxy service account>
 ```
 
 Allowlists fail closed (D-SEC-07). For `models` and `routing_keys`, an absent
@@ -138,8 +180,8 @@ The registration and handshake carry no announced routing key, so a
 connection binds to the namespace's single declared routing key. A namespace
 with several routing keys, or `"*"`, is refused for serving and publishing
 (`ambiguous_routing_key`), and one with none is refused (`no_routing_key`)
-(tracked with Q-05). The v2 control stream's `poolHello` must announce that
-bound key ([pool control stream](pool-control-stream.md)).
+(tracked with Q-05). The relay's `poolHello` must announce that bound key
+([pool control stream](pool-control-stream.md)).
 
 Validation rejects: an unknown `version`, duplicate cluster IDs or issuers, a
 cluster ID with `/`, namespace or service-account names that are not
@@ -148,7 +190,10 @@ non-HTTPS JWKS URL (HTTP is allowed for loopback only; with
 `--production-config-check` any `http` URL is rejected on load and on every
 reload, and a rejected reload keeps the previous registry), a pinned key set with no usable key, overlapping pool and
 upstream audiences, `"*"` mixed with other entries, empty model entries,
-duplicate namespaces or service accounts, empty rights, and unknown fields.
+duplicate namespaces or service accounts, empty rights, a `publishes_for`
+on an identity that holds anything but `[publish]`, a `publishes_for` that does
+not name a serving, unmapped service account of the same namespace, and unknown
+fields.
 
 Reload: Stargate re-reads the file every reload interval. A changed, valid
 file takes effect without restart, including for live connections at their
@@ -225,7 +270,7 @@ Binding (PSA-09):
 - Capacity domains (the cluster a registration's load is summed into) are
   keyed by routing key, cluster ID and principal. Projected registrations
   always use their pool ID, which contains `/`, as cluster ID: the
-  registration stream replaces any other claim with it, the control stream
+  registration stream replaces any other claim with it, the protocol 4 path
   never takes one, and the registry refuses a projected registration with any
   other cluster ID (`invalid_argument`). A legacy registration whose cluster ID
   contains `/` is refused (`invalid_argument`, counted as
@@ -238,7 +283,7 @@ Binding (PSA-09):
 - A tunnel handshake (raw QUIC, HTTP/3 or WebTransport) attaches only to a
   registration made by the same principal: the same pool ID (and routing key)
   for projected tokens, a legacy registration for legacy tokens. It never
-  attaches to a control-stream member's registration, which owns its own
+  attaches to a protocol 4 proxy backend's registration, which owns its own
   tunnel ([pool control stream](pool-control-stream.md)).
 - For a projected pool, every registration update is bound to the pool: the
   `cluster_id` field is replaced by the pool ID (a claim for another cluster is
@@ -250,10 +295,12 @@ Rights (PSA-10):
 
 | Surface | Required rights |
 | --- | --- |
-| Reverse tunnel handshake, reverse WebTransport CONNECT | `serve` |
-| gRPC registration stream | `publish` |
+| Reverse tunnel handshake v2 (protocol 4, `AuthPurpose::Tunnel`) | `serve` (a proxy's serving tunnel), or `publish` with `publishes_for` (a relay's control connection) |
+| Reverse tunnel handshake v1, reverse WebTransport CONNECT | `serve` |
+| Control stream (`poolHello`, `poolState`, `withdraw`, `tokenRefresh`) | `publish` with `publishes_for` |
+| gRPC registration stream | `publish`, not a relay identity |
 | WatchStargates, with the registry ([replica discovery](replica-discovery.md)) | any right; no routing key binding |
-| `authenticate` without a purpose | `serve` and `publish` |
+| `authenticate` without a purpose | `serve` and `publish`, not a relay identity |
 
 Projected-token pools must register for the reverse tunnel. A direct
 registration (`reverse_tunnel = false`) from a projected pool is refused with
@@ -272,7 +319,8 @@ against the current clock and registry. It fails when:
 - the token expired (plus the leeway);
 - the issuer or its cluster left the registry;
 - the identity left its namespace, or the namespace was removed;
-- any right granted at authentication was withdrawn;
+- any right granted at authentication was withdrawn, or a relay identity's
+  `publishes_for` changed or was removed;
 - the routing key the connection is bound to is no longer the namespace's
   single declared key (`routing_key_revoked`).
 
@@ -295,21 +343,22 @@ Requests are counted per connection, without a shared lock. After removal,
 Stargate waits one 50 ms poll before the first idle check, so a request that
 chose the connection just before removal is counted.
 
-Token rotation without a cut: over the v2 control stream
-([pool control stream](pool-control-stream.md)) a pool sends `tokenRefresh`
-with its rotated token before the current one expires. That is what keeps a
-connection, and the streams on it, alive across token rotation. Stargate
-verifies the new token for the rights the connection uses (`serve`, plus
-`publish` once the replica is a member). When it authenticates the same pool
-ID and routing key with at least those rights, the tunnel's expiry moves to the
-new token's, so the expiry close does not fire. A refresh that authenticates
-another pool, another routing key or fewer rights revokes the connection's
-credential (the replica's routes go at once and the tunnel closes once idle,
-within 5 minutes). A refresh that does not verify is refused, and the current
-token is revalidated at once.
+Token rotation without a cut: over its control stream
+([pool control stream](pool-control-stream.md)) a pool relay sends
+`tokenRefresh` with its rotated token before the current one expires. That is
+what keeps its connection alive across token rotation. Stargate verifies the
+new token for a tunnel. When it authenticates the same pool ID and routing key,
+as a relay identity with the same mapping and at least the same rights, the
+connection's expiry moves to the new token's, so the expiry close does not
+fire. A refresh that authenticates another pool, another routing key, fewer
+rights or no relay mapping revokes the connection's credential (the relay
+leaves and its connection closes). A refresh that does not verify is refused,
+and the current token is revalidated at once.
 
-Known limitation: pools that cannot send `tokenRefresh` (v1 tunnels, or v2
-tunnels without a control stream) still get the expiry close. A request still
+Known limitation: pools that cannot send `tokenRefresh` (v1 tunnels, and the
+proxies' serving tunnels of protocol 4, which carry no control stream) still
+get the expiry close: the tunnel takes no new requests and closes once idle,
+and the proxy redials with its current token file. A request still
 streaming when the expiry grace ends is cut at token expiry (plus leeway and
 grace), and the pool reconnects with its refreshed token. Opening a second
 tunnel for the same replica before expiry is not an alternative: a v1
@@ -431,8 +480,7 @@ keys come from JWKS components.
 ## Not Covered Yet
 
 - TLS on the gateway hop (D-SEC-01, D-SEC-02).
-- Pool-side token file reading lives in the pool proxy. On its L2 pool path
-  Pylon reads the projected token with pool-link's provider for every
-  handshake and sends `tokenRefresh` before it expires
-  ([Pylon pool path](pylon-pool-path.md)); its legacy path keeps
+- Pool-side token file reading lives in the pool proxies and relays: they read
+  the projected token with pool-link's provider for every handshake, and the
+  relay sends `tokenRefresh` before it expires. Pylon's legacy path keeps
   `AuthTokenProvider` for worker tokens.

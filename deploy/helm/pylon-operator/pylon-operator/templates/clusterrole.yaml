@@ -34,7 +34,7 @@ rules:
   - namespaces
   - nodes
   - pods
-  - services
+  - secrets
   verbs:
   - get
   - list
@@ -43,6 +43,7 @@ rules:
   - ""
   resources:
   - serviceaccounts
+  - services
   verbs:
   - create
   - get
@@ -77,6 +78,17 @@ rules:
   - list
   - watch
 - apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
   - pylon.nvidia.com
   resources:
   - inferenceendpoints
@@ -98,3 +110,33 @@ rules:
   verbs:
   - get
   - patch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - clusterrolebindings
+  - rolebindings
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - system:auth-delegator
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - roles
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - watch

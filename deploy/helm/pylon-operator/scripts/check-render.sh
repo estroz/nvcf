@@ -142,6 +142,29 @@ assert_render_fails "set l2.caConfigMap (the L2 CA bundle), or l2.tlsInsecure fo
 assert_render_fails "l2.caConfigMap and l2.tlsInsecure are exclusive" \
   --values "${ci_values}" \
   --set l2.tlsInsecure=true
+# D-PXY-15: the relay's trust in the Pylons' feed certificates is explicit too.
+assert_render_fails "set l2.feedCAConfigMap (the CA of the Pylons' feed certificates), or l2.feedTLSInsecure for a local cluster" \
+  --values "${ci_values}" \
+  --set-string l2.feedCAConfigMap=
+assert_render_fails "l2.feedCAConfigMap and l2.feedTLSInsecure are exclusive" \
+  --values "${ci_values}" \
+  --set l2.feedTLSInsecure=true
+assert_render_fails "'/l2/feedCAConfigMap': 'Feed_CA' does not match pattern" \
+  --values "${ci_values}" \
+  --set l2.feedCAConfigMap=Feed_CA
+# D-PRL-09: the relay dials one fixed replica or follows the list.
+assert_render_fails "'/l2/seeds': maxItems" \
+  --values "${ci_values}" \
+  --set-string l2.discoverySeed= \
+  --set 'l2.seeds={stargate-0:50072,stargate-1:50072}'
+# D-SEC-02: the pods' production check refuses the development settings.
+assert_render_fails "fail the pods' production configuration check" \
+  --values "${ci_values}" \
+  --set-string l2.caConfigMap= \
+  --set l2.tlsInsecure=true
+assert_render_fails "fail the pods' production configuration check" \
+  --values "${ci_values}" \
+  --set l2.discoverySeed=http://stargate:50071
 
 # CI values render.
 default_manifest="${tmp_dir}/default.yaml"
@@ -161,6 +184,10 @@ has_arg "${default_args}" "--transport-replicas=1" || fail "missing --transport-
 has_arg "${default_args}" "--transport-termination-grace-period-seconds=110" || fail "missing --transport-termination-grace-period-seconds=110"
 has_arg "${default_args}" "--l2-discovery-seed=${ci_seed}" || fail "missing --l2-discovery-seed"
 has_arg "${default_args}" "--l2-ca-configmap=${ci_ca}" || fail "missing --l2-ca-configmap"
+has_arg "${default_args}" "--l2-feed-ca-configmap=$(yq -r '.l2.feedCAConfigMap' "${ci_values}")" || fail "missing --l2-feed-ca-configmap"
+has_arg "${default_args}" "--l2-production-config-check=true" || fail "the pods' production check must be on by default"
+! has_arg "${default_args}" "--l2-feed-tls-insecure" || fail "default must verify the Pylons' feed certificates"
+! has_arg "${default_args}" "--l2-feed-network-policy" || fail "the feed NetworkPolicy must be off by default"
 has_arg "${default_args}" "--l2-input-tps-capacity=100" || fail "missing --l2-input-tps-capacity=100"
 has_arg "${default_args}" "--l2-removal-timeout=2m" || fail "missing --l2-removal-timeout=2m"
 ! has_arg_prefix "${default_args}" "--l2-seeds" || fail "default must not render fixed seeds"
@@ -226,7 +253,16 @@ rule_verbs() {  # rule_verbs <resource>
 [ "$(rule_verbs namespaces)" = '["get","list","watch"]' ] || fail "Namespace verbs: $(rule_verbs namespaces)"
 [ "$(rule_verbs replicasets)" = '["get","list","watch"]' ] || fail "ReplicaSet verbs (the transport's own pods): $(rule_verbs replicasets)"
 [ "$(rule_verbs inferenceendpoints)" = '["get","list","patch","watch"]' ] || fail "InferenceEndpoint verbs (the finalizer): $(rule_verbs inferenceendpoints)"
-[ "$(rule_verbs secrets)" = '[]' ] || fail "the operator reads no Secret"
+# D-PXY-15: Secrets are read as metadata only, to see that the feed
+# certificate exists; no write.
+[ "$(rule_verbs secrets)" = '["get","list","watch"]' ] || fail "Secret verbs (metadata reads): $(rule_verbs secrets)"
+[ "$(rule_verbs services)" = '["create","get","list","patch","watch"]' ] || fail "Service verbs (the Pylon Service): $(rule_verbs services)"
+[ "$(rule_verbs roles)" = '["create","get","list","patch","watch"]' ] || fail "Role verbs (the relay's): $(rule_verbs roles)"
+[ "$(rule_verbs rolebindings)" = '["create","delete","get","list","patch","watch"]' ] || fail "RoleBinding verbs: $(rule_verbs rolebindings)"
+[ "$(rule_verbs clusterrolebindings)" = '["create","delete","get","list","patch","watch"]' ] || fail "ClusterRoleBinding verbs (the feed's, deleted by the finalizer flow): $(rule_verbs clusterrolebindings)"
+[ "$(rule_verbs networkpolicies)" = '["create","delete","get","list","patch","watch"]' ] || fail "NetworkPolicy verbs: $(rule_verbs networkpolicies)"
+bind_rule="$(yq ea -o=json -I=0 '[select(.kind == "ClusterRole") | .rules[] | select(.resources[] == "clusterroles")] | .[0] | [.resourceNames, .verbs]' "${default_manifest}")"
+[ "${bind_rule}" = '[["system:auth-delegator"],["bind"]]' ] || fail "the operator may bind only system:auth-delegator: ${bind_rule}"
 [ "$(yq -r "select(.kind == \"ClusterRoleBinding\") | .subjects[0].namespace" "${default_manifest}")" = "${namespace}" ] ||
   fail "ClusterRoleBinding must bind the release namespace ServiceAccount"
 lease_verbs="$(yq -o=json -I=0 "select(.kind == \"Role\") | .rules[] | select(.apiGroups[0] == \"coordination.k8s.io\") | .verbs" "${default_manifest}")"
@@ -240,12 +276,18 @@ lease_verbs="$(yq -o=json -I=0 "select(.kind == \"Role\") | .rules[] | select(.a
 local_manifest="${tmp_dir}/local.yaml"
 render "${local_manifest}" \
   --set-string l2.discoverySeed= \
-  --set 'l2.seeds={stargate-0.llm-stack.svc.cluster.local:50072,10.0.0.9:50072=stargate-1}' \
+  --set 'l2.seeds={stargate-0.llm-stack.svc.cluster.local:50072}' \
   --set l2.tlsServerName=stargate.l2.local \
   --set-string l2.caConfigMap= \
-  --set l2.tlsInsecure=true
+  --set l2.tlsInsecure=true \
+  --set-string l2.feedCAConfigMap= \
+  --set l2.feedTLSInsecure=true \
+  --set l2.productionConfigCheck=false
 local_args="$(args_of "${local_manifest}")"
-has_arg "${local_args}" "--l2-seeds=stargate-0.llm-stack.svc.cluster.local:50072,10.0.0.9:50072=stargate-1" || fail "l2.seeds must render one comma list"
+has_arg "${local_args}" "--l2-seeds=stargate-0.llm-stack.svc.cluster.local:50072" || fail "l2.seeds must render the one fixed replica"
+has_arg "${local_args}" "--l2-feed-tls-insecure" || fail "l2.feedTLSInsecure must reach --l2-feed-tls-insecure"
+has_arg "${local_args}" "--l2-production-config-check=false" || fail "l2.productionConfigCheck=false must reach --l2-production-config-check"
+! has_arg_prefix "${local_args}" "--l2-feed-ca-configmap" || fail "no feed CA with insecure feed TLS"
 has_arg "${local_args}" "--l2-tls-server-name=stargate.l2.local" || fail "l2.tlsServerName must reach --l2-tls-server-name"
 has_arg "${local_args}" "--l2-tls-insecure" || fail "l2.tlsInsecure must reach --l2-tls-insecure"
 ! has_arg_prefix "${local_args}" "--l2-discovery-seed" || fail "no discovery seed with fixed seeds"
@@ -275,6 +317,7 @@ render "${tuned_manifest}" \
   --set-json l2.inputTPSCapacity=2.5 \
   --set 'l2.allowedFeatures={kv_aware_selection,stateful_responses}' \
   --set l2.removalTimeout=30s \
+  --set l2.feedNetworkPolicy=true \
   --set probeInterval=30s \
   --set scrapeInterval=15s \
   --set maxConcurrentReconciles=2 \
@@ -290,6 +333,7 @@ has_arg "${tuned_args}" "--transport-termination-grace-period-seconds=120" || fa
 has_arg "${tuned_args}" "--l2-input-tps-capacity=2.5" || fail "l2.inputTPSCapacity must reach --l2-input-tps-capacity"
 has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_responses" || fail "l2.allowedFeatures must render a comma list"
 has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"
+has_arg "${tuned_args}" "--l2-feed-network-policy" || fail "l2.feedNetworkPolicy must reach --l2-feed-network-policy"
 has_arg "${tuned_args}" "--probe-interval=30s" || fail "probeInterval must reach --probe-interval"
 has_arg "${tuned_args}" "--scrape-interval=15s" || fail "scrapeInterval must reach --scrape-interval"
 has_arg "${tuned_args}" "--max-concurrent-reconciles=2" || fail "maxConcurrentReconciles must reach --max-concurrent-reconciles"

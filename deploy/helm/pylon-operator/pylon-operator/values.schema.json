@@ -135,12 +135,13 @@
                 },
                 "seeds": {
                     "type": "array",
-                    "description": "Fixed Stargate replicas, HOST:PORT or HOST:PORT=SERVER_NAME, instead of discoverySeed",
+                    "description": "One fixed Stargate replica, HOST:PORT or HOST:PORT=SERVER_NAME, instead of discoverySeed",
                     "items": {
                         "type": "string",
                         "pattern": "^[^=,]+:[0-9]{1,5}(=[^=,]+)?$"
                     },
                     "uniqueItems": true,
+                    "maxItems": 1,
                     "default": []
                 },
                 "tlsServerName": {
@@ -161,6 +162,28 @@
                     "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
                     "maxLength": 253,
                     "default": ""
+                },
+                "feedCAConfigMap": {
+                    "type": "string",
+                    "description": "Existing ConfigMap in the release namespace whose ca.crt key holds the CA bundle that signs the Pylons' feed certificates",
+                    "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
+                    "maxLength": 253,
+                    "default": ""
+                },
+                "feedTLSInsecure": {
+                    "type": "boolean",
+                    "description": "Skip verification of the Pylons' feed certificates in the relay. Local k3d clusters only",
+                    "default": false
+                },
+                "feedNetworkPolicy": {
+                    "type": "boolean",
+                    "description": "Render a NetworkPolicy that admits UDP 4434 to the Pylons only from the relay pods; the platform must already allow their other ingress",
+                    "default": false
+                },
+                "productionConfigCheck": {
+                    "type": "boolean",
+                    "description": "Make the Pylons and the relay refuse insecure settings at startup",
+                    "default": true
                 },
                 "inputTPSCapacity": {
                     "type": ["number", "string"],

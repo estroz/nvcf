@@ -151,4 +151,16 @@ render rather than every transport pod. */ -}}
 {{- if and .Values.l2.caConfigMap .Values.l2.tlsInsecure -}}
 {{- fail "pylon-operator: l2.caConfigMap and l2.tlsInsecure are exclusive; set one" -}}
 {{- end -}}
+{{- /* D-PXY-15: the relay's trust in the Pylons' feed certificates is explicit
+too. */ -}}
+{{- if and (not .Values.l2.feedCAConfigMap) (not .Values.l2.feedTLSInsecure) -}}
+{{- fail "pylon-operator: set l2.feedCAConfigMap (the CA of the Pylons' feed certificates), or l2.feedTLSInsecure for a local cluster" -}}
+{{- end -}}
+{{- if and .Values.l2.feedCAConfigMap .Values.l2.feedTLSInsecure -}}
+{{- fail "pylon-operator: l2.feedCAConfigMap and l2.feedTLSInsecure are exclusive; set one" -}}
+{{- end -}}
+{{- /* D-SEC-02: the pods' production check would refuse these at startup. */ -}}
+{{- if and .Values.l2.productionConfigCheck (or .Values.l2.tlsInsecure .Values.l2.feedTLSInsecure (hasPrefix "http://" (lower (toString .Values.l2.discoverySeed)))) -}}
+{{- fail "pylon-operator: l2.tlsInsecure, l2.feedTLSInsecure and a plaintext http:// l2.discoverySeed fail the pods' production configuration check; set l2.productionConfigCheck=false for a local cluster" -}}
+{{- end -}}
 {{- end -}}

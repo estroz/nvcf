@@ -490,7 +490,10 @@ async fn http_model_discovery_and_debug_state_follow_live_registration() {
         reqwest::StatusCode::BAD_REQUEST
     );
 
-    let debug_body = get_json(fixture.http_addr, "/debug/state").await;
+    // D-API-06 (SRD OBS-05, SEC-L2-09): `/debug/state` is on the restricted operator
+    // listener, not on the proxy listener.
+    let debug_addr = fixture.handle.debug_addr().expect("operator listener");
+    let debug_body = get_json(debug_addr, "/debug/state").await;
     let debug_config = &debug_body["config"];
     assert_eq!(debug_config["stargate_id"], "test-sg-http-inspection");
     assert_eq!(debug_config["backend_connectivity"], "direct");
@@ -498,6 +501,11 @@ async fn http_model_discovery_and_debug_state_follow_live_registration() {
         debug_config["http_listen_addr"],
         fixture.http_addr.to_string()
     );
+    assert_eq!(debug_config["debug_listen_addr"], debug_addr.to_string());
+    let on_proxy = reqwest::get(format!("http://{}/debug/state", fixture.http_addr))
+        .await
+        .expect("proxy listener answers");
+    assert_eq!(on_proxy.status(), reqwest::StatusCode::NOT_FOUND);
     assert!(
         debug_config.get("tls_cert_pem").is_none(),
         "debug config must contain only safe, explicit fields"
@@ -656,7 +664,11 @@ async fn list_models_filters_by_routing_key() {
         wait_for_routing_with_rk(fixture.http_addr, Some(routing_key), model, TEST_TIMEOUT).await;
     }
 
-    let debug_body = get_json(fixture.http_addr, "/debug/state").await;
+    let debug_body = get_json(
+        fixture.handle.debug_addr().expect("operator listener"),
+        "/debug/state",
+    )
+    .await;
     assert_eq!(
         debug_body["active_model_ids"],
         serde_json::json!(["list-rk-model-a", "list-rk-model-b"])

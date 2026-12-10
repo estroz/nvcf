@@ -329,9 +329,12 @@ holders of the same routing key can still claim each other's
 
 ## Upstream Authentication
 
-With `--require-upstream-auth`, every route except `/healthz` and `/readyz`
-requires `Authorization: Bearer <token>`, including `/v1/*` and
-`/debug/state`; routes added later are protected by default. The token is
+With `--require-upstream-auth`, every route of the proxy HTTP listener except
+`/healthz` and `/readyz` requires `Authorization: Bearer <token>`, including
+`/v1/*`; routes added later are protected by default. `/debug/state` is not on
+that listener: it is on the restricted operator listener (`--debug-listen-addr`,
+loopback by default, SDD D-API-06), which accepts no token, so an ingress
+caller cannot read it (PSA-10). The token is
 verified like a pool token against `audiences.upstream`, and its
 `<namespace>/<service account>` must be listed in the cluster's
 `ingress_callers`.

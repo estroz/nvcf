@@ -62,6 +62,10 @@ pub struct StargateRuntimeConfig {
     pub http_listen_addr: SocketAddr,
     /// Optional local TCP socket for Prometheus metrics.
     pub metrics_listen_addr: Option<SocketAddr>,
+    /// Optional local TCP socket for the operator read API (`GET /debug/state`), a restricted
+    /// listener separate from the proxy (SDD 3.8, D-API-06). The binary defaults it to
+    /// loopback (`operator_api::DEFAULT_DEBUG_LISTEN_ADDR`); `None` serves no `/debug/state`.
+    pub debug_listen_addr: Option<SocketAddr>,
     /// Discovery address before hostname rendering; outside Kubernetes this is usually `WatchStargates.stargates[*].advertise_addr`.
     pub advertise_addr: SocketAddr,
     /// Peer-discovery DNS name; in Kubernetes this must be the headless Service publishing warming and ready peers.
@@ -137,6 +141,8 @@ pub struct BoundStargateListeners {
     model_discovery_listener: TcpListener,
     http_listener: TcpListener,
     metrics_listener: Option<TcpListener>,
+    /// The restricted operator listener (D-API-06), when configured.
+    debug_listener: Option<TcpListener>,
 }
 
 impl BoundStargateListeners {
@@ -157,16 +163,24 @@ impl BoundStargateListeners {
             .as_mut()
             .map(|address| bind_tcp_listener(address, "metrics"))
             .transpose()?;
+        let debug_listener = config
+            .debug_listen_addr
+            .as_mut()
+            .map(|address| bind_tcp_listener(address, "operator"))
+            .transpose()?;
 
         Ok(Self {
             grpc_listener,
             model_discovery_listener,
             http_listener,
             metrics_listener,
+            debug_listener,
         })
     }
 
     /// Adopts external listeners after verifying every configured address matches its handle.
+    /// The restricted operator listener (`debug_listen_addr`, D-API-06) is not passed in: it is
+    /// bound here when configured (its actual address is [`Self::debug_addr`]).
     pub fn from_prebound(
         config: &StargateRuntimeConfig,
         grpc_listener: TcpListener,
@@ -195,12 +209,17 @@ impl BoundStargateListeners {
         {
             validate_bound_tcp_listener(listener, configured_addr, "metrics")?;
         }
+        let debug_listener = config
+            .debug_listen_addr
+            .map(|mut address| bind_tcp_listener(&mut address, "operator"))
+            .transpose()?;
 
         Ok(Self {
             grpc_listener,
             model_discovery_listener,
             http_listener,
             metrics_listener,
+            debug_listener,
         })
     }
 
@@ -220,6 +239,13 @@ impl BoundStargateListeners {
         self.metrics_listener
             .as_ref()
             .map(|listener| bound_tcp_addr(listener, "metrics"))
+    }
+
+    /// Address of the restricted operator listener serving `/debug/state` (D-API-06).
+    pub fn debug_addr(&self) -> Option<SocketAddr> {
+        self.debug_listener
+            .as_ref()
+            .map(|listener| bound_tcp_addr(listener, "operator"))
     }
 }
 
@@ -297,11 +323,13 @@ impl StargateRuntime {
         let model_discovery_listen_addr = self.listeners.model_discovery_addr();
         let http_listen_addr = self.listeners.http_addr();
         let metrics_listen_addr = self.listeners.metrics_addr();
+        let debug_listen_addr = self.listeners.debug_addr();
         let BoundStargateListeners {
             grpc_listener,
             model_discovery_listener,
             http_listener,
             metrics_listener,
+            debug_listener,
         } = self.listeners;
 
         let metrics = StargateMetrics::new_with_prefix(&self.config.metrics_prefix)
@@ -312,6 +340,9 @@ impl StargateRuntime {
             .context("failed to register authentication metrics")?;
         let metrics_listener = metrics_listener
             .map(|listener| into_tokio_tcp_listener(listener, "metrics"))
+            .transpose()?;
+        let debug_listener = debug_listener
+            .map(|listener| into_tokio_tcp_listener(listener, "operator"))
             .transpose()?;
         let grpc_listener = into_tokio_tcp_listener(grpc_listener, "gRPC")?;
         let model_discovery_listener =
@@ -490,7 +521,7 @@ impl StargateRuntime {
                 tasks.shutdown_signal(),
             ));
 
-        let proxy_router = make_router(ProxyAppState {
+        let app_state = ProxyAppState {
             dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {
@@ -512,13 +543,17 @@ impl StargateRuntime {
                 model_discovery_listen_addr: model_discovery_listen_addr.to_string(),
                 http_listen_addr: http_listen_addr.to_string(),
                 metrics_listen_addr: metrics_listen_addr.map(|addr| addr.to_string()),
+                debug_listen_addr: debug_listen_addr.map(|addr| addr.to_string()),
                 advertise_addr: self.config.advertise_addr.to_string(),
                 stargate_discovery_dns_name: self.config.stargate_discovery_dns_name.clone(),
                 tunnel_protocol: self.config.proxy_transport.quic.tunnel_protocol.to_string(),
                 backend_connectivity,
                 direct_quic_connections: self.config.proxy_transport.quic.direct_quic_connections,
             },
-        });
+        };
+        // D-API-06 (SRD OBS-05, SEC-L2-09): `/debug/state` only on the restricted listener.
+        let debug_router = crate::operator_api::make_debug_router(app_state.clone());
+        let proxy_router = make_router(app_state);
         // D-SEC-01 (SRD SEC-L2-01): optional gateway authentication on inference routes.
         let proxy_router =
             with_upstream_auth(proxy_router, self.config.upstream_authenticator.clone());
@@ -539,6 +574,11 @@ impl StargateRuntime {
                 crate::metrics::start_metrics_server(metrics_listener, metrics_registry, stop)
             });
         }
+        if let Some(debug_listener) = debug_listener {
+            tasks.spawn_critical("operator read API server", move |stop| {
+                crate::operator_api::start_debug_server(debug_listener, debug_router, stop)
+            });
+        }
         spawn_control_plane_grpc_server(&tasks, grpc_listener, service.clone());
 
         spawn_model_discovery_grpc_server(&tasks, model_discovery_listener, service);
@@ -551,6 +591,7 @@ impl StargateRuntime {
             metrics,
             state: shared_state,
             replica_list: Some(replica_list),
+            debug_addr: debug_listen_addr,
             #[cfg(test)]
             ack_stargate_id: list_self_id,
         })
@@ -575,6 +616,8 @@ pub struct StargateHandle {
     state: Arc<StargateState>,
     /// The WatchStargates list, marked draining before shutdown starts (D-SG-21).
     replica_list: Option<ReplicaListHandle>,
+    /// The restricted operator listener's address (D-API-06), when it runs.
+    debug_addr: Option<SocketAddr>,
     /// The `stargateId` the v2 handshake ack announces.
     #[cfg(test)]
     ack_stargate_id: String,
@@ -587,6 +630,12 @@ impl StargateHandle {
 
     pub fn state(&self) -> Arc<StargateState> {
         self.state.clone()
+    }
+
+    /// Address of the restricted operator listener serving `/debug/state` (SDD 3.8, D-API-06);
+    /// `None` when it is off.
+    pub fn debug_addr(&self) -> Option<SocketAddr> {
+        self.debug_addr
     }
 
     /// Starts the graceful shutdown. D-SG-21: the replica first marks itself draining in
@@ -761,6 +810,7 @@ mod tests {
             model_discovery_listen_addr: "127.0.0.1:0".parse().unwrap(),
             http_listen_addr: "127.0.0.1:0".parse().unwrap(),
             metrics_listen_addr: None,
+            debug_listen_addr: None,
             advertise_addr: "127.0.0.1:0".parse().unwrap(),
             stargate_discovery_dns_name: "localhost".to_string(),
             remote_watch_stargate_urls: Vec::new(),
@@ -811,6 +861,7 @@ mod tests {
             metrics: StargateMetrics::new().expect("metrics should initialize"),
             state: Arc::new(StargateState::new()),
             replica_list: None,
+            debug_addr: None,
             ack_stargate_id: String::new(),
         }
     }
@@ -922,6 +973,7 @@ mod tests {
     fn bound_listeners_hold_the_effective_server_addresses() {
         let mut config = test_runtime_config("test-bound-listeners");
         config.metrics_listen_addr = Some("127.0.0.1:0".parse().unwrap());
+        config.debug_listen_addr = Some("127.0.0.1:0".parse().unwrap());
 
         let listeners = BoundStargateListeners::bind(&mut config)
             .expect("binding the test listener set should succeed");
@@ -933,6 +985,8 @@ mod tests {
         );
         assert_eq!(config.http_listen_addr, listeners.http_addr());
         assert_eq!(config.metrics_listen_addr, listeners.metrics_addr());
+        // D-API-06 (SRD SEC-L2-09): the operator listener is bound with the others.
+        assert_eq!(config.debug_listen_addr, listeners.debug_addr());
         assert_eq!(config.advertise_addr.port(), config.grpc_listen_addr.port());
 
         for address in [
@@ -940,6 +994,9 @@ mod tests {
             listeners.model_discovery_addr(),
             listeners.http_addr(),
             listeners.metrics_addr().expect("metrics are enabled"),
+            listeners
+                .debug_addr()
+                .expect("the operator listener is enabled"),
         ] {
             assert_ne!(address.port(), 0, "the OS must select a concrete port");
             assert!(

@@ -303,7 +303,10 @@ the unknown flag and do not start, so roll the image out first.
 
 The entry format, selector and deadline rules, flags, metrics and
 `/debug/state` are in
-[L2 top-down drains](../../../src/libraries/rust/stargate/docs/l2-drains.md). The
+[L2 top-down drains](../../../src/libraries/rust/stargate/docs/l2-drains.md).
+`/debug/state` is served on a loopback-only listener inside the Pod
+(`--debug-listen-addr`, default `127.0.0.1:8001`), not on the HTTP Service
+port: read it with `kubectl port-forward pod/<pod> 8001`. The
 internal setup for filling `l2-drains` from GitLab with Argo CD in every L2
 cluster, and the break-glass runbook, is in
 [L2 drains with GitLab and Argo CD](../../../src/libraries/rust/stargate/docs/l2-drains-gitops.md).

@@ -30,6 +30,7 @@ use stargate::discovery::{
     Discovery, DnsDiscovery, HeadlessDnsDiscovery, HeadlessDnsDiscoveryConfig, SelfOnlyDiscovery,
 };
 use stargate::drains::{DrainConfig, DrainSourceConfig};
+use stargate::operator_api::{is_restricted_debug_listen_addr, parse_debug_listen_addr};
 use stargate::proxy::{
     PoolControlConfig, ProxyRetryConfig, ProxyTransportConfig, QuicTunnelConfig,
     ReverseTunnelLiveness,
@@ -267,6 +268,7 @@ pub(super) fn runtime_config_from_args(
         model_discovery_listen_addr: args.model_discovery_listen_addr.parse()?,
         http_listen_addr: args.http_listen_addr.parse()?,
         metrics_listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], args.metrics_port))),
+        debug_listen_addr: debug_listen_addr_from_args(args)?,
         advertise_addr: args.advertise_addr,
         stargate_discovery_dns_name: args.stargate_discovery_dns_name.clone(),
         // `--remote-region` URLs are remote Watch URLs too.
@@ -299,6 +301,13 @@ pub(super) fn runtime_config_from_args(
         watch_stargates: watch_stargates_config_from_args(args)?,
         drains: drain_config_from_args(args)?,
     })
+}
+
+/// Reads `--debug-listen-addr`: the restricted operator listener for `/debug/state`, or `None`
+/// when it is `off` (SDD 3.8, D-API-06).
+pub(super) fn debug_listen_addr_from_args(args: &Args) -> Result<Option<SocketAddr>> {
+    parse_debug_listen_addr(&args.debug_listen_addr)
+        .map_err(|error| anyhow::anyhow!("invalid --debug-listen-addr: {error}"))
 }
 
 /// Reads the top-down drain settings (SDD 3.4, D-SG-23): off without `--drain-configmaps`;
@@ -651,6 +660,18 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     }
     if args.enable_dev_peer_forwarding {
         violations.push("--enable-dev-peer-forwarding is development-only");
+    }
+    // D-API-06, D-SEC-09 (SRD SEC-L2-09): the operator read API has no authentication of its
+    // own, so in production it stays on loopback (reachable through `kubectl port-forward`).
+    if debug_listen_addr_from_args(args)
+        .ok()
+        .flatten()
+        .is_some_and(|addr| !is_restricted_debug_listen_addr(&addr))
+    {
+        violations.push(
+            "--debug-listen-addr is not a loopback address: /debug/state has no authentication \
+             of its own and must stay inside the Pod",
+        );
     }
     // D-SEC-07 (SRD PSA-11): the model allowlist's test escape hatch never runs in production.
     if args.allow_undeclared_models {

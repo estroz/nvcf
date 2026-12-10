@@ -907,6 +907,17 @@ class L2PathTest(unittest.TestCase):
         self.assertEqual(l2.listed_replicas(state), ["a/y", "b/x"])
         self.assertEqual(l2.listed_replicas({}), [])
 
+    def test_debug_state_is_read_from_the_operator_port(self):
+        # D-API-06 (SRD OBS-05, SEC-L2-09): /debug/state is only on Stargate's restricted operator
+        # listener, so the harness reads it through the forward's STARGATE_DEBUG_PORT.
+        urls = []
+        with mock.patch.dict(l2.DEBUG_PORTS, {41000: 41001}, clear=True), \
+                mock.patch.object(l2, "http_get", lambda url, timeout=5: urls.append(url) or "{}"):
+            l2.replica_state(41000)
+            l2.replica_state(42000)
+        self.assertEqual(urls, ["http://127.0.0.1:41001/debug/state", "http://127.0.0.1:42000/debug/state"])
+        self.assertEqual(l2.STARGATE_DEBUG_PORT, 8001)
+
     def test_l2_only_scenarios_refuse_legacy_mode(self):
         for name in ("conversation", "replica-shutdown", "pool-withdraw", "stateful", "coverage"):
             with self.assertRaises(l2.L2Error, msg=name) as cm:

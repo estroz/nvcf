@@ -40,7 +40,7 @@ SLO-07, PER-07, PXY-09, OBS-05, OBS-08, SRE-L2-01, UC-3.
 - `crates/stargate/src/http_proxy.rs`: `ReadinessState` (`drains_synced`),
   `readyz`, and the request gate (`drains_pending`,
   `routing::drains_not_synced_response`); `http_proxy/diagnostics.rs`:
-  `/debug/state`
+  `/debug/state`, served by `operator_api.rs` on the restricted listener
 - `crates/stargate/src/tunnel/reverse/control.rs`: `sync_drain_frame`;
   `routing_state/pool_view.rs`: per-pool evaluation, remembered pools,
   `pool_reports`
@@ -428,11 +428,14 @@ aggregate with `max by (...)` or alert per pod. Example alerts are in the
 
 ## `/debug/state`
 
-`GET /debug/state` on the proxy HTTP listener (default port 8000) has a `drains`
-object next to `config`, `active_model_ids` and `replica_discovery`. It stands in
-for the operator read API (D-API-06) in this POC and is behind
-`--require-upstream-auth` when that is set: a Bearer token of an identity listed
-in the cluster's `ingress_callers`. Times are RFC 3339 in UTC. Each replica
+`GET /debug/state` on the restricted operator listener (`--debug-listen-addr`,
+env `STARGATE_DEBUG_LISTEN_ADDR`, default `127.0.0.1:8001`: loopback inside the
+Pod, read with `kubectl port-forward pod/<pod> 8001`; `off` disables it) has a
+`drains` object next to `config`, `active_model_ids` and `replica_discovery`.
+It is the per-replica inspection part of the operator read API (SDD 3.8,
+D-API-06); it is no longer served on the proxy HTTP listener (port 8000), and
+it needs no token (neither the gateway's nor a pool's grants access to it).
+Times are RFC 3339 in UTC. Each replica
 shows its own view: only the pools connected to it (or remembered by it), and
 its own first-seen and first-match times.
 
@@ -756,8 +759,7 @@ side); it is not what drains the pool.
 
 ## Not Covered Yet
 
-- Completion as a metric, and the operator read API (D-API-06) on a restricted
-  listener: `/debug/state` stands in for it, per replica.
+- Completion as a metric: it is in `/debug/state` only, per replica.
 - Drain entries in Stargate regions other than the one whose cluster holds the
   ConfigMap: there is no cross-region propagation; each cluster has its own
   ConfigMaps.

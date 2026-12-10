@@ -20,6 +20,7 @@ pub mod drains;
 pub(crate) mod http_proxy;
 pub mod load_balancer;
 pub mod metrics;
+pub mod operator_api;
 pub(crate) mod routing_state;
 pub mod runtime;
 pub(crate) mod tunnel;

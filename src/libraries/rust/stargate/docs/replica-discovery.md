@@ -346,12 +346,10 @@ replica being reported missing.
 with its source, this region's and each remote source's state, whether the
 environment view is served yet, and duplicate IDs).
 
-`/debug/state` lists pool IDs (in `replica_discovery.coverage`). That is
-acceptable because, with `--require-upstream-auth` (which the production check
-requires), it needs the gateway token like every route except the probes. In
-development without upstream auth it shows pool IDs to anyone who can reach
-the HTTP listener, as it already shows active models and as the metrics port
-already labels them. SDD D-API-06 moves it to a restricted listener.
+`/debug/state` lists pool IDs (in `replica_discovery.coverage`). It is served
+only on the restricted operator listener (`--debug-listen-addr`, loopback by
+default, SDD D-API-06), so only someone who may port-forward to the Pod reads
+it; the production check rejects a non-loopback address.
 
 ## Command-Line Options
 

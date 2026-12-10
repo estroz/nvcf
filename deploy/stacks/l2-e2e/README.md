@@ -209,7 +209,9 @@ kubectl --kubeconfig deploy/stacks/l2-e2e/.state/kubeconfig --context k3d-l2-a -
 The scenarios do the same through `drain_set`, `drain_remove` and `drain_clear` (they write the
 ConfigMaps with `kubectl patch`, creating them when missing, and only ever touch keys that start with
 `e2e-`; every drain scenario removes its entries in a `finally`, and the scenario runner clears leftovers before every scenario). `wait_drain` polls each Stargate
-replica's `/debug/state` (`drains.pools`, `drains.entries`, `drains.synced`) and the metrics
+replica's `/debug/state` (`drains.pools`, `drains.entries`, `drains.synced`; served only on the
+replica's loopback operator port 8001, `--debug-listen-addr`, which the harness port-forwards next to
+the HTTP port 8000, SDD D-API-06) and the metrics
 `stargate_l2_drain_entries{source,state}`, `stargate_l2_pools_draining`,
 `stargate_l2_models_without_capacity` give the same view. A scenario fails with a clear message when
 a replica reports `drains.enabled` false or not synced (an image or deploy without the feature).

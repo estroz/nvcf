@@ -108,6 +108,9 @@ AUTH_MODES = ("legacy", "projected")
 # v2, control stream, pool declaration); the default for `--auth projected`.
 POOL_PATHS = ("grpc", "l2")
 STARGATE_SA = "llm-request-router"
+# Stargate's restricted operator listener (`--debug-listen-addr`, loopback in the Pod), the only
+# place `/debug/state` is served (SDD D-API-06); reached through `kubectl port-forward`.
+STARGATE_DEBUG_PORT = 8001
 MODEL = "l2-model"
 ROUTING_KEY = "l2-e2e"
 LB_MODEL_CONFIG = {"models": {MODEL: {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"}}}
@@ -1920,6 +1923,7 @@ class Forward:
     """
 
     def __init__(self, context: str, pod: str, remote_ports):
+        remote_ports = list(remote_ports)
         self.proc = subprocess.Popen(
             ["kubectl", "--context", context, "-n", NAMESPACE, "port-forward", "--address",
              "127.0.0.1", f"pod/{pod}", *[f":{p}" for p in remote_ports]],
@@ -1934,6 +1938,8 @@ class Forward:
         if not self._ready.wait(20) or len(self.ports) < self._want:
             self.close()
             raise L2Error(f"port-forward to {pod} did not start: {' | '.join(self.tail[-3:])}")
+        if 8000 in self.ports and STARGATE_DEBUG_PORT in self.ports:
+            DEBUG_PORTS[self.ports[8000]] = self.ports[STARGATE_DEBUG_PORT]
 
     def _drain(self):
         for line in self.proc.stdout:
@@ -1952,6 +1958,11 @@ class Forward:
             self.proc.wait(timeout=5)
         with contextlib.suppress(Exception):
             self.proc.stdout.close()
+
+
+# Local port of a forward to a Stargate replica's HTTP port 8000 -> local port of the same
+# forward's STARGATE_DEBUG_PORT, so callers that hold the HTTP port can read /debug/state.
+DEBUG_PORTS = {}
 
 
 @contextlib.contextmanager
@@ -2303,9 +2314,10 @@ def cmd_status(_args) -> None:
 
 
 def debug_state(c: Cluster, pod: str) -> dict:
-    """Stargate's /debug/state (operator view: replica list, coverage, models)."""
-    with forward(c.context, pod, [8000]) as ports:
-        return json.loads(http_get(f"http://127.0.0.1:{ports[8000]}/debug/state", timeout=10))
+    """Stargate's /debug/state (operator view: replica list, coverage, models), on its restricted
+    operator listener."""
+    with forward(c.context, pod, [STARGATE_DEBUG_PORT]) as ports:
+        return json.loads(http_get(f"http://127.0.0.1:{ports[STARGATE_DEBUG_PORT]}/debug/state", timeout=10))
 
 
 def listed_replicas(state: dict) -> list:
@@ -3405,7 +3417,8 @@ def post_json(port: int, path: str, body: dict, request_id: str, timeout=30) -> 
 
 
 class Replicas:
-    """Persistent port-forwards to every ready Stargate replica's HTTP port (8000)."""
+    """Persistent port-forwards to every ready Stargate replica's HTTP port (8000), and to its
+    operator port (STARGATE_DEBUG_PORT) for replica_state."""
 
     def __init__(self):
         self.entries = []  # (cluster, pod, local port)
@@ -3414,7 +3427,7 @@ class Replicas:
     def __enter__(self):
         for c in L2_CLUSTERS:
             for pod in expect_replicas(c):
-                f = Forward(c.context, pod, [8000])
+                f = Forward(c.context, pod, [8000, STARGATE_DEBUG_PORT])
                 self._fwds.append(f)
                 self.entries.append((c, pod, f.ports[8000]))
         return self
@@ -5815,8 +5828,9 @@ def wait_until(fn, timeout: float, interval: float = 0.25):
 
 
 def replica_state(port: int) -> dict:
-    """/debug/state of a replica through a forward to its HTTP port."""
-    return json.loads(http_get(f"http://127.0.0.1:{port}/debug/state", timeout=10))
+    """/debug/state of a replica, given the local port of a forward to its HTTP port 8000 that also
+    forwards STARGATE_DEBUG_PORT (the restricted operator listener, D-API-06)."""
+    return json.loads(http_get(f"http://127.0.0.1:{DEBUG_PORTS.get(port, port)}/debug/state", timeout=10))
 
 
 def wait_drain(entries: list, check, timeout: float, interval: float = 0.25) -> dict:
@@ -6977,7 +6991,7 @@ class Replacement:
             self.pod = fresh[0] if fresh else None
         if self.pod and self.fwd is None:
             try:
-                self.fwd = Forward(self.cluster.context, self.pod, [8000, 9090])
+                self.fwd = Forward(self.cluster.context, self.pod, [8000, 9090, STARGATE_DEBUG_PORT])
                 self.stack.callback(self.fwd.close)
             except L2Error:
                 self.fwd = None   # the container is not running yet

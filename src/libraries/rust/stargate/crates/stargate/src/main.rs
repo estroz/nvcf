@@ -301,6 +301,17 @@ struct Args {
     /// Prefix prepended to all Prometheus metric names.
     #[arg(long, default_value = stargate::metrics::DEFAULT_PREFIX, value_name = "PREFIX")]
     metrics_prefix: String,
+    /// Local TCP socket of the operator read API (`GET /debug/state`), a restricted listener
+    /// separate from proxy traffic (SDD D-API-06). Loopback by default, so it is reachable only
+    /// from inside the Pod (`kubectl port-forward`); it has no authentication of its own, and
+    /// `--production-config-check` rejects a non-loopback address. `off` disables it.
+    #[arg(
+        long,
+        default_value = stargate::operator_api::DEFAULT_DEBUG_LISTEN_ADDR,
+        env = "STARGATE_DEBUG_LISTEN_ADDR",
+        value_name = "ADDR|off"
+    )]
+    debug_listen_addr: String,
     /// Tunnel connection direction: direct makes Stargate dial pylon; reverse makes pylon dial Stargate.
     #[arg(long, default_value_t = BackendConnectivity::Direct, value_name = "MODE")]
     backend_connectivity: BackendConnectivity,
@@ -464,7 +475,8 @@ struct Args {
     /// missing pool authentication, a plaintext worker-auth endpoint or JWKS
     /// URL, an unauthenticated ingress, `--quic-insecure`, a self-signed
     /// reverse listener certificate, plaintext remote Watch URLs,
-    /// development peer forwarding or `--allow-undeclared-models`.
+    /// development peer forwarding, `--allow-undeclared-models` or a
+    /// `--debug-listen-addr` that is not loopback.
     #[arg(
         long,
         default_value_t = false,
@@ -1327,6 +1339,47 @@ mod tests {
         assert!(super::startup::production_config_violations(&legacy_only).is_empty());
     }
 
+    // D-API-06, D-SEC-09 (SRD OBS-05, SEC-L2-09): `/debug/state` has its own listener,
+    // loopback by default, `off` to disable; an invalid value fails startup, and the production
+    // check rejects a listener that is not loopback.
+    #[test]
+    fn debug_listen_addr_is_loopback_by_default_and_restricted_in_production() {
+        let addr = |extra: &str| {
+            let args = parse_args(extra);
+            runtime_config_from_args(&args, proxy_transport(&args)).map(|c| c.debug_listen_addr)
+        };
+        assert_eq!(
+            addr("").unwrap(),
+            Some("127.0.0.1:8001".parse().unwrap()),
+            "on, loopback, by default"
+        );
+        assert_eq!(addr("--debug-listen-addr off").unwrap(), None);
+        assert_eq!(addr("--debug-listen-addr=").unwrap(), None);
+        assert_eq!(
+            addr("--debug-listen-addr [::1]:9101").unwrap(),
+            Some("[::1]:9101".parse().unwrap())
+        );
+        assert_error_contains(
+            &addr("--debug-listen-addr localhost").unwrap_err(),
+            "invalid --debug-listen-addr",
+        );
+
+        let secure = "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth";
+        for restricted in [
+            "",
+            "--debug-listen-addr off",
+            "--debug-listen-addr [::1]:8001",
+        ] {
+            super::startup::check_production_config(&parse_args(&format!("{secure} {restricted}")))
+                .expect("a loopback or disabled operator listener passes");
+        }
+        let error = super::startup::check_production_config(&parse_args(&format!(
+            "{secure} --debug-listen-addr 0.0.0.0:8001"
+        )))
+        .unwrap_err();
+        assert_error_contains(&error, "--debug-listen-addr is not a loopback address");
+    }
+
     // D-SEC-07 (SRD PSA-11): the escape hatch is off by default, set by flag or environment,
     // and alone it fails the production check.
     #[test]
@@ -2011,7 +2064,7 @@ clusters:
         let startup = runtime_from_args(parse_args(
             "--disable-dns-discovery --listen-addr 127.0.0.1:0 \
              --model-discovery-listen-addr 127.0.0.1:0 --http-listen-addr 127.0.0.1:0 \
-             --metrics-port 0 --shutdown-drain-timeout-ms 1234",
+             --metrics-port 0 --debug-listen-addr 127.0.0.1:0 --shutdown-drain-timeout-ms 1234",
         ))
         .await
         .expect("runtime startup should build without DNS when discovery is disabled");
@@ -2029,7 +2082,7 @@ clusters:
         let error = runtime_startup_error(&format!(
             "--disable-dns-discovery --listen-addr 127.0.0.1:0 \
              --model-discovery-listen-addr 127.0.0.1:0 --http-listen-addr 127.0.0.1:0 \
-             --metrics-port {metrics_port}"
+             --metrics-port {metrics_port} --debug-listen-addr 127.0.0.1:0"
         ))
         .await;
         assert_error_contains(&error, "metrics");

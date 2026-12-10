@@ -39,6 +39,7 @@ use crate::metrics::StargateMetrics;
 
 mod control;
 mod handshake;
+mod serve;
 mod webtransport;
 
 use self::control::ControlRuntime;
@@ -349,15 +350,23 @@ impl QuicHttpProxy {
                         }
                     }
                 }
-                // D-SG-21 (SRD RES-08, SVC-03): control sessions send goAway and let their
-                // in-flight requests finish before the remaining tunnels close.
+                // D-SG-21 (SRD RES-08, SVC-03): relay control sessions send goAway, and serving
+                // tunnels let their in-flight requests finish and close with the GoAway code,
+                // before the remaining connections close.
                 control_sessions.close();
                 let _ = tokio::time::timeout(
                     go_away_drain + PoolControlConfig::LISTENER_SHUTDOWN_SLACK,
                     control_sessions.wait(),
                 )
                 .await;
-                endpoint.close(0u32.into(), b"shutdown");
+                // D-SG-21 (SRD RES-08, DSC-03): whatever is still open closes with the GoAway
+                // code too, so a protocol 4 proxy (no control stream) does not redial a replica
+                // that is leaving (pool-link `client::is_go_away_close`). Released v1 Pylons
+                // read no close code.
+                endpoint.close(
+                    stargate_protocol::StreamStopCode::GoAway.into(),
+                    b"shutdown",
+                );
                 Ok(())
             }
             .instrument(listener_span)
@@ -376,9 +385,10 @@ struct ReverseDispatchContext {
     relay_endpoints: Arc<forwarding::RelayEndpoints>,
     listen_port: u16,
     task_tracker: TaskTracker,
-    /// What v2 control sessions need (D-API-05).
+    /// What v2 relay control sessions and proxy serving tunnels need (D-API-05, D-PRL-09).
     control: ControlRuntime,
-    /// Tracks running control sessions, so shutdown waits for their drain (D-SG-21).
+    /// Tracks running relay control sessions and serving tunnels, so shutdown waits for their
+    /// drain (D-SG-21).
     control_sessions: TaskTracker,
 }
 

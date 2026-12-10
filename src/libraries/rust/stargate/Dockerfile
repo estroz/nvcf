@@ -82,12 +82,13 @@ RUN --mount=type=bind,source=.,target=/build-context,readonly \
     echo ":: building stargate binaries for ${TARGETARCH} (${rust_target}) with profile ${CARGO_PROFILE}"; \
     touch crates/proto/proto/*.proto; \
     mkdir -p /out; \
-    cargo build -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon \
+    cargo build -p stargate -p stargate-k8s-router -p mock-dynamo -p pylon -p pylon-relay \
       --profile "${CARGO_PROFILE}" --target "${rust_target}"; \
     cp "target/${rust_target}/${CARGO_PROFILE}/stargate" \
        "target/${rust_target}/${CARGO_PROFILE}/stargate-k8s-router" \
        "target/${rust_target}/${CARGO_PROFILE}/mock-dynamo" \
        "target/${rust_target}/${CARGO_PROFILE}/pylon" \
+       "target/${rust_target}/${CARGO_PROFILE}/pylon-relay" \
        /out/; \
     rm -f .git
 
@@ -157,6 +158,9 @@ ARG TARGETARCH
 # Health probe changes less often than the binary, so copy it first for layer caching.
 COPY --from=health-probe-downloader /usr/local/bin/grpc_health_probe /usr/local/bin/grpc_health_probe
 COPY --from=binary-builder /out/pylon /usr/local/bin/pylon
+# D-PRL-09, D-DEP-09: the Pylon pool relay ships in the Pylon image; the pylon-operator runs it
+# with `command: ["pylon-relay"]` in the relay Deployment.
+COPY --from=binary-builder /out/pylon-relay /usr/local/bin/pylon-relay
 
 ENTRYPOINT ["pylon"]
 CMD []

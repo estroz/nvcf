@@ -17,25 +17,27 @@
 //!
 //! Implements the view-age part of SDD 3.8, D-API-06 (SRD OBS-05) and the SLI of SDD 4.6,
 //! D-OBS-04 (SRD OBS-04, SLO-05: "samples of each pool's readiness and load younger than the
-//! freshness window"). Each control-stream session records, for its member, the oldest value it
-//! holds per signal and how many of its announced models hold one ([`ViewObservations`]); the
-//! pool's age per signal is the oldest over its members, and its missing count the member and
-//! model pairs without a value (`PoolView::pool_reports`). `operator_api` exports them as
-//! `l2_pool_view_age_seconds{pool_id, signal}` and `l2_pool_view_missing{pool_id, signal}`.
+//! freshness window"). Each proxy replica's serving-tunnel session records, for its attached
+//! proxy, the oldest value held per signal and how many of the pool's announced models hold one
+//! ([`ViewObservations`]); the pool's age per signal is the oldest over its attached proxies, and
+//! its missing count the proxy and model pairs without a value (`PoolView::pool_reports`).
+//! `operator_api` exports them as `l2_pool_view_age_seconds{pool_id, signal}` and
+//! `l2_pool_view_missing{pool_id, signal}`.
 //!
-//! A value is held for a model once a `stateUpdate` entry gave it: `readiness` when the entry
-//! carried a status, `load` when its stats carried the load counters routing needs
+//! A value is held for a model once a relay's entry for the proxy replica gave it (the newest
+//! entry of the tunnel's process across the pool's relay replicas, D-PRL-04): `readiness` when
+//! the entry carried a status, `load` when its stats carried the load counters routing needs
 //! (`queue_size`, `queued_input_size`, `num_running_queries`). A value that went stale is still
 //! held, and its age keeps growing. A missing value has no age, so the age alone would make a
-//! pool where one member or model never reported look fresh: a sample of SLO-05 is fresh only
+//! pool where one proxy or model never reported look fresh: a sample of SLO-05 is fresh only
 //! when the pool's missing count is 0 and its age is below the freshness window.
 //!
-//! Signals, named after the SRD: `readiness` is the status and admission group of a share,
-//! `load` its stats group (the two freshness groups of `tunnel::reverse::control::share`).
+//! Signals, named after the SRD: `readiness` is the status and admission group of a proxy's model
+//! entry, `load` its stats group (the two freshness groups of `routing_state::relay_state`).
 //!
-//! An age is the value's age when Stargate received it (the pool proxy's observation time
-//! against Stargate's wall clock, never negative) plus the time since, on the monotonic clock,
-//! the same rule freshness uses (SDD 3.3, D-SG-07).
+//! An age is the value's age when Stargate received it (the proxy's observation time, the later
+//! of its group time and its entry's newest time, against Stargate's wall clock, never negative)
+//! plus the time since, on the monotonic clock, the same rule freshness uses (SDD 3.3, D-SG-07).
 
 use std::time::{Duration, Instant};
 

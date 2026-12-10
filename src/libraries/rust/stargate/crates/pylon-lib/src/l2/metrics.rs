@@ -13,73 +13,71 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The pool path's membership and withdrawal metrics: what each Stargate replica makes of this
-//! replica, and whether and why the pool is withdrawn on it, in the shape the Dynamo frontend
-//! exports (`dynamo_frontend_l2_*`, ai-dynamo/dynamo `lib/frontend/llm/src/l2/metrics.rs`), so
-//! an operator reads both pool proxies alike.
+//! The pool path's metrics: what each Stargate replica made of this replica's tunnel, the
+//! readiness gate, the declaration and the accounting feed, read at scrape time (SDD 3.5,
+//! D-PXY-01, D-PXY-05, D-PXY-15; SDD 5, D-DEP-12; SRD OBS-11, MDL-16, PXY-07, PXY-08).
 //!
-//! Implements:
+//! Since the separate relay (SDD 0.68, D-PRL-09, D-DEP-12) membership, the refusals of the pool's
+//! announcement and the withdrawal are the pool relay's (`l2_relay_*`, pool-link
+//! `relay::metrics`, exported by the Pylon relay's pods, `crates/pylon-relay`). Pylon's
+//! `pylon_l2_stargate_member` and `pylon_l2_stargate_replicas` keep their names and labels and now
+//! report serving connectivity only (D-DEP-12): what each Stargate replica made of this
+//! replica's tunnel, in the shape the Dynamo frontend exports (`dynamo_frontend_l2_*`), so an
+//! operator reads both pool proxies alike. `pylon_l2_withdrawn` and
+//! `pylon_l2_withdrawn_generation` are gone: see `l2_relay_withdrawn` and
+//! `l2_relay_withdrawn_generation` on the relay.
 //!
-//! - SDD 3.5, D-PXY-05 (SRD PXY-08, MDL-02): membership per Stargate replica stays visible
-//!   although readiness stops following it after the first join.
-//! - SDD 5, D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): why a Stargate replica does not count this
-//!   replica a member, as one of pool-link's bounded refusal codes (`control::REFUSAL_CODES`).
-//! - SDD 3.6, D-PRL-02 (SRD PRL-02, DSC-07): the withdrawal and its cause and generation, read
-//!   together from `RelayRole::withdrawal`.
-//!
-//! | Metric | Labels | Series | Meaning |
+//! | Metric | Type | Labels | Meaning |
 //! |---|---|---|---|
-//! | `pylon_l2_stargate_member` | `stargate`, `refusal` | one per Stargate replica the relay role has a status for | 1 while that Stargate replica counts this replica a member, else 0; `refusal` is the bounded code of a `NotMember` reason, empty otherwise |
-//! | `pylon_l2_stargate_replicas` | `state`, `refusal` | ten, all present at 0 from the start | Stargate replicas by what they make of this replica: `joining`, `member`, `unresponsive` with an empty refusal, and `not_member` with each refusal code |
-//! | `pylon_l2_withdrawn` | `cause` | three (`deleted`, `refused`, `undeclared`), present at 0 from the start | 1 for why the pool is withdrawn on this replica, 0 for the other causes; all 0 while not withdrawn |
-//! | `pylon_l2_withdrawn_generation` | none | one | The generation the pool is withdrawn at (Unix milliseconds); 0 while not withdrawn, or withdrawn without a generation |
+//! | `pylon_l2_stargate_member` | gauge | `stargate`, `refusal` | One series per Stargate replica a tunnel runs to (its listed ID with discovery, its TLS server name with `--l2-seed`): 1 while the tunnel is connected (Stargate accepted the handshake), else 0; `refusal` is the bounded code of a refused handshake, empty otherwise |
+//! | `pylon_l2_stargate_replicas` | gauge | `state`, `refusal` | Ten series, present at 0: Stargate replicas by this replica's tunnel to them: `member` (connected), `joining` (dialing or handshaking), `not_member` with the refusal code of a refused handshake, `unresponsive` (always 0, kept for the label set); a transient failure counts nowhere |
+//! | `pylon_l2_joined` | gauge | none | 1 once a tunnel of this replica was first connected (since start, or since the declaration came back): from then readiness follows Pylon's own state |
+//! | `pylon_l2_declared` | gauge | none | 1 while Pylon has a pool declaration and dials Stargate; 0 before the file appears and after it is deleted |
+//! | `pylon_l2_feed_connections` | gauge | none | With a feed: pool relay connections to the feed port open now |
+//! | `pylon_l2_feed_events_total` | counter | `event` | With a feed: `accepted` and `refused` relay connections, `report` (whole accounting sent), `heartbeat` (time-only reports), `token_expiry` (connections ended when the relay's token expired), from `FeedServer::stats` |
 //!
-//! Withdrawn without a generation is `pylon_l2_withdrawn{cause=...} == 1` with
-//! `pylon_l2_withdrawn_generation == 0`. `sum(pylon_l2_stargate_member)` counts the Stargate
-//! replicas that count this replica a member; `sum by (state) (pylon_l2_stargate_replicas)`
-//! counts them by state whatever the refusal. The series exist only on the pool path, from the
-//! pool proxy's start.
-//!
-//! Design note (D-DEP-12): `pylon_l2_stargate_member` keeps its per-Stargate shape (it existed
-//! before the refusal codes; the Stargate replicas of an environment bound the `stargate`
-//! values) and gains `refusal`, so a query by `stargate` alone is unchanged. Each Stargate
-//! replica has exactly one series; when its refusal changes, the old series is removed.
-//! `pylon_l2_stargate_replicas` is the frontend's aggregate shape, without a Stargate ID.
+//! Labels are bounded: `stargate` by the environment's Stargate replicas, every other label by a
+//! fixed set. Every scrape builds its families afresh from the tunnels, the readiness and the
+//! feed, so no series outlives its tunnel and a counter always equals the feed's.
 
-use std::collections::BTreeMap;
+use dynamo_pool_link::client::ReplicaStatus;
+use dynamo_pool_link::control::{REFUSAL_CODES, refusal_code};
+use dynamo_pool_link::discovery::TunnelState;
+use dynamo_pool_link::feed::{FeedServer, FeedServerStats};
+use prometheus::core::{Collector, Desc};
+use prometheus::proto::MetricFamily;
+use prometheus::{IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry};
+use std::sync::Arc;
 
-use dynamo_pool_link::control::{MemberState, REFUSAL_CODES, Withdrawal, WithdrawalCause};
+use super::proxy::{PoolReadiness, ProxyLinks};
 
-use crate::PylonMetrics;
-
-/// The `state` label values of `pylon_l2_stargate_replicas`, one per `MemberState` kind.
+/// The `state` label values of `pylon_l2_stargate_replicas`.
 pub const MEMBER_STATES: [&str; 4] = ["joining", "member", "not_member", "unresponsive"];
 
-/// The `cause` label values of `pylon_l2_withdrawn`, one per `WithdrawalCause`.
-pub const WITHDRAWAL_CAUSES: [&str; 3] = ["deleted", "refused", "undeclared"];
+/// The `event` label values of `pylon_l2_feed_events_total`.
+pub const FEED_EVENTS: [&str; 5] = ["accepted", "refused", "report", "heartbeat", "token_expiry"];
 
 /// The `state` value whose series carry a `refusal` code; every other state's is empty.
 const NOT_MEMBER: &str = "not_member";
 
-fn state_label(state: &MemberState) -> &'static str {
-    match state {
-        MemberState::Joining => "joining",
-        MemberState::Member => "member",
-        MemberState::NotMember { .. } => NOT_MEMBER,
-        MemberState::Unresponsive => "unresponsive",
-    }
-}
+/// How pool-link words a refused tunnel handshake (`TunnelError::Rejected`) in a retrying
+/// tunnel's status; the rest is Stargate's reason.
+const HANDSHAKE_REJECTED: &str = "Stargate rejected the tunnel handshake: ";
 
-/// The `refusal` label of one Stargate replica's view of this replica: the bounded code of a
-/// `NotMember` reason, empty otherwise.
-fn refusal_label(state: &MemberState) -> &'static str {
-    state.refusal_code().unwrap_or("")
+fn feed_event_counts(stats: &FeedServerStats) -> [u64; FEED_EVENTS.len()] {
+    [
+        stats.accepted,
+        stats.refused,
+        stats.reports,
+        stats.heartbeats,
+        stats.token_expiries,
+    ]
 }
 
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the bounded (state, refusal) pairs, every one exported.
 /// Every `(state, refusal)` pair of `pylon_l2_stargate_replicas`: each state but `not_member`
 /// with an empty refusal, and `not_member` with each of pool-link's refusal codes.
-fn replica_series() -> impl Iterator<Item = (&'static str, &'static str)> {
+fn member_series() -> impl Iterator<Item = (&'static str, &'static str)> {
     MEMBER_STATES
         .into_iter()
         .filter(|state| *state != NOT_MEMBER)
@@ -87,200 +85,242 @@ fn replica_series() -> impl Iterator<Item = (&'static str, &'static str)> {
         .chain(REFUSAL_CODES.iter().map(|code| (NOT_MEMBER, *code)))
 }
 
-fn cause_label(cause: WithdrawalCause) -> &'static str {
-    match cause {
-        WithdrawalCause::Deleted => "deleted",
-        WithdrawalCause::Refused => "refused",
-        WithdrawalCause::Undeclared => "undeclared",
-    }
-}
-
-/// The `pylon_l2_withdrawn_generation` value: the withdrawn generation, 0 when the pool is not
-/// withdrawn or was withdrawn without one. A generation above `i64::MAX` saturates.
-fn withdrawn_generation(withdrawal: Option<&Withdrawal>) -> i64 {
-    withdrawal
-        .and_then(|withdrawal| withdrawal.generation)
-        .map_or(0, |generation| {
-            i64::try_from(generation).unwrap_or(i64::MAX)
-        })
-}
-
-/// Creates the bounded series at 0, so they are present from the pool proxy's start.
-pub(crate) fn init(metrics: &PylonMetrics) {
-    for (state, refusal) in replica_series() {
-        metrics.observe_l2_stargate_replicas(state, refusal, 0);
-    }
-    for cause in WITHDRAWAL_CAUSES {
-        metrics.observe_l2_withdrawn(cause, false);
-    }
-    metrics.observe_l2_withdrawn_generation(0);
-}
-
-// D-PXY-05 (SRD PXY-08, MDL-02), D-DEP-12 (SRD MDL-16, OBS-11): membership per Stargate replica
-// and in aggregate, with the bounded refusal code.
-/// Sets `pylon_l2_stargate_member` for every Stargate replica in `status`, removing the series
-/// of those no longer in it and of a refusal that changed (`exported` holds the refusal label
-/// each Stargate replica's series has), and sets `pylon_l2_stargate_replicas` from the same
-/// status.
-pub(crate) fn export_membership(
-    metrics: &PylonMetrics,
-    status: &BTreeMap<String, MemberState>,
-    exported: &mut BTreeMap<String, &'static str>,
-) {
-    exported.retain(|stargate, refusal| {
-        let current = status.get(stargate).map(refusal_label);
-        if current != Some(*refusal) {
-            metrics.forget_l2_stargate_member(stargate, refusal);
+// D-DEP-12 (SRD MDL-16, OBS-11), D-PXY-01 (SRD PXY-01): serving connectivity, from the tunnel.
+/// The `(state, refusal)` pair one tunnel counts under, if any: connected is `member`, dialing
+/// is `joining`, a handshake Stargate refused is `not_member` with its code; a transient failure
+/// and a tunnel that is not running count nowhere.
+fn tunnel_member_labels(state: &TunnelState) -> Option<(&'static str, &'static str)> {
+    match state {
+        TunnelState::Running(ReplicaStatus::Connected(_)) => Some(("member", "")),
+        TunnelState::Running(ReplicaStatus::Idle | ReplicaStatus::Connecting { .. }) => {
+            Some(("joining", ""))
         }
-        current.is_some()
-    });
-    for (stargate, state) in status {
-        let refusal = refusal_label(state);
-        metrics.observe_l2_stargate_member(stargate, refusal, *state == MemberState::Member);
-        exported.insert(stargate.clone(), refusal);
-    }
-    for (state, refusal) in replica_series() {
-        let count = status
-            .values()
-            .filter(|member| (state_label(member), refusal_label(member)) == (state, refusal))
-            .count();
-        metrics.observe_l2_stargate_replicas(state, refusal, count);
+        TunnelState::Running(ReplicaStatus::Retrying { error, .. }) => error
+            .strip_prefix(HANDSHAKE_REJECTED)
+            .map(|reason| (NOT_MEMBER, refusal_code(reason))),
+        _ => None,
     }
 }
 
-// D-PRL-02 (SRD PRL-02, DSC-07), D-DEP-12 (SRD MDL-16, OBS-11): the withdrawal, cause and
-// generation read together.
-/// Sets `pylon_l2_withdrawn` and `pylon_l2_withdrawn_generation` from the relay role's
-/// withdrawal (`RelayRole::withdrawal`; `None` while the pool is announced).
-pub(crate) fn export_withdrawal(metrics: &PylonMetrics, withdrawal: Option<Withdrawal>) {
-    let current = withdrawal.map(|withdrawal| cause_label(withdrawal.cause));
-    for cause in WITHDRAWAL_CAUSES {
-        metrics.observe_l2_withdrawn(cause, current == Some(cause));
+fn count(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn name(suffix: &str) -> String {
+    format!("pylon_l2_{suffix}")
+}
+
+/// Every family, each series at zero.
+struct Families {
+    member: IntGaugeVec,
+    replicas: IntGaugeVec,
+    joined: IntGauge,
+    declared: IntGauge,
+    feed: Option<(IntGauge, IntCounterVec)>,
+}
+
+impl Families {
+    fn new(with_feed: bool) -> prometheus::Result<Self> {
+        let member = IntGaugeVec::new(
+            Opts::new(
+                name("stargate_member"),
+                "Binary gauge, L2 pool path: 1 while this pool proxy replica's tunnel to the \
+                 Stargate replica is connected; refusal is the bounded code of a refused \
+                 handshake, empty otherwise",
+            ),
+            &["stargate", "refusal"],
+        )?;
+        let replicas = IntGaugeVec::new(
+            Opts::new(
+                name("stargate_replicas"),
+                "L2 pool path: Stargate replicas by this pool proxy replica's tunnel to them \
+                 (state), and why the handshake was refused (refusal, with state not_member only)",
+            ),
+            &["state", "refusal"],
+        )?;
+        for (state, refusal) in member_series() {
+            replicas.with_label_values(&[state, refusal]);
+        }
+        let joined = IntGauge::new(
+            name("joined"),
+            "Binary gauge, L2 pool path: 1 once a tunnel of this pool proxy replica was first \
+             connected; from then readiness follows Pylon's own state",
+        )?;
+        let declared = IntGauge::new(
+            name("declared"),
+            "Binary gauge, L2 pool path: 1 while this pool proxy replica has a pool declaration \
+             and dials Stargate",
+        )?;
+        let feed = if with_feed {
+            let connections = IntGauge::new(
+                name("feed_connections"),
+                "L2 pool path: pool relay connections to this replica's accounting feed open now",
+            )?;
+            let events = IntCounterVec::new(
+                Opts::new(
+                    name("feed_events_total"),
+                    "L2 pool path: accounting feed events since start",
+                ),
+                &["event"],
+            )?;
+            for event in FEED_EVENTS {
+                events.with_label_values(&[event]);
+            }
+            Some((connections, events))
+        } else {
+            None
+        };
+        Ok(Self {
+            member,
+            replicas,
+            joined,
+            declared,
+            feed,
+        })
     }
-    metrics.observe_l2_withdrawn_generation(withdrawn_generation(withdrawal.as_ref()));
+
+    fn collectors(&self) -> Vec<&dyn Collector> {
+        let mut collectors: Vec<&dyn Collector> =
+            vec![&self.member, &self.replicas, &self.joined, &self.declared];
+        if let Some((connections, events)) = &self.feed {
+            collectors.push(connections);
+            collectors.push(events);
+        }
+        collectors
+    }
+}
+
+// D-PXY-01 (SRD PXY-01), D-PXY-05 (SRD PXY-08), D-PXY-15 (SRD PXY-07), D-DEP-12 (SRD MDL-16,
+// OBS-11): the tunnels', the readiness gate's and the feed's state, observable.
+/// Prometheus collector reading the tunnels, the readiness and the feed at scrape time; it keeps
+/// no state of its own.
+pub(crate) struct PoolPathMetrics {
+    links: ProxyLinks,
+    readiness: Arc<PoolReadiness>,
+    feed: Option<FeedServer>,
+    template: Families,
+}
+
+impl PoolPathMetrics {
+    /// A collector for the pool path; every series exists, at zero, from the start (the feed's
+    /// only with a feed).
+    pub(crate) fn new(
+        links: ProxyLinks,
+        readiness: Arc<PoolReadiness>,
+        feed: Option<FeedServer>,
+    ) -> prometheus::Result<Self> {
+        Ok(Self {
+            template: Families::new(feed.is_some())?,
+            links,
+            readiness,
+            feed,
+        })
+    }
+
+    /// Registers the collector into `registry` (Pylon's metrics registry).
+    pub(crate) fn register(self, registry: &Registry) -> prometheus::Result<()> {
+        registry.register(Box::new(self))
+    }
+
+    fn scrape(&self) -> prometheus::Result<Families> {
+        let families = Families::new(self.feed.is_some())?;
+        let tunnels = self.links.tunnels();
+        let labelled: Vec<(String, (&str, &str))> = tunnels
+            .iter()
+            .filter_map(|(stargate, state)| {
+                tunnel_member_labels(state).map(|labels| (stargate.clone(), labels))
+            })
+            .collect();
+        for (stargate, (state, refusal)) in &labelled {
+            families
+                .member
+                .with_label_values(&[stargate.as_str(), refusal])
+                .set(i64::from(*state == "member"));
+        }
+        for (state, refusal) in member_series() {
+            let matching = labelled
+                .iter()
+                .filter(|(_, labels)| *labels == (state, refusal))
+                .count();
+            families
+                .replicas
+                .with_label_values(&[state, refusal])
+                .set(count(matching));
+        }
+        families.joined.set(i64::from(self.readiness.joined()));
+        families.declared.set(i64::from(self.readiness.declared()));
+        if let (Some((connections, events)), Some(feed)) = (&families.feed, &self.feed) {
+            let stats = feed.stats();
+            connections.set(i64::try_from(stats.open_connections).unwrap_or(i64::MAX));
+            for (event, value) in FEED_EVENTS.into_iter().zip(feed_event_counts(&stats)) {
+                events.with_label_values(&[event]).inc_by(value);
+            }
+        }
+        Ok(families)
+    }
+}
+
+impl Collector for PoolPathMetrics {
+    fn desc(&self) -> Vec<&Desc> {
+        self.template
+            .collectors()
+            .into_iter()
+            .flat_map(|collector| collector.desc())
+            .collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        match self.scrape() {
+            Ok(families) => families
+                .collectors()
+                .into_iter()
+                .flat_map(|collector| collector.collect())
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "L2 pool path metrics not collected");
+                Vec::new()
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    fn text(metrics: &PylonMetrics) -> String {
-        metrics.gather_text().unwrap()
-    }
-
-    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): one series per Stargate replica with its refusal
-    // code; a changed refusal or a forgotten replica leaves no stale series; the aggregate has
-    // the frontend's ten series.
+    // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): the bounded label sets, and how a tunnel counts: a
+    // connection is a member, a dial is joining, a refused handshake is not_member with its
+    // code, a transient failure and a tunnel that is not running count nowhere.
     #[test]
-    fn membership_is_exported_per_stargate_replica_and_in_aggregate() {
-        let metrics = PylonMetrics::new().unwrap();
-        init(&metrics);
-        let initial = text(&metrics);
-        for (state, refusal) in replica_series() {
-            assert!(
-                initial.contains(&format!(
-                    "pylon_l2_stargate_replicas{{refusal=\"{refusal}\",state=\"{state}\"}} 0"
-                )),
-                "{state} {refusal}: {initial}"
-            );
-        }
-        assert_eq!(replica_series().count(), 10);
-
-        let mut exported = BTreeMap::new();
-        let refused = |reason: &str| MemberState::NotMember {
-            reason: reason.to_owned(),
-        };
-        let status = BTreeMap::from([
-            ("region-a/sg-0".to_owned(), MemberState::Member),
-            ("region-a/sg-1".to_owned(), MemberState::Joining),
-            (
-                "region-a/sg-2".to_owned(),
-                refused("routing key is not the one declared for this pool"),
-            ),
-        ]);
-        export_membership(&metrics, &status, &mut exported);
-        let text_now = text(&metrics);
-        for sample in [
-            r#"pylon_l2_stargate_member{refusal="",stargate="region-a/sg-0"} 1"#,
-            r#"pylon_l2_stargate_member{refusal="",stargate="region-a/sg-1"} 0"#,
-            r#"pylon_l2_stargate_member{refusal="routing_key_conflict",stargate="region-a/sg-2"} 0"#,
-            r#"pylon_l2_stargate_replicas{refusal="",state="member"} 1"#,
-            r#"pylon_l2_stargate_replicas{refusal="",state="joining"} 1"#,
-            r#"pylon_l2_stargate_replicas{refusal="routing_key_conflict",state="not_member"} 1"#,
-            r#"pylon_l2_stargate_replicas{refusal="other",state="not_member"} 0"#,
-        ] {
-            assert!(text_now.contains(sample), "{sample}: {text_now}");
-        }
-
-        // sg-0 is refused as withdrawn, sg-1 is forgotten.
-        let status = BTreeMap::from([
-            (
-                "region-a/sg-0".to_owned(),
-                refused("pool withdrawn at generation 7"),
-            ),
-            (
-                "region-a/sg-2".to_owned(),
-                refused("routing key is not the one declared for this pool"),
-            ),
-        ]);
-        export_membership(&metrics, &status, &mut exported);
-        let text_now = text(&metrics);
-        assert!(text_now.contains(
-            r#"pylon_l2_stargate_member{refusal="pool_withdrawn",stargate="region-a/sg-0"} 0"#
-        ));
-        assert!(
-            !text_now.contains(r#"pylon_l2_stargate_member{refusal="",stargate="region-a/sg-0"}"#),
-            "the old series of sg-0 is gone: {text_now}"
-        );
-        assert!(!text_now.contains("region-a/sg-1"), "{text_now}");
-        assert!(text_now.contains(r#"pylon_l2_stargate_replicas{refusal="",state="member"} 0"#));
-        assert!(text_now.contains(
-            r#"pylon_l2_stargate_replicas{refusal="pool_withdrawn",state="not_member"} 1"#
-        ));
+    fn tunnels_count_by_their_serving_connectivity() {
+        assert_eq!(member_series().count(), 10);
         assert_eq!(
-            exported,
-            BTreeMap::from([
-                ("region-a/sg-0".to_owned(), "pool_withdrawn"),
-                ("region-a/sg-2".to_owned(), "routing_key_conflict"),
-            ])
+            tunnel_member_labels(&TunnelState::Running(ReplicaStatus::Idle)),
+            Some(("joining", ""))
         );
-    }
-
-    // D-PRL-02 (SRD PRL-02, DSC-07): the cause is 1 for the current one only; the generation is
-    // 0 when there is none, and saturates.
-    #[test]
-    fn the_withdrawal_is_exported_with_its_cause_and_generation() {
-        let metrics = PylonMetrics::new().unwrap();
-        init(&metrics);
-        let at = |cause, generation| Withdrawal { cause, generation };
-        let samples = |deleted, refused, undeclared, generation: i64| {
-            let text_now = text(&metrics);
-            for (cause, value) in [
-                ("deleted", deleted),
-                ("refused", refused),
-                ("undeclared", undeclared),
-            ] {
-                let sample = format!("pylon_l2_withdrawn{{cause=\"{cause}\"}} {value}");
-                assert!(text_now.contains(&sample), "{sample}: {text_now}");
-            }
-            let sample = format!("pylon_l2_withdrawn_generation {generation}\n");
-            assert!(text_now.contains(&sample), "{sample}: {text_now}");
-        };
-        samples(0, 0, 0, 0);
-        export_withdrawal(&metrics, Some(at(WithdrawalCause::Undeclared, None)));
-        samples(0, 0, 1, 0);
-        export_withdrawal(&metrics, None);
-        samples(0, 0, 0, 0);
-        export_withdrawal(
-            &metrics,
-            Some(at(WithdrawalCause::Deleted, Some(1_796_083_200_000))),
-        );
-        samples(1, 0, 0, 1_796_083_200_000);
-        export_withdrawal(&metrics, Some(at(WithdrawalCause::Refused, None)));
-        samples(0, 1, 0, 0);
         assert_eq!(
-            withdrawn_generation(Some(&at(WithdrawalCause::Deleted, Some(u64::MAX)))),
-            i64::MAX
+            tunnel_member_labels(&TunnelState::Running(ReplicaStatus::Connecting {
+                attempt: 2
+            })),
+            Some(("joining", ""))
         );
+        let refused = |error: &str| {
+            TunnelState::Running(ReplicaStatus::Retrying {
+                attempt: 1,
+                retry_in: Duration::from_secs(1),
+                error: error.to_owned(),
+            })
+        };
+        assert_eq!(
+            tunnel_member_labels(&refused(&format!(
+                "{HANDSHAKE_REJECTED}identity lacks the serve right"
+            ))),
+            Some((NOT_MEMBER, refusal_code("identity lacks the serve right")))
+        );
+        assert_eq!(tunnel_member_labels(&refused("connection refused")), None);
+        assert_eq!(tunnel_member_labels(&TunnelState::Stopping), None);
+        assert_eq!(tunnel_member_labels(&TunnelState::GoneAway), None);
     }
 }

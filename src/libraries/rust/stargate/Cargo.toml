@@ -30,6 +30,7 @@ members = [
   "crates/stargate-bench",
   "crates/stargate-routing-sim",
   "crates/pylon",
+  "crates/pylon-relay",
 ]
 resolver = "3"
 

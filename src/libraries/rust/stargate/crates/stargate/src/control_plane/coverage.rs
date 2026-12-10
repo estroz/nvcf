@@ -15,10 +15,11 @@
 
 //! Connection coverage, the Stargate side (SDD 3.7, D-DSC-05; SRD DSC-05, OBS-11).
 //!
-//! Each control stream reports the Stargate replicas its pool proxy replica is connected to
-//! (`poolHello.connectedStargates`, kept per member in the pool view). For every pool with a
-//! control-stream member on this replica, the replicas the pool reaches are the union of its
-//! members' reports, plus this replica (the pool holds a control stream here). A replica in
+//! Each control stream reports the Stargate replicas its pool relay replica is connected to
+//! (`poolHello.connectedStargates`, kept per member in the pool view; from wire protocol 4 only
+//! relay replicas hold control streams, D-PRL-09). For every pool with a control-stream member on
+//! this replica, the replicas the pool reaches are the union of its members' reports, plus this
+//! replica (the pool holds a control stream here). A replica in
 //! this replica's environment list (WatchStargates v2, D-DSC-01), not draining, that the pool
 //! has not reached is missing; once it has been missing longer than the coverage grace
 //! (`--pool-coverage-grace-ms`, SDD Proposed 30 s) it is reported:
@@ -37,28 +38,31 @@
 //! (its gauge is 0) instead of reporting every unreported replica as missing.
 //!
 //! Design note (D-DSC-05): coverage is per pool, as the SDD words it ("a listed replica the
-//! pool has not reached"), so one proxy replica that cannot reach a Stargate replica is not
+//! pool has not reached"), so one relay replica that cannot reach a Stargate replica is not
 //! reported while another replica of the same pool reaches it. A replica a pool cannot reach
 //! at all never learns of the pool (SDD Appendix B, Q-03); the replicas the pool does reach
 //! report it.
 //!
 //! Design note (D-DSC-05): the grace counts from when this replica first saw the gap: a
 //! replica newly listed, a pool newly joined, or a report that dropped a replica. A
-//! connectedStargates report changes only with a new `poolHello`, so a pool proxy must send
+//! connectedStargates report changes only with a new `poolHello`, so a pool relay must send
 //! one when its set of connections changes (docs/pool-control-stream.md, step 6).
 //!
 //! # Announcement and tunnels
 //!
-//! The same evaluation compares, per pool, its announcement here (control-stream members in
-//! the pool view) with its open serving tunnels here (`routing_state::PoolTunnels`). Once one
+//! The same evaluation compares, per pool, its announcement here (relay members in the pool
+//! view) with its proxies' open serving tunnels here (`routing_state::PoolTunnels`; a relay's
+//! connection is not one). Once one
 //! side has been present without the other for longer than the split grace
 //! ([`pool_split_grace`]: the coverage grace plus the pool lease, 60 s by default), the pool is
 //! reported (SDD D-DSC-05: "an announcement with no tunnels and tunnels with no announcement"):
 //!
 //! - `announcement_without_tunnels`: members, but no serving tunnel, so no request can reach the
 //!   pool from this replica (for example the relay reaches it and the proxies do not);
-//! - `tunnels_without_announcement`: serving tunnels, but no member, so the pool is not routable
-//!   here (for example the proxies reach it and the relay does not, or its hello is refused).
+//! - `tunnels_without_announcement`: serving tunnels, but no member: the pool was never
+//!   announced here (the proxies reach this replica and the relay does not, or its hello is
+//!   refused), so its tunnels are accepted and not routed; or the relay is away while the
+//!   tunnels hold the pool, which then serves with aging values (D-PRL-09).
 //!
 //! Each is the gauge `pool_coverage_split{pool_id, kind}` (1 while reported, removed when it
 //! clears), a `warn` log when it is first reported and an `info` log when it clears, and
@@ -66,16 +70,16 @@
 //!
 //! Design note (D-DSC-05): the SDD sets no bound for these reports. The split grace adds one
 //! pool lease to the coverage grace because a split may legitimately last a lease: after a
-//! withdrawal, or once a pool's members are gone, a session that is not a member keeps its
-//! tunnel open for up to one lease before it closes. With the grace alone (30 s, the same as
-//! the default lease) every withdrawal would raise a report.
+//! withdrawal, or once a pool's members are gone, a relay session that is not a member keeps its
+//! connection open for up to one lease before it closes, and a relay replica that restarts is
+//! away for a moment. With the grace alone (30 s, the same as the default lease) every
+//! withdrawal would raise a report.
 //!
-//! Design note (D-DSC-05): while a pool proxy's serving tunnel also carries its control stream
-//! (protocols 2 and 3), a member always has a tunnel, and a tunnel without an announcement is
-//! closed when no `poolHello` is accepted within the connect timeout (or one lease after a
-//! withdrawal), so both reports need a fault that outlasts the split grace (for example a proxy
-//! that keeps redialing with a refused hello). They become the main split signal once proxies'
-//! tunnels and the relay's control connections are separate (protocol 4).
+//! Design note (D-DSC-05): from wire protocol 4 the proxies' tunnels and the relay's control
+//! connections are separate, so these reports are the main split signal: a withdrawn pool's
+//! proxies keep their tunnels open (unrouted) until their own declaration handling stops them,
+//! and a relay outage leaves tunnels without a member; either lasting past the split grace is
+//! reported.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

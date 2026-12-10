@@ -1323,9 +1323,9 @@ Things that bite:
   pushes `endsAt` past 4 h after first sight makes the new value invalid, and the
   old value keeps applying until its own `endsAt`.
 - An entry applies only to the cluster it was applied in. For several regions,
-  repeat step 3 per context. Protocol 3 proxies report `Draining` only on their
-  own Stargate's stream, so one region's break-glass drain does not eject the
-  pool in other regions.
+  repeat step 3 per context. Pool relays report `Draining` only on their own
+  Stargate's stream, so one region's break-glass drain does not eject the pool
+  in other regions.
 - Git entries apply in all regions. A break-glass entry in one region does not
   override a git entry; the union applies.
 

@@ -406,9 +406,9 @@ struct Args {
         value_name = "MS"
     )]
     pool_expiry_close_grace_ms: u64,
-    /// How long a pool stays a member of this replica's pool view after its last control
-    /// stream closes (SDD D-SG-08). Announced to pool proxies in the v2 handshake ack. An
-    /// explicit `withdraw` ends membership at once.
+    /// How long a pool stays a member of this replica's pool view after its relays' last control
+    /// stream and its proxies' last serving tunnel close (SDD D-SG-08, D-PRL-09). Announced in
+    /// the v2 handshake ack. An explicit `withdraw` ends membership at once.
     #[arg(
         long,
         default_value_t = PoolControlConfig::DEFAULT_LEASE.as_millis() as u64,
@@ -417,9 +417,9 @@ struct Args {
         value_name = "MS"
     )]
     pool_lease_ms: u64,
-    /// How long a value a pool reports on its control stream counts as current after its
-    /// observation time (SDD D-SG-07). Older values are missing, never zero. Must be greater
-    /// than `--pool-heartbeat-ms`.
+    /// How long a value a pool's relay reports on its control stream counts as current after its
+    /// observation time (SDD D-SG-07). Older values are missing, never zero: the proxy replica
+    /// is then routed with unknown load. Must be greater than `--pool-heartbeat-ms`.
     #[arg(
         long,
         default_value_t = PoolControlConfig::DEFAULT_FRESHNESS.as_millis() as u64,
@@ -428,8 +428,8 @@ struct Args {
         value_name = "MS"
     )]
     pool_state_freshness_ms: u64,
-    /// Interval of the `stateUpdate` heartbeats pool proxies are asked to send on their control
-    /// streams (SDD D-PRL-03). Announced in the v2 handshake ack.
+    /// Interval of the state heartbeats pool relays are asked to send on their control streams
+    /// (SDD D-PRL-03). Announced in the v2 handshake ack.
     #[arg(
         long,
         default_value_t = PoolControlConfig::DEFAULT_HEARTBEAT.as_millis() as u64,
@@ -438,8 +438,9 @@ struct Args {
         value_name = "MS"
     )]
     pool_heartbeat_ms: u64,
-    /// Drain period announced to pool proxies in `goAway` on graceful shutdown, and the longest
-    /// time a v2 tunnel keeps in-flight requests before it closes with GoAway (SDD D-SG-21).
+    /// Drain period announced to pool relays in `goAway` on graceful shutdown, and the longest
+    /// time a proxy's serving tunnel keeps in-flight requests before it closes with GoAway (SDD
+    /// D-SG-21).
     /// Must be at least 250 ms below `--shutdown-drain-timeout-ms`; defaults to five sixths of
     /// it.
     #[arg(

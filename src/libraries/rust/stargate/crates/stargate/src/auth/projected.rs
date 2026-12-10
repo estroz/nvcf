@@ -180,12 +180,24 @@ pub struct PoolPrincipal {
     pub pod_name: Option<String>,
     /// Registry revision the principal was last authorized against.
     pub registry_revision: u64,
+    /// For a pool relay's identity, the service account of the pool it publishes for (the
+    /// registry's `publishes_for`); [`Self::pool_id`] is then that pool's ID, not the
+    /// identity's own. `None` for every other identity (D-PRL-09).
+    pub publishes_for: Option<String>,
 }
 
 impl PoolPrincipal {
     /// Whether the identity holds `right`.
     pub fn has_right(&self, right: PoolRight) -> bool {
         self.rights.contains(&right)
+    }
+
+    // D-PRL-09 (SRD PRL-01, PSA-10), D-SEC-05 (SRD PSA-10): only a relay identity announces a
+    // pool from protocol 4.
+    /// Whether this is a pool relay's identity: `publish` and a `publishes_for` mapping. Only
+    /// such an identity may open a pool's control stream (wire protocol 4).
+    pub fn is_relay(&self) -> bool {
+        self.publishes_for.is_some() && self.has_right(PoolRight::Publish)
     }
 
     /// Whether the pool may announce `model_id` (D-SEC-07).
@@ -637,16 +649,14 @@ impl ProjectedTokenAuthenticator {
             .cluster
             .namespace(&verified.namespace)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
-        let rights = policy
+        let entry = policy
             .identities
             .get(&verified.service_account)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
-        if !purpose
-            .required_rights()
-            .iter()
-            .all(|right| rights.contains(right))
-            || (purpose.needs_any_right() && rights.is_empty())
-        {
+        let rights = &entry.rights;
+        // D-PRL-09 (SRD PSA-10): a relay identity may open a tunnel (for its control stream) and
+        // read the replica list, never serve or use the registration stream.
+        if !purpose.allows(rights, entry.publishes_for.is_some()) {
             return Err(refuse(AuthRefusalReason::MissingRight));
         }
         let routing_key = match bind_routing_key(policy) {
@@ -659,8 +669,18 @@ impl ProjectedTokenAuthenticator {
             namespace: verified.namespace.clone(),
             service_account: verified.service_account.clone(),
         };
+        // D-SEC-05 (SRD PSA-08), D-PRL-09 (SRD PSA-10): the pool ID stays the proxies' account's;
+        // a relay identity takes the pool ID of the account it publishes for.
+        let pool_id = match &entry.publishes_for {
+            Some(pool_account) => PoolIdentity {
+                service_account: pool_account.clone(),
+                ..identity.clone()
+            }
+            .pool_id(),
+            None => identity.pool_id(),
+        };
         let principal = PoolPrincipal {
-            pool_id: identity.pool_id(),
+            pool_id,
             identity,
             issuer: verified.cluster.config.issuer.clone(),
             region: verified.cluster.config.region.clone(),
@@ -672,6 +692,7 @@ impl ProjectedTokenAuthenticator {
             expires_at: verified.expires_at,
             pod_name: verified.pod_name.clone(),
             registry_revision: verified.registry_revision,
+            publishes_for: entry.publishes_for.clone(),
         };
         Ok(AuthResult {
             routing_key,
@@ -719,10 +740,16 @@ impl ProjectedTokenAuthenticator {
         let policy = cluster
             .namespace(&principal.identity.namespace)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
-        let rights = policy
+        let entry = policy
             .identities
             .get(&principal.identity.service_account)
             .ok_or_else(|| refuse(AuthRefusalReason::UnknownIdentity))?;
+        let rights = &entry.rights;
+        // D-PRL-09 (SRD PSA-10): a relay identity whose `publishes_for` changed or went away no
+        // longer publishes for the pool its streams are bound to.
+        if entry.publishes_for != principal.publishes_for {
+            return Err(refuse(AuthRefusalReason::MissingRight));
+        }
         // A discovery stream needs any right (AuthPurpose::Discover), so withdrawing one of
         // several does not end it; other streams keep every right they were granted.
         let rights_held = if check_binding {
@@ -992,5 +1019,6 @@ pub(crate) fn test_principal(pool_id: &str) -> PoolPrincipal {
         expires_at: SystemTime::now() + Duration::from_secs(3600),
         pod_name: None,
         registry_revision: 1,
+        publishes_for: None,
     }
 }

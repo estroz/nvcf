@@ -22,9 +22,11 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use pylon_lib::l2::{
-    DiscoveryConfig, PoolDeclaration, PoolProxyConfig, PoolProxyHandle, ReplicaTarget, SeedTrust,
-    StargateReplicas, TlsTrust, TokenProvider, TunnelClientConfig, load_pool_declaration,
-    start_pool_proxy,
+    DiscoveryConfig, FeedServerConfig, FeedServerTls, FeedTokenValidator, IN_CLUSTER_CA_PATH,
+    IN_CLUSTER_TOKEN_PATH, PoolDeclaration, PoolFeed, PoolProxyConfig, PoolProxyHandle,
+    ReplicaTarget, SeedTrust, ServiceAccountName, SessionHeader, StargateReplicas,
+    StaticTokenValidator, TlsTrust, TokenProvider, TokenReviewValidator, TunnelClientConfig,
+    load_pool_declaration, start_pool_proxy,
 };
 use pylon_lib::{
     AuthTokenProvider, BringupConfig, CalibrationConfig, DrainSummary, EngineStatsStreamConfig,
@@ -84,6 +86,8 @@ pub(crate) fn install_crypto_provider() {
 pub(super) async fn run(args: Args) -> Result<()> {
     install_crypto_provider();
     let plan = PylonStartupPlan::from_args(&args)?;
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): a misconfigured replica fails before anything connects.
+    check_production_config(&args, &plan)?;
     let _telemetry_guard = stargate_telemetry::init_telemetry(
         args.otel_endpoint.as_deref(),
         &args.otel_service_name,
@@ -117,9 +121,8 @@ pub(super) async fn run(args: Args) -> Result<()> {
         warn!(
             declaration = %pool.declaration_path,
             dir = %dir.display(),
-            "the L2 pool declaration {} does not exist yet, but its directory {} does; starting \
-             withdrawn: announcing nothing and dialing no Stargate replica until a valid \
-             declaration appears (D-PRL-02)",
+            "the L2 pool declaration {} does not exist yet, but its directory {} does; dialing \
+             no Stargate replica and staying unready until a valid declaration appears (D-PRL-02)",
             pool.declaration_path,
             dir.display(),
         );
@@ -262,6 +265,25 @@ pub(crate) struct PoolPathStartup {
     pub(crate) replicas: PoolReplicas,
     pub(crate) replica_id: String,
     pub(crate) tls: TlsTrust,
+    /// The accounting feed (`--l2-feed-*`); `None` without one.
+    pub(crate) feed: Option<FeedStartup>,
+    /// The header the pool declares for its backend's session router (D-PXY-08).
+    pub(crate) session_header: Option<SessionHeader>,
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10), D-SEC-02 (SRD SEC-L2-02): the feed port's settings,
+// checked and with the certificate read.
+/// The accounting feed's settings. The replica ID and incarnation it reports under are the
+/// tunnel client's.
+pub(crate) struct FeedStartup {
+    pub(crate) listen_addr: SocketAddr,
+    pub(crate) tls: FeedServerTls,
+    pub(crate) relay_account: ServiceAccountName,
+    /// The Kubernetes TokenReview API, or the development token of
+    /// `--l2-feed-static-token-file`.
+    pub(crate) validator: Arc<dyn FeedTokenValidator>,
+    /// Whether `validator` is the development token (refused by `--production-config-check`).
+    pub(crate) static_token: bool,
 }
 
 impl PoolPathStartup {
@@ -572,9 +594,15 @@ fn pool_path_from_args(
             ensure!(
                 seeds.is_empty()
                     && discovery_seed.is_none()
-                    && non_empty(&args.l2_replica_id).is_none(),
-                "--l2-seed, --l2-discovery-seed and --l2-replica-id need --l2-pool-config and \
-                 --l2-token-file"
+                    && non_empty(&args.l2_replica_id).is_none()
+                    && non_empty(&args.l2_feed_listen).is_none()
+                    && non_empty(&args.l2_feed_cert_path).is_none()
+                    && non_empty(&args.l2_feed_key_path).is_none()
+                    && non_empty(&args.l2_feed_relay_account).is_none()
+                    && non_empty(&args.l2_feed_static_token_file).is_none()
+                    && non_empty(&args.l2_session_header).is_none(),
+                "--l2-seed, --l2-discovery-seed, --l2-replica-id, --l2-feed-* and \
+                 --l2-session-header need --l2-pool-config and --l2-token-file"
             );
             return Ok(None);
         }
@@ -642,11 +670,15 @@ fn pool_path_from_args(
                 .collect::<Result<Vec<_>>>()?,
         ),
     };
-    let replica_id = non_empty(&args.l2_replica_id)
-        .map(str::to_owned)
-        .or_else(|| nonblank_env(lookup, POD_UID_ENV))
-        .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
-        .unwrap_or_else(|| args.inference_server_id.clone());
+    let feed = feed_from_args(args, lookup)?;
+    let replica_id = replica_id_from_args(args, lookup, feed.is_some())?;
+    // D-PXY-08 (SRD PXY-14): the session header, checked.
+    let session_header = non_empty(&args.l2_session_header)
+        .map(|name| {
+            SessionHeader::parse(name)
+                .map_err(|reason| anyhow::anyhow!("invalid --l2-session-header: {reason}"))
+        })
+        .transpose()?;
     // D-PRL-02 (SRD PRL-02, DSC-07): a file that does not exist yet, in a directory that does (a
     // ConfigMap volume without the key: an operator withdrew the pool, or has not written the
     // declaration yet), starts the replica withdrawn. A missing directory (a mistyped path, a
@@ -674,7 +706,179 @@ fn pool_path_from_args(
         replicas,
         replica_id,
         tls,
+        feed,
+        session_header,
     }))
+}
+
+/// The address the feed binds when `--l2-feed-listen` is a bare port.
+const DEFAULT_FEED_HOST: [u8; 4] = [0, 0, 0, 0];
+
+// D-PXY-15 (SRD PXY-07, PRL-07, PRL-10), D-SEC-02 (SRD SEC-L2-02), D-SEC-05 (SRD PSA-10): the feed
+// port, all four settings or none, and who may read it.
+/// The feed settings, checked and with the certificate read; `None` when none is set. Fails when
+/// only some are set, when the address, the account, the certificate or the key does not parse,
+/// a file cannot be read, or (without `--l2-feed-static-token-file`) Pylon is not in a
+/// Kubernetes pod whose cluster CA it can read for the TokenReview API.
+fn feed_from_args(
+    args: &Args,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<Option<FeedStartup>> {
+    let static_token_file = non_empty(&args.l2_feed_static_token_file);
+    let (listen, cert_path, key_path, account) = match (
+        non_empty(&args.l2_feed_listen),
+        non_empty(&args.l2_feed_cert_path),
+        non_empty(&args.l2_feed_key_path),
+        non_empty(&args.l2_feed_relay_account),
+    ) {
+        (None, None, None, None) => {
+            ensure!(
+                static_token_file.is_none(),
+                "--l2-feed-static-token-file needs the accounting feed (--l2-feed-listen, \
+                 --l2-feed-cert-path, --l2-feed-key-path, --l2-feed-relay-account)"
+            );
+            return Ok(None);
+        }
+        (Some(listen), Some(cert), Some(key), Some(account)) => (listen, cert, key, account),
+        _ => bail!(
+            "the L2 accounting feed needs all of --l2-feed-listen (PYLON_L2_FEED_LISTEN), \
+             --l2-feed-cert-path (PYLON_L2_FEED_CERT_PATH), --l2-feed-key-path \
+             (PYLON_L2_FEED_KEY_PATH) and --l2-feed-relay-account (PYLON_L2_FEED_RELAY_ACCOUNT), \
+             or none"
+        ),
+    };
+    let listen_addr = match listen.parse::<u16>() {
+        Ok(port) => SocketAddr::from((DEFAULT_FEED_HOST, port)),
+        Err(_) => listen.parse().with_context(|| {
+            format!("--l2-feed-listen must be a port or a socket address, not {listen:?}")
+        })?,
+    };
+    let relay_account = account
+        .parse::<ServiceAccountName>()
+        .map_err(|error| anyhow::anyhow!("invalid --l2-feed-relay-account {account:?}: {error}"))?;
+    let cert = std::fs::read(cert_path)
+        .with_context(|| format!("load the L2 feed certificate from {cert_path}"))?;
+    let key =
+        std::fs::read(key_path).with_context(|| format!("load the L2 feed key from {key_path}"))?;
+    let tls = FeedServerTls::from_pem(&cert, &key)
+        .with_context(|| format!("the L2 feed certificate {cert_path} or key {key_path}"))?;
+    let (validator, static_token): (Arc<dyn FeedTokenValidator>, bool) = match static_token_file {
+        Some(path) => {
+            let token = std::fs::read_to_string(path)
+                .with_context(|| format!("load --l2-feed-static-token-file {path}"))?;
+            let token = token.trim();
+            ensure!(
+                !token.is_empty(),
+                "--l2-feed-static-token-file {path} is empty"
+            );
+            (
+                Arc::new(StaticTokenValidator::new().with_token(token, relay_account.clone())),
+                true,
+            )
+        }
+        // D-PXY-15 (SRD PXY-07): production checks the relay's token with the API server.
+        None => (
+            Arc::new(
+                TokenReviewValidator::from_env(
+                    lookup,
+                    std::path::Path::new(IN_CLUSTER_CA_PATH),
+                    std::path::Path::new(IN_CLUSTER_TOKEN_PATH),
+                )
+                .context(
+                    "the L2 accounting feed checks the relay's token with the Kubernetes \
+                     TokenReview API (or --l2-feed-static-token-file for local development)",
+                )?,
+            ),
+            false,
+        ),
+    };
+    Ok(Some(FeedStartup {
+        listen_addr,
+        tls,
+        relay_account,
+        validator,
+        static_token,
+    }))
+}
+
+// D-PXY-15 (SRD PXY-07, PRL-07): the relay's roster keys on the pod UID, and its feed client
+// refuses a proxy whose replica ID is another one.
+/// The replica ID: `--l2-replica-id`, else `POD_UID`, else `HOSTNAME`, else
+/// `--inference-server-id`. With the feed (`with_feed`) it must be `POD_UID`: `POD_UID` must be
+/// set, and `--l2-replica-id`, when set, must equal it.
+fn replica_id_from_args(
+    args: &Args,
+    lookup: &impl Fn(&str) -> Option<String>,
+    with_feed: bool,
+) -> Result<String> {
+    let explicit = non_empty(&args.l2_replica_id).map(str::to_owned);
+    let pod_uid = nonblank_env(lookup, POD_UID_ENV);
+    if with_feed {
+        let Some(pod_uid) = pod_uid else {
+            bail!(
+                "the L2 accounting feed needs the pod UID as this replica's ID: set {POD_UID_ENV} \
+                 from the downward API (metadata.uid); the Pylon relay keys its roster on the \
+                 EndpointSlice's targetRef.uid, so a Pylon known by another ID is never read"
+            );
+        };
+        if let Some(explicit) = explicit
+            && explicit != pod_uid
+        {
+            bail!(
+                "--l2-replica-id {explicit:?} is not {POD_UID_ENV} {pod_uid:?}: with the L2 \
+                 accounting feed the replica ID is the pod UID (the Pylon relay's roster key)"
+            );
+        }
+        return Ok(pod_uid);
+    }
+    Ok(explicit
+        .or(pod_uid)
+        .or_else(|| nonblank_env(lookup, HOSTNAME_ENV))
+        .unwrap_or_else(|| args.inference_server_id.clone()))
+}
+
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): the pool side's production configuration check.
+/// The insecure settings `--production-config-check` refuses, in words for the error.
+pub(crate) fn production_config_violations(args: &Args, plan: &PylonStartupPlan) -> Vec<String> {
+    let mut violations = Vec::new();
+    if args.quic_insecure {
+        violations.push(
+            "--quic-insecure skips the verification of Stargate's certificate (TLS \
+             InsecureSkipVerify)"
+                .to_owned(),
+        );
+    }
+    if let Some(pool) = plan.backend_tunnel.pool() {
+        if let Some(seed) = pool.plaintext_discovery_seed() {
+            violations.push(format!(
+                "--l2-discovery-seed {seed} is plaintext http: the pool token would be sent \
+                 without TLS"
+            ));
+        }
+        if pool.feed.as_ref().is_some_and(|feed| feed.static_token) {
+            violations.push(
+                "--l2-feed-static-token-file accepts a fixed token on the accounting feed instead \
+                 of the Kubernetes TokenReview API"
+                    .to_owned(),
+            );
+        }
+    }
+    violations
+}
+
+/// Fails startup when `--production-config-check` is set and an insecure setting is present.
+fn check_production_config(args: &Args, plan: &PylonStartupPlan) -> Result<()> {
+    if !args.production_config_check {
+        return Ok(());
+    }
+    let violations = production_config_violations(args, plan);
+    if violations.is_empty() {
+        return Ok(());
+    }
+    bail!(
+        "production configuration check failed:\n- {}",
+        violations.join("\n- ")
+    )
 }
 
 /// The directory the declaration file is in (the current directory for a bare file name): a
@@ -1272,7 +1476,18 @@ fn pool_proxy_config(
 ) -> PoolProxyConfig {
     let mut client = TunnelClientConfig::new(pool.replica_id.clone(), pool.tls.clone());
     client.token = Some(TokenProvider::File(pool.token_file.clone().into()));
-    PoolProxyConfig::new(
+    // D-PXY-15 (SRD PXY-07, PRL-07): the feed reports under the tunnel client's identity.
+    let feed = pool.feed.as_ref().map(|feed| PoolFeed {
+        config: FeedServerConfig::new(
+            feed.listen_addr,
+            feed.tls.clone(),
+            feed.relay_account.clone(),
+            client.replica_id.clone(),
+            client.incarnation,
+        ),
+        validator: feed.validator.clone(),
+    });
+    let mut config = PoolProxyConfig::new(
         client,
         plan.upstream.clone(),
         pool.declaration_path.clone(),
@@ -1282,7 +1497,9 @@ fn pool_proxy_config(
             PoolReplicas::Discovery(discovery) => StargateReplicas::Discovery(discovery.clone()),
         },
         Duration::from_millis(args.pylon_shutdown_drain_timeout_ms),
-    )
+    );
+    config.feed = feed;
+    config
 }
 
 fn load_grpc_tls_ca_cert(args: &Args) -> Result<Option<Vec<u8>>> {
@@ -1337,6 +1554,11 @@ fn tunnel_forwarding_config_from_plan(
         first_output_timeout: plan.first_output_timeout,
         output_chunk_timeout: plan.output_chunk_timeout,
         upstream_health_paths: plan.health_paths.clone(),
+        // D-PXY-08 (SRD PXY-14): the pool path's session header.
+        session_header: plan
+            .backend_tunnel
+            .pool()
+            .and_then(|pool| pool.session_header.clone()),
         ..Default::default()
     }
 }
@@ -1878,6 +2100,254 @@ mod tests {
         }
     }
 
+    /// A feed certificate and key and a development relay token in `files`, and the feed's
+    /// flags (with `--l2-feed-static-token-file`).
+    fn feed_args(files: &PoolFiles) -> Vec<String> {
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["pylon-pool-a.team-a.svc".to_owned()])
+                .expect("certificate");
+        std::fs::write(files.path("feed.crt"), certified.cert.pem()).expect("feed certificate");
+        std::fs::write(files.path("feed.key"), certified.key_pair.serialize_pem())
+            .expect("feed key");
+        std::fs::write(files.path("relay-token"), "relay-token\n").expect("relay token");
+        strings(&[
+            "--l2-feed-listen",
+            "4434",
+            "--l2-feed-cert-path",
+            &files.path("feed.crt"),
+            "--l2-feed-key-path",
+            &files.path("feed.key"),
+            "--l2-feed-relay-account",
+            "team-a/pylon-pool-a-relay",
+            "--l2-feed-static-token-file",
+            &files.path("relay-token"),
+        ])
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): the feed takes all four settings or none, a port or an
+    // address; the replica ID must then be the pod UID; the feed reports under the tunnel
+    // client's identity; without the development token it checks relay tokens with the
+    // TokenReview API, which needs the pod's API server.
+    #[test]
+    fn the_feed_needs_all_its_settings_and_the_pod_uid() {
+        let files = PoolFiles::new();
+        let base = || {
+            let mut args = files.args();
+            args.extend(strings(&["--l2-seed", "127.0.0.1:50072"]));
+            args
+        };
+        let with = |extra: &[String]| {
+            let mut args = base();
+            args.extend_from_slice(extra);
+            args
+        };
+        let feed = feed_args(&files);
+        let plan = try_plan(&with(&feed), &[("POD_UID", "uid-1"), ("HOSTNAME", "pod-a")]).unwrap();
+        let pool = plan.backend_tunnel.pool().unwrap();
+        assert_eq!(pool.replica_id, "uid-1");
+        let startup = pool.feed.as_ref().expect("the feed");
+        assert_eq!(startup.listen_addr, "0.0.0.0:4434".parse().unwrap());
+        assert_eq!(
+            startup.relay_account,
+            ServiceAccountName::new("team-a", "pylon-pool-a-relay")
+        );
+        assert!(startup.static_token);
+        let parsed = <Args as Parser>::try_parse_from([
+            "pylon",
+            "--upstream-http-base-url",
+            "http://127.0.0.1:8090",
+        ])
+        .unwrap();
+        let config = pool_proxy_config(&parsed, &plan, pool);
+        let feed_config = &config.feed.as_ref().expect("the feed").config;
+        assert_eq!(feed_config.replica_id, "uid-1");
+        assert_eq!(feed_config.incarnation, config.client.incarnation);
+
+        let mut address = feed.clone();
+        address[1] = "[::]:4435".to_owned();
+        let plan = try_plan(&with(&address), &[("POD_UID", "uid-1")]).unwrap();
+        assert_eq!(
+            plan.backend_tunnel
+                .pool()
+                .unwrap()
+                .feed
+                .as_ref()
+                .unwrap()
+                .listen_addr,
+            "[::]:4435".parse().unwrap()
+        );
+        let mut same_id = feed.clone();
+        same_id.extend(strings(&["--l2-replica-id", "uid-1"]));
+        assert!(try_plan(&with(&same_id), &[("POD_UID", "uid-1")]).is_ok());
+
+        let mut other_id = feed.clone();
+        other_id.extend(strings(&["--l2-replica-id", "pod-a"]));
+        let mut bad_listen = feed.clone();
+        bad_listen[1] = "pylon:4434".to_owned();
+        let mut bad_account = feed.clone();
+        bad_account[7] = "pylon-pool-a-relay".to_owned();
+        let without_token = feed[..8].to_vec();
+        let missing_key: Vec<String> = feed[..4].iter().chain(&feed[6..]).cloned().collect();
+        let pod = [("POD_UID", "uid-1")];
+        for (args, env, expected) in [
+            (
+                with(&feed),
+                &[("HOSTNAME", "pod-a")][..],
+                "needs the pod UID",
+            ),
+            (with(&other_id), &pod[..], "is not POD_UID"),
+            (
+                with(&bad_listen),
+                &pod[..],
+                "must be a port or a socket address",
+            ),
+            (
+                with(&bad_account),
+                &pod[..],
+                "invalid --l2-feed-relay-account",
+            ),
+            (with(&missing_key), &pod[..], "needs all of"),
+            (with(&without_token), &pod[..], "TokenReview API"),
+            (
+                with(&strings(&[
+                    "--l2-feed-static-token-file",
+                    &files.path("relay-token"),
+                ])),
+                &pod[..],
+                "needs the accounting feed",
+            ),
+            (feed.clone(), &pod[..], "need --l2-pool-config"),
+        ] {
+            let error = try_plan(&args, env).map(|_| ()).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+        // In a pod whose cluster CA is not where Kubernetes mounts it, the review cannot start.
+        let error = try_plan(
+            &with(&without_token),
+            &[
+                ("POD_UID", "uid-1"),
+                ("KUBERNETES_SERVICE_HOST", "10.96.0.1"),
+            ],
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(error.contains("cluster CA"), "{error}");
+    }
+
+    // D-PXY-08 (SRD PXY-14): the session header is checked at startup and reaches the pool
+    // path's forwarding; it needs the pool path.
+    #[test]
+    fn the_session_header_is_checked_and_reaches_the_forwarding() {
+        let files = PoolFiles::new();
+        let with = |extra: &[&str]| {
+            let mut args = files.args();
+            args.extend(strings(&["--l2-seed", "127.0.0.1:50072"]));
+            args.extend(strings(extra));
+            args
+        };
+        let plan = try_plan(&with(&[]), &[]).unwrap();
+        assert!(plan.backend_tunnel.pool().unwrap().session_header.is_none());
+        let forwarding = tunnel_forwarding_config_from_plan(
+            &plan,
+            PylonRuntimeState::default(),
+            PylonMetrics::new().unwrap(),
+        );
+        assert!(forwarding.session_header.is_none(), "none by default");
+
+        let plan = try_plan(&with(&["--l2-session-header", " X-User-Session "]), &[]).unwrap();
+        let forwarding = tunnel_forwarding_config_from_plan(
+            &plan,
+            PylonRuntimeState::default(),
+            PylonMetrics::new().unwrap(),
+        );
+        assert_eq!(
+            forwarding.session_header.map(|header| header.to_string()),
+            Some("x-user-session".to_owned())
+        );
+        for (args, expected) in [
+            (
+                with(&["--l2-session-header", "x-stargate-conversation-key"]),
+                "invalid --l2-session-header",
+            ),
+            (
+                with(&["--l2-session-header", "authorization"]),
+                "invalid --l2-session-header",
+            ),
+            (
+                strings(&["--l2-session-header", "x-user-session"]),
+                "need --l2-pool-config",
+            ),
+        ] {
+            let error = try_plan(&args, &[]).map(|_| ()).unwrap_err();
+            assert!(error.contains(expected), "{args:?}: {error}");
+        }
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): --production-config-check refuses an insecure tunnel
+    // trust, a plaintext discovery seed and the development feed token; a secure configuration
+    // passes, and without the flag nothing is checked.
+    #[test]
+    fn the_production_check_refuses_insecure_settings() {
+        let files = PoolFiles::new();
+        let parse = |extra: &[String]| {
+            let mut argv = strings(&[
+                "pylon",
+                "--upstream-http-base-url",
+                "http://127.0.0.1:8090/",
+                "--initial-input-tps",
+                "100",
+            ]);
+            argv.extend_from_slice(extra);
+            <Args as Parser>::try_parse_from(argv).unwrap()
+        };
+        let mut secure = files.args();
+        secure.extend(strings(&[
+            "--l2-discovery-seed",
+            "https://stargate.l2.test",
+            "--production-config-check",
+        ]));
+        let args = parse(&secure);
+        let plan = try_plan(&secure, &[]).unwrap();
+        assert!(production_config_violations(&args, &plan).is_empty());
+        assert!(check_production_config(&args, &plan).is_ok());
+
+        let mut insecure = strings(&[
+            "--l2-pool-config",
+            &files.path("pool.json"),
+            "--l2-token-file",
+            &files.path("token"),
+            "--quic-insecure",
+            "--l2-discovery-seed",
+            "http://127.0.0.1:50071",
+            "--production-config-check",
+        ]);
+        insecure.extend(feed_args(&files));
+        let env = [("POD_UID", "uid-1")];
+        let args = parse(&insecure);
+        let plan = try_plan(&insecure, &env).unwrap();
+        let violations = production_config_violations(&args, &plan);
+        assert_eq!(violations.len(), 3, "{violations:?}");
+        let error = check_production_config(&args, &plan)
+            .unwrap_err()
+            .to_string();
+        for expected in [
+            "--quic-insecure",
+            "--l2-discovery-seed http://127.0.0.1:50071",
+            "--l2-feed-static-token-file",
+        ] {
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        insecure.retain(|arg| arg != "--production-config-check");
+        let args = parse(&insecure);
+        assert!(check_production_config(&args, &plan).is_ok(), "opt-in");
+
+        // The legacy path: an insecure QUIC trust is refused there too.
+        let legacy = strings(&["--quic-insecure", "--production-config-check"]);
+        let args = parse(&legacy);
+        let plan = try_plan(&legacy, &[]).unwrap();
+        assert_eq!(production_config_violations(&args, &plan).len(), 1);
+    }
+
     // D-SEC-02 (SRD SEC-L2-02): Pylon's TLS clients, tonic's included, use aws-lc-rs, not the
     // ring fallback that pool-link's discovery feature enables in tonic.
     #[test]
@@ -1902,8 +2372,7 @@ mod tests {
     }
 
     // D-SEC-08 (SRD PSA-13): the pool path starts no gRPC registration (and no listener), stays
-    // unready before a Stargate first counts it a member (D-PXY-05), and shuts down within its
-    // budget.
+    // unready before a tunnel is first connected (D-PXY-05), and shuts down within its budget.
     #[tokio::test]
     async fn pool_path_runtime_never_registers_over_grpc() {
         let upstream = TestUpstream::spawn(false).await;

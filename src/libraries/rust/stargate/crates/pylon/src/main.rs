@@ -184,10 +184,10 @@ struct Args {
     /// Path to file containing the auth token (re-read on each use for rotation)
     #[arg(long, env = "STARGATE_AUTH_TOKEN_FILE", value_name = "PATH")]
     auth_token_file: Option<String>,
-    /// L2 pool path: the pool declaration file (JSON, the Dynamo frontend's format, watched for changes). With --l2-token-file, Pylon joins L2 as a pool proxy (raw QUIC tunnels with handshake v2 and the control stream) instead of registering over gRPC. A file that does not exist yet, in a directory that exists (the file's parent, for example a ConfigMap volume without the key), starts Pylon withdrawn until a valid declaration appears there; a missing directory or an invalid file fails startup
+    /// L2 pool path: the pool declaration file (JSON, the Dynamo frontend's format, watched for changes). With --l2-token-file, Pylon joins L2 as a pool proxy (raw QUIC tunnels with handshake v2 that carry requests only; the Pylon relay announces the pool) instead of registering over gRPC. A file that does not exist yet, in a directory that exists (the file's parent, for example a ConfigMap volume without the key), starts Pylon without dialing until a valid declaration appears there; a missing directory or an invalid file fails startup
     #[arg(long, env = "PYLON_L2_POOL_CONFIG", value_name = "PATH")]
     l2_pool_config: Option<String>,
-    /// L2 pool path: the projected service-account token file (audience `stargate`), re-read for every handshake and token refresh. Required with --l2-pool-config
+    /// L2 pool path: the projected service-account token file (audience `stargate`, the serve right), re-read for every handshake and discovery call. Required with --l2-pool-config
     #[arg(long, env = "PYLON_L2_TOKEN_FILE", value_name = "PATH")]
     l2_token_file: Option<String>,
     /// L2 pool path: a Stargate replica to dial, HOST:PORT or HOST:PORT=SERVER_NAME (TLS server name; default the host, or `stargate` for an IP or localhost). Repeat, or separate with commas, for several replicas. For tests and local development; deployments use --l2-discovery-seed
@@ -201,9 +201,34 @@ struct Args {
     /// L2 pool path: the environment's seed, http(s)://HOST[:PORT] of the regional Stargate gRPC ingress. Pylon follows the replica list (WatchStargates v2) with the pool token and dials every listed replica. Use it, or --l2-seed, not both
     #[arg(long, env = "PYLON_L2_DISCOVERY_SEED", value_name = "URL")]
     l2_discovery_seed: Option<String>,
-    /// L2 pool path: this replica's ID, unique within the pool. Defaults to POD_UID, else HOSTNAME, else --inference-server-id
+    /// L2 pool path: this replica's ID, unique within the pool. Defaults to POD_UID, else HOSTNAME, else --inference-server-id. With the accounting feed it must be POD_UID (the Pylon relay keys its roster on the pod UID)
     #[arg(long, env = "PYLON_L2_REPLICA_ID", value_name = "ID")]
     l2_replica_id: Option<String>,
+    /// L2 pool path: where the accounting feed listens (QUIC over UDP): a port (bound on 0.0.0.0) or a socket address. The Pylon relay's replicas dial it (D-PXY-15). Set it with --l2-feed-cert-path, --l2-feed-key-path and --l2-feed-relay-account, or none of them
+    #[arg(long, env = "PYLON_L2_FEED_LISTEN", value_name = "PORT|ADDR")]
+    l2_feed_listen: Option<String>,
+    /// L2 pool path: PEM certificate chain of the feed port, leaf first, for the Pylon Service's DNS name (`<service>.<namespace>.svc`), which the relay verifies
+    #[arg(long, env = "PYLON_L2_FEED_CERT_PATH", value_name = "PATH")]
+    l2_feed_cert_path: Option<String>,
+    /// L2 pool path: PEM private key of the feed port's certificate
+    #[arg(long, env = "PYLON_L2_FEED_KEY_PATH", value_name = "PATH")]
+    l2_feed_key_path: Option<String>,
+    /// L2 pool path: the only identity allowed to read the feed, the Pylon relay's service account, `<namespace>/<name>`. Its token is checked with the Kubernetes TokenReview API, so Pylon's service account needs create on tokenreviews (system:auth-delegator)
+    #[arg(
+        long,
+        env = "PYLON_L2_FEED_RELAY_ACCOUNT",
+        value_name = "NAMESPACE/NAME"
+    )]
+    l2_feed_relay_account: Option<String>,
+    /// L2 pool path, local development only: a file holding the one token that authenticates --l2-feed-relay-account on the feed, instead of the TokenReview API. Rejected by --production-config-check
+    #[arg(long, env = "PYLON_L2_FEED_STATIC_TOKEN_FILE", value_name = "PATH")]
+    l2_feed_static_token_file: Option<String>,
+    /// L2 pool path: the header the pool declares for its backend's session router (D-PXY-08). Pylon puts the session key in it: the caller's own value there, else the caller's session key, else Stargate's conversation key. None by default; Pylon never picks an engine replica
+    #[arg(long, env = "PYLON_L2_SESSION_HEADER", value_name = "HEADER")]
+    l2_session_header: Option<String>,
+    /// Refuse insecure settings at startup (D-SEC-02): --quic-insecure, a plaintext http --l2-discovery-seed, and --l2-feed-static-token-file
+    #[arg(long, default_value_t = false, env = "PYLON_PRODUCTION_CONFIG_CHECK")]
+    production_config_check: bool,
     /// Address for Prometheus metrics HTTP server
     #[arg(long, default_value = "0.0.0.0", value_name = "HOST")]
     metrics_host: String,

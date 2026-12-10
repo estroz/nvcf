@@ -857,8 +857,8 @@ async fn continuing_turn_without_a_hint_stays_on_a_new_full_home() {
     fleet.shutdown().await;
 }
 
-// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17), D-API-02 (SRD ING-17): with a session key and a ck1, ck1 places
-// the pool; the session header reaches the pool unchanged next to the conversation key,
+// D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17), D-API-02 (SRD ING-17): with a session key and a
+// ck1, ck1 places the pool; the session header reaches the pool unchanged next to the conversation key,
 // and conversations that share one session ID still spread over pools.
 #[tokio::test]
 async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
@@ -887,8 +887,8 @@ async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
     fleet.shutdown().await;
 }
 
-// D-SG-11, D-SG-32 (SRD UC-1, SEL-06, ING-17), D-API-02 (SRD ING-17): without a ck1 the caller's session key
-// places the request, on every endpoint, and no conversation key is sent.
+// D-SG-11, D-SG-32 (SRD UC-1, SEL-06, ING-17), D-API-02 (SRD ING-17): without a ck1 the caller's
+// session key places the request, on every endpoint, and no conversation key is sent.
 #[tokio::test]
 async fn session_key_places_requests_without_ck1() {
     let fleet = Fleet::start(4, Reply::AfterBody).await;

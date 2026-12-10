@@ -925,7 +925,8 @@ async fn wait_and_widen_load_balancing_prefers_lower_ttft() {
     stargate.shutdown().await;
 }
 
-// D-SG-03 (SRD ING-09): a request waits for capacity within its `x-max-wait-ms` and is served.
+// D-SG-03 (SRD ING-09): with a wait budget (`x-max-wait-ms` 250) a request is served from the later
+// bucket once capacity exists. This does not check the budget itself; the routing.rs unit tests do.
 #[tokio::test]
 async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     let stargate = RunningStargate::start(
@@ -993,8 +994,8 @@ async fn wait_and_widen_waits_for_later_bucket_when_fastest_is_full() {
     stargate.shutdown().await;
 }
 
-// D-SG-03 (SRD ING-09, OVL-04): without `x-max-wait-ms` a timed wait still ends (the 60 s cap
-// bounds it) and the request is served from the later bucket.
+// D-SG-03 (SRD ING-09): without `x-max-wait-ms` a full first bucket is waited out, not refused: the
+// request is served from the later bucket. The bound on that wait is checked by the routing.rs unit tests.
 #[tokio::test]
 async fn wait_and_widen_widens_to_slower_bucket_without_max_wait_header() {
     let model = "wait-and-widen-no-header-model";

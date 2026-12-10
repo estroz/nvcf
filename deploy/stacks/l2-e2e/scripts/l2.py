@@ -186,6 +186,7 @@ L2_CLUSTERS = [c for c in CLUSTERS if c.role == "l2"]
 POOL_CLUSTERS = [c for c in CLUSTERS if c.role == "pool"]
 TOTAL_BACKENDS = sum(c.backends for c in POOL_CLUSTERS)
 TOTAL_STARGATE_REPLICAS = sum(c.replicas for c in L2_CLUSTERS)
+RELAY_REPLICAS = 2  # relay replicas per pool (the chart's relay.replicas, the operators' default)
 
 
 class L2Error(Exception):
@@ -2142,6 +2143,19 @@ def metric_series(body: str, name: str) -> dict:
     return out
 
 
+def proxy_tunnels(pool_id: str):
+    """FleetWatcher extractor: the pool's proxy replicas with an open serving tunnel on each Stargate
+    replica (`stargate_l2_pool_tunnels{pool_id}`; wire protocol 4, where the tunnels carry requests
+    only). What `stargate_pool_members` meant before the separate relay."""
+    return metric_extractor("l2_pool_tunnels", pool_id)
+
+
+def relay_members(pool_id: str):
+    """FleetWatcher extractor: the pool's relay replicas holding an accepted control stream on each
+    Stargate replica (`stargate_pool_members{pool_id}`: a member is a relay, not a proxy)."""
+    return metric_extractor("pool_members", pool_id)
+
+
 def metric_extractor(name: str, pool_id: str):
     """Extractor for FleetWatcher: the pool's gauge, -1 while the series is absent
     (a pool that left the view has no series)."""
@@ -2797,11 +2811,13 @@ def pylon_pool_requests() -> dict:
     return {c.name: sum(pool_pod_requests(c, pod) for pod in pool_pods(c)) for c in POOL_CLUSTERS}
 
 
-def fleet_metric_pod(c: Cluster, pod: str, want: dict) -> dict:
-    """Each pool's `stargate_pool_members` on one Stargate Pod, for the pools in `want`."""
+def fleet_metric_pod(c: Cluster, pod: str, want: dict, name: str = "pool_members") -> dict:
+    """Each pool's gauge `stargate_<name>` on one Stargate Pod, for the pools in `want`:
+    `pool_members` (the pool's relay replicas holding a control stream) or `l2_pool_tunnels` (its
+    proxy replicas with a serving tunnel)."""
     with forward(c.context, pod, [9090]) as ports:
         body = http_get(f"http://127.0.0.1:{ports[9090]}/metrics")
-    series = metric_series(body, "pool_members")
+    series = metric_series(body, name)
     return {pid: int(series.get(pid, 0)) for pid in want}
 
 
@@ -3419,8 +3435,10 @@ def scenario_drain(args) -> None:
         if l2_path():
             # As the gRPC path's "one registration stream per Stargate replica": every Stargate
             # replica counts all of the pool's replicas as members of the control stream.
-            members = fleet_metric(metric_extractor("pool_members", pool_identity(pool)))
-            print(f"  stargate_pool_members for the pool on each Stargate replica: {members}")
+            members = fleet_metric(relay_members(pool_identity(pool)))
+            tunnels = fleet_metric(proxy_tunnels(pool_identity(pool)))
+            print(f"  on each Stargate replica: relay members (stargate_pool_members) {members}, "
+                  f"proxy tunnels (stargate_l2_pool_tunnels) {tunnels}")
             if any(v != pool.backends for v in members.values()):
                 raise L2Error(f"drain: not every Stargate replica counts {pool.backends} members of "
                               f"{pool_identity(pool)}: {members}")
@@ -3707,7 +3725,8 @@ def scenario_replica_shutdown(args) -> None:
     default grace) under load through a Stargate replica in each region, with long
     streams pinned on it. Asserts: at least 50 load requests, 0 failed; every long
     stream completes, including one that was on the victim at the delete; every
-    Stargate replica's `stargate_pool_members` for the pool dips from 2 to 1 and
+    Stargate replica's `stargate_l2_pool_tunnels` for the pool (the proxies with an open serving
+    tunnel; `stargate_pool_members` counts the pool's relays since wire protocol 4) dips from 2 to 1 and
     recovers to 2 when the replacement joins; and from 3 s after the delete until the
     first Stargate replica counts the replacement again no request is served by the
     victim (new requests land on the sibling), while the sibling does serve.
@@ -3727,12 +3746,12 @@ def scenario_replica_shutdown(args) -> None:
                       "-o", "jsonpath={.metadata.uid}").stdout.strip()
     streams = LongStreams(victim_id)
     with contextlib.ExitStack() as stack:
-        watcher = stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pool_id)))
+        watcher = stack.enter_context(FleetWatcher(extract=proxy_tunnels(pool_id)))
         reps = stack.enter_context(Replicas())
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
         time.sleep(3)
         if not watcher.samples or not all(v == pool.backends for v in watcher.samples[-1][1].values()):
-            raise L2Error(f"replica-shutdown: stargate_pool_members for {pool_id} is not {pool.backends} "
+            raise L2Error(f"replica-shutdown: stargate_l2_pool_tunnels for {pool_id} is not {pool.backends} "
                           f"on every replica: {watcher.samples[-1][1] if watcher.samples else None}")
         attempts = 0
         while not streams.on_victim.is_set() and attempts < 24:
@@ -3834,8 +3853,8 @@ def scenario_replica_shutdown(args) -> None:
     if ready_503 is None:
         problems.append("the victim's /ready never turned 503 within 10 s of the delete")
     if dip is None:
-        problems.append(f"stargate_pool_members for {pool_id} never changed on any replica after the delete"
-                        if surge else f"stargate_pool_members for {pool_id} never dropped to {pool.backends - 1} on every replica")
+        problems.append(f"stargate_l2_pool_tunnels for {pool_id} never changed on any replica after the delete"
+                        if surge else f"stargate_l2_pool_tunnels for {pool_id} never dropped to {pool.backends - 1} on every replica")
     if recovered is None:
         problems.append("the pool's members did not settle at the target on every Stargate replica within 150 s")
     if surge and (replacement is None or not replacement[1] or len(replacement[2]) != TOTAL_STARGATE_REPLICAS):
@@ -4367,14 +4386,15 @@ def scenario_stargate_restart(args) -> None:
     Pools follow Stargate's replica list (`--l2-discovery-seed`), so nothing is redeployed:
     the pools drop the old replica and dial the replacement by themselves. Asserts: at
     least 50 load requests through the surviving replicas, 0 failed (retries go to the
-    surviving replicas); the pools' `stargate_pool_members` on the surviving replicas never
-    dips; the replacement Pod counts every pool's replicas (pool-dyn 1, pool-pylon 2);
+    surviving replicas); the pools' relay members (`stargate_pool_members`) and proxy tunnels
+    (`stargate_l2_pool_tunnels`) on the surviving replicas never dip; the replacement Pod holds
+    every pool's two relay control streams and every proxy's tunnel (pool-dyn 1, pool-pylon 2);
     the surviving replicas list the replacement and no longer list the old replica; no
     pool Pod was replaced and no container in one restarted (same UIDs and restart counts).
-    Membership is read on both sides: Stargate's `stargate_pool_members` on the replacement,
-    and on every Pylon pool replica `pylon_l2_stargate_member{stargate="a/<pod>"}` is 1 for the
-    replacement and no longer 1 for the old replica (the Dynamo frontend, which has no such
-    metric, is covered by the Stargate side only). Reports the time from the delete to the
+    Connectivity is read on both sides: Stargate's metrics on the replacement, and on every Pylon
+    pool replica `pylon_l2_stargate_member{stargate="a/<pod>"}` (the tunnel, since wire protocol 4)
+    is 1 for the replacement and no longer 1 for the old replica (the Dynamo frontend, which has no
+    such metric, is covered by the Stargate side only). Reports the time from the delete to the
     replacement being Ready, counted by Stargate and seen as a member by the Pylon replicas.
     """
     require_l2_path("stargate-restart")
@@ -4383,20 +4403,22 @@ def scenario_stargate_restart(args) -> None:
     victim, survivor = pods_a[0], pods_a[1]
     b_pod = expect_replicas(b)[0]
     wait_fleet(TOTAL_BACKENDS, 60)
-    want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}
+    want = {pool_identity(c): c.backends for c in POOL_CLUSTERS}            # proxy tunnels per pool
+    want_relays = {pool_identity(c): RELAY_REPLICAS for c in POOL_CLUSTERS}  # relay control streams per pool
     uids = pool_pod_state()
     survivors = [f"{a.name}/{survivor}", f"{b.name}/{b_pod}"]
     pylon_pods = [(c, pod) for c in POOL_CLUSTERS if pool_kind(c) != "dynamo" for pod in pool_pods(c)]
     old_id = f"{a.region}/{victim}"
     problems = []
     with contextlib.ExitStack() as stack:
-        watchers = {pid: stack.enter_context(FleetWatcher(extract=metric_extractor("pool_members", pid)))
-                    for pid in want}
+        watchers = {pid: stack.enter_context(FleetWatcher(extract=proxy_tunnels(pid))) for pid in want}
+        relay_watchers = {pid: stack.enter_context(FleetWatcher(extract=relay_members(pid))) for pid in want}
         loads = [stack.enter_context(Load(c.context, p)) for c, p in ((a, survivor), (b, b_pod))]
         time.sleep(3)
         t_del = time.monotonic()
         kubectl(a.context, "-n", NAMESPACE, "delete", "pod", victim, "--wait=false")
         new_pod, t_ready, t_full, t_pylon, members, pylon_seen = None, None, None, None, {}, {}
+        relays_seen, t_relays = {}, None
         deadline = time.monotonic() + 150
         while time.monotonic() < deadline and (t_full is None or t_ready is None):
             if new_pod is None:
@@ -4408,14 +4430,17 @@ def scenario_stargate_restart(args) -> None:
                 t_ready = time.monotonic()
             if new_pod is not None and t_full is None:
                 try:
-                    members = fleet_metric_pod(a, new_pod, want)
+                    members = fleet_metric_pod(a, new_pod, want, "l2_pool_tunnels")
+                    relays_seen = fleet_metric_pod(a, new_pod, want_relays)
                     pylon_seen = pylon_members_of(pylon_pods, f"{a.region}/{new_pod}")
                 except Exception:  # noqa: BLE001 - the Pod is still starting
-                    members, pylon_seen = {}, {}
+                    members, relays_seen, pylon_seen = {}, {}, {}
+                if relays_seen == want_relays and t_relays is None:
+                    t_relays = time.monotonic()
                 pylon_ok = bool(pylon_seen) and all(v == 1 for v in pylon_seen.values())
                 if pylon_ok and t_pylon is None:
                     t_pylon = time.monotonic()
-                if members == want and pylon_ok:
+                if members == want and relays_seen == want_relays and pylon_ok:
                     t_full = time.monotonic()
             time.sleep(1)
         # the old replica must stop counting the pool's replicas members once Pylon forgets it
@@ -4442,16 +4467,21 @@ def scenario_stargate_restart(args) -> None:
         # at least one valid read per 8 s on each survivor, so a dead probe cannot pass
         min_valid = max(3, int((time.monotonic() - t_del) / 8))
         dips = {pid: never_below(w.samples, survivors, want[pid], t_del, min_valid) for pid, w in watchers.items()}
+        relay_dips = {pid: never_below(w.samples, survivors, RELAY_REPLICAS, t_del, min_valid)
+                      for pid, w in relay_watchers.items()}
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     after_uids = pool_pod_state()
     print(f"  deleted {victim}; replacement {new_pod}: Ready at "
           f"{(t_ready - t_del) if t_ready else float('nan'):.1f}s, counted as a member of every pool "
-          f"({want}) at {(t_full - t_del) if t_full else float('nan'):.1f}s ({members}); every Pylon replica saw it "
+          f"({want} proxy tunnels, {RELAY_REPLICAS} relay members each) at "
+          f"{(t_full - t_del) if t_full else float('nan'):.1f}s (tunnels {members}, relays {relays_seen}; all "
+          f"relays at {(t_relays - t_del) if t_relays else float('nan'):.1f}s); every Pylon replica saw it "
           f"as a member (pylon_l2_stargate_member) at {(t_pylon - t_del) if t_pylon else float('nan'):.1f}s "
           f"({pylon_seen}); the old replica {old_id} on the Pylon replicas: {old_seen}")
     print(f"  load through the surviving replicas: {len(results)} requests, {len(failed)} failed; "
-          f"pool members on the survivors never below target: {all(v is None for v in dips.values())}; "
+          f"proxy tunnels and relay members on the survivors never below target: "
+          f"{all(v is None for v in [*dips.values(), *relay_dips.values()])}; "
           f"survivors list the replacement: {listed_new}, still list the old replica: {listed_old}; "
           f"pool Pods unchanged (UID and container restart counts): {uids == after_uids}")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
@@ -4461,16 +4491,18 @@ def scenario_stargate_restart(args) -> None:
     if new_pod is None:
         problems.append("no replacement Stargate Pod became Ready within 150 s")
     elif t_full is None:
-        problems.append(f"the replacement was not counted a member of every pool replica within 150 s: "
-                        f"Stargate side {members} (want {want}), Pylon side {pylon_seen} (want 1 each)")
+        problems.append(f"the replacement did not hold every pool's relays and proxy tunnels within 150 s: "
+                        f"Stargate side tunnels {members} (want {want}), relays {relays_seen} (want {want_relays}), "
+                        f"Pylon side {pylon_seen} (want 1 each)")
     if not old_seen or any(v == 1 for v in old_seen.values()):
         problems.append(f"the Pylon replicas still count the old replica {old_id} a member (or could not be read): {old_seen}")
-    for pid, dip in dips.items():
+    for pid, dip in [*dips.items(), *((f"{p_} (relays)", d) for p_, d in relay_dips.items())]:
+        target = want[pid] if pid in want else RELAY_REPLICAS
         if dip and dip[1].startswith("blind:"):
             problems.append(f"{pid}: the metrics probe of {dip[1][6:]} was blind: {dip[2]} valid reads "
                             f"(need {min_valid}), so 'never dipped' is not shown")
         elif dip:
-            problems.append(f"{pid}: members on {dip[1]} dropped to {dip[2]} (target {want[pid]}) while a replica restarted")
+            problems.append(f"{pid}: members on {dip[1]} dropped to {dip[2]} (target {target}) while a replica restarted")
     if new_pod and not (listed_new and not listed_old):
         problems.append(f"the surviving replica's list: replacement listed {listed_new}, old replica still listed {listed_old}")
     if uids != after_uids:
@@ -4483,28 +4515,37 @@ def scenario_stargate_restart(args) -> None:
     log("scenario stargate-restart PASSED")
 
 
-def region_a_seeds() -> list:
-    """Fixed `HOST:PORT=SNI` seeds for the region-a replicas only (router UDP address and
-    the `<pod>.<router host>` name the router routes by). With these (and no discovery
-    seed) a pool never learns the region-b replica that WatchStargates lists."""
+def relay_replica_target() -> tuple:
+    """(dial address, TLS server name) of ONE region-a Stargate replica: what a relay takes as
+    `L2_RELAY_STARGATE` (`--stargate`, no replica list). The relay dials one replica or the list, never
+    several fixed ones, so the coverage scenario leaves the relay with the first region-a replica."""
     a = BY_NAME["l2-a"]
-    ip = node_ip(a)
-    return [f"{ip}:50072={pod}.{a.router_hostname}" for pod in stargate_pods(a)]
+    pod = sorted(stargate_pods(a))[0]
+    return f"{node_ip(a)}:50072", f"{pod}.{a.router_hostname}", pod
+
+
+def region_a_seeds() -> list:
+    """The operator mode's equivalent: exactly one fixed `HOST:PORT=SNI` replica (the Pylon Operator
+    takes one `l2.seeds` entry or a discovery seed)."""
+    address, server_name, _pod = relay_replica_target()
+    return [f"{address}={server_name}"]
 
 
 def scenario_coverage(args) -> None:
     """D-TST-03 (SRD RES-05): pool coverage of the Stargate replicas, exercising D-DSC-05 (SRD DSC-05, OBS-11).
 
-    Redeploys pool-pylon (always the Pylon-backed pool: the Dynamo frontend's --l2-seed names one
-    replica, not a list) with fixed `--l2-seed`s for the region-a replicas only instead of
-    the discovery seed, so the pool never reaches the region-b replica although
-    WatchStargates lists it. (A NetworkPolicy does not cut this traffic: k3s does not
-    enforce an egress ipBlock here.) Asserts on the region-a replicas, where the pool has a
-    member: `stargate_pool_coverage_missing_stargates` stays 0 inside the coverage grace
-    (checked 10 s after the pool joined), reports 1 within 75 s of the join (about 30 s),
-    and `/debug/state` names the missing replica. Then restores the discovery seed and
-    expects the pool to reach every listed replica again and coverage to clear: the gauge
-    present at 0, the pool a member on the region-b replica, and `reached == listed`.
+    Since the separate relay the coverage of a pool is its relay's: a pool is covered where a relay
+    member reports the replicas it reaches (`connectedStargates`), and the proxies' serving tunnels
+    are a second, independent signal (`stargate_pool_coverage_split`). Redeploys pool-pylon (always
+    the Pylon-backed pool) with its two relays pointed at ONE region-a replica (`L2_RELAY_STARGATE`,
+    no replica list) while the proxies still follow the list and dial all three replicas. Asserts:
+    on the replica the relays reach, `stargate_pool_coverage_missing_stargates` stays 0 inside the
+    coverage grace (10 s after the pool joined), reports 2 within 75 s of the join (about 30 s) and
+    `/debug/state` names exactly the other two replicas; on those two replicas, which hold the
+    proxies' tunnels and no announcement, the pool is a `tunnels_without_announcement` split (the
+    split grace is the coverage grace plus a lease, 60 s) and is not routed there. Then restores the
+    discovery seed and expects the relays to reach every listed replica again and coverage to clear:
+    the gauge present at 0, a relay member on every replica, `reached == listed`, no split.
     """
     require_l2_path("coverage")
     pool = BY_NAME["pool-pylon"]
@@ -4512,62 +4553,92 @@ def scenario_coverage(args) -> None:
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
     wait_fleet(TOTAL_BACKENDS, 60)
-    b_ids = [f"b/{pod}" for pod in stargate_pods(BY_NAME["l2-b"])]
     a_cluster = BY_NAME["l2-a"]
     b_cluster = BY_NAME["l2-b"]
-    a_pods = expect_replicas(a_cluster)
+    address, server_name, reached_pod = relay_replica_target()
+    others = [f"a/{pod}" for pod in stargate_pods(a_cluster) if pod != reached_pod] + \
+             [f"b/{pod}" for pod in stargate_pods(b_cluster)]
+    other_replicas = [(a_cluster, pod) for pod in stargate_pods(a_cluster) if pod != reached_pod] + \
+                     [(b_cluster, pod) for pod in stargate_pods(b_cluster)]
     missing_gauge = metric_extractor("pool_coverage_missing_stargates", pool_id)
-    members_of_pool = metric_extractor("pool_members", pool_id)
+    members_of_pool = relay_members(pool_id)
     problems = []
 
     def gauge(pod):
         with forward(a_cluster.context, pod, [9090]) as ports:
             return missing_gauge(ports[9090])
 
+    def split_kinds(c, pod):
+        with forward(c.context, pod, [9090]) as ports:
+            body = http_get(f"http://127.0.0.1:{ports[9090]}/metrics")
+        return sorted({lab["kind"] for lab, v in metric_samples(body, "pool_coverage_split")
+                       if lab.get("pool_id") == pool_id and v == 1.0})
+
     try:
         t0 = time.monotonic()
         if operators_mode():
-            # The platform's seed is the Pylon Operator's `l2` setting: swap the discovery seed for the
-            # fixed region-a replicas (the transport Deployment rolls, one Pod at a time).
+            # The platform's seed is the Pylon Operator's `l2` setting: one fixed replica instead of
+            # the discovery seed (the relay and transport Deployments roll).
             install_pylon_operator(pool, imgs, seeds=region_a_seeds())
             wait_transport_ready(pool, pool.backends, 240)
         else:
             fixed = pool_values(pool, imgs, seed_ip)
-            fixed["l2"] = {"discoverySeed": "", "seeds": region_a_seeds()}
+            fixed["relay"] = {"stargate": {"address": address, "serverName": server_name}}
             helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
                  "--timeout", "3m", "-f", write_values(f"{pool.name}-coverage", fixed))
+        joined = None
         with FleetWatcher(extract=members_of_pool) as members:
-            joined = None
             while joined is None and time.monotonic() < t0 + 120:
                 joined = next((t for t, snap in members.samples if t >= t0 and any(
-                    v == pool.backends and k.startswith("l2-a/") for k, v in snap.items() if v is not None)), None)
+                    v == RELAY_REPLICAS and k.endswith(reached_pod[-5:]) for k, v in snap.items() if v is not None)), None)
                 time.sleep(1)
         if joined is None:
-            raise L2Error("coverage: the pool did not join the region-a replicas")
+            raise L2Error(f"coverage: the pool's relays did not join {reached_pod}")
         time.sleep(max(0, joined + 10 - time.monotonic()))
-        early = {pod: gauge(pod) for pod in a_pods}
+        early = gauge(reached_pod)
         reported = None
         deadline = joined + 75
         while time.monotonic() < deadline and reported is None:
-            if all(gauge(pod) == 1 for pod in a_pods):
+            if gauge(reached_pod) == len(others):
                 reported = time.monotonic()
             else:
                 time.sleep(2)
-        cov = coverage_entry(debug_state(a_cluster, a_pods[0]), pool_id)
+        cov = coverage_entry(debug_state(a_cluster, reached_pod), pool_id)
         missing_ids = [m["stargate_id"] for m in cov.get("missing", [])]
-        print(f"  pool joined region a at 0s (only region-a seeds, {b_ids} never reached); gauge at 10 s: {early}; "
-              f"gauge == 1 on every region-a replica at "
-              f"{(reported - joined) if reported else float('nan'):.1f}s; /debug/state missing: {missing_ids}, "
-              f"reached {cov.get('reached')} of {cov.get('listed')}")
-        if any(v != 0 for v in early.values()) and not operators_mode():
-            # Operator mode: the transport Deployment rolls instead of the pool joining from nothing,
-            # so the pool never left and "inside the grace of the join" is not defined; the value is
-            # printed above, not asserted.
+        print(f"  the relays reached only {reached_pod} (joined at 0s; {others} never reached by them); gauge at 10 s: "
+              f"{early}; gauge == {len(others)} at {(reported - joined) if reported else float('nan'):.1f}s; "
+              f"/debug/state missing: {missing_ids}, reached {cov.get('reached')} of {cov.get('listed')}")
+        if early != 0 and not operators_mode():
+            # Operator mode: the Deployments roll instead of the pool joining from nothing, so
+            # "inside the grace of the join" is not defined; the value is printed above, not asserted.
             problems.append(f"the gauge was already nonzero inside the grace: {early}")
         if reported is None:
-            problems.append("pool_coverage_missing_stargates never reached 1 within 75 s")
-        if sorted(missing_ids) != sorted(b_ids):
-            problems.append(f"/debug/state missing {missing_ids}, expected {b_ids}")
+            problems.append(f"pool_coverage_missing_stargates never reached {len(others)} within 75 s")
+        if sorted(missing_ids) != sorted(others):
+            problems.append(f"/debug/state missing {missing_ids}, expected {others}")
+        # The proxies' tunnels reach every replica: where no relay announced the pool it is a split.
+        splits = {}
+        t_split = time.monotonic()
+        while time.monotonic() < joined + 150 and len(splits) < len(other_replicas):
+            for c, pod in other_replicas:
+                kinds = split_kinds(c, pod)
+                if "tunnels_without_announcement" in kinds:
+                    splits.setdefault(pod, time.monotonic() - joined)
+            time.sleep(3)
+        print(f"  tunnels_without_announcement reported (s after the join, split grace 60 s): "
+              f"{ {f'{k[-5:]}': round(v, 1) for k, v in splits.items()} }")
+        if len(splits) != len(other_replicas):
+            problems.append(f"the pool was not reported as a tunnels_without_announcement split on "
+                            f"{[p_[-5:] for _, p_ in other_replicas if p_ not in splits]}")
+        for c, pod in other_replicas:
+            if pod not in splits:
+                continue
+            # not routed there: the other replicas hold the proxies' tunnels and no announcement
+            with forward(c.context, pod, [9090]) as ports:
+                body = http_get(f"http://127.0.0.1:{ports[9090]}/metrics")
+            members_here = metric_series(body, "pool_members").get(pool_id, 0)
+            if members_here:
+                problems.append(f"{pod}: {members_here} relay member(s), expected none")
     finally:
         if operators_mode():
             install_pylon_operator(pool, imgs)
@@ -4577,26 +4648,26 @@ def scenario_coverage(args) -> None:
                  "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
     t1 = time.monotonic()
     cleared = None
-    while time.monotonic() < t1 + 90 and cleared is None:
-        # Cleared means the pool is back and covered: a present series at exactly 0 on every
-        # region-a replica (a missing series is also what a pool that has not rejoined looks
-        # like), the pool is a member on the region-b replica again, and /debug/state shows
-        # every listed replica reached.
+    while time.monotonic() < t1 + 120 and cleared is None:
+        # Cleared means the pool is back and covered: a present series at exactly 0 on the replica
+        # the relays always reached, a relay member on every replica, /debug/state shows every listed
+        # replica reached, and no split is reported on any replica.
         try:
-            if (all(gauge(pod) == 0 for pod in a_pods)
-                    and fleet_metric_on(b_cluster, members_of_pool) == pool.backends
-                    and coverage_clear(coverage_entry(debug_state(a_cluster, a_pods[0]), pool_id))):
+            if (gauge(reached_pod) == 0
+                    and all(v == RELAY_REPLICAS for v in fleet_metric(members_of_pool).values())
+                    and coverage_clear(coverage_entry(debug_state(a_cluster, reached_pod), pool_id))
+                    and all(not split_kinds(c, pod) for c, pod in [(a_cluster, reached_pod), *other_replicas])):
                 cleared = time.monotonic() - t1
         except Exception:  # noqa: BLE001 - a probe failing while the pool restarts is not a result
             pass
         if cleared is None:
             time.sleep(2)
-    print(f"  discovery seed restored: gauge back to 0 (series present), pool a member on the region-b "
-          f"replica again and every listed replica reached, "
+    print(f"  discovery seed restored: gauge back to 0 (series present), a relay member on every replica, every "
+          f"listed replica reached, no split, "
           f"{cleared if cleared is not None else float('nan'):.1f}s after the helm upgrade returned")
     if cleared is None:
-        problems.append("coverage did not clear after the discovery seed was restored (gauge 0 present, member "
-                        "on region b, /debug/state reached == listed)")
+        problems.append("coverage did not clear after the discovery seed was restored (gauge 0 present, relay "
+                        "member on every replica, /debug/state reached == listed, no split)")
     if problems:
         for p_ in problems:
             print("FAIL", p_)

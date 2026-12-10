@@ -46,7 +46,10 @@
 //!   region and pool). The legacy path adds nothing.
 //! - D-PXY-08 (SRD PXY-14): on the pool path, with the Dynamo dialect, the engine gets
 //!   `x-dynamo-session-id` from the conversation key when the caller sent no session key
-//!   (`engine_session_id`). The legacy path forwards session headers as before.
+//!   (`engine_session_id`). With a declared session header (`--l2-session-header`, none by
+//!   default) the engine also gets the session key in that header for its own router
+//!   (`crate::l2::SessionHeader`); Pylon never picks an engine replica. The legacy path forwards
+//!   session headers as before.
 //!
 //! Design note (D-API-10): the queue-mismatch refusal on the pool path is the OpenAI error object
 //! with code `queue_estimate_mismatch`; the expected and local queue times that the legacy
@@ -108,6 +111,7 @@ use tracing::{Instrument, Span, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use super::backend::{self, DEFAULT_PRIORITY_CEILING, UpstreamBackend};
+use crate::l2::SessionHeader;
 use crate::output_token_parser::{ExactOutputUpdate, OutputTokenParser};
 use crate::queue_admission::{
     PylonQueueMismatchRetryConfig, QueueAdmissionDecision, QueueTrackedRequestGuard,
@@ -235,6 +239,10 @@ pub struct TunnelForwardingConfig {
     /// that answered, not the literal path Stargate asked for.
     pub upstream_health_paths: UpstreamHealthPaths,
     pub metrics: Option<Arc<PylonMetrics>>,
+    /// The pool path's session header (D-PXY-08, `--l2-session-header`): the header the pool
+    /// declares for its backend's router, which Pylon fills with the session key. `None` (the
+    /// default) adds nothing. Ignored on the legacy path.
+    pub session_header: Option<SessionHeader>,
     #[cfg(test)]
     pub webtransport_stream_header_wait_tx: Option<flume::Sender<()>>,
 }
@@ -255,6 +263,7 @@ impl Default for TunnelForwardingConfig {
             priority_ceiling: DEFAULT_PRIORITY_CEILING,
             upstream_health_paths: UpstreamHealthPaths::default(),
             metrics: None,
+            session_header: None,
             #[cfg(test)]
             webtransport_stream_header_wait_tx: None,
         }
@@ -294,6 +303,8 @@ pub(super) struct TunnelServerApp {
     pub(super) priority_ceiling: u32,
     pub(super) upstream_health_paths: UpstreamHealthPaths,
     pub(super) metrics: Option<Arc<PylonMetrics>>,
+    /// The pool path's session header; see [`TunnelForwardingConfig::session_header`].
+    pub(super) session_header: Option<SessionHeader>,
     /// The tunnel path this app serves; [`TunnelPath::Legacy`] unless built for pool-link.
     pub(super) path: TunnelPath,
     #[cfg(test)]
@@ -328,6 +339,7 @@ impl TunnelServerApp {
             priority_ceiling: forwarding.priority_ceiling,
             upstream_health_paths: forwarding.upstream_health_paths,
             metrics: forwarding.metrics,
+            session_header: forwarding.session_header,
             path: TunnelPath::Legacy,
             #[cfg(test)]
             webtransport_stream_header_wait_tx: forwarding.webtransport_stream_header_wait_tx,
@@ -1362,6 +1374,13 @@ async fn send_upstream_request(
                     session_id,
                 );
             }
+        }
+        // D-PXY-08 (SRD PXY-14): an OpenAI HTTP pool hands the session key to its backend's
+        // router in the header it declares; Pylon never picks a replica itself.
+        if app.pool_link()
+            && let Some(session_header) = &app.session_header
+        {
+            session_header.apply(request_headers, &mut upstream_headers);
         }
         // D-SG-02 (SRD ING-05): the engine gets the trace context of Pylon's upstream span, a child of
         // the `traceparent` Stargate sent; with no tracing configured the incoming header passes
@@ -3453,6 +3472,97 @@ mod tests {
             assert_eq!(seen[1]["x-dynamo-session-id"], "ck1:0123456789abcdef");
             assert!(!seen[2].contains_key("x-dynamo-session-id"));
             assert_eq!(seen[2]["x-session-id"], "caller-session");
+        }
+        upstream.shutdown().await;
+    }
+
+    // D-PXY-08 (SRD PXY-14): the declared session header carries the session key on the pool
+    // path only, for every route (the /v1/messages allowlist included), never for a health probe,
+    // and nothing is added without a declared header.
+    #[tokio::test]
+    async fn the_declared_session_header_carries_the_session_key_on_the_pool_path() {
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<(String, HeaderMap)>::new()));
+        let record = |seen: Arc<parking_lot::Mutex<Vec<(String, HeaderMap)>>>,
+                      path: &'static str| {
+            move |headers: HeaderMap| {
+                seen.lock().push((path.to_owned(), headers));
+                async { "{}" }
+            }
+        };
+        let upstream = TestHttpServer::spawn(
+            Router::new()
+                .route("/v1/decisions", post(record(seen.clone(), "/v1/decisions")))
+                .route("/v1/messages", post(record(seen.clone(), "/v1/messages")))
+                .route(
+                    "/health",
+                    axum::routing::get(record(seen.clone(), "/health")),
+                ),
+        )
+        .await;
+        let (app, _observations) = observed_app(upstream.as_str());
+        let mut with_header = app.clone();
+        with_header.session_header =
+            Some(crate::l2::SessionHeader::parse("x-user-session").unwrap());
+        // Passthrough: the Dynamo dialect's own session header stays out of the picture.
+        with_header.upstream_backend = UpstreamBackend::Passthrough;
+        let body = br#"{"questions":[]}"#.as_slice();
+        let request = |path: &str, session: Option<&'static str>| {
+            let mut request = observed_request(path);
+            request.headers.insert(
+                "x-stargate-conversation-key",
+                HeaderValue::from_static("ck1:0123456789abcdef"),
+            );
+            if let Some(session) = session {
+                request
+                    .headers
+                    .insert("x-session-id", HeaderValue::from_static(session));
+            }
+            request
+        };
+        answer(
+            with_header.clone(),
+            TunnelPath::Legacy,
+            request("/v1/decisions", None),
+            body,
+        )
+        .await;
+        answer(
+            with_header.clone(),
+            TunnelPath::PoolLink,
+            request("/v1/decisions", None),
+            body,
+        )
+        .await;
+        answer(
+            with_header.clone(),
+            TunnelPath::PoolLink,
+            request("/v1/messages", Some("caller-session")),
+            body,
+        )
+        .await;
+        let mut health = request("/health", None);
+        health.method = Method::GET;
+        answer(with_header, TunnelPath::PoolLink, health, &[]).await;
+        answer(
+            app,
+            TunnelPath::PoolLink,
+            request("/v1/decisions", None),
+            body,
+        )
+        .await;
+        {
+            let seen = seen.lock();
+            assert_eq!(seen.len(), 5, "{seen:?}");
+            assert!(!seen[0].1.contains_key("x-user-session"), "legacy path");
+            assert_eq!(seen[1].1["x-user-session"], "ck1:0123456789abcdef");
+            assert_eq!(seen[2].0, "/v1/messages");
+            assert_eq!(seen[2].1["x-user-session"], "caller-session");
+            assert_eq!(seen[3].0, "/health");
+            assert!(!seen[3].1.contains_key("x-user-session"), "health probe");
+            assert!(!seen[4].1.contains_key("x-user-session"), "none declared");
+            for (_, headers) in seen.iter() {
+                assert!(!headers.contains_key("x-stargate-conversation-key"));
+            }
         }
         upstream.shutdown().await;
     }

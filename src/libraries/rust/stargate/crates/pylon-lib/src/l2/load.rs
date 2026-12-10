@@ -13,11 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pylon's load source for the relay role: this replica's share of each model, read from the
-//! runtime state that Pylon's stats collector and queue admission keep (SDD 3.6, D-PRL-05,
-//! D-PRL-08; SDD 3.5, D-PXY-03, D-PXY-04).
+//! Pylon's load source for the accounting feed: this replica's accounting of each declared model,
+//! read from the runtime state that Pylon's stats collector and queue admission keep (SDD 3.5,
+//! D-PXY-15, D-PXY-03, D-PXY-04; SDD 3.6, D-PRL-05, D-PRL-08).
 //!
 //! Implements:
+//! - D-PXY-15 (SRD PXY-07, PRL-07, PRL-10): the feed reports, per model, the requests queued and
+//!   in flight by phase, the token rates, the queue-time estimates by priority, the admission
+//!   state, the readiness and the max engine concurrency as this replica sees it. pool-link's
+//!   `feed::FeedServer` reads it for every report on every relay connection, at most once per
+//!   coalescing window (50 ms) and once per heartbeat (1 s).
 //! - D-PRL-05 (SRD PRL-07, PRL-09): the load is the proxy's own accounting. Pylon's stats
 //!   collector (request observations, the engine stats stream when present, KV polling) and its
 //!   queue tracking write every model's stats into `PylonRuntimeState`; the legacy registration
@@ -38,40 +43,90 @@
 //!   `active`) and `hard_full` otherwise (a model whose generation is not admitted answers
 //!   every request with a `model_generation_unavailable` refusal).
 //!
-//! The relay role reports every declared model as `draining` during the replica's shutdown
-//! (D-PRL-02); this source does not need to.
+//! Only the models the pool declaration names are reported ([`DeclaredModels`]): the relay
+//! combines the declared models, and a proxy entry lists what its pool announces, as the Dynamo
+//! frontend's feed does. Without a declaration (none yet, or deleted) nothing is reported.
+//!
+//! The feed server reports every model as `draining` during the replica's shutdown
+//! (`FeedServer::set_draining`, D-PXY-06); this source does not need to.
+//!
+//! Compatibility kept: the trait is pool-link's `feed::LoadSource`, the one the embedded relay
+//! role read (`control::LoadSource` before tunnel protocol 4), so the conversion is unchanged.
 //!
 //! Design note (D-PXY-03): `new_full` is never reported. Pylon cannot tell new conversations
 //! from continuing turns, and refusing only one of them is a pool-level decision (D-SG-12) that
 //! its per-request queue check does not make.
 
+use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dynamo_pool_link::feed::LoadSource;
 use dynamo_pool_link::state::{Admission, LegacyModelStats, LegacyStatus, ModelStatus, PoolShare};
+use parking_lot::RwLock;
 use stargate_proto::pb::{InferenceServerStatus, ModelStats};
 
 use crate::runtime_state::PylonRuntimeState;
 
-// D-PRL-05 (SRD PRL-07, PRL-09): Pylon's accounting is the load it reports.
-/// The relay role's [`LoadSource`] over Pylon's runtime state.
+// D-PXY-15 (SRD PXY-07, PRL-07): the feed reports what the pool declares.
+/// The model names the pool declaration names now; empty while there is none. Cheap to clone;
+/// clones share the set. The declaration watcher replaces it; the load source reads it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DeclaredModels(Arc<RwLock<BTreeSet<String>>>);
+
+impl DeclaredModels {
+    /// A set holding `names`.
+    pub(crate) fn new(names: impl IntoIterator<Item = String>) -> Self {
+        Self(Arc::new(RwLock::new(names.into_iter().collect())))
+    }
+
+    /// Replaces the set; returns whether it changed.
+    pub(crate) fn replace(&self, names: impl IntoIterator<Item = String>) -> bool {
+        let names: BTreeSet<String> = names.into_iter().collect();
+        let mut current = self.0.write();
+        if *current == names {
+            return false;
+        }
+        *current = names;
+        true
+    }
+
+    /// The names, sorted.
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.0.read().iter().cloned().collect()
+    }
+
+    fn contains(&self, model: &str) -> bool {
+        self.0.read().contains(model)
+    }
+}
+
+// D-PRL-05 (SRD PRL-07, PRL-09), D-PXY-15 (SRD PXY-07): Pylon's accounting is the load the feed
+// reports.
+/// The feed's [`LoadSource`] over Pylon's runtime state, limited to the declared models.
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeLoadSource {
     runtime_state: PylonRuntimeState,
+    declared: DeclaredModels,
 }
 
 impl RuntimeLoadSource {
-    pub(crate) fn new(runtime_state: PylonRuntimeState) -> Self {
-        Self { runtime_state }
+    pub(crate) fn new(runtime_state: PylonRuntimeState, declared: DeclaredModels) -> Self {
+        Self {
+            runtime_state,
+            declared,
+        }
     }
 }
 
 impl LoadSource for RuntimeLoadSource {
     fn shares(&self) -> Vec<PoolShare> {
         let observed_at = unix_ms(SystemTime::now());
-        self.runtime_state
+        let mut shares: Vec<PoolShare> = self
+            .runtime_state
             .advertised_models()
             .into_iter()
+            .filter(|(model, _)| self.declared.contains(model))
             .map(|(model, registration)| {
                 let status = InferenceServerStatus::try_from(registration.status)
                     .unwrap_or(InferenceServerStatus::Unknown);
@@ -82,7 +137,10 @@ impl LoadSource for RuntimeLoadSource {
                     observed_at,
                 )
             })
-            .collect()
+            .collect();
+        // A stable order, so equal accounting is an equal report.
+        shares.sort_by(|a, b| a.model.cmp(&b.model));
+        shares
     }
 }
 
@@ -173,7 +231,8 @@ mod tests {
                 ..CurrentModelStats::default()
             },
         );
-        let shares = RuntimeLoadSource::new(runtime_state.clone()).shares();
+        let declared = DeclaredModels::new(["model-a".to_owned()]);
+        let shares = RuntimeLoadSource::new(runtime_state.clone(), declared.clone()).shares();
         assert_eq!(shares.len(), 1);
         let share = &shares[0];
         assert_eq!(share.model, "model-a");
@@ -199,16 +258,50 @@ mod tests {
 
         // An inactive replica refuses every request.
         runtime_state.set_status(InferenceServerStatus::Inactive);
-        let shares = RuntimeLoadSource::new(runtime_state).shares();
+        let shares = RuntimeLoadSource::new(runtime_state, declared).shares();
         assert_eq!(shares[0].status, Some(ModelStatus::Inactive));
         assert_eq!(shares[0].admission, Some(Admission::HardFull));
     }
 
-    // Models still being brought up are not advertised, so they publish no share; the relay role
-    // then reports them as unknown, which Stargate does not offer.
+    // Models still being brought up are not advertised, so they publish no share; the relay
+    // then reports them as unknown for this replica, which Stargate does not offer.
     #[test]
     fn unpublished_models_have_no_share() {
         let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
-        assert!(RuntimeLoadSource::new(runtime_state).shares().is_empty());
+        let declared = DeclaredModels::new(["model-a".to_owned()]);
+        assert!(
+            RuntimeLoadSource::new(runtime_state, declared)
+                .shares()
+                .is_empty()
+        );
+    }
+
+    // D-PXY-15 (SRD PXY-07, PRL-07): only declared models are reported; without a declaration,
+    // nothing; a changed declaration is read at the next report.
+    #[test]
+    fn only_declared_models_are_reported() {
+        let runtime_state = PylonRuntimeState::new(
+            InferenceServerStatus::Active,
+            &["model-a".to_owned(), "model-b".to_owned()],
+        );
+        let declared = DeclaredModels::default();
+        let source = RuntimeLoadSource::new(runtime_state, declared.clone());
+        assert!(source.shares().is_empty(), "no declaration, no report");
+        assert!(declared.replace(["model-b".to_owned(), "model-c".to_owned()]));
+        let models: Vec<String> = source
+            .shares()
+            .into_iter()
+            .map(|share| share.model)
+            .collect();
+        assert_eq!(models, ["model-b"]);
+        assert!(!declared.replace(["model-c".to_owned(), "model-b".to_owned()]));
+        assert!(declared.replace(["model-a".to_owned(), "model-b".to_owned()]));
+        let models: Vec<String> = source
+            .shares()
+            .into_iter()
+            .map(|share| share.model)
+            .collect();
+        assert_eq!(models, ["model-a", "model-b"]);
+        assert_eq!(declared.names(), ["model-a", "model-b"]);
     }
 }

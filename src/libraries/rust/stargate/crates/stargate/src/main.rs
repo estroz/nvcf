@@ -446,6 +446,16 @@ struct Args {
         env = "STARGATE_ALLOW_UNAUTHENTICATED_POOLS"
     )]
     allow_unauthenticated_pools: bool,
+    /// Test environments only (SDD D-SEC-07): accept every model a known pool announces,
+    /// without its namespace's `models` allowlist in the issuer registry. Identities, rights
+    /// and routing keys are still checked. Logs a warning at startup; rejected by
+    /// `--production-config-check`. Has no effect without `--issuer-registry-path`.
+    #[arg(
+        long,
+        default_value_t = false,
+        env = "STARGATE_ALLOW_UNDECLARED_MODELS"
+    )]
+    allow_undeclared_models: bool,
     /// Require the LLM Gateway's bearer token (audience `stargate-ingress`) on
     /// `/v1/` routes. Requires `--issuer-registry-path`.
     #[arg(long, default_value_t = false, env = "STARGATE_REQUIRE_UPSTREAM_AUTH")]
@@ -453,8 +463,8 @@ struct Args {
     /// Refuse to start with insecure or development-only settings: open or
     /// missing pool authentication, a plaintext worker-auth endpoint or JWKS
     /// URL, an unauthenticated ingress, `--quic-insecure`, a self-signed
-    /// reverse listener certificate, plaintext remote Watch URLs or
-    /// development peer forwarding.
+    /// reverse listener certificate, plaintext remote Watch URLs,
+    /// development peer forwarding or `--allow-undeclared-models`.
     #[arg(
         long,
         default_value_t = false,
@@ -1286,14 +1296,21 @@ mod tests {
             "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth \
              --quic-insecure --allow-insecure-remote-watch-http --enable-dev-peer-forwarding \
              --backend-connectivity reverse --reverse-tunnel-listen-addr 127.0.0.1:0 \
-             --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051",
+             --allow-unauthenticated-pools --worker-auth-endpoint http://gateway:50051 \
+             --allow-undeclared-models",
         );
         let violations = super::startup::production_config_violations(&insecure);
-        assert_eq!(violations.len(), 6, "{violations:?}");
+        assert_eq!(violations.len(), 7, "{violations:?}");
         assert!(
             violations
                 .iter()
                 .any(|v| v.contains("--allow-unauthenticated-pools"))
+        );
+        // D-SEC-07 (SRD PSA-11): the model allowlist's escape hatch is rejected too.
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("--allow-undeclared-models"))
         );
         assert!(violations.iter().any(|v| v.contains("https://")));
 
@@ -1308,6 +1325,27 @@ mod tests {
              --require-upstream-auth",
         );
         assert!(super::startup::production_config_violations(&legacy_only).is_empty());
+    }
+
+    // D-SEC-07 (SRD PSA-11): the escape hatch is off by default, set by flag or environment,
+    // and alone it fails the production check.
+    #[test]
+    fn allow_undeclared_models_flag_and_production_check() {
+        assert!(!parse_args("").allow_undeclared_models);
+        let args = parse_args("--allow-undeclared-models");
+        assert!(args.allow_undeclared_models);
+        let secure = "--issuer-registry-path /etc/stargate/issuers.yaml --require-upstream-auth";
+        super::startup::check_production_config(&parse_args(secure)).expect("secure config passes");
+        let error = super::startup::check_production_config(&parse_args(&format!(
+            "{secure} --allow-undeclared-models"
+        )))
+        .unwrap_err();
+        assert_error_contains(&error, "--allow-undeclared-models");
+        let help = <Args as clap::CommandFactory>::command()
+            .get_arguments()
+            .find(|arg| arg.get_id() == "allow_undeclared_models")
+            .and_then(|arg| arg.get_env().map(|env| env.to_string_lossy().into_owned()));
+        assert_eq!(help.as_deref(), Some("STARGATE_ALLOW_UNDECLARED_MODELS"));
     }
 
     // D-SEC-04 (SRD PSA-03): the registry flag builds the fail-closed pool

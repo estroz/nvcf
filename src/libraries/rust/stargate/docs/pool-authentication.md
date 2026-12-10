@@ -42,6 +42,7 @@ PSA-13, SEC-L2-01, DSC-10, SVC-02, SVC-09.
 | `--pool-expiry-close-grace-ms` | `STARGATE_POOL_EXPIRY_CLOSE_GRACE_MS` | `30000` | Longest time an expired pool tunnel keeps serving requests already on it; `1` to `300000` |
 | `--require-upstream-auth` | `STARGATE_REQUIRE_UPSTREAM_AUTH` | `false` | Requires the gateway token on every route except the probes; needs the registry |
 | `--allow-unauthenticated-pools` | `STARGATE_ALLOW_UNAUTHENTICATED_POOLS` | `false` | Development only: accept pools without a credential when no authenticator is configured |
+| `--allow-undeclared-models` | `STARGATE_ALLOW_UNDECLARED_MODELS` | `false` | Test environments only: accept every model a known pool announces, without its namespace's `models` allowlist ([Model Allowlist Escape Hatch](#model-allowlist-escape-hatch)) |
 | `--production-config-check` | `STARGATE_PRODUCTION_CONFIG_CHECK` | `false` | Refuses to start with insecure settings |
 
 `--worker-auth-endpoint` and its secrets options keep their meaning. An
@@ -117,6 +118,20 @@ clusters:
 Allowlists fail closed (D-SEC-07). For `models` and `routing_keys`, an absent
 key allows nothing, `["*"]` allows everything, and any other list allows
 exactly its entries. In `routing_keys`, `""` stands for unscoped traffic.
+
+### Model Allowlist Escape Hatch
+
+`--allow-undeclared-models` (env `STARGATE_ALLOW_UNDECLARED_MODELS`, SDD 4.7
+D-SEC-07, Q-05) is for test environments that do not want to list every model
+in the registry. With it, every pool principal allows every model, as if each
+namespace declared `models: ["*"]`: a known pool may announce any model and
+nothing is counted as `undeclared`. Everything else is still checked: the
+issuer, the identity (an unknown namespace or service account is refused as
+`unknown_identity`), its rights and its routing key. Startup logs a warning,
+and `--production-config-check` rejects the flag. It has no effect without
+`--issuer-registry-path` (legacy worker tokens carry no model allowlist).
+To allow any model in one namespace only, declare `models: ["*"]` there
+instead; that is allowed in production.
 
 The registration and handshake carry no announced routing key, so a
 connection binds to the namespace's single declared routing key. A namespace
@@ -363,7 +378,8 @@ labels.
 - the reverse tunnel listener has no `--tls-cert-path` (self-signed
   certificate);
 - `--allow-insecure-remote-watch-http` is set;
-- `--enable-dev-peer-forwarding` is set.
+- `--enable-dev-peer-forwarding` is set;
+- `--allow-undeclared-models` is set (D-SEC-07).
 
 ## JWT Library
 

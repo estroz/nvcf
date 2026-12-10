@@ -559,6 +559,12 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
             !args.require_upstream_auth,
             "--require-upstream-auth requires --issuer-registry-path"
         );
+        if args.allow_undeclared_models {
+            warn!(
+                "--allow-undeclared-models has no effect without --issuer-registry-path: there \
+                 is no model allowlist to bypass"
+            );
+        }
         return Ok(None);
     };
     let registry = IssuerRegistry::load_with(
@@ -580,6 +586,13 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         clock,
     ));
     let metrics = AuthRefusalMetrics::new();
+    // D-SEC-07 (SRD PSA-11): the test escape hatch is loud.
+    if args.allow_undeclared_models {
+        warn!(
+            "--allow-undeclared-models is set: pools may announce any model, without their \
+             namespace's models allowlist (test environments only)"
+        );
+    }
     let upstream = args.require_upstream_auth.then(|| {
         Arc::new(UpstreamAuthenticator::new(
             verifier.clone(),
@@ -590,7 +603,8 @@ pub(super) async fn issuer_auth_from_args(args: &Args) -> Result<Option<IssuerAu
         projected: Arc::new(
             ProjectedTokenAuthenticator::new(verifier, metrics.clone())
                 .with_revalidation_interval(millis(args.pool_revalidation_interval_ms))
-                .with_expiry_close_grace(millis(args.pool_expiry_close_grace_ms)),
+                .with_expiry_close_grace(millis(args.pool_expiry_close_grace_ms))
+                .with_allow_undeclared_models(args.allow_undeclared_models),
         ),
         upstream,
         metrics,
@@ -637,6 +651,13 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
     }
     if args.enable_dev_peer_forwarding {
         violations.push("--enable-dev-peer-forwarding is development-only");
+    }
+    // D-SEC-07 (SRD PSA-11): the model allowlist's test escape hatch never runs in production.
+    if args.allow_undeclared_models {
+        violations.push(
+            "--allow-undeclared-models accepts every model a known pool announces, without the \
+             namespace's models allowlist",
+        );
     }
     violations
 }

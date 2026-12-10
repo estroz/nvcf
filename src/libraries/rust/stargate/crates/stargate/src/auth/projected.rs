@@ -35,6 +35,12 @@
 //!   travel in the [`PoolPrincipal`] and are refreshed on every
 //!   revalidation; [`bind_registration_update`] drops undeclared models and
 //!   overrides any cluster claim with the pool ID.
+//! - D-SEC-07 (SRD PSA-11), test escape hatch: with
+//!   [`ProjectedTokenAuthenticator::with_allow_undeclared_models`]
+//!   (`--allow-undeclared-models`) every principal allows every model, so a
+//!   known pool may announce any model without the namespace's `models` list.
+//!   Identities, rights and routing keys are still checked. Startup logs a
+//!   warning and `--production-config-check` rejects the flag.
 //!
 //! Pod name and UID never form part of the identity; the pod name is kept for
 //! audit only (PSA-08).
@@ -547,6 +553,8 @@ pub struct ProjectedTokenAuthenticator {
     metrics: Arc<AuthRefusalMetrics>,
     revalidation_interval: Duration,
     expiry_close_grace: Duration,
+    /// Test escape hatch (D-SEC-07): every principal allows every model.
+    allow_undeclared_models: bool,
 }
 
 impl ProjectedTokenAuthenticator {
@@ -559,6 +567,7 @@ impl ProjectedTokenAuthenticator {
             metrics,
             revalidation_interval: DEFAULT_REVALIDATION_INTERVAL,
             expiry_close_grace: DEFAULT_EXPIRY_CLOSE_GRACE,
+            allow_undeclared_models: false,
         }
     }
 
@@ -573,6 +582,27 @@ impl ProjectedTokenAuthenticator {
     pub fn with_revalidation_interval(mut self, interval: Duration) -> Self {
         self.revalidation_interval = interval.min(MAX_REVALIDATION_INTERVAL);
         self
+    }
+
+    // D-SEC-07 (SRD PSA-11): the test escape hatch `--allow-undeclared-models`.
+    /// With `allow`, every principal this authenticator builds or revalidates
+    /// allows every model ([`AllowList::All`]), whatever its namespace
+    /// declares; identities, rights and routing keys are checked as usual.
+    /// For test environments only: the production configuration check rejects
+    /// the flag that sets it.
+    pub fn with_allow_undeclared_models(mut self, allow: bool) -> Self {
+        self.allow_undeclared_models = allow;
+        self
+    }
+
+    /// The models a principal under `policy` may announce: the namespace's
+    /// list, or every model with the escape hatch.
+    fn allowed_models(&self, policy: &NamespacePolicy) -> Arc<AllowList> {
+        if self.allow_undeclared_models {
+            Arc::new(AllowList::All)
+        } else {
+            policy.models.clone()
+        }
     }
 
     /// The shared verifier.
@@ -624,7 +654,7 @@ impl ProjectedTokenAuthenticator {
             region: verified.cluster.config.region.clone(),
             scopes: verified.cluster.config.scopes.clone(),
             rights: rights.clone(),
-            allowed_models: policy.models.clone(),
+            allowed_models: self.allowed_models(policy),
             allowed_routing_keys: policy.routing_keys.clone(),
             routing_key: routing_key.clone(),
             expires_at: verified.expires_at,
@@ -695,7 +725,7 @@ impl ProjectedTokenAuthenticator {
             return Err(refuse(AuthRefusalReason::RoutingKeyRevoked));
         }
         Ok(Arc::new(PoolPrincipal {
-            allowed_models: policy.models.clone(),
+            allowed_models: self.allowed_models(policy),
             allowed_routing_keys: policy.routing_keys.clone(),
             registry_revision: snapshot.revision,
             ..principal.clone()

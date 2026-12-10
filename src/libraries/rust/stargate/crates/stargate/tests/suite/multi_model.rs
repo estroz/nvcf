@@ -83,6 +83,7 @@ async fn multi_model_single_instance() {
     handle.wait_for_shutdown(Duration::from_secs(5)).await;
 }
 
+// D-SG-09 (SRD SEL-01): a request reaches only a pool that serves its exact model.
 #[tokio::test]
 async fn multiple_instances_different_models() {
     init_crypto();

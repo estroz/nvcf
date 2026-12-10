@@ -53,6 +53,8 @@ pub(super) async fn handle_reverse_handshake(
         .await
         .context("accept handshake stream")?;
 
+    // D-SG-17 (SRD SEC-L2-08): pool-link's `read_handshake` refuses a handshake over its 64 KiB
+    // cap from the segment table, before reading the rest; the connection is then dropped.
     let handshake = stargate_protocol::read_handshake(&mut quinn_recv)
         .await
         .context("read handshake message")?;

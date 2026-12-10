@@ -183,6 +183,8 @@ impl ReplicaShares {
     }
 
     // D-SG-07 (SRD SEL-04): stale counts as missing; D-SG-23 (SRD MDL-07): drains.
+    // D-SG-09 (SRD SEL-01): a pool replica reports a model ready only with a fresh `active`
+    // status (a missing, stale, `inactive` or self-`draining` status is not ready).
     /// The stats this replica offers for `model` at `now`, or `None` when it must not take
     /// requests for it: no share, stale or non-ready status, stale stats, unknown load counters,
     /// or the pool past its drain deadline. A replica reporting `draining` is offered only while
@@ -376,6 +378,7 @@ mod tests {
     }
 
     // D-SG-07 (SRD SEL-04): a value older than the window is missing, never zero.
+    // D-SG-09 (SRD SEL-01): a model whose status is stale is not ready, so not a candidate.
     #[test]
     fn stale_values_are_missing_not_zero() {
         let mut shares = ReplicaShares::new(FRESHNESS);
@@ -446,8 +449,55 @@ mod tests {
         assert_eq!(shares.routable_stats("m", receipt.at, None), None);
     }
 
+    // D-SG-09 (SRD SEL-01): only a fresh `active` status makes a model ready: `inactive`, no
+    // status and a status the pool never reported are all not routable, and the registration
+    // update then lists the model inactive (registered, not a candidate).
+    #[test]
+    fn only_an_active_status_makes_a_model_routable() {
+        let mut shares = ReplicaShares::new(FRESHNESS);
+        let receipt = Receipt::now();
+        let models = announced(&["on", "off", "unset", "silent"]);
+        let mut inactive = active("off", 1);
+        inactive.status = Some(ModelStatus::Inactive);
+        let mut unset = active("unset", 1);
+        unset.status = None;
+        shares.apply(
+            &update(vec![active("on", 1), inactive, unset], None),
+            &models,
+            receipt,
+        );
+        assert!(shares.routable_stats("on", receipt.at, None).is_some());
+        for model in ["off", "unset", "silent"] {
+            assert_eq!(
+                shares.routable_stats(model, receipt.at, None),
+                None,
+                "{model}"
+            );
+        }
+        let registration = shares.registration_update(
+            &ReplicaIdentity {
+                pool_id: "pool",
+                replica_id: "replica",
+                url: "quic://127.0.0.1:1",
+            },
+            &models,
+            receipt.at,
+            None,
+        );
+        let status = |model: &str| registration.models[model].status;
+        assert_eq!(status("on"), InferenceServerStatus::Active as i32);
+        for model in ["off", "unset", "silent"] {
+            assert_eq!(
+                status(model),
+                InferenceServerStatus::Inactive as i32,
+                "{model}"
+            );
+        }
+    }
+
     // D-SG-23 (SRD MDL-07): a draining replica serves only while its pool drains, and nothing
     // after the deadline.
+    // D-SG-09 (SRD SEL-01): the replica-draining half of eligibility.
     #[test]
     fn draining_status_follows_the_pool_drain() {
         let mut shares = ReplicaShares::new(FRESHNESS);

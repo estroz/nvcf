@@ -362,6 +362,7 @@ async fn routing_key_header_routes_to_correct_backend() {
 }
 
 /// A request with a routing key that has no registered backends returns 404.
+// D-SG-09 (SRD SEL-01): a pool with another routing key is not a candidate.
 #[tokio::test]
 async fn wrong_routing_key_returns_404_no_eligible_candidates() {
     init_crypto();
@@ -472,6 +473,7 @@ async fn different_routing_keys_isolate_backends() {
 
 /// A request without `x-routing-key` does NOT match backends registered under
 /// a non-None routing key, returning 404.
+// D-SG-09 (SRD SEL-01): a keyed pool is not a candidate for a request without a routing key.
 #[tokio::test]
 async fn omitted_routing_key_does_not_match_keyed_backend() {
     init_crypto();

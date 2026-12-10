@@ -48,6 +48,11 @@ const ROUTING_RETRY_SLEEP_MIN_MS: u64 = 1;
 const ROUTING_RETRY_SLEEP_MAX_MS: u64 = 10;
 const ROUTING_RETRY_MAX_WAIT_MS: u64 = 60_000;
 
+// D-SG-16 (SRD OVL-01): the refusal for a request no eligible pool can take (every attempt
+// refused, or the load policy found no capacity within the wait budget), sent before any
+// response byte. Design note: it is `503` with `x-stargate-error-code: overloaded_error` and no
+// `Retry-After` or model, which the LLM API gateway turns into `529` (api-gateway-contract.md).
+// The SDD and ING-07 want `529 capacity_exhausted` from Stargate itself.
 pub(super) fn overloaded_response() -> Response<Body> {
     (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -223,6 +228,9 @@ pub(super) fn should_retry_routing(deadline: Option<Instant>) -> bool {
     deadline.is_some_and(|deadline| Instant::now() < deadline)
 }
 
+// D-SG-16 (SRD OVL-02): a zero `x-max-wait-ms` makes the deadline the arrival time, so a routing
+// attempt that finds no capacity is final at once (no sleep, no further attempt). The 50 ms p99
+// bound is not enforced here; the load policy decides how quickly it finds no capacity.
 pub(super) fn routing_retry_deadline(
     request_start: Instant,
     max_wait_ms: Option<u64>,

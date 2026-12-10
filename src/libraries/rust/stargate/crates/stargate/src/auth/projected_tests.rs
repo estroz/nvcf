@@ -361,6 +361,7 @@ async fn valid_rs256_token_maps_to_pool_identity() {
     assert_eq!(pool.identity.namespace, "team-a");
     assert_eq!(pool.identity.service_account, "pool");
     assert_eq!(pool.region, "us-east-1");
+    // D-SG-10 (SRD SEL-02, UC-5): the pool's scope attributes come from the registry entry.
     assert_eq!(pool.scopes.get("ec").map(String::as_str), Some("true"));
     assert!(pool.has_right(PoolRight::Serve) && pool.has_right(PoolRight::Publish));
     assert_eq!(pool.pod_name.as_deref(), Some("pool-proxy-7d9f"));

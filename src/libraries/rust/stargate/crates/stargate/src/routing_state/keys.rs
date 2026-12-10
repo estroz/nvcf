@@ -13,6 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// D-SG-09 (SRD SEL-01): a pool is a candidate for a request only under the request's exact model
+// and routing key: every candidate list is keyed by this pair (no prefix, alias or wildcard
+// match), and a request without a routing key never reaches a keyed pool.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RoutingTargetKey {
     pub routing_key: Option<String>,

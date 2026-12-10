@@ -284,6 +284,9 @@ impl StargateState {
             let stats = model.stats.clone().unwrap_or_default();
             let model_status = InferenceServerStatus::try_from(model.status)
                 .unwrap_or(InferenceServerStatus::Unknown);
+            // D-SG-09 (SRD SEL-01): a model is routable through a backend only when the backend
+            // is active for it, is connected, reports stats for it and has a measured RTT (below);
+            // any other state removes the backend from the model's candidates.
             let effective_status = if identity.reverse_tunnel && !reverse_connected {
                 InferenceServerStatus::Inactive
             } else if model.stats.is_none() {

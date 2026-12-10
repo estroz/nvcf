@@ -3408,6 +3408,7 @@ dependencies = [
  "prometheus",
  "prost",
  "pylon-lib",
+ "pylon-relay",
  "quinn",
  "rand 0.9.3",
  "rcgen",

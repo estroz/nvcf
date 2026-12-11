@@ -34,10 +34,10 @@
 //! shutdown close what is still open with [`RELAY_LEG_LOST_CLOSE_CODE`] (0), as a dropped relay
 //! connection always did, so a lost leg never reads as a go-away.
 //!
-//! Design note (D-SG-21, D-SEC-02): the SDD's D-SEC-02 POC state describes
-//! `stargate-k8s-router` as relaying by SNI without terminating TLS. In Raw QUIC mode it
-//! terminates TLS and runs two QUIC connections per tunnel, which is why D-SG-21's close code
-//! must be copied here. pool-link's `StreamStopCode` has no "upstream lost" code, so a lost leg
+//! Design note (D-SG-21, D-SEC-02): in Raw QUIC mode `stargate-k8s-router` terminates TLS and
+//! runs two QUIC connections per tunnel (SDD D-SEC-02 POC state: acceptable in the POC only; the
+//! router is to be removed or made a QUIC passthrough before production), which is why D-SG-21's
+//! close code must be copied here. pool-link's `StreamStopCode` has no "upstream lost" code, so a lost leg
 //! keeps code 0, which a proxy reads as a plain close and redials with backoff, as it does
 //! without a router.
 
@@ -365,7 +365,9 @@ impl RelayEnd {
                 peer = %peer.dial_addr,
                 server_name = %peer.server_name,
                 ended_leg = *leg,
-                %error,
+                // Debug, not Display: an application close carries the peer's unauthenticated
+                // reason text, which Debug escapes (newlines, control bytes).
+                error = ?error,
                 relayed_close_code = code.into_inner(),
                 "QUIC connection relay finished"
             ),

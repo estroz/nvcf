@@ -1792,6 +1792,12 @@ def dynamo_graph(c: Cluster, imgs: dict, l2: dict | None = None, replicas: int =
              "volumes": [model_volume],
              "containers": [{"name": "main", "image": image, "imagePullPolicy": "IfNotPresent",
                              "env": common_env + [{"name": "DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS", "value": "15"}],
+                             # Workaround for a Dynamo operator bug (reported in the README, 2026-12-10): the L2
+                             # wiring appends the feed port to the authored port list (components/l2/frontend.go),
+                             # which makes the list non-nil, so the graph builder (dynamo/graph.go, "an explicitly
+                             # empty port list clears generated ports") drops the default `http` port and the probes
+                             # that name it fail with `strconv.Atoi: parsing "http"`. Authoring the port keeps it.
+                             "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],
                              "volumeMounts": [model_mount],
                              "resources": {"requests": {"cpu": "100m", "memory": "256Mi"},
                                            "limits": {"cpu": "1", "memory": "1Gi"}}}]}}},
@@ -1853,9 +1859,21 @@ def wait_owner_conditions(c: Cluster, want: dict, timeout: float) -> dict:
                   f"{ {t: (x.get('status'), x.get('reason')) for t, x in conds.items()} }")
 
 
+def platform_tcp_policy() -> dict:
+    """The platform's own ingress rule next to the operators' feed NetworkPolicy. A NetworkPolicy isolates every
+    Pod it selects for ingress, so the Dynamo operator's `<dgd>-l2-feed` (UDP 4434 only from the relay Pods)
+    also cuts the frontend's HTTP, the kubelet's probes and the workers' response streams back to the frontend
+    unless the platform allows them: it must "already allow the frontends' other ingress" (the operator's
+    values.yaml). Policies add up, so allowing all TCP leaves UDP 4434 (the feed) restricted to the relays."""
+    return {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+            "metadata": {"name": "l2-e2e-platform-allow-tcp", "namespace": NAMESPACE, "labels": {HARNESS_LABEL: "true"}},
+            "spec": {"podSelector": {}, "policyTypes": ["Ingress"], "ingress": [{"ports": [{"protocol": "TCP"}]}]}}
+
+
 def deploy_pool_operator(c: Cluster, imgs: dict) -> None:
     """Install the pool's operator and create its owner resource (operator mode)."""
     label_namespace(c)
+    apply_json(c.context, platform_tcp_policy())
     if pool_kind(c) == "dynamo":
         log(f"{c.name}: Dynamo operator and DynamoGraphDeployment with spec.l2 (identity {operator_service_account(c)})")
         ensure_model_configmap(c)

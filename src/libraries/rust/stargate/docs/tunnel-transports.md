@@ -78,8 +78,10 @@ Backend-facing choices:
 - Plain `http3` reverse tunnels are valid only on controlled L4 paths.
 
 `stargate-k8s-router` routes backend gRPC by HTTP/2 authority in every mode.
-Its UDP listener is deliberately single-mode: `raw-quic` relays QUIC streams by
-SNI, while `webtransport` terminates the downstream H3 extended CONNECT,
+Its UDP listener is deliberately single-mode: `raw-quic` terminates the
+downstream QUIC connection (TLS included), picks the Stargate pod by SNI, dials
+it over a separate QUIC connection, and relays every stream, while
+`webtransport` terminates the downstream H3 extended CONNECT,
 opens an upstream H3 extended CONNECT to the selected Stargate pod, and bridges
 WebTransport bidirectional streams. It rewrites the upstream session ID in each
 bridged stream's prelude to the downstream session ID. The router rejects
@@ -106,7 +108,15 @@ pylon to router and router to Stargate, in Raw QUIC and WebTransport modes.
 It sends a keep-alive after `--relay-keep-alive-ms` (default `5000`) without
 other traffic and closes a leg that stays silent for `--relay-idle-timeout-ms`
 (default `15000`). When one leg closes, the router closes the other, and
-Stargate removes that connection from the pylon's tunnel set. Closing the
+Stargate removes that connection from the pylon's tunnel set. In Raw QUIC
+mode the close code crosses the router: when a leg's far end closes it with an
+application close, the router closes the other leg with the same error code
+and reason (the reason cut to 1000 bytes), in both directions, so a pool proxy
+sees Stargate's `StreamStopCode::GoAway` close (L2 SDD D-SG-21, see
+[Graceful Shutdown](pool-control-stream.md#graceful-shutdown-d-sg-21)). An idle
+timeout, a transport error and the router's own shutdown close the other leg
+with code 0, never with GoAway. WebTransport mode closes the other session
+with code 0 in every case; L2 pool tunnels use Raw QUIC. Closing the
 tunnel does not remove the pylon from routing: it stops receiving requests
 after a later registration update marks its reverse tunnel disconnected, or
 when its registration ends. A pylon that still answers QUIC but stalls

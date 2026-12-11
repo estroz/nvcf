@@ -98,6 +98,10 @@ pylon-lib = { workspace = true, features = ["test-support"] }
 # suite (`tests/suite/pylon_pool_path.rs`, D-PRL-09). Not a Bazel test dependency: the
 # integration suite runs under Cargo only.
 pylon-relay = { path = "../pylon-relay" }
+# The regional router's Raw QUIC listener, in front of Stargate in the pool relay suite
+# (`tests/suite/pool_relay.rs`, D-SG-21: Stargate's GoAway close reaches the proxies through it).
+# Cargo-only like pylon-relay.
+stargate-k8s-router = { path = "../stargate-k8s-router" }
 # A test L2 CA and its server certificates (the https discovery seed test).
 rcgen = { workspace = true }
 tempfile = { workspace = true }

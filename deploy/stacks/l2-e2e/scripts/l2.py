@@ -600,29 +600,36 @@ def ensure_feed_pki() -> None:
              "-subj", "/CN=l2-e2e feed CA", "-sha256", "-days", "365", "-keyout", ca_key, "-out", ca_crt])
         log("created the feed CA")
     for c in POOL_CLUSTERS:
-        dns = feed_dns_name(c)
-        crt, key = STATE_DIR / f"feed-{c.name}.crt", STATE_DIR / f"feed-{c.name}.key"
-        marker = STATE_DIR / f"feed-{c.name}.name"
-        if (key.is_file() and crt.is_file() and marker.is_file() and marker.read_text().strip() == dns
-                and run([OPENSSL, "verify", "-CAfile", ca_crt, crt], check=False).returncode == 0):
-            continue
-        conf = STATE_DIR / f"feed-{c.name}.cnf"
-        csr = STATE_DIR / f"feed-{c.name}.csr"
-        # a serverAuth leaf for exactly the Service's DNS name (the relay verifies that name)
-        conf.write_text("\n".join([
-            "[req]", "distinguished_name = dn", "[dn]", "[feed]", "basicConstraints = critical,CA:FALSE",
-            "keyUsage = critical,digitalSignature", "extendedKeyUsage = serverAuth",
-            f"subjectAltName = DNS:{dns}", "subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid", ""]))
-        run([OPENSSL, "req", "-new", *NEW_KEY, "-config", conf, "-subj", f"/CN={dns}", "-keyout", key, "-out", csr])
-        pkcs8 = STATE_DIR / f"feed-{c.name}.pkcs8"
-        run([OPENSSL, "pkcs8", "-topk8", "-nocrypt", "-in", key, "-out", pkcs8])
-        os.replace(pkcs8, key)
-        run([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
-             "-set_serial", str(secrets.randbits(63) + 1), "-sha256", "-days", "365",
-             "-extfile", conf, "-extensions", "feed", "-out", crt])
-        csr.unlink(missing_ok=True)
-        marker.write_text(dns + "\n")
-        log(f"created the feed certificate for {dns}")
+        issue_feed_leaf(f"feed-{c.name}", feed_dns_name(c))
+
+
+def issue_feed_leaf(stem: str, dns: str) -> tuple:
+    """Issue (or keep) a feed certificate for `dns` from the feed CA: `.state/<stem>.crt` and `.key`, re-issued when
+    the name it carries is not `dns`. Returns (cert path, key path)."""
+    ca_crt, ca_key = STATE_DIR / "feed-ca.crt", STATE_DIR / "feed-ca.key"
+    crt, key = STATE_DIR / f"{stem}.crt", STATE_DIR / f"{stem}.key"
+    marker = STATE_DIR / f"{stem}.name"
+    if (key.is_file() and crt.is_file() and marker.is_file() and marker.read_text().strip() == dns
+            and run([OPENSSL, "verify", "-CAfile", ca_crt, crt], check=False).returncode == 0):
+        return crt, key
+    conf = STATE_DIR / f"{stem}.cnf"
+    csr = STATE_DIR / f"{stem}.csr"
+    # a serverAuth leaf for exactly the Service's DNS name (the relay verifies that name)
+    conf.write_text("\n".join([
+        "[req]", "distinguished_name = dn", "[dn]", "[feed]", "basicConstraints = critical,CA:FALSE",
+        "keyUsage = critical,digitalSignature", "extendedKeyUsage = serverAuth",
+        f"subjectAltName = DNS:{dns}", "subjectKeyIdentifier = hash", "authorityKeyIdentifier = keyid", ""]))
+    run([OPENSSL, "req", "-new", *NEW_KEY, "-config", conf, "-subj", f"/CN={dns}", "-keyout", key, "-out", csr])
+    pkcs8 = STATE_DIR / f"{stem}.pkcs8"
+    run([OPENSSL, "pkcs8", "-topk8", "-nocrypt", "-in", key, "-out", pkcs8])
+    os.replace(pkcs8, key)
+    run([OPENSSL, "x509", "-req", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key,
+         "-set_serial", str(secrets.randbits(63) + 1), "-sha256", "-days", "365",
+         "-extfile", conf, "-extensions", "feed", "-out", crt])
+    csr.unlink(missing_ok=True)
+    marker.write_text(dns + "\n")
+    log(f"created the feed certificate for {dns}")
+    return crt, key
 
 
 def credentials() -> dict:
@@ -5712,6 +5719,13 @@ def scenario_op_no_label(args) -> None:
         owner = {"apiVersion": "nvidia.com/v1beta1" if dynamo else "pylon.nvidia.com/v1alpha1"}
         try:
             kubectl(pool.context, "create", "namespace", NOLABEL_NS, check=False)
+            # the feed Secret the operator expects before it renders anything (else L2Accepted=False/FeedCertificateMissing)
+            ensure_feed_pki()
+            service = f"{NOLABEL_NAME}-frontend" if dynamo else f"pylon-{NOLABEL_NAME}"
+            secret = f"{NOLABEL_NAME}-l2-feed-tls" if dynamo else f"pylon-{NOLABEL_NAME}-l2-feed-tls"
+            crt, key = issue_feed_leaf(f"feed-nolabel-{pool.name}", f"{service}.{NOLABEL_NS}.svc")
+            apply_manifest(pool.context, ["-n", NOLABEL_NS, "create", "secret", "tls", secret,
+                                          f"--cert={crt}", f"--key={key}"])
             if dynamo:
                 spec = {"components": [{"name": "Frontend", "type": "frontend", "replicas": 1,
                                         "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,

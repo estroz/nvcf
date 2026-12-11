@@ -53,6 +53,8 @@ E2E_GATEWAY_LOCAL_PORT="${E2E_GATEWAY_LOCAL_PORT:-18443}"
 # gateway that serves static API keys and forwards the routing key.
 E2E_GATEWAY_CHECKS="${E2E_GATEWAY_CHECKS:-1}"
 E2E_ROUTER_LOCAL_PORT="${E2E_ROUTER_LOCAL_PORT:-18000}"
+# Set when the gateway checks are skipped; named in the RESULT line.
+GATEWAY_SKIP_REASON=""
 E2E_WORK_DIR="${E2E_WORK_DIR:-${TMPDIR:-/tmp}/pylon-operator-k3d-e2e}"
 
 readonly STACK_RELEASE="llm-gateway-stack"
@@ -357,6 +359,33 @@ pool_objects_ok() {
 
 # D-PXY-15: the Pylons' side of the feed: the pod UID as replica ID, the feed
 # settings from the certificate Secret, port 4434/UDP, no request path.
+# production_config_check: true or false, the operator's l2.productionConfigCheck
+# for this run. D-SEC-02: the pods' production configuration check stays on
+# unless a development setting needs it off: insecure TLS to Stargate or on the
+# feed, or a plaintext http seed (the chart's rule).
+production_config_check() {
+  if [ "${E2E_L2_TLS_INSECURE}" = "1" ] || [ "${E2E_FEED_TLS_INSECURE}" = "1" ]; then
+    printf 'false'
+    return
+  fi
+  case "$(printf '%s' "${E2E_L2_DISCOVERY_SEED}" | tr '[:upper:]' '[:lower:]')" in
+    http://*) printf 'false' ;;
+    *) printf 'true' ;;
+  esac
+}
+
+# production_env_ok ENV NAME: with the production check on, NAME=true is in the
+# rendered environment ENV; with it off, NAME is absent.
+production_env_ok() {
+  if [ "$(production_config_check)" = "true" ]; then
+    printf '%s' "$1" | grep -qF " $2=true "
+  else
+    if printf '%s' "$1" | grep -qF " $2="; then
+      return 1
+    fi
+  fi
+}
+
 pylon_feed_ok() {
   local env ports volumes
   env="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" \
@@ -366,7 +395,11 @@ pylon_feed_ok() {
   volumes="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${TRANSPORT_DEPLOYMENT}" \
     -o jsonpath='{range .spec.template.spec.volumes[*]}{.name}={.secret.secretName}{" "}{end}' 2>/dev/null || true)"
   LAST_OBSERVED="env: ${env}; ports: ${ports}; volumes: ${volumes}"
+  env=" ${env}"
   printf '%s' "${env}" | grep -qF "POD_UID=metadata.uid" || return 1
+  printf '%s' "${env}" | grep -qF " PYLON_L2_FEED_CERT_PATH=/etc/pylon/l2-feed/tls.crt " || return 1
+  printf '%s' "${env}" | grep -qF " PYLON_L2_FEED_KEY_PATH=/etc/pylon/l2-feed/tls.key " || return 1
+  production_env_ok "${env}" PYLON_PRODUCTION_CONFIG_CHECK || return 1
   printf '%s' "${env}" | grep -qF "PYLON_L2_FEED_LISTEN=4434" || return 1
   printf '%s' "${env}" | grep -qF "PYLON_L2_FEED_RELAY_ACCOUNT=${E2E_MODELS_NAMESPACE}/${RELAY_SERVICE_ACCOUNT}" || return 1
   printf '%s' "${ports}" | grep -qF "l2-feed=4434/UDP" || return 1
@@ -378,22 +411,48 @@ pylon_feed_ok() {
 # Service's EndpointSlices, the Service listing 4434/UDP, and the feed's grant
 # to TokenReview (a ClusterRoleBinding with no owner, found by its annotations).
 relay_objects_ok() {
-  local replicas command sa port role binding crb
+  local replicas command sa port role binding crb env rports strategy
   replicas="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" -o jsonpath='{.spec.replicas}' 2>/dev/null || true)"
   command="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.containers[0].command}' 2>/dev/null || true)"
   sa="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" -o jsonpath='{.spec.template.spec.serviceAccountName}' 2>/dev/null || true)"
   port="$(kc -n "${E2E_MODELS_NAMESPACE}" get service "${POOL_SERVICE}" -o jsonpath='{.spec.ports[0].port}/{.spec.ports[0].protocol}' 2>/dev/null || true)"
-  role="$(kc -n "${E2E_MODELS_NAMESPACE}" get role "${RELAY_DEPLOYMENT}" -o jsonpath='{.rules[0].resources[0]}:{.rules[0].verbs}' 2>/dev/null || true)"
-  binding="$(kc -n "${E2E_MODELS_NAMESPACE}" get rolebinding "${RELAY_DEPLOYMENT}" -o jsonpath='{.subjects[0].name}' 2>/dev/null || true)"
+  # The relay's Role: get, list and watch on EndpointSlices, nothing else.
+  role="$(kc -n "${E2E_MODELS_NAMESPACE}" get role "${RELAY_DEPLOYMENT}" \
+    -o jsonpath='{range .rules[*]}{.apiGroups}:{.resources}:{.verbs};{end}' 2>/dev/null || true)"
+  binding="$(kc -n "${E2E_MODELS_NAMESPACE}" get rolebinding "${RELAY_DEPLOYMENT}" \
+    -o jsonpath='{range .subjects[*]}{.kind}/{.namespace}/{.name};{end}{.roleRef.kind}/{.roleRef.name}' 2>/dev/null || true)"
+  env="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" \
+    -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{.valueFrom.fieldRef.fieldPath}{" "}{end}' 2>/dev/null || true)"
+  rports="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" \
+    -o jsonpath='{range .spec.template.spec.containers[0].ports[*]}{.containerPort}/{.protocol};{end}' 2>/dev/null || true)"
+  strategy="$(kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" \
+    -o jsonpath='{.spec.strategy.rollingUpdate.maxUnavailable}/{.spec.strategy.rollingUpdate.maxSurge}' 2>/dev/null || true)"
   crb="$(kc get clusterrolebinding "$(feed_binding_name)" \
     -o jsonpath='{.roleRef.name}{" "}{.subjects[0].name}{" "}{.subjects[0].namespace}{" "}{.metadata.ownerReferences}' 2>/dev/null || true)"
-  LAST_OBSERVED="relay replicas=${replicas:-?} command=${command:-?} sa=${sa:-?} service=${port:-?} role=${role:-?} rolebinding=${binding:-?} crb='${crb}'"
+  LAST_OBSERVED="relay replicas=${replicas:-?} command=${command:-?} sa=${sa:-?} service=${port:-?} role=${role:-?} rolebinding=${binding:-?} ports=${rports:-?} rolling=${strategy:-?} crb='${crb}' env: ${env}"
   [ "${replicas}" = "2" ] || return 1
   printf '%s' "${command}" | grep -qF "pylon-relay" || return 1
   [ "${sa}" = "${RELAY_SERVICE_ACCOUNT}" ] || return 1
   [ "${port}" = "4434/UDP" ] || return 1
-  printf '%s' "${role}" | grep -qF "endpointslices" || return 1
-  [ "${binding}" = "${RELAY_SERVICE_ACCOUNT}" ] || return 1
+  [ "${role}" = '["discovery.k8s.io"]:["endpointslices"]:["get","list","watch"];' ] || return 1
+  [ "${binding}" = "ServiceAccount/${E2E_MODELS_NAMESPACE}/${RELAY_SERVICE_ACCOUNT};Role/${RELAY_DEPLOYMENT}" ] || return 1
+  [ "${rports}" = "8080/TCP;" ] || return 1
+  [ "${strategy}" = "0/1" ] || return 1
+  env=" ${env}"
+  printf '%s' "${env}" | grep -qF " L2_RELAY_PROXY_SERVICE=${POOL_SERVICE} " || return 1
+  printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_PORT=4434 " || return 1
+  printf '%s' "${env}" | grep -qF " L2_RELAY_ENGINE_URL=http://${SAMPLE_DEPLOYMENT}.${E2E_MODELS_NAMESPACE}.svc.cluster.local:8000 " || return 1
+  printf '%s' "${env}" | grep -qF " L2_RELAY_ENGINE_HEALTH_PATHS=/health " || return 1
+  printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_TOKEN=" || return 1
+  printf '%s' "${env}" | grep -qF " L2_RELAY_STARGATE_TOKEN=" || return 1
+  if [ "${E2E_FEED_TLS_INSECURE}" = "1" ]; then
+    printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_INSECURE=true " || return 1
+    ! printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_CA=" || return 1
+  else
+    printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_CA=/etc/pylon/l2-feed-ca/ca.crt " || return 1
+    ! printf '%s' "${env}" | grep -qF " L2_RELAY_FEED_INSECURE=" || return 1
+  fi
+  production_env_ok "${env}" L2_RELAY_PRODUCTION_CONFIG_CHECK || return 1
   [ "${crb}" = "system:auth-delegator ${POOL_SERVICE_ACCOUNT} ${E2E_MODELS_NAMESPACE} " ]
 }
 
@@ -450,22 +509,30 @@ feed_binding_name() {
 }
 
 # D-DEP-13: the finalizer flow deletes it before it releases the finalizer.
-feed_binding_gone() {
-  if kc get clusterrolebinding "$(feed_binding_name)" >/dev/null 2>&1; then
-    LAST_OBSERVED="ClusterRoleBinding $(feed_binding_name) still exists"
+# object_gone DESCRIPTION KUBECTL-GET-ARGS...: succeeds only when kubectl itself
+# succeeds and returns nothing (--ignore-not-found), so an unreachable API server
+# or a forbidden request is not read as "gone".
+object_gone() {
+  local what="$1" out
+  shift
+  if ! out="$(kc get "$@" --ignore-not-found -o name 2>&1)"; then
+    LAST_OBSERVED="kubectl get failed for ${what}: ${out:0:200}"
     return 1
   fi
-  LAST_OBSERVED="ClusterRoleBinding $(feed_binding_name) not found"
+  if [ -n "${out}" ]; then
+    LAST_OBSERVED="${what} still exists"
+    return 1
+  fi
+  LAST_OBSERVED="${what} not found"
   return 0
 }
 
+feed_binding_gone() {
+  object_gone "ClusterRoleBinding $(feed_binding_name)" clusterrolebinding "$(feed_binding_name)"
+}
+
 relay_deployment_gone() {
-  if kc -n "${E2E_MODELS_NAMESPACE}" get deployment "${RELAY_DEPLOYMENT}" >/dev/null 2>&1; then
-    LAST_OBSERVED="deployment ${RELAY_DEPLOYMENT} still exists"
-    return 1
-  fi
-  LAST_OBSERVED="deployment ${RELAY_DEPLOYMENT} not found"
-  return 0
+  object_gone "deployment ${RELAY_DEPLOYMENT}" -n "${E2E_MODELS_NAMESPACE}" deployment "${RELAY_DEPLOYMENT}"
 }
 
 transport_pod() {
@@ -621,13 +688,16 @@ router_chat_stream_ok() {
   [ "${code}" = "200" ] && [ "${data:-0}" -ge 2 ] && [ "${done_line:-0}" -ge 1 ]
 }
 
-# Nothing serves the model any more: Stargate refuses (404 or 503), it does not
-# stream.
+# Nothing serves the model any more: Stargate refuses with 404 (no pool of the
+# model in scope, no_eligible_candidates) or 503 (the pool is there with no
+# capacity); any other status (401, 500, 502, no answer) is the router being
+# broken, not a refusal.
 router_refuses_model() {
-  local out="${E2E_WORK_DIR}/router-chat-refused.json" code
+  local out="${E2E_WORK_DIR}/router-chat-refused.json" code errcode
   code="$(router_chat "${MODEL}" "${out}")"
-  LAST_OBSERVED="HTTP ${code} $(head -c 200 "${out}" 2>/dev/null | tr '\n' ' ')"
-  [ "${code}" != "200" ] && [ "${code}" != "000" ]
+  errcode="$(grep -i '^x-stargate-error-code:' "${out}.headers" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+  LAST_OBSERVED="HTTP ${code} ${errcode} $(head -c 200 "${out}" 2>/dev/null | tr '\n' ' ')"
+  [ "${code}" = "404" ] || [ "${code}" = "503" ]
 }
 
 
@@ -748,16 +818,22 @@ dump_diagnostics() {
 }
 
 print_summary() {
-  local r
+  local r GATEWAY_SKIP_NOTE=""
+  if [ -n "${GATEWAY_SKIP_REASON}" ]; then
+    GATEWAY_SKIP_NOTE="; GATEWAY CHECKS SKIPPED"
+  fi
   section "SUMMARY"
   for r in ${RESULTS[@]+"${RESULTS[@]}"}; do
     printf '%s\n' "${r}"
   done
   printf -- '---------------------------------------------\n'
   if [ "${FAIL_COUNT}" -eq 0 ] && [ "${ABORTED}" -eq 0 ]; then
-    printf 'RESULT: PASS (%d passed, %d failed, %d skipped)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}"
+    printf 'RESULT: PASS (%d passed, %d failed, %d skipped%s)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}" "${GATEWAY_SKIP_NOTE}"
   else
-    printf 'RESULT: FAIL (%d passed, %d failed, %d skipped)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}"
+    printf 'RESULT: FAIL (%d passed, %d failed, %d skipped%s)\n' "${PASS_COUNT}" "${FAIL_COUNT}" "${SKIP_COUNT}" "${GATEWAY_SKIP_NOTE}"
+  fi
+  if [ -n "${GATEWAY_SKIP_REASON}" ]; then
+    printf 'NOTE: the gateway checks did NOT run (%s): API-key authentication, /v1/models, /v1/registry, 401 and 403 are untested. Only the router data path was.\n' "${GATEWAY_SKIP_REASON}"
   fi
 }
 
@@ -797,6 +873,8 @@ preflight() {
   if ! command -v openssl >/dev/null 2>&1 && [ ! -r /dev/urandom ]; then
     die "openssl or /dev/urandom is required"
   fi
+  [ -f "${STACK_CHART}/Chart.yaml" ] \
+    || die "no llm-gateway-stack chart at ${STACK_CHART}: this checkout does not carry it; set E2E_STACK_CHART to a copy"
   ensure_context
   mkdir -p "${E2E_WORK_DIR}"
   chmod 700 "${E2E_WORK_DIR}"
@@ -1039,22 +1117,16 @@ install_operator() {
   ensure_context
   local values="${E2E_WORK_DIR}/pylon-operator-values.yaml"
   local insecure=false ca="${L2_CA_CONFIGMAP}" seeds="" seed="${E2E_L2_DISCOVERY_SEED}" server_name="${E2E_L2_TLS_SERVER_NAME}"
-  # D-SEC-02: the pods' production configuration check stays on unless a
-  # development setting needs it off: insecure TLS, or a plaintext http seed.
-  local feed_insecure=false feed_ca="${FEED_CA_CONFIGMAP}" production=true
+  local feed_insecure=false feed_ca="${FEED_CA_CONFIGMAP}" production
+  production="$(production_config_check)"
   if [ "${E2E_L2_TLS_INSECURE}" = "1" ]; then
     insecure=true
     ca=""
-    production=false
   fi
   if [ "${E2E_FEED_TLS_INSECURE}" = "1" ]; then
     feed_insecure=true
     feed_ca=""
-    production=false
   fi
-  case "${seed}" in
-    http://*) production=false ;;
-  esac
   if [ -z "${seed}" ]; then
     seeds="${E2E_L2_SEEDS}"
   else
@@ -1142,7 +1214,8 @@ cleanup() {
   hm uninstall "${OPERATOR_RELEASE}" --namespace "${E2E_OPERATOR_NAMESPACE}" --wait || true
   hm uninstall "${STACK_RELEASE}" --namespace "${E2E_STACK_NAMESPACE}" --wait || true
   kc delete namespace "${E2E_MODELS_NAMESPACE}" "${E2E_OPERATOR_NAMESPACE}" "${E2E_STACK_NAMESPACE}" --ignore-not-found --wait=true --timeout=120s || true
-  rm -rf "${CLUSTER_TOKEN_FILE}" "${E2E_WORK_DIR}/feed"
+  rm -f "${CLUSTER_TOKEN_FILE}"
+  rm -rf "${E2E_WORK_DIR}/feed"
   # The CRD carries helm.sh/resource-policy: keep, so uninstall leaves it.
   kc delete crd inferenceendpoints.pylon.nvidia.com --ignore-not-found || true
 }
@@ -1174,6 +1247,10 @@ EOF
 
 main() {
   local T="${E2E_TIMEOUT}"
+  case "${E2E_GATEWAY_CHECKS}" in
+    0 | 1) ;;
+    *) die "E2E_GATEWAY_CHECKS must be 0 or 1, not '${E2E_GATEWAY_CHECKS}'" ;;
+  esac
   if [ "${E2E_DEPLOY_ONLY}" = "1" ]; then
     if [ "${E2E_CLEANUP}" = "1" ]; then
       die "E2E_DEPLOY_ONLY=1 leaves everything installed and cannot be combined with E2E_CLEANUP=1"
@@ -1257,7 +1334,9 @@ main() {
     expect "POST /v1/chat/completions without key is 401" 30 chat_without_key_is_401 || true
     expect "POST /v1/embeddings with key is 403" 30 embeddings_is_403 || true
   else
-    skip "gateway checks (E2E_GATEWAY_CHECKS=0)"
+    GATEWAY_SKIP_REASON="E2E_GATEWAY_CHECKS=0"
+    log "SKIP  the gateway checks (${GATEWAY_SKIP_REASON}): the stack's gateway is not exercised, only the router data path"
+    skip "gateway checks (${GATEWAY_SKIP_REASON}): /v1/models, /v1/registry, chat with and without key, embeddings"
   fi
   step_done
 

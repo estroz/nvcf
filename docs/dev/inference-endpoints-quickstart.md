@@ -94,7 +94,8 @@ cross-compiled image configuration with a fixed `PATH` of
 `--action_env` does not reach it, so `capnp` must be in one of those
 directories. This applies to these targets:
 
-- `bazel run //src/libraries/rust/stargate/crates/pylon:image_load`
+- `bazel run //src/libraries/rust/stargate/crates/pylon:image_load` (a Pylon
+  image without the relay, see "Build the images")
 - `bazel run //src/libraries/rust/stargate/crates/stargate:image_load`
 - `bazel test //src/libraries/rust/stargate/...`, which builds the Stargate
   and Pylon images for its image tests
@@ -137,17 +138,18 @@ the base images again. Logging in to `nvcr.io` again also fixes the error.
 ```bash
 bazel run //src/compute-plane-services/pylon-operator:image_load
 bazel run //src/invocation-plane-services/llm-api-gateway:image_load
-bazel run //src/libraries/rust/stargate/crates/pylon:image_load
-bazel run //src/libraries/rust/stargate/crates/stargate:image_load
+make -C tests/e2e/pylon-operator-k3d rust-images
 docker build -t openai-compatible-sample:e2e examples/function-samples/openai-compatible-sample
 ```
 
 The Pylon image must contain the relay binary `pylon-relay`, which the
 operator runs as the pool relay (command `pylon-relay`). The Bazel Pylon image
-does not build it. Build the Stargate and Pylon images with Docker instead:
-`make -C tests/e2e/pylon-operator-k3d rust-images` (`images.sh`, one cargo build
-of `stargate`, `pylon` and `pylon-relay`), which tags both like the Bazel
-targets.
+does not build it, so it is not in the block above: a relay pod from it fails
+to start. `make ... rust-images` (`images.sh`, one cargo build of `stargate`,
+`pylon` and `pylon-relay` with Docker) builds both Rust images and tags them
+like the Bazel targets. It pulls `rust` and the distroless base with Docker, so
+`DOCKER_CONFIG_DIR` (Bazel only) does not apply to it: with a stale `nvcr.io`
+credential, run `docker logout nvcr.io` or log in again.
 
 With make, `make -C tests/e2e/pylon-operator-k3d images` builds the operator and
 gateway with Bazel, the Stargate and Pylon images with Docker, and the sample.
@@ -195,11 +197,12 @@ running pod keeps the old image when the tag does not change:
 kubectl -n pylon-operator rollout restart deployment/pylon-operator
 kubectl -n llm-stack rollout restart deployment/llm-request-router deployment/llm-api-gateway
 kubectl -n models delete pod -l app.kubernetes.io/name=pylon
+kubectl -n models delete pod -l app.kubernetes.io/name=pylon-relay
 kubectl -n models rollout restart deployment/openai-compatible-sample
 ```
 
-The operator owns the transport Deployments, so delete their pods instead of
-restarting the Deployments.
+The operator owns the transport and relay Deployments, so delete their pods
+instead of restarting the Deployments.
 
 ## Deploy
 

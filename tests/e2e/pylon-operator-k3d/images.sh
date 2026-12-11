@@ -56,6 +56,19 @@ mkdir -p "${STAGE}/lib/global"
 cp "${pool_link_src}/Cargo.toml" "${STAGE}/Cargo.toml"
 tar -C "${pool_link_src}/lib/global" --exclude target --exclude .git -cf - pool-link | tar -C "${STAGE}/lib/global" -xf -
 
+# git_rev DIR: the commit of the checkout holding DIR, with "-dirty" when it has
+# uncommitted changes (the staged pool-link is the working tree, not the commit).
+git_rev() {
+  local rev
+  rev="$(git -C "$1" rev-parse HEAD 2>/dev/null)" || { printf 'unknown'; return; }
+  if [ -n "$(git -C "$1" status --porcelain 2>/dev/null | head -n 1)" ]; then
+    rev="${rev}-dirty"
+  fi
+  printf '%s' "${rev}"
+}
+nvcf_commit="$(git_rev "${REPO_ROOT}")"
+pool_link_commit="$(git_rev "${pool_link_src}/lib/global/pool-link")"
+
 for pair in "stargate-runtime ${STARGATE_IMAGE}" "pylon-runtime ${PYLON_IMAGE}"; do
   target="${pair%% *}"
   tag="${pair#* }"
@@ -63,6 +76,7 @@ for pair in "stargate-runtime ${STARGATE_IMAGE}" "pylon-runtime ${PYLON_IMAGE}";
   docker build -f "${SCRIPT_DIR}/docker/Dockerfile" --target "${target}" \
     --build-context "dynamo=${STAGE}" \
     --build-arg "STARGATE_DIR=${stargate_dir}" --build-arg "DYNAMO_ROOT=${dynamo_root}" \
+    --build-arg "NVCF_COMMIT=${nvcf_commit}" --build-arg "POOL_LINK_COMMIT=${pool_link_commit}" \
     -t "${tag}" "${STARGATE_SRC}"
 done
 rm -rf "${STAGE}"

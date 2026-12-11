@@ -259,7 +259,10 @@ not in every checkout of this tree. On `l2-sdd-poc` the chart is absent, the
 gateway chart and image there authenticate against NVCF, and Stargate lists
 and routes a model only under the routing key of its pool, which a gateway
 with bare model names does not send: `GET /v1/models` through such a gateway
-is empty for an L2 pool. Run with `E2E_GATEWAY_CHECKS=0` there. The relay,
+is empty for an L2 pool. Run with `E2E_GATEWAY_CHECKS=0` there. The run is then
+loud about it: it logs a `SKIP` line when it skips, the RESULT line ends with
+`GATEWAY CHECKS SKIPPED`, and a `NOTE:` line says what was not tested. Any
+value other than 0 or 1 stops the run. The relay,
 feed, status and data-path checks do not depend on the gateway.
 
 ## Results
@@ -274,6 +277,14 @@ stack chart and gateway from the `e2e-responses-tool-calls` line
   checks.
 - `E2E_FEED_TLS_INSECURE=1 E2E_CLEANUP=1`: `RESULT: PASS (60 passed, 0 failed,
   1 skipped)`, and the cleanup path ran.
+
+These runs are of the first version of the test. The review follow-up
+(production-check, relay Role, RoleBinding, port, rolling-update and remaining
+relay environment assertions, the 404 or 503 refusal check, `object_gone`, the
+loud gateway skip, `cargo build --locked` and the pinned builder image) was
+checked with `make check`, the `jsonpath` expressions against a throwaway k3d
+cluster, `cargo metadata --locked` against the Stargate workspace and
+`docker build --check`, not with a full live run.
 
 ## Inspect the cluster afterwards
 

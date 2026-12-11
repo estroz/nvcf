@@ -142,15 +142,23 @@ bazel run //src/libraries/rust/stargate/crates/stargate:image_load
 docker build -t openai-compatible-sample:e2e examples/function-samples/openai-compatible-sample
 ```
 
-With make, `make -C tests/e2e/pylon-operator-k3d images` runs the same
-commands. Set `BAZEL_FLAGS` for extra Bazel flags. `make ... sample-image`
+The Pylon image must contain the relay binary `pylon-relay`, which the
+operator runs as the pool relay (command `pylon-relay`). The Bazel Pylon image
+does not build it. Build the Stargate and Pylon images with Docker instead:
+`make -C tests/e2e/pylon-operator-k3d rust-images` (`images.sh`, one cargo build
+of `stargate`, `pylon` and `pylon-relay`), which tags both like the Bazel
+targets.
+
+With make, `make -C tests/e2e/pylon-operator-k3d images` builds the operator and
+gateway with Bazel, the Stargate and Pylon images with Docker, and the sample.
+Set `BAZEL_FLAGS` for extra Bazel flags. `make ... sample-image`
 builds the sample and imports it into the cluster in one step.
 
 | Image | Component |
 | --- | --- |
 | `src/compute-plane-services/pylon-operator:latest` | Pylon Operator |
 | `src/invocation-plane-services/llm-api-gateway:latest` | LLM API gateway |
-| `src/libraries/rust/stargate/crates/pylon:latest` | Pylon, the transport; the image also contains the relay binary `pylon-relay` |
+| `src/libraries/rust/stargate/crates/pylon:latest` | Pylon, the transport; the image must also contain the relay binary `pylon-relay` (build it with `make rust-images`) |
 | `src/libraries/rust/stargate/crates/stargate:latest` | Stargate, the LLM request router |
 | `openai-compatible-sample:e2e` | Sample backend from `examples/function-samples/openai-compatible-sample`: model `test-model`, port 8000, `GET /health` |
 

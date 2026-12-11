@@ -21,7 +21,9 @@ BAZEL_FLAGS ?=
 DOCKER_CONFIG_DIR ?=
 BAZEL_ARGS = $(strip $(BAZEL_FLAGS) $(if $(DOCKER_CONFIG_DIR),--repo_env=DOCKER_CONFIG=$(DOCKER_CONFIG_DIR)))
 
-# Image names loaded by the Bazel image_load targets, plus the sample.
+# Image names loaded by the Bazel image_load targets (operator, gateway), the
+# Docker builds of Stargate and Pylon (images.sh; the Pylon image carries
+# pylon-relay), plus the sample.
 IMAGES = \
 	src/compute-plane-services/pylon-operator:latest \
 	src/invocation-plane-services/llm-api-gateway:latest \
@@ -40,11 +42,12 @@ CONFIRM ?= 0
 .NOTPARALLEL:
 
 .PHONY: help test test-cleanup check sample-image sample-image-build \
-	cluster images import deploy test-unit test-charts all destroy
+	cluster images rust-images import deploy test-unit test-charts all destroy
 
 help:
 	@echo "make cluster       create k3d cluster $(K3D_CLUSTER) with one agent if it does not exist, then check the kube context"
-	@echo "make images        build the four images with Bazel and the sample image; BAZEL_FLAGS, DOCKER_CONFIG_DIR=<empty dir>"
+	@echo "make images        build the operator and gateway images with Bazel, the Stargate and Pylon images with Docker, and the sample image"
+	@echo "make rust-images   build only the Stargate and Pylon images (Pylon with pylon-relay) with Docker; see images.sh"
 	@echo "make import        import the five images into k3d cluster $(K3D_CLUSTER)"
 	@echo "make deploy        install the stack and the InferenceEndpoint, stop when it is ready, print the curl commands"
 	@echo "make test          run the end-to-end test against $(E2E_KUBE_CONTEXT); leaves the releases installed"
@@ -64,8 +67,9 @@ test-cleanup:
 
 check:
 	bash -n ./run.sh
+	bash -n ./images.sh
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck ./run.sh; \
+		shellcheck ./run.sh ./images.sh; \
 	else \
 		echo "shellcheck not found on PATH; skipping"; \
 	fi
@@ -94,9 +98,13 @@ cluster:
 images:
 	cd "$(REPO_ROOT)" && $(BAZEL) run $(BAZEL_ARGS) //src/compute-plane-services/pylon-operator:image_load
 	cd "$(REPO_ROOT)" && $(BAZEL) run $(BAZEL_ARGS) //src/invocation-plane-services/llm-api-gateway:image_load
-	cd "$(REPO_ROOT)" && $(BAZEL) run $(BAZEL_ARGS) //src/libraries/rust/stargate/crates/pylon:image_load
-	cd "$(REPO_ROOT)" && $(BAZEL) run $(BAZEL_ARGS) //src/libraries/rust/stargate/crates/stargate:image_load
+	$(MAKE) rust-images
 	$(MAKE) sample-image-build
+
+# The Bazel Pylon image has no pylon-relay binary, so Stargate and Pylon are
+# built with docker/Dockerfile (one cargo build of stargate, pylon, pylon-relay).
+rust-images:
+	./images.sh
 
 import:
 	k3d image import -c $(K3D_CLUSTER) $(IMAGES)

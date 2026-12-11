@@ -7917,7 +7917,11 @@ def scenario_relay_outage(args) -> None:
         try:
             previous = scale_relays(pool, 0)
             log(f"relay-outage: relays of {pool.name} scaled to 0 (were {previous})")
-            gone = members.first(members.all_equal(-1), t_down)
+            end = time.monotonic() + 30
+            while gone is None and time.monotonic() < end:   # the sampler may lag the scale-down by a sweep
+                gone = members.first(members.all_equal(-1), t_down)
+                if gone is None:
+                    time.sleep(0.5)
             time.sleep(25)
             age_mid = max((v for t, snap in ages.samples if t >= t_down + 15 for v in snap.values() if v is not None), default=None)
             served_mid = [r for r in hinted.results if r[0] > t_down + 3 and r[1] and r[5] == pool_id]

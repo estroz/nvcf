@@ -2,9 +2,11 @@
 
 Local multi-cluster topology for end-to-end tests of the L2 routing layer
 (SDD D-TST-01, SRD PRC-01) and a runner for the failure scenarios
-(D-TST-03, SRD RES-05). It works with the current Stargate and Pylon code (the
-legacy Pylon registration path) and is laid out so later slices can swap in the
-new pool proxies without changing the topology.
+(D-TST-03, SRD RES-05). It runs the current Stargate and Pylon code on the legacy
+registration path, and on the L2 pool path with the separate pool relay (wire protocol 4):
+the pool proxies (Pylon, the Dynamo frontend) carry requests, and one relay Deployment
+per pool announces the pool, holds its lease, reads every proxy's accounting feed and
+publishes the pool's state (SDD 3.6, D-PRL-09; "The separate relay" below).
 
 It extends `deploy/stacks/stargate-dev` (`scripts/local.py`): same charts, same
 reverse-tunnel TLS design, same ServiceLB addressing. It differs in using four
@@ -142,10 +144,11 @@ recorded in `.state/pool-path` and forgotten by `down`.
 What the L2 path changes:
 
 - Pools (`charts/l2-pool`, `path: l2`): Pylon gets `--l2-pool-config`
-  (`/etc/l2/pool/pool.json`, a ConfigMap shared by the pool's replicas, rendered
+  (`/etc/l2/pool/pool.json`, a ConfigMap shared by the pool's proxy replicas, rendered
   from `declaration`: `backend_kind openai_http`, the model, `routing_key l2-e2e`;
-  the pool's drain state is not part of it, Stargate holds that, see "Drains"), `--l2-token-file` (the projected token), `--l2-replica-id`
-  (`pool-pylon-0`, ...) and one `--l2-discovery-seed=http://<seed region router IP>:50071`
+  the pool's drain state is not part of it, Stargate holds that, see "Drains"), `--l2-token-file` (the projected token),
+  the pod UID as its replica ID (`POD_UID`; there is no `--l2-replica-id`, with the feed the ID must be the UID,
+  because the relay's roster keys on the EndpointSlice's `targetRef.uid`) and one `--l2-discovery-seed=http://<seed region router IP>:50071`
   (the same value as `stargate.seedAddress`; plaintext http in the harness, so Pylon
   warns that the token travels over http). Pylon follows Stargate's replica list from it
   (WatchStargates v2 spans both regions) and dials every listed replica, so nothing needs
@@ -153,11 +156,10 @@ What the L2 path changes:
   `--cluster-id`, `--backend-connectivity`, `--tunnel-protocol` and
   `--auth-token-file`, keeps `--tls-cert-path` and never passes `--quic-insecure`.
   Readiness is `GET /ready` on the metrics port: 503 only until the replica's first
-  join, then Pylon's own state (a Stargate or list outage does not make it unready;
-  SIGTERM and a withdraw do). Membership is the metric
-  `pylon_l2_stargate_member{stargate="<region>/<pod>"}` (1 while that Stargate replica
-  counts the replica a member) with `pylon_l2_joined`. The chart can instead take fixed `l2.seeds`
-  (`--l2-seed HOST:PORT=SNI`); only the coverage scenario uses that.
+  tunnel connects, then Pylon's own state (a Stargate or list outage does not make it unready;
+  SIGTERM and a withdrawn declaration do). Since protocol 4 Pylon announces nothing: the metric
+  `pylon_l2_stargate_member{stargate="<region>/<pod>"}` (and `pylon_l2_joined`) means tunnel connectivity only (1 while
+  the tunnel to that Stargate replica is connected); membership is the relay's.
 - Stargate: `llmRequestRouter.discovery.region` is the region name (`a`, `b`), so
   replicas are `--stargate-id <region>/<pod>`; `discovery.remoteRegions` makes
   `l2-a` and `l2-b` follow each other's router (the v2 environment list). The
@@ -170,9 +172,48 @@ What the L2 path changes:
   clusters, listing the Stargate service account as a discovery-only identity
   (right `publish`, no routing keys, no models). The registry now has four issuers.
 - Assertions use the pool ID (`<cluster>/l2-e2e/pool-proxy`) as Stargate's cluster for
-  a pool (`x-stargate-cluster-id`) and the replica IDs (`pool-pylon-0`) as backend
-  IDs (`x-inference-server-id`); `stargate_pool_members{pool_id}` counts a pool's
-  replicas that hold a control stream.
+  a pool (`x-stargate-cluster-id`) and the proxy Pods' UIDs as backend IDs
+  (`x-inference-server-id`; `server_id`, `server_ids` map Pods to them, also for a replaced Pod).
+  Two Stargate series are read apart: `stargate_pool_members{pool_id}` counts the pool's RELAY replicas that hold an accepted
+  control stream (2), `stargate_l2_pool_tunnels{pool_id,model}` the pool's PROXY replicas with an open serving tunnel
+  (`relay_members` and `proxy_tunnels` are the watcher extractors); `stargate_active_inference_servers` counts the
+  proxy replicas Stargate can route to. A pool that is not in a replica's view has no series at all.
+
+### The separate relay (chart mode, D-PRL-09, D-PXY-15)
+
+Every pool of the L2 path (`charts/l2-pool`, `path: l2`) renders, next to its proxies:
+
+- a relay Deployment `<pool>-relay` (2 replicas, RollingUpdate maxUnavailable 0 / maxSurge 1; the Pylon image with
+  `command: [pylon-relay]`, the Dynamo image with `command: [dynamo-l2-relay]`), its own ServiceAccount `pool-relay`
+  (only the `publish` right, registered as `publishes_for: pool-proxy`; the proxies' account keeps `serve` only), and two
+  projected tokens: audience `stargate` for the control streams and `l2-feed` for the proxies' feed. It reads the
+  declaration ConfigMap (no `subPath`), the L2 CA and the feed CA, its Role allows `get`/`list`/`watch` on
+  EndpointSlices (and for Dynamo the DynamoWorkerMetadata verbs the operator's relay Role has). `POD_UID` is its replica ID;
+  `L2_RELAY_SEED` is the pool's regional router (plaintext http: the production configuration checks stay off in k3d, the
+  one thing that is not production-clean; the feed itself is verified);
+- the proxies' Service `<pool>-proxy` (listing UDP 4434): its EndpointSlices are the relay's expected roster, its DNS name
+  `<pool>-proxy.l2-e2e.svc` is the name on the feed certificate. The harness generates a feed CA (`.state/feed-ca.*`, apart
+  from the L2 CA) and one certificate per pool (`.state/feed-<pool>.*`, Secret `<pool>-feed-tls`, and the CA as Secret
+  `l2-feed-ca`), before any pool is deployed;
+- the proxies' side: `PYLON_L2_FEED_LISTEN`/`DYN_L2_FEED_LISTEN` 4434, the certificate and key, the relay account
+  (`l2-e2e/pool-relay`), the pod token mounted (TokenReview, a ClusterRoleBinding of `pool-proxy` to
+  `system:auth-delegator`), `POD_UID` as the replica ID, and a NetworkPolicy that admits UDP 4434 only from the relay Pods
+  (k3s enforces it for new flows) and keeps the proxies' TCP ports open;
+- Pylon pools: a Service `<pool>-engine` over the sidecars' mock-dynamo for the relay's engine checks;
+- Dynamo pools: the relay requires the runtime's Kubernetes discovery in pod mode (D-PRL-09), so the pool's Pod no longer
+  uses file discovery: the chart applies the `DynamoWorkerMetadata` CRD from the dynamo checkout (read only), the
+  frontend and the mocker run `--discovery-backend=kubernetes` with `DYN_NAMESPACE=<ns>-<pool>`, a headless Service
+  `<pool>-workers` carries the two discovery labels with `publishNotReadyAddresses` (a frontend is ready only after the
+  worker beside it registered, which needs that listing), and a Role lets the proxies' account create, update, patch and
+  delete the CRs.
+
+`l2.py` writes the issuer registry with `serve` for `pool-proxy` and `publish` plus `publishes_for: pool-proxy` for
+`pool-relay`. Replica IDs are Pod UIDs, so a replaced Pod is a new replica. `declaration.perReplica` (the
+pool-withdraw scenario's test device) renders one relay Deployment per relay replica with its own declaration
+ConfigMap `<pool>-declaration-relay-<i>`; `relay.replicas` and `relay.stargate` (one fixed Stargate replica
+instead of the list; the coverage scenario) are the other chart knobs. Relay Pods are read through the API server's pod
+proxy (`relay_metrics`, port 8080): `l2_relay_stargate_replicas`, `l2_relay_proxies{expected,connected,fresh}`,
+`l2_relay_withdrawn{cause}`, `l2_relay_ready`, `l2_relay_events_total`.
 
 ### Drains (D-SG-23)
 
@@ -674,11 +715,12 @@ dynamo checkout that has the L2 frontend (now `dynamo-l2`); results are below.
   (found by running the frontend: `aiohttp` is imported by `dynamo.common.http`; `numpy`,
   `transformers` and the Kubernetes client are not needed).
 - Pod (chart `proxy.kind: dynamo`, needs `path: l2`): a `frontend` and a `mocker` container of one
-  image share an `emptyDir` with file-based discovery (`DYN_FILE_KV`, no etcd or NATS) and the
+  image on Kubernetes discovery in pod mode (since the separate relay; before it, file-based discovery
+  `DYN_FILE_KV`; see "The separate relay"; no etcd or NATS) and the
   tokenizer files from a ConfigMap (`l2-model-files`, made by `l2.py` from the checkout's
   `mock-llama-3.1-8b-instruct` sample model). The frontend gets `--l2-discovery-seed`,
   `--l2-pool-config` (the same declaration ConfigMap as Pylon with `backend_kind: dynamo`),
-  `--l2-token-file`, `--l2-replica-id` and `--l2-tls-ca-path`, never `--l2-tls-insecure`;
+  `--l2-token-file` and `--l2-tls-ca-path`, never `--l2-tls-insecure` (the replica ID is `POD_UID`);
   readiness is `GET /health` (503 only until the worker registered and a Stargate replica first
   counted the replica a member; then open for good, like Pylon's: a Stargate outage and a withdraw
   leave it 200, only a SIGTERM drain turns it 503), liveness and startup `GET /live`.

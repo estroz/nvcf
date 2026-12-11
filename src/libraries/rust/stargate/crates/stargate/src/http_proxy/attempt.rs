@@ -21,8 +21,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use stargate_protocol::tunnel_contract::{
     HEADER_INFERENCE_SERVER_ID as HEADER_CHOSEN_INFERENCE_SERVER_ID, HEADER_STARGATE_ERROR_CODE,
-    HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE, RETRY_REASON_LOCAL_CONNECT_FAILURE,
-    RETRY_REASON_MODEL_GENERATION_UNAVAILABLE, RETRY_REASON_UPSTREAM_OVERLOADED,
+    HEADER_STARGATE_RETRY_AFTER_MS, HEADER_STARGATE_RETRY_REASON, HEADER_STARGATE_RETRYABLE,
+    RETRY_REASON_LOCAL_CONNECT_FAILURE, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE,
+    RETRY_REASON_UPSTREAM_OVERLOADED,
 };
 use tracing::{Instrument, Span, field, info, warn};
 
@@ -32,8 +33,8 @@ use super::ProxyAppState;
 use super::retry::{
     FinalRetryDisposition, RetryDecision, UpstreamRetry, decide_proxy_error_retry,
     decide_upstream_response_retry, header_str, is_internal_capacity_rejection,
-    is_model_server_error_reason, retry_budget_has_remaining,
-    should_release_queue_mismatch_reservation,
+    is_model_server_error_reason, retry_budget_has_remaining, retry_reason_from_headers,
+    should_release_queue_mismatch_reservation, should_retry_upstream_response,
 };
 use super::routing::overloaded_response;
 use super::run::{ProxyRequestRun, SelectedClusterRun};
@@ -244,6 +245,7 @@ impl ProxyRequestRun<'_> {
         {
             reservation.release();
         }
+        self.penalise_replica_after_refusal(chosen, upstream.status, &upstream.headers);
         let retry = match decide_upstream_response_retry(
             upstream.status,
             &upstream.headers,
@@ -263,6 +265,21 @@ impl ProxyRequestRun<'_> {
         {
             let disposition = FinalRetryDisposition::Exhausted(reason.clone());
             return finish_attempt(self, chosen, disposition, Ok(upstream));
+        }
+        // The model server's own answer reaches the caller when nothing is left to try: no
+        // untried sibling (the pool's one hop included) and no untried pool.
+        if let UpstreamRetry::AlternateBackend(reason) = &retry
+            && is_model_server_error_reason(reason)
+        {
+            let sibling_left = !self.sibling_hops.contains(&chosen.cluster_id)
+                && selected.cluster.has_untried_backend(
+                    &self.failed_backend_ids,
+                    &chosen.registration.registration_key(),
+                );
+            if !sibling_left && !self.has_untried_cluster(&chosen.cluster_id).await {
+                let disposition = FinalRetryDisposition::Exhausted(reason.clone());
+                return finish_attempt(self, chosen, disposition, Ok(upstream));
+            }
         }
         let (outcome, retry_reason, message) = match retry {
             // D-SG-04 (SRD ING-08, SEL-08): replica-level refusals stay in the pool first, one
@@ -294,6 +311,31 @@ impl ProxyRequestRun<'_> {
             "{message}"
         );
         outcome
+    }
+
+    // D-SG-15 (SRD SEL-11): a retryable refusal for a replica-level reason penalises the
+    // replica, whatever the retry decision, so the next requests are offered others first.
+    fn penalise_replica_after_refusal(
+        &self,
+        chosen: &RoutedInferenceServerSnapshot,
+        status: StatusCode,
+        headers: &HeaderMap,
+    ) {
+        if !should_retry_upstream_response(status, headers, &self.app.retry) {
+            return;
+        }
+        let reason = retry_reason_from_headers(headers);
+        let retry_after = header_str(headers, HEADER_STARGATE_RETRY_AFTER_MS)
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(std::time::Duration::from_millis);
+        self.app.replica_penalties.penalise(
+            chosen.registration.registration_key(),
+            self.model_id(),
+            &reason,
+            retry_after,
+            self.app.retry.refusal_penalty,
+            self.app.retry.refusal_penalty_max,
+        );
     }
 
     fn record_retry(&self, reason: &str) {

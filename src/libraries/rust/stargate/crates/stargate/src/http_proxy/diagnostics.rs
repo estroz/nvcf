@@ -52,6 +52,8 @@ pub(crate) struct DebugStateResponse {
     replica_discovery: Option<crate::control_plane::DiscoveryDebug>,
     /// D-SG-23, D-API-06: the drain set and each pool's drain and completion.
     drains: crate::drains::debug::DrainsDebug,
+    /// D-SG-15 (SRD SEL-11): proxy replicas not offered for now after a replica-level refusal.
+    penalised_replicas: Vec<super::penalty::PenalisedReplica>,
 }
 
 pub(super) async fn http_list_models(
@@ -79,6 +81,7 @@ pub(crate) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugS
         replica_discovery: app.discovery_debug.as_ref().map(|source| source.snapshot()),
         // D-API-06 (SRD OBS-05), D-SG-23 (SRD SLO-07): drains and their completion.
         drains: crate::drains::debug::drains_debug(app.state.as_ref()),
+        penalised_replicas: app.replica_penalties.snapshot(),
     })
 }
 

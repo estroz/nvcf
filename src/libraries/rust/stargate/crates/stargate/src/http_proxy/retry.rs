@@ -22,10 +22,12 @@
 //! - `queue_estimate_mismatch` (Pylon's local queue is behind Stargate's estimate), `draining`
 //!   (the pool proxy replica is shutting down, pool-link `refusal::RETRY_REASON_DRAINING`),
 //!   `local_connect_failure` (this replica cannot reach its own engine) and
-//!   `model_generation_unavailable` (this replica does not serve the model yet) are about one
+//!   `model_generation_unavailable` (this replica does not serve the model yet) and
+//!   `upstream_unavailable` (its engine, or its worker side, is unavailable) are about one
 //!   replica, not its pool: the attempt retries on a sibling replica of the same pool (cluster)
 //!   first, which keeps the pool's cache, and on another pool only when no sibling is left
-//!   (`run.rs`, `select_unfailed_backend`).
+//!   (`run.rs`, `select_unfailed_backend`). Each such refusal also penalises the replica for a
+//!   short window (`penalty`).
 //! - Every other retryable refusal is about the pool: the attempt retries on another pool,
 //!   excluding the refusing one.
 //!
@@ -38,6 +40,9 @@
 //! cannot serve at all. Its refusals reach the caller as a served response only because they are
 //! retried here; the replica-level reasons above are what let a pool with one such replica and
 //! healthy siblings serve the request without a second pool.
+//!
+//! When no sibling and no other pool is left, an `upstream_unavailable` refusal is the model
+//! server's answer and reaches the caller as it is (`attempt.rs`), as before.
 //!
 //! Compatibility: released Pylons never send `draining`; for them nothing changes. A released
 //! Pylon marked `local_connect_failure` retryable only with `--pylon-local-connect-failures-retryable`
@@ -78,6 +83,11 @@ pub struct ProxyRetryConfig {
     pub retryable_status_codes: Vec<StatusCode>,
     pub require_pylon_retry_signal: bool,
     pub request_retry_budget_ms_header: Option<HeaderName>,
+    /// D-SG-15 (SRD SEL-11): how long a replica that refused for a replica-level reason is not
+    /// offered for new requests (`penalty`); zero disables.
+    pub refusal_penalty: Duration,
+    /// Longest penalty, whatever the refusal's `x-stargate-retry-after-ms` says.
+    pub refusal_penalty_max: Duration,
 }
 
 impl Default for ProxyRetryConfig {
@@ -94,6 +104,8 @@ impl Default for ProxyRetryConfig {
             request_retry_budget_ms_header: Some(HeaderName::from_static(
                 DEFAULT_RETRY_BUDGET_MS_HEADER,
             )),
+            refusal_penalty: super::penalty::DEFAULT_REFUSAL_PENALTY,
+            refusal_penalty_max: super::penalty::DEFAULT_REFUSAL_PENALTY_MAX,
         }
     }
 }
@@ -150,11 +162,11 @@ pub(super) enum UpstreamRetry {
 /// proxy replica (D-PXY-06), a replica whose engine cannot be reached, and a replica that does
 /// not serve the model yet (D-PXY-03, D-PRL-09: what an unlisted replica refuses with).
 ///
-/// Design note (D-SG-04, D-PXY-03): `upstream_unavailable` stays pool-level. Pylon sends it for
-/// its own engine's 503, but the Dynamo frontend sends it for "no routable worker", which is
-/// the pool's, and the same string also marks a declared model missing on one frontend replica.
-/// A reason that names the replica for the Dynamo frontend is a gap listed in
-/// `docs/l2-verify/refusals.md`.
+/// `upstream_unavailable` is replica-level since the refusal verification gaps were closed
+/// (D-SG-04, D-PXY-03): Pylon sends it for its own engine's 503, and the Dynamo frontend sends
+/// it for a model the pool declares and this replica has not registered, or for no routable
+/// worker. A pool whose every replica answers it is left after one sibling hop
+/// (`run::ProxyRequestRun::sibling_hops`).
 fn retries_same_pool_first(reason: &str) -> bool {
     matches!(
         reason,
@@ -162,6 +174,7 @@ fn retries_same_pool_first(reason: &str) -> bool {
             | RETRY_REASON_DRAINING
             | RETRY_REASON_LOCAL_CONNECT_FAILURE
             | RETRY_REASON_MODEL_GENERATION_UNAVAILABLE
+            | RETRY_REASON_UPSTREAM_UNAVAILABLE
     )
 }
 
@@ -241,7 +254,7 @@ pub(super) fn decide_proxy_error_retry(
     }
 }
 
-fn should_retry_upstream_response(
+pub(super) fn should_retry_upstream_response(
     status: StatusCode,
     headers: &HeaderMap,
     retry: &ProxyRetryConfig,
@@ -340,7 +353,7 @@ pub(super) fn retry_budget_has_remaining(deadline: Option<Instant>) -> bool {
     deadline.is_none_or(|deadline| Instant::now() < deadline)
 }
 
-fn retry_reason_from_headers(headers: &HeaderMap) -> String {
+pub(super) fn retry_reason_from_headers(headers: &HeaderMap) -> String {
     header_str(headers, HEADER_STARGATE_RETRY_REASON)
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -705,7 +718,6 @@ mod tests {
         );
         // Other pool-level reasons still move to another pool.
         for reason in [
-            "upstream_unavailable",
             "upstream_overloaded",
             "upstream_model_unregistered",
             "queue_deadline",
@@ -849,6 +861,40 @@ mod tests {
                 RetryDecision::Final(FinalRetryDisposition::PassThrough),
                 "{status}"
             );
+        }
+    }
+
+    // D-SG-04 (SRD ING-08, SEL-08), D-PXY-03 (SRD PXY-04): the replica-level reasons retry on a
+    // sibling replica first, and every other reason leaves the pool.
+    #[test]
+    fn replica_level_reasons_retry_a_sibling_and_the_rest_leave_the_pool() {
+        let retry = ProxyRetryConfig::default();
+        for (reason, sibling) in [
+            ("draining", true),
+            ("queue_estimate_mismatch", true),
+            ("local_connect_failure", true),
+            ("model_generation_unavailable", true),
+            ("upstream_unavailable", true),
+            ("upstream_overloaded", false),
+            ("upstream_admission_rejected", false),
+            ("chat_usage_rewrite_saturated", false),
+            ("queue_deadline", false),
+            ("upstream_model_unregistered", false),
+        ] {
+            let decision = decide_upstream_response_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &retry_headers("true", Some(reason)),
+                &retry,
+                true,
+                0,
+                ReplayReadiness::Ready,
+            );
+            let expected = if sibling {
+                UpstreamRetry::AlternateBackend(reason.to_owned())
+            } else {
+                UpstreamRetry::AlternateCluster(reason.to_owned())
+            };
+            assert_eq!(decision, RetryDecision::Retry(expected), "{reason}");
         }
     }
 

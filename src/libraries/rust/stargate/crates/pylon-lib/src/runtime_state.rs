@@ -334,6 +334,27 @@ impl PylonRuntimeState {
         }
     }
 
+    // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-03 (SRD PXY-04, OVL-03): the pool path refuses a model
+    // Pylon itself reports inactive.
+    /// Whether `model_id` is admitted and Pylon's own advertised status for it is inactive: the
+    /// server status is inactive, or it is active and the model is not bringup-ready (its canary
+    /// failed or bringup is not finished). An unknown model is not inactive (the generation
+    /// admission refuses it).
+    pub(crate) fn model_is_inactive(&self, model_id: &str) -> bool {
+        let advertised = self.advertised.lock();
+        match advertised
+            .models
+            .get(model_id)
+            .map(|model| &model.publication)
+        {
+            Some(ModelPublication::Admitted { bringup_ready }) => {
+                gated_model_status(advertised.base_status, *bringup_ready)
+                    == InferenceServerStatus::Inactive
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn publish_generation(&self, generation: &ModelGeneration) -> bool {
         let mut advertised = self.advertised.lock();
         let Some(model) = advertised.current_mut(generation) else {

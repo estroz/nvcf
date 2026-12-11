@@ -559,6 +559,7 @@ impl StargateRuntime {
         let app_state = ProxyAppState {
             input_metrics,
             routing_scopes,
+            replica_penalties: Arc::new(crate::http_proxy::ReplicaPenalties::new(metrics.clone())),
             dynamic_config,
             state: service.state(),
             traffic: ProxyTrafficState {

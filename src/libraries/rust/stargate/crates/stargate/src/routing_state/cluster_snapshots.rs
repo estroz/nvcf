@@ -511,29 +511,73 @@ impl RoutedClusterState {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn select_backend(
         &self,
         failed_backend_ids: &HashSet<RegistrationKey>,
+    ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
+        self.select_backend_avoiding(failed_backend_ids, &HashSet::new())
+    }
+
+    // D-SG-15 (SRD SEL-11): a replica that refused recently (`penalised`) is picked only when no
+    // other backend of the cluster is left, so the last replica of a pool is never skipped.
+    /// The next backend of the cluster that has not failed this request (`failed_backend_ids`,
+    /// never returned), preferring one that is not `penalised`; a penalised one is returned only
+    /// when every unfailed backend is penalised. `None` when every backend failed.
+    pub(super) fn select_backend_avoiding(
+        &self,
+        failed_backend_ids: &HashSet<RegistrationKey>,
+        penalised: &HashSet<RegistrationKey>,
     ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
         let generation = self.generation.lock();
         if generation.backends.is_empty() {
             return None;
         }
-        if failed_backend_ids.is_empty() {
+        if failed_backend_ids.is_empty() && penalised.is_empty() {
             let index = self.round_robin_counter.fetch_add(1, Ordering::Relaxed)
                 % generation.backends.len();
             return Some(Arc::clone(&generation.backends[index]));
         }
 
-        let mut eligible = generation.backends.iter().filter(|backend| {
+        let unfailed = |backend: &&Arc<RoutedInferenceServerSnapshot>| {
             !failed_backend_ids.contains(&backend.registration.identity.registration_key())
-        });
-        let eligible_count = eligible.clone().count();
-        if eligible_count == 0 {
+        };
+        let preferred = |backend: &&Arc<RoutedInferenceServerSnapshot>| {
+            unfailed(backend)
+                && !penalised.contains(&backend.registration.identity.registration_key())
+        };
+        let mut eligible: Vec<&Arc<RoutedInferenceServerSnapshot>> =
+            generation.backends.iter().filter(preferred).collect();
+        if eligible.is_empty() {
+            eligible = generation.backends.iter().filter(unfailed).collect();
+        }
+        if eligible.is_empty() {
             return None;
         }
-        let index = self.round_robin_counter.fetch_add(1, Ordering::Relaxed) % eligible_count;
-        eligible.nth(index).map(Arc::clone)
+        let index = self.round_robin_counter.fetch_add(1, Ordering::Relaxed) % eligible.len();
+        Some(Arc::clone(eligible[index]))
+    }
+
+    /// Whether the cluster has a backend other than `current` that is not in
+    /// `failed_backend_ids`. Does not advance the round robin.
+    pub(super) fn has_untried_backend(
+        &self,
+        failed_backend_ids: &HashSet<RegistrationKey>,
+        current: &RegistrationKey,
+    ) -> bool {
+        self.generation.lock().backends.iter().any(|backend| {
+            let key = backend.registration.identity.registration_key();
+            key != *current && !failed_backend_ids.contains(&key)
+        })
+    }
+
+    /// Whether the cluster has backends and every one is in `penalised`.
+    pub(super) fn all_backends_penalised(&self, penalised: &HashSet<RegistrationKey>) -> bool {
+        let generation = self.generation.lock();
+        !generation.backends.is_empty()
+            && generation.backends.iter().all(|backend| {
+                penalised.contains(&backend.registration.identity.registration_key())
+            })
     }
 
     #[cfg(test)]

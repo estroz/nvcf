@@ -90,7 +90,7 @@ pub(super) struct ProxyRequestRun<'a> {
     failed_cluster_ids: HashSet<String>,
     /// Clusters this request already hopped to a sibling replica in, after a replica-level
     /// refusal (D-SG-04): a second such refusal in the cluster excludes it.
-    sibling_hops: HashSet<String>,
+    pub(super) sibling_hops: HashSet<String>,
     /// The clusters placement must not use in this routing attempt: the failed ones, and the
     /// pools a drain closes to this request (D-SG-23).
     routing_exclusions: HashSet<String>,
@@ -152,7 +152,11 @@ impl<'a> ProxyRequestRun<'a> {
     /// enforcement on, every candidate outside the request's routing scope. Every algorithm
     /// honours exclusions, so no fallback or keyless path reaches an excluded pool. Returns how
     /// many candidates are in scope (all of them without enforcement).
-    fn refresh_routing_exclusions(&mut self, candidates: &[RoutedClusterSnapshot]) -> usize {
+    fn refresh_routing_exclusions(
+        &mut self,
+        candidates: &[RoutedClusterSnapshot],
+        penalised_clusters: &HashSet<String>,
+    ) -> usize {
         self.routing_exclusions.clone_from(&self.failed_cluster_ids);
         let continuing_turn = self.request.request_inputs.continuing_turn;
         let registry = self
@@ -169,6 +173,16 @@ impl<'a> ProxyRequestRun<'a> {
             in_scope += usize::from(candidate_in_scope);
             if !candidate_in_scope || !drain_admits(candidate, continuing_turn) {
                 self.routing_exclusions.insert(candidate.cluster_id.clone());
+            }
+        }
+        // D-SG-15 (SRD SEL-11): a pool whose every replica refused within the penalty window is
+        // left out, unless that would leave no pool to try: the last replica of the only
+        // eligible pool is used rather than refused.
+        if !penalised_clusters.is_empty() {
+            let mut with_penalties = self.routing_exclusions.clone();
+            with_penalties.extend(penalised_clusters.iter().cloned());
+            if eligible_cluster_candidate_count(candidates, Some(&with_penalties)) > 0 {
+                self.routing_exclusions = with_penalties;
             }
         }
         in_scope
@@ -232,7 +246,15 @@ impl<'a> ProxyRequestRun<'a> {
             .map(|snapshot| snapshot.clusters())
             .unwrap_or_default();
         let num_candidates = candidates.len();
-        let in_scope = self.refresh_routing_exclusions(candidates);
+        let penalised = self
+            .app
+            .replica_penalties
+            .active_for(&self.request.request_inputs.target.model_id);
+        let penalised_clusters = target_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.fully_penalised_clusters(&penalised))
+            .unwrap_or_default();
+        let in_scope = self.refresh_routing_exclusions(candidates, &penalised_clusters);
         if num_candidates > 0 && in_scope == 0 {
             return Some(self.refuse_out_of_scope());
         }
@@ -376,9 +398,15 @@ impl<'a> ProxyRequestRun<'a> {
         &mut self,
         selected_cluster: &SelectedClusterRun,
     ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
+        // D-SG-15 (SRD SEL-11): a replica that refused lately is picked only when no other
+        // unfailed replica of the pool is left.
+        let penalised = self
+            .app
+            .replica_penalties
+            .active_for(&self.request.request_inputs.target.model_id);
         let chosen = selected_cluster
             .cluster
-            .select_backend(&self.failed_backend_ids);
+            .select_backend_avoiding(&self.failed_backend_ids, &penalised);
         if chosen.is_none() {
             self.failed_cluster_ids
                 .insert(selected_cluster.cluster.snapshot().cluster_id.clone());
@@ -845,7 +873,7 @@ mod tests {
         let mut proxy_run = ProxyRequestRun::new(&app, prepared_request(&app, request_inputs()));
 
         proxy_run.failed_cluster_ids.insert("cluster-a".to_string());
-        proxy_run.refresh_routing_exclusions(&[]);
+        proxy_run.refresh_routing_exclusions(&[], &HashSet::new());
         let request = proxy_run.load_balancer_request();
         let excluded = request
             .excluded_cluster_ids
@@ -887,7 +915,7 @@ mod tests {
             inputs.continuing_turn = continuing_turn;
             let mut run = ProxyRequestRun::new(&app, prepared_request(&app, inputs));
             run.failed_cluster_ids.insert("failed".to_owned());
-            run.refresh_routing_exclusions(&candidates);
+            run.refresh_routing_exclusions(&candidates, &HashSet::new());
             let mut excluded: Vec<&str> = run
                 .load_balancer_request()
                 .excluded_cluster_ids

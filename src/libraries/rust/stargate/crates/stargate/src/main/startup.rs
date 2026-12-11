@@ -556,6 +556,8 @@ pub(super) fn proxy_retry_config_from_args(args: &Args) -> Result<ProxyRetryConf
         max_replay_body_bytes: args.proxy_max_replay_body_bytes,
         require_pylon_retry_signal: args.proxy_require_pylon_retry_signal,
         request_retry_budget_ms_header,
+        refusal_penalty: Duration::from_millis(args.proxy_refusal_penalty_ms),
+        refusal_penalty_max: Duration::from_millis(args.proxy_refusal_penalty_max_ms),
         ..ProxyRetryConfig::default()
     })
 }

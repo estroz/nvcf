@@ -252,6 +252,25 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_request_retries: u32,
+    /// D-SG-15 (SRD SEL-11): milliseconds a proxy replica that refused for a replica-level
+    /// reason (draining, engine connect failure, model not served, engine unavailable) is not
+    /// offered for new requests while another replica or pool can take them; 0 disables. Also
+    /// applies to replicas that register over the legacy gRPC path (released Pylons)
+    #[arg(
+        long,
+        default_value_t = 5000,
+        env = "STARGATE_PROXY_REFUSAL_PENALTY_MS",
+        value_name = "MS"
+    )]
+    proxy_refusal_penalty_ms: u64,
+    /// Longest refusal penalty in milliseconds, whatever the refusal's retry-after says
+    #[arg(
+        long,
+        default_value_t = 30_000,
+        env = "STARGATE_PROXY_REFUSAL_PENALTY_MAX_MS",
+        value_name = "MS"
+    )]
+    proxy_refusal_penalty_max_ms: u64,
     /// Maximum request body bytes buffered for proxy retry replay
     #[arg(
         long,
@@ -1971,6 +1990,22 @@ clusters:
             retry_values(&retry),
             retry_values(&ProxyRetryConfig::default())
         );
+    }
+
+    // D-SG-15 (SRD SEL-11): the penalty flags default to the Proposed 5 s window and 30 s cap.
+    #[test]
+    fn refusal_penalty_cli_defaults_are_five_and_thirty_seconds() {
+        let args = parse_args("");
+        let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.refusal_penalty, Duration::from_millis(5000));
+        assert_eq!(retry.refusal_penalty_max, Duration::from_millis(30_000));
+        let default = ProxyRetryConfig::default();
+        assert_eq!(retry.refusal_penalty, default.refusal_penalty);
+        assert_eq!(retry.refusal_penalty_max, default.refusal_penalty_max);
+        let args = parse_args("--proxy-refusal-penalty-ms 0 --proxy-refusal-penalty-max-ms 9");
+        let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.refusal_penalty, Duration::ZERO);
+        assert_eq!(retry.refusal_penalty_max, Duration::from_millis(9));
     }
 
     #[test]

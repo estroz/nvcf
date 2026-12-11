@@ -320,23 +320,44 @@ with a retryable `503` and `x-stargate-retry-reason: draining`, before any
 response byte. Stargate retries it on another backend of the same cluster
 (another replica of the same pool) first, which keeps the pool's cache, and
 on another cluster only when the cluster has no untried backend left (SDD
-D-SG-04). `queue_estimate_mismatch`, `local_connect_failure` (the replica cannot
-reach its own engine) and `model_generation_unavailable` (the replica does not
-serve the model) are retried the same way, because they concern one replica (one
-sibling hop per pool: when the sibling refuses too, the pool is excluded and another pool is
-tried, so a pool whose replicas all refuse cannot use up the retries):
-a replica no relay has listed yet is routed with unknown load and answers with
-them when it cannot serve ([refusals verification](l2-verify/refusals.md)).
-On the L2 pool path a local connect failure is always retryable; on the legacy
-path it is retryable only with `--pylon-local-connect-failures-retryable`.
-Released Pylons never send `draining`.
+D-SG-04). Four more reasons concern one replica and are retried the same way:
+`queue_estimate_mismatch`, `local_connect_failure` (the replica cannot reach its own engine),
+`model_generation_unavailable` (the replica does not serve the model, or reports it inactive, or
+its engine does not list it) and `upstream_unavailable` (its engine or workers are unavailable,
+including a Dynamo frontend's `504` worker timeout). There is one sibling hop per pool: when the
+sibling refuses too, the pool is excluded and another pool is tried, so a pool whose replicas all
+refuse cannot use up the retries. A replica no relay has listed yet is routed with unknown load
+and answers with these reasons when it cannot serve ([refusals
+verification](l2-verify/refusals.md)). On the L2 pool path a local connect failure is always
+retryable; on the legacy path it is retryable only with
+`--pylon-local-connect-failures-retryable`. Released Pylons never send `draining`.
 
-Stargate retries any other marked response on a cluster that this request has
-not tried, up to `--proxy-max-request-retries` (default 2). When no untried
-cluster is left or the retries run out, the client gets the last model server
-response. If every answer that the request got was a `529`, the client gets
-`503` with `x-stargate-error-code: overloaded_error` instead. The LLM API
+A Dynamo frontend's `504` is retried for a connect timeout and for a response timeout (and a
+frontend deadline error): the tunnel cannot tell them apart, and none had a byte to send. A
+response timeout can leave the first attempt running on its worker, which costs engine work
+only; no byte reached the caller. The retries are bounded by the attempt bound (3), one sibling
+hop per pool, Stargate's first-byte deadline and the penalty below, and can still amplify load up
+to about 3x when every replica is slow, until the fleet retry budget (D-SG-14, SEL-10) exists.
+
+Stargate retries any other marked response on a cluster that this request has not tried, up to
+`--proxy-max-request-retries` (default 2). When no untried cluster is left or the retries run
+out, the client gets the last model server response. If every answer that the request got was a
+`529`, the client gets `503` with `x-stargate-error-code: overloaded_error` instead. The LLM API
 gateway returns that response as `529`.
+
+A proxy replica that refused because it is faulty (`draining`, `local_connect_failure`,
+`model_generation_unavailable`, `upstream_unavailable`) is penalised (D-SG-15, the first step of
+outlier ejection): not offered for new requests for `--proxy-refusal-penalty-ms` (default 5000, 0
+disables), or the refusal's `x-stargate-retry-after-ms` when larger, at most
+`--proxy-refusal-penalty-max-ms` (default 30000). `draining` and `local_connect_failure`
+penalise the replica for every model, the others for that model. `queue_estimate_mismatch` is a
+load signal, not a fault, so it is never penalised. The penalty applies to every replica,
+including released Pylons that register over the legacy gRPC path. It only ranks: inside a pool
+the next replica is one that is not penalised, a pool whose every replica is penalised is left
+out while another pool can take the request, and the last replica of the only eligible pool is
+still used. The replicas penalised now are in `/debug/state` (`penalised_replicas`), and
+`stargate_proxy_penalised_replicas` and `stargate_proxy_replica_penalties_total{model,reason}`
+count them.
 
 Queued requests can wait a long time before their first output. Stargate waits
 for response headers from Pylon until the request's first-byte deadline: arrival

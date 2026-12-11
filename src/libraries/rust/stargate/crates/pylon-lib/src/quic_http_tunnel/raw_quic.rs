@@ -223,6 +223,7 @@ mod tests {
             priority_ceiling: crate::quic_http_tunnel::DEFAULT_PRIORITY_CEILING,
             upstream_health_paths: crate::upstream_health::UpstreamHealthPaths::default(),
             metrics: None,
+            engine_models: Arc::default(),
             session_header: None,
             path: super::super::core::TunnelPath::Legacy,
             #[cfg(test)]

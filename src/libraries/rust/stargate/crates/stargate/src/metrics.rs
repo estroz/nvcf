@@ -146,6 +146,8 @@ define_stargate_metrics! {
         watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
         // D-SG-23 (SRD RES-12): watch errors on the drain ConfigMaps; the last set stays.
         l2_drain_watch_errors_total("l2_drain_watch_errors_total", "Watch errors on a drain ConfigMap, by source (managed, breakglass); the last drain set stays in force", ["source"]);
+        // D-SG-15 (SRD SEL-11): the first step of outlier ejection, see `http_proxy::penalty`.
+        proxy_replica_penalties_total("proxy_replica_penalties_total", "Proxy replicas penalised for a window after a replica-level refusal, by model and retry reason", ["model", "reason"]);
         // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
         l2_drain_gate_refusals_total("l2_drain_gate_refusals_total", "Inference requests answered 503 drains_not_synced because the drain set was not yet read and applied to every pool", []);
     }
@@ -160,6 +162,8 @@ define_stargate_metrics! {
     gauges {
         active_inference_servers("active_inference_servers", "Active inference servers available for a routing target", ["routing_key", "model"]);
         routing_reservations_active("routing_reservations_active", "Routing reservations not yet released or pruned; a reservation counts until its backend reports at or after the soft TTL, or until the backend is removed", ["routing_key", "model"]);
+        // D-SG-15 (SRD SEL-11): replicas not offered for new requests for now.
+        proxy_penalised_replicas("proxy_penalised_replicas", "Proxy replicas currently penalised after a replica-level refusal: not offered for new requests while another replica or pool can take them", []);
         tls_certificate_expiry_seconds("tls_certificate_expiry_seconds", "Unix timestamp when the active TLS certificate expires", ["material_type"]);
         pool_members("pool_members", "Pool relay replicas holding an accepted control stream to this replica, per pool", ["pool_id"]);
         // D-PRL-02 (SRD PRL-02, DSC-07): withdrawal tombstones held by this replica.
@@ -260,6 +264,7 @@ impl StargateMetrics {
         metrics.set_l2_pools_draining(0);
         metrics.set_l2_models_without_capacity(0);
         metrics.l2_drain_gate_refusals_total().inc_by(0);
+        metrics.set_proxy_penalised_replicas(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
                 metrics
@@ -328,6 +333,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, watch_stargates_streams_total(view: &str, auth: &str) => [view, auth];
         GenericCounter<AtomicU64>, watch_stargates_refusals_total(reason: &str) => [reason];
         GenericCounter<AtomicU64>, l2_drain_watch_errors_total(source: &str) => [source];
+        GenericCounter<AtomicU64>, proxy_replica_penalties_total(model: &str, reason: &str) => [model, reason];
         GenericCounter<AtomicU64>, l2_drain_gate_refusals_total() => [];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
@@ -346,6 +352,13 @@ impl StargateMetrics {
         self.routing_reservations_active
             .with_label_values(&[routing_key.unwrap_or(""), model])
             .dec();
+    }
+
+    // D-SG-15 (SRD SEL-11): replicas currently penalised.
+    pub(crate) fn set_proxy_penalised_replicas(&self, replicas: usize) {
+        self.proxy_penalised_replicas
+            .with_label_values::<&str>(&[])
+            .set(replicas.try_into().unwrap_or(i64::MAX));
     }
 
     // D-PRL-02 (SRD PRL-02, DSC-07): tombstones held.

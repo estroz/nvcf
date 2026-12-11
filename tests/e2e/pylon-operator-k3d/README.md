@@ -5,8 +5,9 @@ gateway stack on a local k3d cluster. `run.sh` installs the
 `llm-gateway-stack` and `pylon-operator` charts from this checkout, publishes
 an OpenAI-compatible sample backend through an `InferenceEndpoint`, which the
 operator renders as an L2 pool (L2 SDD D-DEP-09), and checks the L2 status,
-the pool objects, the gateway API, tuning without a restart, three failure
-paths and the withdrawal on deletion.
+the pool objects, the separate pool relay and the accounting feed (D-PRL-09,
+D-PXY-15), the data path through the router, the gateway API, tuning without a
+restart, three failure paths and the withdrawal on deletion.
 
 The `llm-gateway-stack` chart is not part of every checkout of this tree. With
 another Stargate deployment, set `E2E_CONFIGURE_ISSUER_REGISTRY=0` and point
@@ -27,10 +28,10 @@ walks through the same setup step by step.
 
   | Image | Built from |
   | --- | --- |
-  | `docker.io/src/libraries/rust/stargate/crates/stargate:latest` | `bazel run //src/libraries/rust/stargate/crates/stargate:image_load` |
+  | `docker.io/src/libraries/rust/stargate/crates/stargate:latest` | `make rust-images` (`images.sh`, Docker; see below) |
   | `docker.io/src/invocation-plane-services/llm-api-gateway:latest` | `bazel run //src/invocation-plane-services/llm-api-gateway:image_load` |
   | `docker.io/src/compute-plane-services/pylon-operator:latest` | `bazel run //src/compute-plane-services/pylon-operator:image_load` |
-  | `docker.io/src/libraries/rust/stargate/crates/pylon:latest` | `bazel run //src/libraries/rust/stargate/crates/pylon:image_load` |
+  | `docker.io/src/libraries/rust/stargate/crates/pylon:latest` | `make rust-images`; must contain `pylon-relay` |
   | `docker.io/library/openai-compatible-sample:e2e` | the OpenAI-compatible sample server from `examples/function-samples/openai-compatible-sample`; it serves `GET /health`, `GET /v1/models` with model `test-model`, and `POST /v1/chat/completions` on port 8000. Build and import it with `make sample-image` |
 
   For example:
@@ -40,8 +41,22 @@ walks through the same setup step by step.
   k3d image import -c pylon-op-e2e src/compute-plane-services/pylon-operator:latest
   ```
 
-  `make images import` builds and imports all five. The Rust images need
-  `capnp` in `/usr/local/bin` or `/usr/bin`; see the quickstart.
+  `make images import` builds and imports all five.
+
+  The Pylon image must carry the pool relay binary `pylon-relay`: the operator
+  runs the relay Deployment from the Pylon image with command `pylon-relay`
+  (D-PRL-09). The Bazel `image_load` targets for Stargate and Pylon do not build
+  it, so `make rust-images` runs `images.sh`, which builds `stargate`, `pylon`
+  and `pylon-relay` in one cargo build with `docker/Dockerfile` and tags the two
+  runtime images like the Bazel targets. Stargate depends on the `pool-link`
+  crate of the `ai-dynamo` checkout (`dynamo-pool-link` in its `Cargo.toml`);
+  `images.sh` stages it as a Docker build context, from the path the manifest
+  names or from `E2E_POOL_LINK_SRC`. The first build takes several minutes and
+  several GB of build cache (cache id `pylon-op-e2e-target`).
+
+  Also needed: `openssl` (the test creates the feed CA and certificate) and,
+  for the gateway checks, a gateway chart and image that serve static API keys
+  (see "Gateway checks and the stack chart").
 
 ## Run
 
@@ -66,7 +81,8 @@ make -C tests/e2e/pylon-operator-k3d cluster images import deploy
 | Target | What it does |
 | --- | --- |
 | `cluster` | Creates k3d cluster `pylon-op-e2e` with one agent when it does not exist, which also switches the current context to it, then checks that the current context is `E2E_KUBE_CONTEXT`. For an existing cluster it only checks the context. |
-| `images` | Runs the four Bazel `image_load` targets and builds the sample image. `BAZEL_FLAGS` adds Bazel flags. `DOCKER_CONFIG_DIR=<absolute path of an empty directory>` adds `--repo_env=DOCKER_CONFIG=...`, so the base images are pulled anonymously when the local `nvcr.io` credential is stale. |
+| `rust-images` | Builds the Stargate and Pylon images with Docker (`images.sh`); the Pylon image carries `pylon-relay`. |
+| `images` | Runs the Bazel `image_load` targets of the operator and the gateway, then `rust-images` and the sample image. `BAZEL_FLAGS` adds Bazel flags. `DOCKER_CONFIG_DIR=<absolute path of an empty directory>` adds `--repo_env=DOCKER_CONFIG=...`, so the base images are pulled anonymously when the local `nvcr.io` credential is stale. |
 | `import` | Imports the five images with `k3d image import`. |
 | `deploy` | Runs `run.sh` with `E2E_DEPLOY_ONLY=1`: setup and the steady-state checks, then prints the port-forward and `curl` commands and leaves everything installed. |
 | `test` | Runs `run.sh`. |
@@ -106,19 +122,32 @@ Setup:
 3. Installs `llm-gateway-stack` in `llm-stack` with `clusterId: spark-e2e`, the
    token digest, one API key digest (id `e2e`), one router and one gateway
    replica.
-4. Writes Stargate's issuer registry (D-SEC-04): the cluster's service account
-   issuer with its JWKS pinned, cluster ID `spark-e2e`, and for namespace
-   `models` the model `test-model`, the routing key and the identity
-   `pylon-test-model` with rights `serve` and `publish`. It stores it in
-   ConfigMap `l2-issuer-registry` and patches the router Deployment to mount
-   it and set `STARGATE_ISSUER_REGISTRY_PATH`.
+4. Writes Stargate's issuer registry (D-SEC-04, D-SEC-05): the cluster's
+   service account issuer with its JWKS pinned, cluster ID `spark-e2e`, and for
+   namespace `models` the model `test-model`, the routing key and two
+   identities: `pylon-test-model` (the Pylons) with the right `serve`, and
+   `pylon-test-model-l2-relay` (the pool relay) with the right `publish` and
+   `publishes_for: pylon-test-model`. It stores the registry in ConfigMap
+   `l2-issuer-registry` and patches the router Deployment to mount it and set
+   `STARGATE_ISSUER_REGISTRY_PATH`.
 5. Copies the stack CA into ConfigMap `l2-ca` in `pylon-operator`, the
    operator's `l2.caConfigMap`.
-6. Installs `pylon-operator` in `pylon-operator`, watching `models`, with
-   `l2.seeds` set to the router's QUIC port
-   (`llm-request-router.llm-stack.svc.cluster.local:50072`) and
-   `l2.allowedFeatures: [kv_aware_selection]`.
-7. Applies `manifests/sample-backend.yaml` and
+6. Creates the feed certificate (D-PXY-15), which the platform provides and
+   which must exist before the endpoint: a CA in ConfigMap `l2-feed-ca` in
+   `pylon-operator` (the operator's `l2.feedCAConfigMap`, replicated next to
+   every pool for the relay's verification), and Secret
+   `pylon-test-model-l2-feed-tls` in `models` with a certificate for
+   `pylon-test-model.models.svc` signed by it. With
+   `E2E_FEED_TLS_INSECURE=1` the CA is not given to the operator
+   (`l2.feedTLSInsecure`); the Secret is still needed.
+7. Installs `pylon-operator` in `pylon-operator`, watching `models`, with
+   `l2.seeds` set to one entry, the router's QUIC port
+   (`llm-request-router.llm-stack.svc.cluster.local:50072`), and
+   `l2.allowedFeatures: [kv_aware_selection]`. The production configuration
+   check stays on (`l2.productionConfigCheck: true`), and is switched off only
+   when an insecure setting (`E2E_L2_TLS_INSECURE`, `E2E_FEED_TLS_INSECURE`) or
+   an `http://` discovery seed is used.
+8. Applies `manifests/sample-backend.yaml` and
    `manifests/inference-endpoint.yaml` (with `spec.l2`) in `models`.
 
 Assertions, each polled for up to `E2E_TIMEOUT` seconds:
@@ -128,17 +157,32 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
 - The pool objects: ServiceAccount `pylon-test-model`, the transport pod
   template with that ServiceAccount, the projected token (audience
   `stargate`) and the declaration ConfigMap mounted without `subPath`, Pylon
-  on the pool path, the `l2.nvidia.com/pool` finalizer, and
-  `status.l2.generation` a time in Unix milliseconds not below the creation
-  time, the same as in `pool.json`.
+  on the pool path with its pod UID as replica ID (no `--l2-replica-id`), the
+  `l2.nvidia.com/pool` finalizer, and `status.l2.generation` a time in Unix
+  milliseconds not below the creation time, the same as in `pool.json`.
+- The feed on the Pylon side: the feed listener on 4434/UDP with the feed
+  certificate Secret mounted, and Service `pylon-test-model` (UDP 4434).
+- The relay (D-DEP-09, D-PRL-09, D-PXY-15): Deployment
+  `pylon-test-model-l2-relay` with 2 replicas, command `pylon-relay`, its own
+  ServiceAccount, the Role for EndpointSlices, and the feed's
+  ClusterRoleBinding to `system:auth-delegator`
+  (`pylon-l2-feed-<hash>`, named by the endpoint's namespace and name). The
+  relay pods' `l2_relay_*` metrics show a Stargate replica as a member of the
+  pool and the Pylon's feed being read.
 - `pool.json` in ConfigMap `pylon-test-model-l2` declares `openai_http`, the
-  routing key, the model, `kv_aware_selection`, `active` and weight 100.
-- `status.l2.stargates` is at least 1, `status.l2.replicas` has one entry,
-  and `status.observedGeneration` matches the generation.
+  routing key, the model, `kv_aware_selection` and weight 100 (no
+  `desired_state`, which is deprecated).
+- `status.l2.stargates` is at least 1, `status.l2.replicas` has one entry per
+  relay pod (membership is the relay's, D-DEP-12), and
+  `status.observedGeneration` matches the generation.
 - `kubectl get inferenceendpoints` shows the columns `MODEL`, `GPU`, `READY`,
   `ROUTABLE`, `STARGATES` and `AGE`.
+- Through `kubectl port-forward` to the router's HTTP listener, with the
+  headers the gateway sets (`X-Routing-Key`, `X-Model`): a streaming
+  `POST /v1/chat/completions` returns 200 and Server-Sent Events ending in
+  `data: [DONE]`, from the backend over the pool's tunnel.
 - Through `kubectl port-forward` to the gateway, with TLS verified against the
-  stack CA:
+  stack CA (skipped with `E2E_GATEWAY_CHECKS=0`):
   - `GET /v1/models` lists `test-model`.
   - `GET /v1/registry` lists `test-model` with `inferenceServers` 1.
   - A streaming `POST /v1/chat/completions` with the API key returns 200 and
@@ -148,26 +192,29 @@ Assertions, each polled for up to `E2E_TIMEOUT` seconds:
 - Tuning (D-DEP-11): `spec.l2.weight` patched to 50 reaches `pool.json`
   while the transport pod keeps its name, restart count and template hash,
   and `L2Routable` stays `True`.
+- Tuning (D-DEP-11) also holds the relay pods: neither restarted nor replaced.
 - Backend scaled to zero: `Ready=False/NoReadyEndpoints` while `L2Routable`
   stays `True`. Scaled back: every condition returns to `True`.
 - `spec.modelName` patched to `wrong-model`: `Ready=False/ModelNameMismatch`,
-  the transport Deployment at 0 replicas, and
-  `L2Routable=False/ScaledToZero`. Patched back: one replica and
-  `L2Routable=True` again.
+  the transport Deployment and the relay Deployment at 0 replicas, and
+  `L2Routable=False/ScaledToZero`. Patched back: one transport replica, two
+  relay replicas, `L2Routable=True` again, and the router serves the model.
 - Routing key label removed (D-DEP-13): `L2Accepted=False/NoRoutingKey` and
   `pool.json` removed from the ConfigMap; the transport is scaled to 0
   replicas within 100 seconds, after its pods withdrew the pool (Event
   `PoolWithdrawn` that scaled the transport, no `PoolWithdrawalTimedOut`),
-  and `L2Routable=False/NotAccepted`. Restored (D-DEP-03): accepted again,
+  then the relay Deployment is scaled to 0 as well, and
+  `L2Routable=False/NotAccepted`. Restored (D-DEP-03): accepted again,
   with `pool.json` and `status.l2.generation` carrying a generation above the
-  withdrawn one, one replica and routable again.
+  withdrawn one, one transport replica, two relay replicas and routable again.
 - `InferenceEndpoint` deleted (D-DEP-13): `pool.json` is removed from the
   ConfigMap first; the endpoint is gone within 100 seconds, well before the
   operator's 120 second removal bound, and carries the Event `PoolWithdrawn`
   that released the finalizer and no such `PoolWithdrawalTimedOut`, so its
-  pods withdrew the pool; the
-  transport Deployment is garbage-collected and `GET /v1/models` no longer
-  lists `test-model`.
+  pods withdrew the pool; the feed's ClusterRoleBinding is deleted by the
+  finalizer flow, the transport and relay Deployments are garbage-collected,
+  and the router refuses `test-model` (and, with gateway checks,
+  `GET /v1/models` no longer lists it).
 
 At the end the script applies the `InferenceEndpoint` again, so the stack is
 left in its steady state for inspection. The recreated endpoint's first
@@ -188,6 +235,10 @@ CRD, which the chart keeps on uninstall.
 | `E2E_ROTATE_CREDENTIALS` | `0` | `1` generates a new cluster token and API key even when earlier ones exist. |
 | `E2E_WORK_DIR` | `${TMPDIR:-/tmp}/pylon-operator-k3d-e2e` | Generated values files, the issuer registry, the CA, the API key and worker token (mode 600) and response bodies. |
 | `E2E_GATEWAY_LOCAL_PORT` | `18443` | Local port of the gateway port-forward. |
+| `E2E_ROUTER_LOCAL_PORT` | `18000` | Local port of the router port-forward. |
+| `E2E_GATEWAY_CHECKS` | `1` | `0` skips the checks through the gateway (`GET /v1/models`, `/v1/registry`, chat with and without key, embeddings). The router checks still run. See "Gateway checks and the stack chart". |
+| `E2E_STACK_CHART` | `deploy/helm/llm-gateway-stack/llm-gateway-stack` | Path of the `llm-gateway-stack` chart, for a checkout that does not carry it; its `file://` subcharts must resolve. |
+| `E2E_FEED_TLS_INSECURE` | `0` | `1` sets `l2.feedTLSInsecure` instead of `l2.feedCAConfigMap`: the relay does not verify the Pylons' feed certificates. Switches the operator's production configuration check off. |
 | `E2E_CLUSTER_ID` | `spark-e2e` | `clusterId` of both charts. |
 | `E2E_IMAGE_REGISTRY` | `docker.io` | Registry of the four built images. |
 | `E2E_IMAGE_TAG` | `latest` | Tag of the four built images. |
@@ -201,12 +252,47 @@ CRD, which the chart keeps on uninstall.
 | `E2E_CONFIGURE_ISSUER_REGISTRY` | `1` | `0` leaves Stargate's issuer registry alone. |
 | `E2E_STACK_NAMESPACE`, `E2E_OPERATOR_NAMESPACE`, `E2E_MODELS_NAMESPACE` | `llm-stack`, `pylon-operator`, `models` | Namespaces. |
 
+## Gateway checks and the stack chart
+
+The `llm-gateway-stack` chart and a gateway that serves static API keys are
+not in every checkout of this tree. On `l2-sdd-poc` the chart is absent, the
+gateway chart and image there authenticate against NVCF, and Stargate lists
+and routes a model only under the routing key of its pool, which a gateway
+with bare model names does not send: `GET /v1/models` through such a gateway
+is empty for an L2 pool. Run with `E2E_GATEWAY_CHECKS=0` there. The run is then
+loud about it: it logs a `SKIP` line when it skips, the RESULT line ends with
+`GATEWAY CHECKS SKIPPED`, and a `NOTE:` line says what was not tested. Any
+value other than 0 or 1 stops the run. The relay,
+feed, status and data-path checks do not depend on the gateway.
+
+## Results
+
+2026-12-11, k3d `pylon-op-e2e` (k3d v5 on colima, arm64), images built from
+this checkout (`make images`), operator and Stargate at `l2-sdd-poc`, with a
+stack chart and gateway from the `e2e-responses-tool-calls` line
+(`E2E_STACK_CHART`, `E2E_GATEWAY_CHECKS=0`):
+
+- default (feed CA, production configuration check on):
+  `RESULT: PASS (60 passed, 0 failed, 1 skipped)`; the skip is the gateway
+  checks.
+- `E2E_FEED_TLS_INSECURE=1 E2E_CLEANUP=1`: `RESULT: PASS (60 passed, 0 failed,
+  1 skipped)`, and the cleanup path ran.
+
+These runs are of the first version of the test. The review follow-up
+(production-check, relay Role, RoleBinding, port, rolling-update and remaining
+relay environment assertions, the 404 or 503 refusal check, `object_gone`, the
+loud gateway skip, `cargo build --locked` and the pinned builder image) was
+checked with `make check`, the `jsonpath` expressions against a throwaway k3d
+cluster, `cargo metadata --locked` against the Stargate workspace and
+`docker build --check`, not with a full live run.
+
 ## Inspect the cluster afterwards
 
 ```bash
 kubectl --context k3d-pylon-op-e2e -n models get inferenceendpoints
 kubectl --context k3d-pylon-op-e2e -n models describe inferenceendpoint test-model
 kubectl --context k3d-pylon-op-e2e -n models logs deployment/pylon-test-model
+kubectl --context k3d-pylon-op-e2e -n models logs deployment/pylon-test-model-l2-relay
 kubectl --context k3d-pylon-op-e2e -n models get configmap pylon-test-model-l2 -o jsonpath='{.data.pool\.json}'
 kubectl --context k3d-pylon-op-e2e -n pylon-operator logs deployment/pylon-operator
 kubectl --context k3d-pylon-op-e2e -n llm-stack logs deployment/llm-request-router

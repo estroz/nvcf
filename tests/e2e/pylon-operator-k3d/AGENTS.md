@@ -9,10 +9,14 @@ assertions.
 
 - `run.sh`: installs the charts from this checkout, applies the manifests and
   runs every assertion. Keep it compatible with bash 3.2.
+- `images.sh` and `docker/Dockerfile`: build the Stargate and Pylon images with
+  Docker (`make rust-images`). The Pylon image must carry `pylon-relay`, which
+  the Bazel image does not. Both runtime images are tagged like the Bazel
+  `image_load` targets.
 - `manifests/`: the sample backend and the `InferenceEndpoint`, without a
   namespace; `run.sh` applies them with `-n`.
 - `Makefile`: `test`, `test-cleanup`, `check`, and the local workflow targets
-  `cluster`, `images`, `import`, `deploy`, `test-unit`, `test-charts`, `all`
+  `cluster`, `images`, `rust-images`, `import`, `deploy`, `test-unit`, `test-charts`, `all`
   and `destroy`. `docs/dev/inference-endpoints-quickstart.md` describes the
   workflow.
 
@@ -41,5 +45,13 @@ make -n -C tests/e2e/pylon-operator-k3d all        # dry run of the whole local 
   tokens, which the test never reads.
 - A new assertion is a check function that returns 0 when satisfied and sets
   `LAST_OBSERVED`, run through `expect` (poll until true) or `hold` (stay true).
+- The feed certificate Secret (`pylon-<endpoint>-l2-feed-tls`) and the feed CA
+  ConfigMap are created before the endpoint; the operator refuses a new pool
+  without the Secret. The issuer registry lists the Pylons' identity with
+  `serve` and the relay's (`pylon-<endpoint>-l2-relay`) with `publish` and
+  `publishes_for`. Membership checks read the relay pods' `l2_relay_*`
+  metrics, not Pylon's.
+- Checks that go through the gateway are skipped with `E2E_GATEWAY_CHECKS=0`;
+  keep a router-level equivalent for what they cover.
 - Chart, operator, Pylon or gateway changes that the test depends on need a
   rebuilt and re-imported image; see `README.md`.

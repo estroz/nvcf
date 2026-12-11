@@ -72,6 +72,19 @@ impl RoutingTargetSnapshot {
         &self.clusters
     }
 
+    /// The IDs of the clusters whose every backend is in `penalised` (D-SG-15).
+    pub(crate) fn fully_penalised_clusters(
+        &self,
+        penalised: &HashSet<RegistrationKey>,
+    ) -> HashSet<String> {
+        self.clusters
+            .iter()
+            .zip(&self.cluster_owners)
+            .filter(|(_, owner)| owner.all_backends_penalised(penalised))
+            .map(|(cluster, _)| cluster.cluster_id.clone())
+            .collect()
+    }
+
     pub(crate) fn into_clusters(self) -> Vec<RoutedClusterSnapshot> {
         self.clusters
     }
@@ -123,11 +136,31 @@ impl SelectedRoutedCluster {
         &self.snapshot
     }
 
+    #[cfg(test)]
     pub(crate) fn select_backend(
         &self,
         failed_backend_ids: &HashSet<RegistrationKey>,
     ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
         self.owner.select_backend(failed_backend_ids)
+    }
+
+    /// As [`Self::select_backend`], preferring backends that are not `penalised` (D-SG-15).
+    pub(crate) fn select_backend_avoiding(
+        &self,
+        failed_backend_ids: &HashSet<RegistrationKey>,
+        penalised: &HashSet<RegistrationKey>,
+    ) -> Option<Arc<RoutedInferenceServerSnapshot>> {
+        self.owner
+            .select_backend_avoiding(failed_backend_ids, penalised)
+    }
+
+    /// Whether the cluster has a backend other than `current` not in `failed_backend_ids`.
+    pub(crate) fn has_untried_backend(
+        &self,
+        failed_backend_ids: &HashSet<RegistrationKey>,
+        current: &RegistrationKey,
+    ) -> bool {
+        self.owner.has_untried_backend(failed_backend_ids, current)
     }
 
     #[cfg(test)]

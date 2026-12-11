@@ -218,6 +218,7 @@ legacy path:
 | Behavior | Legacy path | Pool path |
 | --- | --- | --- |
 | Responses Pylon generates (invalid request, model generation unavailable, queue mismatch, rewrite capacity, local connect failure) | `application/problem+json` | pool-link's OpenAI error object (`origin: l2`), `x-request-id`, and for refusals `x-stargate-refusal-scope` |
+| A model Pylon reports inactive; an engine 404 for a model the engine's `/v1/models` does not list; a local connect failure | forwarded to the engine; the engine's 404 relayed; retryable only with `--pylon-local-connect-failures-retryable` | retryable 503 `model_generation_unavailable` before the engine (inactive), retryable 503 `model_generation_unavailable` (unlisted model; a 404 for a listed model is relayed), always-retryable `local_connect_failure` |
 | Relayed engine refusal (`529`, `503`, Dynamo's empty `404`) | `x-stargate-retryable`, `x-stargate-retry-reason`, `x-stargate-retry-after-ms` | the same, plus `x-stargate-refusal-scope` (`evict` for `upstream_model_unregistered`, else `transient`) and `x-request-id` |
 | `x-dynamo-session-id` to a Dynamo-dialect engine | forwarded as sent | the caller's session key wins; without one, the conversation key from `x-stargate-conversation-key` |
 | The declared session header (`--l2-session-header`) | not added | the session key ([Session Header](#session-header)) |

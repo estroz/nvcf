@@ -2583,6 +2583,46 @@ fn cluster_generation_round_robin_uses_stored_order_and_filtered_sequence() {
     );
 }
 
+// D-SG-15 (SRD SEL-11): a penalised backend is picked only when no other unfailed backend is
+// left, so the last replica of a pool is never skipped; a failed backend is never picked.
+#[test]
+fn penalised_backends_are_preferred_against_but_never_skipped() {
+    let backend_a = backend!("cluster-penalised", "backend-a", 1.0, 10.0, 10);
+    let cluster_generation = backend_a.registration.cluster_generation.clone();
+    let cluster_state = RoutedClusterState::new(cluster_generation.clone());
+    cluster_state.upsert_backend(Arc::new(backend_a));
+    let backend_b =
+        backend!(cluster_generation.clone() => "cluster-penalised", "backend-b", 1.0, 10.0, 10);
+    cluster_state.upsert_backend(Arc::new(backend_b));
+    let key = |id: &str| (None, id.to_string());
+    let selected = |failed: &HashSet<_>, penalised: &HashSet<_>| {
+        cluster_state
+            .select_backend_avoiding(failed, penalised)
+            .map(|backend| backend.inference_server_id.clone())
+    };
+
+    let a = HashSet::from([key("backend-a")]);
+    for _ in 0..4 {
+        assert_eq!(selected(&HashSet::new(), &a).as_deref(), Some("backend-b"));
+    }
+    // Every backend penalised: still served, by turns.
+    let both = HashSet::from([key("backend-a"), key("backend-b")]);
+    let mut turns: Vec<_> = (0..2)
+        .map(|_| selected(&HashSet::new(), &both).unwrap())
+        .collect();
+    turns.sort();
+    assert_eq!(turns, ["backend-a", "backend-b"]);
+    // A failed backend is never returned, penalised or not; none left is `None`.
+    assert_eq!(selected(&a, &both).as_deref(), Some("backend-b"));
+    assert_eq!(selected(&both, &HashSet::new()), None);
+
+    assert!(cluster_state.all_backends_penalised(&both));
+    assert!(!cluster_state.all_backends_penalised(&a));
+    assert!(!cluster_state.all_backends_penalised(&HashSet::new()));
+    assert!(cluster_state.has_untried_backend(&HashSet::new(), &key("backend-a")));
+    assert!(!cluster_state.has_untried_backend(&a, &key("backend-b")));
+}
+
 #[test]
 fn backend_selection_shares_published_snapshot_until_republication() {
     let backend = backend!(

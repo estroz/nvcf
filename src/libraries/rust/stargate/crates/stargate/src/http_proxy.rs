@@ -39,6 +39,7 @@ mod body_inspection_tests;
 mod deadline;
 mod diagnostics;
 mod inputs;
+mod penalty;
 mod request;
 #[cfg(test)]
 mod reservation_tests;
@@ -59,6 +60,7 @@ use diagnostics::http_list_models;
 // D-API-06 (SRD OBS-05, SEC-L2-09): served by `operator_api` on the restricted listener only.
 pub(crate) use diagnostics::debug_state;
 pub(crate) use inputs::{RequestInputMetrics, request_id_for_refusal};
+pub(crate) use penalty::ReplicaPenalties;
 use request::{
     parse_proxy_request_inputs, reject_invalid_routing_algorithm,
     validate_load_balancer_request_requirements,
@@ -243,6 +245,9 @@ pub struct ProxyAppState {
     /// D-SG-10 (SRD SEL-02, UC-5): the pools' routing scopes from the issuer registry, when
     /// `--enforce-routing-scope` is on; `None` filters nothing.
     pub(crate) routing_scopes: Option<Arc<RoutingScopes>>,
+    /// D-SG-15 (SRD SEL-11): replicas that refused for a replica-level reason and are not
+    /// offered for a short window (`penalty`).
+    pub(crate) replica_penalties: Arc<penalty::ReplicaPenalties>,
 }
 
 pub fn make_router(app: ProxyAppState) -> Router {
@@ -587,6 +592,7 @@ pub(crate) mod test_support {
             input_metrics: super::RequestInputMetrics::register(&metrics)
                 .expect("request input counters should register"),
             routing_scopes: None,
+            replica_penalties: Arc::new(super::penalty::ReplicaPenalties::new(metrics.clone())),
             metrics,
         }
     }

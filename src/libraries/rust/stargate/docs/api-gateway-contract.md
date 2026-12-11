@@ -322,7 +322,8 @@ response byte. Stargate retries it on another backend of the same cluster
 on another cluster only when the cluster has no untried backend left (SDD
 D-SG-04). `queue_estimate_mismatch`, `local_connect_failure` (the replica cannot
 reach its own engine) and `model_generation_unavailable` (the replica does not
-serve the model) are retried the same way, because they concern one replica (one
+serve the model), `upstream_unavailable` (its engine or workers are unavailable) are retried
+the same way, because they concern one replica (one
 sibling hop per pool: when the sibling refuses too, the pool is excluded and another pool is
 tried, so a pool whose replicas all refuse cannot use up the retries):
 a replica no relay has listed yet is routed with unknown load and answers with
@@ -332,7 +333,19 @@ path it is retryable only with `--pylon-local-connect-failures-retryable`.
 Released Pylons never send `draining`.
 
 Stargate retries any other marked response on a cluster that this request has
-not tried, up to `--proxy-max-request-retries` (default 2). When no untried
+not tried, up to `--proxy-max-request-retries` (default 2).
+
+A proxy replica that refused for a replica-level reason (`draining`, `queue_estimate_mismatch`,
+`local_connect_failure`, `model_generation_unavailable`, `upstream_unavailable`) is penalised
+(D-SG-15, the first step of outlier ejection): not offered for new requests for
+`--proxy-refusal-penalty-ms` (default 5000, 0 disables), or the refusal's
+`x-stargate-retry-after-ms` when larger, at most `--proxy-refusal-penalty-max-ms` (default
+30000). `draining` and `local_connect_failure` penalise the replica for every model, the others
+for that model. It only ranks: inside a pool the next replica is one that is not penalised, a
+pool whose every replica is penalised is left out while another pool can take the request, and
+the last replica of the only eligible pool is still used. The replicas penalised now are in
+`/debug/state` (`penalised_replicas`), and `stargate_proxy_penalised_replicas` and
+`stargate_proxy_replica_penalties_total{model,reason}` count them. When no untried
 cluster is left or the retries run out, the client gets the last model server
 response. If every answer that the request got was a `529`, the client gets
 `503` with `x-stargate-error-code: overloaded_error` instead. The LLM API

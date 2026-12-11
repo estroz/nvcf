@@ -603,7 +603,12 @@ pub fn base_config(
                 reverse_tunnel_liveness: Default::default(),
                 direct_quic_connections: 1,
             },
-            retry: Default::default(),
+            // D-SG-15 (SRD SEL-11): the suites that test retries pick replicas by turns, so the
+            // refusal penalty is off here; the penalty tests turn it on.
+            retry: stargate::proxy::ProxyRetryConfig {
+                refusal_penalty: Duration::ZERO,
+                ..Default::default()
+            },
         },
         lb_config_path: None,
         metrics_prefix: stargate::metrics::DEFAULT_PREFIX.to_string(),

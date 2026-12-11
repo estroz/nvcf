@@ -252,6 +252,25 @@ struct Args {
         value_name = "N"
     )]
     proxy_max_request_retries: u32,
+    /// D-SG-15 (SRD SEL-11): milliseconds a proxy replica that refused for a replica-level
+    /// reason (draining, queue mismatch, engine connect failure, model not served, engine
+    /// unavailable) is not offered for new requests while another replica or pool can take
+    /// them; 0 disables
+    #[arg(
+        long,
+        default_value_t = 5000,
+        env = "STARGATE_PROXY_REFUSAL_PENALTY_MS",
+        value_name = "MS"
+    )]
+    proxy_refusal_penalty_ms: u64,
+    /// Longest refusal penalty in milliseconds, whatever the refusal's retry-after says
+    #[arg(
+        long,
+        default_value_t = 30_000,
+        env = "STARGATE_PROXY_REFUSAL_PENALTY_MAX_MS",
+        value_name = "MS"
+    )]
+    proxy_refusal_penalty_max_ms: u64,
     /// Maximum request body bytes buffered for proxy retry replay
     #[arg(
         long,

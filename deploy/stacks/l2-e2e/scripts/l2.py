@@ -4732,20 +4732,24 @@ def scenario_coverage(args) -> None:
             problems.append(f"pool_coverage_missing_stargates never reached {len(others)} within 75 s")
         if sorted(missing_ids) != sorted(others):
             problems.append(f"/debug/state missing {missing_ids}, expected {others}")
-        # The proxies' tunnels reach every replica: where no relay announced the pool it is a split.
+        # The proxies' tunnels reach every replica: where no relay announced the pool it is a split. (Operator
+        # mode: the operator's one `l2.seeds` entry fixes the Pylons' replica too, so their tunnels reach
+        # that replica only and there is nothing to split.)
         splits = {}
-        t_split = time.monotonic()
-        while time.monotonic() < joined + 150 and len(splits) < len(other_replicas):
+        while not operators_mode() and time.monotonic() < joined + 150 and len(splits) < len(other_replicas):
             for c, pod in other_replicas:
                 kinds = split_kinds(c, pod)
                 if "tunnels_without_announcement" in kinds:
                     splits.setdefault(pod, time.monotonic() - joined)
             time.sleep(3)
-        print(f"  tunnels_without_announcement reported (s after the join, split grace 60 s): "
-              f"{ {f'{k[-5:]}': round(v, 1) for k, v in splits.items()} }")
-        if len(splits) != len(other_replicas):
-            problems.append(f"the pool was not reported as a tunnels_without_announcement split on "
-                            f"{[p_[-5:] for _, p_ in other_replicas if p_ not in splits]}")
+        if operators_mode():
+            print("  tunnels_without_announcement: not asserted in operator mode (the operator fixes the Pylons' seed too)")
+        else:
+            print(f"  tunnels_without_announcement reported (s after the join, split grace 60 s): "
+                  f"{ {f'{k[-5:]}': round(v, 1) for k, v in splits.items()} }")
+            if len(splits) != len(other_replicas):
+                problems.append(f"the pool was not reported as a tunnels_without_announcement split on "
+                                f"{[p_[-5:] for _, p_ in other_replicas if p_ not in splits]}")
         for c, pod in other_replicas:
             if pod not in splits:
                 continue
@@ -7776,6 +7780,32 @@ def relay_deployments(c: Cluster) -> list:
     return sorted(out.split())
 
 
+@contextlib.contextmanager
+def operator_paused(c: Cluster):
+    """Operator mode: stop the pool's operator while a scenario scales its relay Deployment, which the operator
+    would put back within a moment (it owns the replicas). Chart mode: nothing to pause."""
+    if not operators_mode():
+        yield
+        return
+    ns = DYNAMO_OPERATOR_NS if pool_kind(c) == "dynamo" else PYLON_OPERATOR_NS
+    names = kubectl(c.context, "-n", ns, "get", "deployments", "-o", "jsonpath={.items[*].metadata.name}").stdout.split()
+    previous = {n: int(kubectl(c.context, "-n", ns, "get", "deployment", n, "-o", "jsonpath={.spec.replicas}").stdout.strip() or 1)
+                for n in names}
+    for n in names:
+        kubectl(c.context, "-n", ns, "scale", "deployment", n, "--replicas=0")
+    for n in names:
+        kubectl(c.context, "-n", ns, "rollout", "status", f"deployment/{n}", "--timeout=120s", timeout=140, check=False)
+    log(f"operator of {c.name} paused ({', '.join(names)} scaled to 0)")
+    try:
+        yield
+    finally:
+        for n, r in previous.items():
+            kubectl(c.context, "-n", ns, "scale", "deployment", n, f"--replicas={r}")
+        for n in previous:
+            kubectl(c.context, "-n", ns, "rollout", "status", f"deployment/{n}", "--timeout=180s", timeout=200, check=False)
+        log(f"operator of {c.name} resumed")
+
+
 def scale_relays(c: Cluster, replicas) -> dict:
     """Scale the pool's relay Deployments (an int for each, or {name: replicas}); returns the previous
     {name: replicas} so a scenario can put it back. Waits for the rollout."""
@@ -7926,6 +7956,7 @@ def scenario_relay_outage(args) -> None:
     served_mid = []
     served_new = 0
     with contextlib.ExitStack() as stack:
+        stack.enter_context(operator_paused(pool))   # operator mode: it would restore the relays at once
         tunnels = stack.enter_context(FleetWatcher(interval=0.3, extract=proxy_tunnels(pool_id)))
         members = stack.enter_context(FleetWatcher(interval=0.2, extract=relay_members_or_gone(pool_id)))
         ages = stack.enter_context(FleetWatcher(interval=0.3, extract=view_age_ms(pool_id)))
@@ -8007,30 +8038,46 @@ def scenario_relay_outage(args) -> None:
     report_problems("relay-outage", problems)
 
 
-def roster_label(c: Cluster) -> str:
-    """A label key on the proxy Pods that the proxy Service selects and that is no part of their owner's
-    selector, so removing it takes a Pod out of the roster while it keeps running and nothing replaces it."""
+ROSTER_KEY = "l2-e2e/in-roster"
+
+
+def roster_restore_quietly(c: Cluster, victim: str, others: list) -> None:
+    """`roster_restore` on the way out of a scenario, whatever happened (a failed run must not leave a Pod out)."""
+    with contextlib.suppress(Exception):
+        roster_restore(c, victim, others)
+
+
+def roster_exclude(c: Cluster, victim: str, others: list) -> None:
+    """Take `victim` out of the proxies' Service while it keeps running with its tunnel open. Chart mode: remove
+    the `l2-e2e/role` label its Service selects (the StatefulSet does not select on it). Operator mode: every
+    label the operator's Service selects is part of the Deployment's selector (removing one would orphan the Pod
+    and get it replaced), so the other Pods get an extra label and the Service selector requires it."""
     if not operators_mode():
-        return "l2-e2e/role"
-    service = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "service", proxy_service(c), "-o", "json").stdout)
-    selector = service["spec"].get("selector") or {}
-    owners = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "deployment", "-l", pool_pod_selector(c), "-o", "json").stdout)
-    owner_selector = {}
-    for d in owners["items"]:
-        owner_selector.update((d["spec"].get("selector") or {}).get("matchLabels") or {})
-    free = [k for k in selector if k not in owner_selector]
-    if not free:
-        raise L2Error(f"proxy-leaves-roster: every label the Service {proxy_service(c)} selects ({sorted(selector)}) is part of its "
-                      f"Deployment's selector, so a Pod cannot leave the roster without being replaced")
-    return free[0]
+        kubectl(c.context, "-n", NAMESPACE, "label", "pod", victim, "l2-e2e/role-")
+        return
+    for pod in others:
+        kubectl(c.context, "-n", NAMESPACE, "label", "pod", pod, f"{ROSTER_KEY}=true", "--overwrite")
+    kubectl(c.context, "-n", NAMESPACE, "patch", "service", proxy_service(c), "--type", "merge",
+            "-p", json.dumps({"spec": {"selector": {ROSTER_KEY: "true"}}}))
+
+
+def roster_restore(c: Cluster, victim: str, others: list) -> None:
+    """Undo `roster_exclude`: the Pod is selected by its Service again."""
+    if not operators_mode():
+        kubectl(c.context, "-n", NAMESPACE, "label", "pod", victim, "l2-e2e/role=proxy", "--overwrite")
+        return
+    kubectl(c.context, "-n", NAMESPACE, "patch", "service", proxy_service(c), "--type", "merge",
+            "-p", json.dumps({"spec": {"selector": {ROSTER_KEY: None}}}))
+    for pod in others:
+        kubectl(c.context, "-n", NAMESPACE, "label", "pod", pod, f"{ROSTER_KEY}-", check=False)
 
 
 def scenario_proxy_leaves_roster(args) -> None:
     """D-TST-03 (SRD RES-05): a proxy leaves the roster, exercising D-PXY-15 (SRD PXY-07) and D-PRL-09 (SRD PRL-03).
 
-    Takes one proxy Pod of the pool (`--pool`, default pool-pylon) out of its Service by removing the label
-    its selector matches (chart mode: `l2-e2e/role`; operator mode: a label the Service selects and the
-    Deployment does not), while it keeps running with its tunnel open. The relays drop it from the roster
+    Takes one proxy Pod of the pool (`--pool`, default pool-pylon) out of its Service (`roster_exclude`: the label
+    its selector matches in chart mode, a Service selector change in operator mode, where the Deployment owns
+    every label the Service selects), while it keeps running with its tunnel open. The relays drop it from the roster
     (`l2_relay_proxies{state="expected"}` 2 to 1 on both) and Stargate, which routes to a proxy replica a
     relay once listed only while the newest roster lists it, sends it nothing new: from ROSTER_QUIET_S after the
     roster change no request is served by it, its tunnel stays up on every replica (`stargate_l2_pool_tunnels`
@@ -8044,9 +8091,7 @@ def scenario_proxy_leaves_roster(args) -> None:
     pods = pool_pods(pool)
     victim = pods[0]
     victim_id, sibling_id = server_id(pool, victim), server_id(pool, pods[1])
-    key = roster_label(pool)
-    labels = json.loads(kubectl(pool.context, "-n", NAMESPACE, "get", "pod", victim, "-o", "json").stdout)["metadata"]["labels"]
-    value = labels[key]
+    others = [p_ for p_ in pods if p_ != victim]
     uid0 = pod_uid_and_restarts(pool, victim)
     problems = []
 
@@ -8055,14 +8100,16 @@ def scenario_proxy_leaves_roster(args) -> None:
 
     nan = float("nan")
     with contextlib.ExitStack() as stack:
+        stack.enter_context(operator_paused(pool))   # operator mode: it puts a changed Service back within a second
         tunnels = stack.enter_context(FleetWatcher(interval=0.3, extract=proxy_tunnels(pool_id)))
         loads, hinted = pool_loads(stack, pool_id)
         time.sleep(4)
         if expected_on_relays() != [pool.backends] * RELAY_REPLICAS:
             raise L2Error(f"proxy-leaves-roster: the relays do not expect {pool.backends} proxies: {expected_on_relays()}")
         t_unlabel = time.monotonic()
-        kubectl(pool.context, "-n", NAMESPACE, "label", "pod", victim, f"{key}-")
-        log(f"proxy-leaves-roster: removed {key} from {victim}; it stays up with its tunnel open")
+        stack.callback(roster_restore_quietly, pool, victim, others)
+        roster_exclude(pool, victim, others)
+        log(f"proxy-leaves-roster: {victim} taken out of its Service; it stays up with its tunnel open")
         t_roster = None
         end = time.monotonic() + 60
         while time.monotonic() < end and t_roster is None:
@@ -8072,7 +8119,7 @@ def scenario_proxy_leaves_roster(args) -> None:
                 time.sleep(0.5)
         time.sleep(ROSTER_QUIET_S + 15)
         t_relabel = time.monotonic()
-        kubectl(pool.context, "-n", NAMESPACE, "label", "pod", victim, f"{key}={value}", "--overwrite")
+        roster_restore(pool, victim, others)
         t_listed = None
         end = time.monotonic() + 60
         while time.monotonic() < end and t_listed is None:
@@ -8095,10 +8142,10 @@ def scenario_proxy_leaves_roster(args) -> None:
     on_sibling = [r for r in quiet if r[3] == sibling_id]
     min_tunnels = min((v for t, snap in tunnels.samples if t >= t_unlabel for v in snap.values() if v is not None), default=None)
     after = pod_uid_and_restarts(pool, victim)
-    print(f"  {victim} left the roster {(t_roster - t_unlabel) if t_roster else nan:.1f}s after the label was removed; from "
-          f"{ROSTER_QUIET_S:.0f}s after that until the label returned: {len(on_victim)} request(s) served by it, "
+    print(f"  {victim} left the roster {(t_roster - t_unlabel) if t_roster else nan:.1f}s after it was taken out of its Service; from "
+          f"{ROSTER_QUIET_S:.0f}s after that until it returned: {len(on_victim)} request(s) served by it, "
           f"{len(on_sibling)} by the sibling; proxy tunnels on every replica never below {min_tunnels} (backends {pool.backends}); "
-          f"listed again {(t_listed - t_relabel) if t_listed else nan:.1f}s after the label returned, served again "
+          f"listed again {(t_listed - t_relabel) if t_listed else nan:.1f}s after it returned, served again "
           f"{(t_served - t_relabel) if t_served else nan:.1f}s after it; Pod (UID, restarts) {uid0} -> {after}")
     print(f"  load requests: {len(results)}, failed: {len(failed)}")
     if t_roster is None:

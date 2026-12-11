@@ -4906,8 +4906,10 @@ def pool_sa_uid(c: Cluster) -> str:
 
 
 # Warnings a pool that is coming back must not raise: after a re-declaration the conditions read Unknown
-# (Pending) until a member reads or a configuration refusal, never False (D-DEP-12).
-FLICKER_REASONS = ("NotMember", "Pending", "TransportPodsNotRunning", "NoReplicas", "NotRoutable")
+# (Pending) until a member reads or a configuration refusal, never False (D-DEP-12). With the separate relay
+# membership is read from the relay Pods: `NoReplicas` (no relay Pod runs) and `ProxyNotRunning` (no relay Pod
+# exports the l2_relay_* series yet) replace the earlier `TransportPodsNotRunning` and `WaitingForUpstream`.
+FLICKER_REASONS = ("NotMember", "Pending", "NoReplicas", "ProxyNotRunning", "NotRoutable")
 
 
 def flicker_events(events: list, wall_from: float, wall_until: float) -> list:

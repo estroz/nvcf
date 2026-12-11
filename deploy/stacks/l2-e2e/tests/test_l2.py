@@ -47,7 +47,7 @@ CLUSTER = {"cluster_id", "region", "scopes", "issuer", "jwks", "audiences",
 JWKS = {"url", "pinned", "ca_cert_path", "refresh_interval_secs", "max_key_age_secs"}
 AUD = {"pool", "upstream"}
 NAMESPACE = {"name", "models", "routing_keys", "identities"}
-IDENTITY = {"service_account", "rights"}
+IDENTITY = {"service_account", "rights", "publishes_for"}
 DNS1123 = re.compile(r"^[a-z0-9]([a-z0-9.\-]*[a-z0-9])?$")  # first and last char alphanumeric
 
 
@@ -115,6 +115,17 @@ def validate_registry(doc: dict) -> None:
                         or set(ident["rights"]) - {"serve", "publish"}:
                     raise ValueError(f"{cid}/{ns['name']}: bad identity {sa!r}")
                 sas.add(sa)
+            # D-SEC-05 (SRD PSA-08, PSA-10), wire protocol 4: a relay identity has exactly [publish] and
+            # names the proxies' account of the same namespace, which serves and is no relay itself.
+            by_sa = {i["service_account"]: i for i in ns.get("identities", [])}
+            for ident in ns.get("identities", []):
+                target = ident.get("publishes_for")
+                if target is None:
+                    continue
+                if ident["rights"] != ["publish"]:
+                    raise ValueError(f"{cid}/{ns['name']}: publishes_for needs exactly [publish]")
+                if target not in by_sa or "serve" not in by_sa[target]["rights"] or by_sa[target].get("publishes_for"):
+                    raise ValueError(f"{cid}/{ns['name']}: publishes_for {target!r} is not a serving identity")
 
 
 class TopologyTest(unittest.TestCase):
@@ -704,7 +715,8 @@ class DynamoPoolTest(unittest.TestCase):
         self.assertIn("L2_DYNAMO_SRC", str(cm.exception))
 
     def test_prune_marks_cover_the_dynamo_target_cache(self):
-        self.assertEqual(sorted(l2.BUILD_MARKS), sorted([l2.BUILD_MARK, 'with id "/l2e2e-dynamo-target"']))
+        self.assertEqual(sorted(l2.BUILD_MARKS), sorted([l2.BUILD_MARK, 'with id "/l2e2e-dynamo-target"',
+                                                          'with id "/l2e2e-dynamo-relay-target"']))
 
     def test_prune_leaves_the_shared_cargo_registry_and_git_mounts_of_the_dynamo_run(self):
         run_text = "exec /bin/sh -c set -eux; cd /src/lib/bindings/python; maturin build --release"
@@ -740,10 +752,15 @@ class DynamoPoolTest(unittest.TestCase):
         for needle in ("name: frontend", "name: mocker", "command: [python, -m, dynamo.frontend]",
                        "command: [python, -m, dynamo.mocker]", "--l2-discovery-seed=http://1.2.3.4:50071",
                        "--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
-                       "--l2-replica-id=pool-x-0", "--l2-tls-ca-path=/var/run/l2/tls/ca.crt",
-                       "--discovery-backend=file", "--model-path=/models/l2-model", "--model-name=l2-model",
-                       "httpGet: {path: /health, port: http}", "mountPath: /models/l2-model", "name: shared"):
+                       "--l2-tls-ca-path=/var/run/l2/tls/ca.crt",
+                       "--discovery-backend=kubernetes", "--model-path=/models/l2-model", "--model-name=l2-model",
+                       "httpGet: {path: /health, port: http}", "mountPath: /models/l2-model",
+                       # D-PXY-15: the feed, the pod UID as the replica ID, Kubernetes discovery for the relay
+                       "DYN_L2_FEED_LISTEN", "DYN_L2_FEED_RELAY_ACCOUNT", "default/pool-relay",
+                       "command: [dynamo-l2-relay]", "L2_RELAY_DYNAMO_NAMESPACES", "DYN_KUBE_DISCOVERY_MODE"):
             self.assertIn(needle, out)
+        self.assertNotIn("- --l2-replica-id", out)  # with the feed the replica ID is the pod UID
+        self.assertNotIn("DYN_FILE_KV", out)
         self.assertNotIn("- --l2-tls-insecure", out)
         self.assertNotIn("name: pylon", out)
         decl = json.loads(json.loads(re.search(r"pool\.json: (\".*\")", out).group(1)))
@@ -863,10 +880,11 @@ class L2PathTest(unittest.TestCase):
         self.assertEqual(model, {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"})
 
     def test_region_a_seeds_name_the_router_and_the_replica_sni(self):
+        # a relay dials ONE replica or the list, so the coverage scenario fixes it to the first region-a replica
         with mock.patch.object(l2, "node_ip", lambda c: "172.21.0.4"), \
-                mock.patch.object(l2, "stargate_pods", lambda c: ["p1", "p2"]):
-            self.assertEqual(l2.region_a_seeds(), ["172.21.0.4:50072=p1.router.a.l2-e2e.test",
-                                                   "172.21.0.4:50072=p2.router.a.l2-e2e.test"])
+                mock.patch.object(l2, "stargate_pods", lambda c: ["p2", "p1"]):
+            self.assertEqual(l2.region_a_seeds(), ["172.21.0.4:50072=p1.router.a.l2-e2e.test"])
+            self.assertEqual(l2.relay_replica_target(), ("172.21.0.4:50072", "p1.router.a.l2-e2e.test", "p1"))
 
     def test_patch_leaves_replica_ingress_and_sni_to_the_chart(self):
         env = [e["name"] for e in l2.stargate_registry_patch("c", federation=True)["spec"]["template"]["spec"]["containers"][0]["env"]]
@@ -952,9 +970,11 @@ class L2PathTest(unittest.TestCase):
     def test_chart_renders_the_pool_path_flags_and_declaration(self):
         out = self.helm_l2()
         for flag in ("--l2-pool-config=/etc/l2/pool/pool.json", "--l2-token-file=/var/run/l2/auth/token",
-                     "--l2-replica-id=pool-x-0", "--l2-replica-id=pool-x-1",
-                     "--l2-discovery-seed=http://1.2.3.4:50071"):
+                     "--l2-discovery-seed=http://1.2.3.4:50071", "PYLON_L2_FEED_LISTEN", "PYLON_L2_FEED_CERT_PATH",
+                     "PYLON_L2_FEED_KEY_PATH", "PYLON_L2_FEED_RELAY_ACCOUNT", "default/pool-relay", "name: POD_UID",
+                     "command: [pylon-relay]", "L2_RELAY_ENGINE_URL", "L2_RELAY_PROXY_SERVICE", "name: t-proxy"):
             self.assertIn(flag, out)
+        self.assertNotIn("- --l2-replica-id", out)  # with the feed the replica ID is the pod UID
         for gone in ("--stargate-address", "--cluster-id", "--backend-connectivity", "--tunnel-protocol",
                      "--auth-token-file", "--quic-insecure", "--l2-seed"):
             self.assertNotIn(f"- {gone}", out)  # as an argument (the comments may name them)
@@ -1161,7 +1181,8 @@ class WithdrawReferenceTest(unittest.TestCase):
         with mock.patch.dict(l2.SCENARIOS, {"pool-withdraw": (lambda a: seen.append(a.pool), "x")}):
             self.assertEqual(l2.main(["scenario", "pool-withdraw"]), 0)
             self.assertEqual(l2.main(["scenario", "pool-withdraw", "--pool", "pool-pylon"]), 0)
-        self.assertEqual(seen, ["pool-dyn", "pool-pylon"])
+        # no default in the parser: each scenario picks its own (pool-withdraw pool-dyn, the relay ones pool-pylon)
+        self.assertEqual(seen, [None, "pool-pylon"])
         with self.assertRaises(SystemExit):
             l2.main(["scenario", "pool-withdraw", "--pool", "l2-a"])
 
@@ -1360,10 +1381,14 @@ class FenceHarnessTest(unittest.TestCase):
         self.assertEqual(dv["declaration"]["backend_kind"], "dynamo")
         self.assertEqual(dv["declaration"]["generation"], str(l2.get_generation(self.dyn)))
 
-    def test_only_the_multi_replica_pool_gets_a_declaration_per_replica(self):
-        self.assertTrue(self.values(self.pyl)["declaration"]["perReplica"])
-        self.assertNotIn("perReplica", self.values(self.dyn)["declaration"])
-        self.assertEqual(l2.declaration_names(self.pyl), ["pool-pylon-declaration-0", "pool-pylon-declaration-1"])
+    def test_a_declaration_per_relay_replica_only_when_asked_for(self):
+        # the proxies always mount the shared declaration; each relay replica gets its own copy only with
+        # relay_copies (the pool-withdraw scenario's test device)
+        self.assertNotIn("perReplica", self.values(self.pyl)["declaration"])
+        self.assertTrue(self.values(self.pyl, relay_copies=True)["declaration"]["perReplica"])
+        self.assertEqual(l2.declaration_names(self.pyl), ["pool-pylon-declaration"])
+        self.assertEqual(l2.declaration_names(self.pyl, relays=True),
+                         ["pool-pylon-declaration-relay-0", "pool-pylon-declaration-relay-1"])
         self.assertEqual(l2.declaration_names(self.dyn), ["pool-dyn-declaration"])
 
     def test_the_grpc_path_has_no_declaration_and_stamps_nothing(self):
@@ -1379,7 +1404,7 @@ class FenceHarnessTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("helm"), "helm not installed")
     def test_the_chart_renders_what_the_harness_writes_for_a_recreation(self):
-        v = self.values(self.pyl)
+        v = self.values(self.pyl, relay_copies=True)
         vf = Path(self.tmp.name) / "v.json"
         vf.write_text(json.dumps(v))
         r = subprocess.run(["helm", "template", "pool-pylon", str(STACK / "charts/l2-pool"), "-f", str(vf)],
@@ -1387,15 +1412,18 @@ class FenceHarnessTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rendered = []
         for doc in r.stdout.split("\n---\n"):
-            m = re.search(r"kind: ConfigMap\n.*?name: (pool-pylon-declaration-\d)\n.*?pool\.json: (\".*\")", doc, re.S)
+            m = re.search(r"kind: ConfigMap\n.*?name: (pool-pylon-declaration[-a-z0-9]*)\n.*?pool\.json: (\".*\")", doc, re.S)
             if m:
                 rendered.append(m.groups())
-        self.assertEqual([n for n, _ in rendered], l2.declaration_names(self.pyl))
+        self.assertEqual(sorted(n for n, _ in rendered),
+                         sorted([*l2.declaration_names(self.pyl), *l2.declaration_names(self.pyl, relays=True)]))
         gen = int(v["declaration"]["generation"])
         for _, text in rendered:
             self.assertEqual(json.loads(json.loads(text)), json.loads(l2.declaration_text(self.pyl, gen)))
             self.assertNotIn("perReplica", json.loads(text))
-        self.assertEqual(len(re.findall(r"^\s+name: pool-pylon-declaration-[01]$", r.stdout, re.M)), 4)  # 2 maps, 2 mounts
+        # one relay Deployment per relay replica, each mounting its own copy; the proxies mount the shared one
+        self.assertEqual(len(re.findall(r"^\s+name: pool-pylon-declaration-relay-[01]$", r.stdout, re.M)), 4)  # 2 maps, 2 mounts
+        self.assertEqual(len(re.findall(r"^kind: Deployment$", r.stdout, re.M)), 2)
 
     @unittest.skipUnless(shutil.which("helm"), "helm not installed")
     def test_the_chart_refuses_a_generation_that_is_not_a_digit_string(self):
@@ -1415,9 +1443,10 @@ class FenceHarnessTest(unittest.TestCase):
     def test_patch_declaration_removes_or_writes_the_key_per_replica(self):
         calls = []
         with mock.patch.object(l2, "kubectl", lambda ctx, *a, **k: calls.append((ctx, list(a)))):
-            l2.patch_declaration(self.pyl, "remove")
-            l2.patch_declaration(self.pyl, "add", replicas=[1], generation=1764900000999)
-        self.assertEqual([c[1][4] for c in calls], ["pool-pylon-declaration-0", "pool-pylon-declaration-1", "pool-pylon-declaration-1"])
+            l2.patch_declaration(self.pyl, "remove", relays=True)
+            l2.patch_declaration(self.pyl, "add", replicas=[1], generation=1764900000999, relays=True)
+        self.assertEqual([c[1][4] for c in calls], ["pool-pylon-declaration-relay-0", "pool-pylon-declaration-relay-1",
+                                                    "pool-pylon-declaration-relay-1"])
         for c in calls:
             self.assertEqual(c[1][5:7], ["--type", "merge"])
         self.assertEqual(json.loads(calls[0][1][-1]), {"data": {"pool.json": None}})  # null removes the key
@@ -1510,7 +1539,7 @@ class FenceHarnessTest(unittest.TestCase):
         with mock.patch.dict(l2.SCENARIOS, {"pool-withdraw": (lambda a: seen.append((a.pool, a.replicas)), "x")}):
             self.assertEqual(l2.main(["scenario", "pool-withdraw", "--pool", "pool-dyn", "--replicas", "2"]), 0)
             self.assertEqual(l2.main(["scenario", "pool-withdraw"]), 0)
-        self.assertEqual(seen, [("pool-dyn", 2), ("pool-dyn", None)])
+        self.assertEqual(seen, [("pool-dyn", 2), (None, None)])
 
     # ---- the Stargate log and metrics
     LOG = (
@@ -1720,11 +1749,12 @@ class OperatorModeTest(unittest.TestCase):
         self.assertEqual(l2.pool_pod_selector(self.pylon), "app.kubernetes.io/name=pylon,pylon.nvidia.com/endpoint=pool-pylon")
         self.assertIn("nvidia.com/dynamo-component-type=frontend", l2.pool_pod_selector(self.dyn))
         pod = {"metadata": {"name": "pylon-pool-pylon-abc", "uid": "u-1"}}
-        self.assertEqual(l2.server_id(self.pylon, pod), "pylon-pool-pylon-abc")   # Pylon: the pod name
-        self.assertEqual(l2.server_id(self.dyn, pod), "u-1")                       # frontend: the Pod UID
+        # with the relay's feed (D-PXY-15) both proxies' replica ID is the Pod UID: the roster keys on it
+        self.assertEqual(l2.server_id(self.pylon, pod), "u-1")
+        self.assertEqual(l2.server_id(self.dyn, pod), "u-1")
         l2.set_operators_mode(False)
         self.assertEqual(l2.pool_pods(self.pylon), ["pool-pylon-0-0", "pool-pylon-1-0"])
-        self.assertEqual(l2.server_id(self.pylon, "pool-pylon-1-0"), "pool-pylon-1")
+        self.assertEqual(l2.pool_pod_selector(self.pylon), "app.kubernetes.io/instance=pool-pylon,l2-e2e/role=proxy")
 
     def test_inference_endpoint_carries_only_what_the_owner_sets(self):
         ie = l2.inference_endpoint(self.pylon, {"weight": 50})
@@ -1814,10 +1844,10 @@ class OperatorModeTest(unittest.TestCase):
               {"type": "Warning", "reason": "Pending", "time": 111.0, "message": ""},         # flicker
               {"type": "Normal", "reason": "Pending", "time": 111.0, "message": ""},          # not a Warning
               {"type": "Warning", "reason": "DeclarationNotApplied", "time": 112.0, "message": ""},  # another failure
-              {"type": "Warning", "reason": "TransportPodsNotRunning", "time": 130.0, "message": ""}]  # after
+              {"type": "Warning", "reason": "ProxyNotRunning", "time": 130.0, "message": ""}]  # after
         got = l2.flicker_events(ev, 110.0, 115.0)
         self.assertEqual([e["reason"] for e in got], ["Pending"])
-        self.assertEqual(set(l2.FLICKER_REASONS), {"NotMember", "Pending", "TransportPodsNotRunning", "NoReplicas", "NotRoutable"})
+        self.assertEqual(set(l2.FLICKER_REASONS), {"NotMember", "Pending", "NoReplicas", "ProxyNotRunning", "NotRoutable"})
 
     def test_pylon_operator_image_uses_bazel_and_falls_back_to_the_dockerfile(self):
         calls = []
@@ -2509,6 +2539,208 @@ class SyncGateTest(unittest.TestCase):
             with sampler:
                 time.sleep(0.05)
         self.assertEqual((sampler.samples, sampler.listed), (0, []))
+
+
+class RelayHarnessTest(unittest.TestCase):
+    """D-PRL-09, D-PXY-15, D-DEP-09/10 (SRD PRL-01, PXY-07, PSA-08): what the harness gives the separate relay,
+    and the relay-aware readers and checks."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        p = mock.patch.object(l2, "STATE_DIR", Path(self.tmp.name) / "s")
+        p.start()
+        self.addCleanup(p.stop)
+        l2.ensure_state_dir()
+        l2.set_auth_mode("projected")
+        self.pyl, self.dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
+
+    # ---- identities and names
+    def test_registry_lists_proxies_with_serve_and_the_relay_with_publish_for(self):
+        e = {"cluster_id": "p", "region": "a", "issuer": "https://p", "jwks": CANNED_JWKS,
+             "relay_service_account": "pool-relay"}
+        doc = l2.build_issuer_registry([e])
+        validate_registry(doc)
+        ids = doc["clusters"][0]["namespaces"][0]["identities"]
+        self.assertEqual(ids, [{"service_account": "pool-proxy", "rights": ["serve"]},
+                               {"service_account": "pool-relay", "rights": ["publish"], "publishes_for": "pool-proxy"}])
+        plain = l2.build_issuer_registry([{k: v for k, v in e.items() if k != "relay_service_account"}])
+        self.assertEqual(plain["clusters"][0]["namespaces"][0]["identities"],
+                         [{"service_account": "pool-proxy", "rights": ["serve", "publish"]}])  # gRPC path: unchanged
+
+    def test_the_mirror_refuses_a_relay_that_names_no_serving_identity(self):
+        doc = l2.build_issuer_registry([{"cluster_id": "p", "region": "a", "issuer": "https://p", "jwks": CANNED_JWKS,
+                                         "relay_service_account": "pool-relay"}])
+        ids = doc["clusters"][0]["namespaces"][0]["identities"]
+        ids[1]["publishes_for"] = "nobody"
+        with self.assertRaises(ValueError):
+            validate_registry(doc)
+        ids[1]["publishes_for"] = "pool-proxy"
+        ids[1]["rights"] = ["publish", "serve"]
+        with self.assertRaises(ValueError):
+            validate_registry(doc)
+
+    def test_operator_identities_follow_the_operators_naming(self):
+        l2.set_auth_mode("projected")
+        l2.set_pool_path("l2")
+        l2.set_dyn_pool("dynamo")
+        l2.set_operators_mode(True)
+        self.assertEqual(l2.relay_service_account(self.dyn), "pool-dyn-l2-relay")
+        self.assertEqual(l2.relay_service_account(self.pyl), "pylon-pool-pylon-l2-relay")
+        self.assertEqual(l2.proxy_service(self.dyn), "pool-dyn-frontend")
+        self.assertEqual(l2.proxy_service(self.pyl), "pylon-pool-pylon")
+        self.assertEqual(l2.feed_secret_name(self.dyn), "pool-dyn-l2-feed-tls")
+        self.assertEqual(l2.feed_secret_name(self.pyl), "pylon-pool-pylon-l2-feed-tls")
+        l2.set_operators_mode(False)
+        self.assertEqual(l2.relay_service_account(self.pyl), "pool-relay")
+        self.assertEqual(l2.proxy_service(self.pyl), "pool-pylon-proxy")
+        self.assertEqual(l2.feed_dns_name(self.pyl), "pool-pylon-proxy.l2-e2e.svc")
+
+    @unittest.skipUnless(os.path.exists(l2.OPENSSL) or shutil.which(l2.OPENSSL), "openssl not installed")
+    def test_feed_certificates_come_from_a_feed_ca_of_their_own_and_name_the_proxy_service(self):
+        l2.set_pool_path("l2")
+        l2.ensure_feed_pki()
+        sd = l2.STATE_DIR
+        for c in l2.POOL_CLUSTERS:
+            ok = subprocess.run([l2.OPENSSL, "verify", "-CAfile", sd / "feed-ca.crt", sd / f"feed-{c.name}.crt"],
+                                capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            text = subprocess.run([l2.OPENSSL, "x509", "-noout", "-text", "-in", sd / f"feed-{c.name}.crt"],
+                                  capture_output=True, text=True).stdout
+            self.assertIn(f"DNS:{c.name}-proxy.l2-e2e.svc", text)
+            self.assertNotIn("DNS:*", text)
+        self.assertFalse((sd / "ca.crt").exists())  # the L2 CA is not the feed CA
+
+    # ---- relay metrics
+    BODY = ('# HELP l2_relay_withdrawn x\nl2_relay_withdrawn{cause="deleted"} 0\nl2_relay_withdrawn{cause="refused"} 1\n'
+            'l2_relay_withdrawn{cause="undeclared"} 0\nl2_relay_proxies{state="expected"} 2\nl2_relay_proxies{state="fresh"} 1\n'
+            'l2_relay_stargate_replicas{refusal="",state="member"} 3\nl2_relay_stargate_replicas{refusal="other",state="not_member"} 2\n'
+            'l2_relay_events_total{event="pool_state"} 41\n')
+
+    def test_relay_series_are_read_by_name_and_labels(self):
+        self.assertEqual(l2.relay_sample(self.BODY, "l2_relay_proxies", state="expected"), 2.0)
+        self.assertEqual(l2.relay_sample(self.BODY, "l2_relay_proxies", state="fresh"), 1.0)
+        self.assertIsNone(l2.relay_sample(self.BODY, "l2_relay_proxies", state="connected"))
+        self.assertEqual(l2.relay_sample(self.BODY, "l2_relay_events_total", event="pool_state"), 41.0)
+        self.assertEqual(l2.relay_withdrawn_cause(self.BODY), "refused")
+        self.assertIsNone(l2.relay_withdrawn_cause(self.BODY.replace('cause="refused"} 1', 'cause="refused"} 0')))
+        self.assertEqual(l2.relay_member_count(self.BODY), 3)  # the member series, not the refusal one
+
+    def test_relay_members_are_gone_at_zero_or_absent(self):
+        with mock.patch.object(l2, "relay_members", lambda pid: (lambda port: {1: 2, 2: 0, 3: -1}[port])):
+            extract = l2.relay_members_or_gone("p")
+            self.assertEqual([extract(1), extract(2), extract(3)], [2, -1, -1])
+
+    def test_view_age_and_missing_extractors_read_the_pool_and_signal(self):
+        body = ('stargate_l2_pool_view_age_seconds{pool_id="p",signal="load"} 1.5\n'
+                'stargate_l2_pool_view_age_seconds{pool_id="p",signal="readiness"} 9\n'
+                'stargate_l2_pool_view_age_seconds{pool_id="q",signal="load"} 7\n'
+                'stargate_l2_pool_view_missing{pool_id="p",signal="load"} 0\n')
+        with mock.patch.object(l2, "http_get", lambda url, timeout=5: body):
+            self.assertEqual(l2.view_age_ms("p")(1), 1500)
+            self.assertEqual(l2.view_age_ms("p", "readiness")(1), 9000)
+            self.assertEqual(l2.view_age_ms("none")(1), -1)
+            self.assertEqual(l2.view_missing("p")(1), 0)
+            self.assertEqual(l2.view_missing("none")(1), -1)
+
+    def test_unannounced_tunnel_lines_name_the_pool(self):
+        text = ("\x1b[2m2026\x1b[0m INFO serving tunnel accepted but not routed until its pool's relay announces the pool "
+                "pool_id=a/b/c replica_id=1\nINFO serving tunnel accepted but not routed until its pool's relay announces "
+                "the pool pool_id=x/y/z replica_id=2\nINFO something else pool_id=a/b/c\n")
+        self.assertEqual(len(l2.unannounced_lines(text, "a/b/c")), 1)
+
+    def test_drain_events_are_the_relays(self):
+        with mock.patch.object(l2, "relay_pods", lambda c: ["r1", "r2"]), \
+                mock.patch.object(l2, "kubectl", lambda *a, **k: mock.Mock(stdout="x L2 pool drain started: y\nother\n")):
+            ev = l2.relay_drain_events(self.pyl, 10)
+        self.assertEqual(sorted(ev), ["r1", "r2"])
+        self.assertTrue(all("drain started" in lines[0] for lines in ev.values()))
+
+    # ---- replica IDs and selectors
+    def test_replica_ids_are_pod_uids_on_the_l2_path_and_names_on_grpc(self):
+        l2.set_pool_path("l2")
+        self.assertEqual(l2.server_id(self.pyl, {"metadata": {"name": "pool-pylon-0-0", "uid": "u0"}}), "u0")
+        self.assertEqual(l2.pool_pod_selector(self.pyl), "app.kubernetes.io/instance=pool-pylon,l2-e2e/role=proxy")
+        l2.set_pool_path("grpc")
+        self.assertEqual(l2.server_id(self.pyl, "pool-pylon-1-0"), "pool-pylon-1")
+
+    # ---- the chart
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_renders_one_relay_deployment_with_its_own_identity_and_tokens(self):
+        base = ["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=pool-x", "--set", "modelName=m",
+                "--set", "images.mockDynamo=a", "--set", "images.pylon=b", "--set", "path=l2", "--set", "auth.mode=projected",
+                "--set", "l2.discoverySeed=http://1.2.3.4:50071", "--set", "declaration.models[0].name=m"]
+        out = subprocess.run(base, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(len(re.findall(r"^kind: Deployment$", out, re.M)), 1)
+        for needle in ("replicas: 2", "maxUnavailable: 0, maxSurge: 1", "serviceAccountName: pool-relay", "command: [pylon-relay]",
+                       "audience: \"stargate\"", "audience: \"l2-feed\"", "L2_RELAY_FEED_CA", "L2_RELAY_ENGINE_URL",
+                       "system:auth-delegator", "kind: NetworkPolicy", "l2-e2e/role: relay", "name: t-engine"):
+            self.assertIn(needle, out)
+        self.assertNotIn("name: pool-relay-token", out)
+        # the relay never gets the proxies' account, and the proxies have no relay env
+        self.assertEqual(out.count("serviceAccountName: pool-proxy"), 1)
+        # a fixed Stargate replica for the relay (the coverage scenario) replaces the replica list
+        fixed = subprocess.run([*base, "--set", "relay.stargate.address=1.2.3.4:50072", "--set",
+                                "relay.stargate.serverName=s.test"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("L2_RELAY_STARGATE_SERVER_NAME", fixed)
+        self.assertIn("1.2.3.4:50072", fixed)
+        self.assertNotIn("L2_RELAY_SEED", fixed)
+        # relay replicas 0 renders a Deployment of zero (the join-rule scenario)
+        zero = subprocess.run([*base, "--set", "relay.replicas=0"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("replicas: 0", zero)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_chart_does_not_render_a_relay_on_the_grpc_path(self):
+        out = subprocess.run(["helm", "template", "t", str(STACK / "charts/l2-pool"), "--set", "clusterId=x", "--set", "modelName=m",
+                              "--set", "workerToken=t", "--set", "images.mockDynamo=a", "--set", "images.pylon=b",
+                              "--set", "stargate.seedAddress=http://1.2.3.4:50071"], capture_output=True, text=True, check=True).stdout
+        for gone in ("pylon-relay", "kind: Deployment", "NetworkPolicy", "l2-feed", "tokenreview"):
+            self.assertNotIn(gone, out)
+
+    @unittest.skipUnless(shutil.which("helm"), "helm not installed")
+    def test_dynamo_chart_has_discovery_service_and_worker_role_with_update(self):
+        out = subprocess.run(["helm", "template", "pool-dyn", str(STACK / "charts/l2-pool"), "--set", "clusterId=pool-dyn",
+                              "--set", "modelName=l2-model", "--set", "path=l2", "--set", "auth.mode=projected",
+                              "--set", "proxy.kind=dynamo", "--set", "declaration.backend_kind=dynamo",
+                              "--set", "declaration.models[0].name=l2-model", "--set", "l2.discoverySeed=http://1.2.3.4:50071",
+                              "--set", "images.dynamo=d", "--set", "images.pylon=p", "--set", "images.mockDynamo=m",
+                              "--set", "dynamo.model.configMap=cm"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("nvidia.com/dynamo-discovery-backend: kubernetes", out)
+        self.assertIn("publishNotReadyAddresses: true", out)
+        self.assertIn("verbs: [get, list, watch, create, update, patch, delete]", out)  # the worker's registration replaces its CR
+        self.assertIn("command: [dynamo-l2-relay]", out)
+        self.assertIn("L2_RELAY_DYNAMO_NAMESPACES", out)
+        self.assertNotIn("L2_RELAY_ENGINE_URL", out)
+
+    # ---- the images
+    def test_dynamo_stage_includes_the_other_workspace_members_and_the_lockfile(self):
+        self.assertIn("Cargo.lock", l2.DYNAMO_STAGE_FILES)
+        self.assertIn("examples", l2.DYNAMO_STAGE_TREES)
+        self.assertIn("deploy/inference-gateway", l2.DYNAMO_STAGE_TREES)
+
+    def test_dockerfiles_build_both_relays_into_their_images(self):
+        pylon = (STACK / "docker/Dockerfile").read_text()
+        self.assertIn("-p pylon-relay", pylon)
+        self.assertIn("COPY --from=builder /out/pylon-relay /usr/local/bin/pylon-relay", pylon)
+        dyn = (STACK / "docker/Dockerfile.dynamo").read_text()
+        self.assertIn("-p dynamo-l2-relay", dyn)
+        self.assertIn("dynamo-l2-relay --help", dyn)  # a missing shared library fails the build, not the Pod
+
+    # ---- scenarios registered
+    def test_relay_scenarios_are_registered_and_the_pool_option_has_no_parser_default(self):
+        for name in ("relay-failover", "relay-outage", "proxy-leaves-roster", "join-rule", "silent-proxy", "drain-proxy-shutdown"):
+            self.assertIn(name, l2.SCENARIOS)
+        seen = []
+        with mock.patch.dict(l2.SCENARIOS, {"relay-outage": (lambda a: seen.append(a.pool), "x")}):
+            self.assertEqual(l2.main(["scenario", "relay-outage"]), 0)
+        self.assertEqual(seen, [None])
+        self.assertEqual(l2.scenario_pool(mock.Mock(pool=None)).name, "pool-pylon")
+        self.assertEqual(l2.scenario_pool(mock.Mock(pool="pool-dyn")).name, "pool-dyn")
+
+    def test_never_unroutable_is_read_from_relay_member_samples(self):
+        samples = [(0.0, {"a": 2}), (1.0, {"a": 1}), (2.0, {"a": -1}), (2.3, {"a": 2})]
+        self.assertEqual(l2.unroutable_windows(samples, 0.0, 3.0), [(2.0, 2.0, 1.3)])
+        self.assertEqual(l2.unroutable_windows(samples[:2], 0.0, 3.0), [])
 
 
 if __name__ == "__main__":

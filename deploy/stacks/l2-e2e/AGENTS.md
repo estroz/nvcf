@@ -14,9 +14,10 @@ python3 -m unittest discover -s deploy/stacks/l2-e2e/tests
 helm template t deploy/stacks/l2-e2e/charts/l2-pool --set clusterId=x --set modelName=m --set workerToken=t --set images.mockDynamo=a --set images.pylon=b --set stargate.seedAddress=http://192.0.2.1:50071 >/dev/null
 ```
 
-The live checks are `python3 deploy/stacks/l2-e2e/scripts/l2.py up` then
-`smoke`; `up --operators` deploys both pools through the Pylon Operator and the Dynamo operator
-instead of the test chart (README, "Operator mode"). Read [README.md](README.md) first and follow the root local QA
+The live checks are `python3 deploy/stacks/l2-e2e/scripts/l2.py up --auth projected --dyn-pool dynamo` then
+`smoke` and `scenario list`; the L2 path runs a separate pool relay per pool (README, "The separate relay"), whose
+images, feed certificates and issuer-registry identities `l2.py` builds and writes. `up --operators` deploys both pools
+through the Pylon Operator and the Dynamo operator instead of the test chart (README, "Operator mode"). Read [README.md](README.md) first and follow the root local QA
 safety rules before creating clusters.
 
 Use plain ASCII. Keep tokens, keys, and `.state/` out of Git.

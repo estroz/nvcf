@@ -5020,8 +5020,8 @@ def scenario_op_status(args) -> None:
 def scenario_op_tuning(args) -> None:
     """Operator check (D-DEP-11): a tuning change on the owner (spec.l2.weight) reaches every Stargate
     replica without restarting any Pod. The operator rewrites pool.json (not part of any Pod template), the
-    kubelet shows it to the Pods, the proxy announces it, and Stargate logs `pool announcement applied` with
-    the new weight for each proxy replica. Asserts: the Pod UIDs and container restart counts are unchanged, the
+    kubelet shows it to the Pods, the RELAY announces it (since wire protocol 4 the proxies announce nothing), and
+    Stargate logs `pool announcement applied` with the new weight for each relay replica. Asserts: the Pod UIDs and container restart counts are unchanged, the
     declaration's generation is unchanged (a tuning change is not a re-declaration), the pool's members never
     dip on any Stargate replica, and L2Routable never turns False. The weight is then removed again."""
     require_operators("op-tuning")
@@ -5029,7 +5029,7 @@ def scenario_op_tuning(args) -> None:
     problems = []
     for pool in op_pools(args):
         pool_id = pool_identity(pool)
-        ids = set(server_ids(pool).values())
+        ids = set(relay_ids(pool).values())   # the relays announce the pool: their Pod UIDs are the replica IDs
         track = PodTrack(pool)
         state0 = owner_state(pool)
         gen0 = state0.get("generation")
@@ -5071,7 +5071,7 @@ def scenario_op_tuning(args) -> None:
         dip = never_below(watcher.samples, [k for k in watcher.samples[-1][1]], RELAY_REPLICAS, t0, 3) \
             if watcher.samples else None
         print(f"  {pool.name}: weight {weight} in pool.json after {t_decl if t_decl is not None else float('nan'):.1f}s, "
-              f"logged by Stargate for {len(got)}/{len(ids)} replicas after "
+              f"logged by Stargate for {len(got)}/{len(ids)} relay replicas after "
               f"{t_stargate if t_stargate is not None else float('nan'):.1f}s; removed again, logged for "
               f"{len(back)}/{len(ids)} after {t_back if t_back is not None else float('nan'):.1f}s")
         print(f"    Pods unchanged (UID and restarts): {pods_unchanged(before, after)}; generation {gen0} -> "

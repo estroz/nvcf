@@ -549,8 +549,9 @@ def ensure_pki() -> None:
         log("created credential bundle")
 
 
-# D-PXY-15 (SRD PXY-07, SEC-L2-02): the accounting feed is QUIC with TLS, and the relay verifies the proxies'
-# certificate against a CA of its own (the feed CA), not the L2 CA that signs Stargate's certificates. The
+# D-PXY-15 (SRD PXY-07, PRL-07): the accounting feed from each proxy to its relay; D-SEC-02 (SRD SEC-L2-02, PSA-01):
+# it is QUIC with TLS, and the relay verifies the proxies' certificate against a CA of its own (the feed CA), not the
+# L2 CA that signs Stargate's certificates. The
 # harness generates the feed CA and, per pool cluster, one leaf for the proxies' Service DNS name.
 FEED_PORT = 4434
 FEED_CA_SECRET = "l2-feed-ca"          # the feed CA's certificate in the pool namespace (chart mode)
@@ -3461,6 +3462,16 @@ LONG_STREAM_TOKENS = 600  # mock-dynamo emits up to --num-tokens; 600 x 20 ms is
 DRAIN_MIN_LOAD_REQUESTS = 50
 
 
+def membership_problem(members: dict, tunnels: dict, backends: int) -> str | None:
+    """What is wrong with a pool's per-replica counts, or None: every Stargate replica must hold both relays'
+    control streams (RELAY_REPLICAS) and every proxy's serving tunnel (`backends`); the two are not the same count."""
+    if not members or not tunnels or any(v != RELAY_REPLICAS for v in members.values()):
+        return f"not every Stargate replica holds {RELAY_REPLICAS} relay control streams: {members}"
+    if any(v != backends for v in tunnels.values()):
+        return f"not every Stargate replica holds {backends} proxy tunnels: {tunnels}"
+    return None
+
+
 def scenario_drain(args) -> None:
     """D-TST-03 (SRD RES-05): drain without a deadline (graceful SIGTERM).
 
@@ -3547,15 +3558,16 @@ def scenario_drain(args) -> None:
         if proof["requests_completed"] < 1 or not member:
             raise L2Error(f"drain: Pylon metrics do not show {victim_id} serving and registered everywhere: {proof}")
         if l2_path():
-            # As the gRPC path's "one registration stream per Stargate replica": every Stargate
-            # replica counts all of the pool's replicas as members of the control stream.
+            # As the gRPC path's "one registration stream per Stargate replica": since wire protocol 4 every
+            # Stargate replica holds the pool's RELAYS' control streams (RELAY_REPLICAS) and every proxy's
+            # serving tunnel (pool.backends); both are asserted, apart.
             members = fleet_metric(relay_members(pool_identity(pool)))
             tunnels = fleet_metric(proxy_tunnels(pool_identity(pool)))
             print(f"  on each Stargate replica: relay members (stargate_pool_members) {members}, "
                   f"proxy tunnels (stargate_l2_pool_tunnels) {tunnels}")
-            if any(v != pool.backends for v in members.values()):
-                raise L2Error(f"drain: not every Stargate replica counts {pool.backends} members of "
-                              f"{pool_identity(pool)}: {members}")
+            problem = membership_problem(members, tunnels, pool.backends)
+            if problem:
+                raise L2Error(f"drain: {pool_identity(pool)}: {problem}")
         # 2. Pin long streams on the victim (round-robin lands on it eventually).
         attempts = 0
         while not long_on_victim.is_set() and attempts < 16:
@@ -4252,10 +4264,14 @@ def scenario_pool_withdraw(args) -> None:
     # everything written so a relay that is still withdrawn rejoins by itself
     log(f"pool-withdraw: restoring {pool.name}")
     new_generation(pool, floor=max([gen_deleted, *[g[0] for g in (gens.get("b"), gens.get("c")) if g]]))
-    with contextlib.suppress(Exception):
+    restore_error = None
+    try:
         deploy(base, False)
         pool.backends = base.backends
         settle()
+    except Exception as error:  # noqa: BLE001 - kept: reported below, the evaluation still runs
+        restore_error = error
+        log(f"pool-withdraw: the restore failed: {error}")
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     after = requests_after_drop(results, first_drop, t_restore)
@@ -4371,7 +4387,9 @@ def scenario_pool_withdraw(args) -> None:
     if stray or not after:
         problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
     if not state["rejoined"]:
-        problems.append("the pool did not rejoin after the restore")
+        problems.append("the pool did not rejoin after the recreation (b)")
+    if restore_error is not None:
+        problems.append(f"the restore to the topology's usual deployment failed: {restore_error}")
     if problems:
         by = {}
         for r in stray:
@@ -4712,8 +4730,8 @@ def scenario_coverage(args) -> None:
         joined = None
         with FleetWatcher(extract=members_of_pool) as members:
             while joined is None and time.monotonic() < t0 + 120:
-                joined = next((t for t, snap in members.samples if t >= t0 and any(
-                    v == RELAY_REPLICAS and k.endswith(reached_pod[-5:]) for k, v in snap.items() if v is not None)), None)
+                joined = next((t for t, snap in members.samples if t >= t0 and
+                               snap.get(f"{a_cluster.name}/{reached_pod}") == RELAY_REPLICAS), None)
                 time.sleep(1)
         if joined is None:
             raise L2Error(f"coverage: the pool's relays did not join {reached_pod}")
@@ -4766,6 +4784,15 @@ def scenario_coverage(args) -> None:
             members_here = metric_series(body, "pool_members").get(pool_id, 0)
             if members_here:
                 problems.append(f"{pod}: {members_here} relay member(s), expected none")
+            # not routed there: a pool-hint request through that replica is never served by the pool
+            with forward(c.context, pod, [8000]) as ports:
+                for i in range(6):
+                    r = chat(ports[8000], f"cov-{uuid.uuid4().hex[:8]}", affinity=f"cov-{uuid.uuid4().hex}",
+                             messages=first_turn(f"coverage {uuid.uuid4().hex}"),
+                             headers={"x-stargate-last-cluster-id": pool_id})
+                    if r["headers"].get("x-stargate-cluster-id") == pool_id:
+                        problems.append(f"{pod}: a pool-hint request was served by {pool_id}, which has no announcement there")
+                        break
     finally:
         if operators_mode():
             install_pylon_operator(pool, imgs)
@@ -7771,6 +7798,7 @@ VIEW_SLACK_MS = 2500      # sampling and publication slack on top of it
 ROSTER_QUIET_S = 6.0      # after the roster change: the relays publish it and Stargate applies it within a few seconds
 JOIN_BOUND_S = 30.0       # a started relay's pool takes traffic within this
 SILENT_BOUND_S = 12.0     # freshness window 5 s, the relay's sweep and the scrape
+SILENT_LATE_S = 17.0      # the tunnel client's idle timeout is 15 s (docs/pylon-pool-path.md), so by now Stargate dropped it
 
 
 def scenario_pool(args, default: str = "pool-pylon") -> Cluster:
@@ -7843,8 +7871,15 @@ def scale_relays(c: Cluster, replicas) -> dict:
         previous[name] = int(kubectl(c.context, "-n", NAMESPACE, "get", "deployment", name, "-o",
                                      "jsonpath={.spec.replicas}").stdout.strip() or 0)
     target = replicas if isinstance(replicas, dict) else {n: replicas for n in previous}
-    for name, n in target.items():
-        kubectl(c.context, "-n", NAMESPACE, "scale", "deployment", name, f"--replicas={n}")
+    try:
+        for name, n in target.items():
+            kubectl(c.context, "-n", NAMESPACE, "scale", "deployment", name, f"--replicas={n}")
+    except Exception:
+        # one Deployment scaled and another did not: put back what was changed, then fail
+        for name, n in previous.items():
+            with contextlib.suppress(Exception):
+                kubectl(c.context, "-n", NAMESPACE, "scale", "deployment", name, f"--replicas={n}")
+        raise
     for name in target:
         kubectl(c.context, "-n", NAMESPACE, "rollout", "status", f"deployment/{name}", "--timeout=180s", timeout=200,
                 check=False)
@@ -7883,9 +7918,9 @@ def scenario_relay_failover(args) -> None:
     region plus a pool-hint load. Asserts: 0 failed requests and the pool keeps serving; on every Stargate
     replica the pool's relay members dip from 2 to 1 and the pool is never unroutable (never below 1 for
     longer than one heartbeat); the pool's state continues from the other relay: the age of the oldest
-    value Stargate holds (`stargate_l2_pool_view_age_seconds`) never passes the freshness window, the
+    value Stargate holds (`stargate_l2_pool_view_age_seconds`, which must exist) never passes the freshness window, the
     surviving relay keeps publishing (its `pool_state` events rise) and is the same Pod (no restart); the
-    replacement relay joins and every replica counts 2 again.
+    replacement relay Pod is itself a member of a Stargate replica and every replica counts 2 again.
     """
     require_l2_path("relay-failover")
     pool = scenario_pool(args)
@@ -7928,6 +7963,12 @@ def scenario_relay_failover(args) -> None:
     served = [r for r in hinted.results if r[0] > t_del and r[1] and r[5] == pool_id]
     windows = unroutable_windows(members.samples, t_del, t_end)
     peak_age = max((v for t, snap in ages.samples if t_del <= t <= t_end for v in snap.values() if v is not None), default=None)
+    dipped_everywhere = members.every_replica_reached(RELAY_REPLICAS - 1, t_del)
+    replacements = {n: u for n, u in new_ids.items() if n not in ids}
+    replacement_member = 0
+    for name in replacements:
+        with contextlib.suppress(Exception):
+            replacement_member = max(replacement_member, relay_member_count(relay_metrics(pool, name)))
     print(f"  deleted relay {victim} (survivor {survivor}); relay members on a replica dipped at "
           f"{(dip - t_del) if dip else float('nan'):.1f}s, every replica back to {RELAY_REPLICAS} at "
           f"{(recovered - t_del) if recovered else float('nan'):.1f}s")
@@ -7943,15 +7984,20 @@ def scenario_relay_failover(args) -> None:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if len(served) < 20:
         problems.append(f"only {len(served)} pool-hint requests were served by {pool_id} after the delete")
-    if dip is None:
-        problems.append("no Stargate replica ever counted fewer than 2 relay members after the delete")
+    if not dipped_everywhere:
+        problems.append("not every Stargate replica counted fewer than 2 relay members after the delete (the delete must show "
+                        "on every replica the relay is a member of)")
     if recovered is None:
         problems.append("the replacement relay did not join every Stargate replica within 120 s")
+    if not replacements or replacement_member < 1:
+        problems.append(f"no replacement relay Pod is a member of a Stargate replica (replacements {sorted(replacements)}, "
+                        f"member count {replacement_member})")
     for first_bad, last_bad, bound in windows:
         if bound > UNROUTABLE_BOUND_S:
             problems.append(f"the pool was unroutable for up to {bound}s ({first_bad}..{last_bad}s) after the relay was deleted")
-    if peak_age is None or peak_age > VIEW_FRESH_MS + VIEW_SLACK_MS:
-        problems.append(f"the pool's values aged past the freshness window while one relay was away: peak {peak_age} ms")
+    if peak_age is None or peak_age < 0 or peak_age > VIEW_FRESH_MS + VIEW_SLACK_MS:
+        problems.append(f"the pool's values aged past the freshness window while one relay was away, or Stargate held "
+                        f"none (peak {peak_age} ms; -1 is an absent series)")
     if published1 <= published0:
         problems.append(f"the surviving relay published no pool state meanwhile ({published0} -> {published1})")
     if before != after:
@@ -8118,6 +8164,9 @@ def scenario_proxy_leaves_roster(args) -> None:
     pool_id = pool_identity(pool)
     wait_fleet(TOTAL_BACKENDS, 60)
     pods = pool_pods(pool)
+    if len(pods) < 2:
+        raise L2Error(f"proxy-leaves-roster: {pool.name} runs {len(pods)} proxy Pod(s); the scenario needs a sibling "
+                      "(use --pool pool-pylon, or a pool with two proxies)")
     victim = pods[0]
     victim_id, sibling_id = server_id(pool, victim), server_id(pool, pods[1])
     others = [p_ for p_ in pods if p_ != victim]
@@ -8239,6 +8288,9 @@ def scenario_join_rule(args) -> None:
         t_out, last_out = wait_fleet_metric(metric_extractor("l2_pool_info", pool_id), lambda v: v == -1, 150)
         if t_out is None:
             raise L2Error(f"join-rule: {pool_id} stayed in the view after it was uninstalled: {last_out}")
+        if t_left is None or t_gone is None:
+            raise L2Error(f"join-rule: {pool.name} was uninstalled but its relay members ({last}) or proxy tunnels ({last_t}) "
+                          f"never left every Stargate replica")
         log(f"join-rule: {pool.name} uninstalled; relay members gone after {t_left:.1f} s, tunnels after {t_gone:.1f} s, "
             f"the pool left every view after {t_out:.1f} s")
         t_deploy = time.monotonic()
@@ -8303,11 +8355,13 @@ def scenario_silent_proxy(args) -> None:
 
     Freezes one Pylon replica of pool-pylon (SIGSTOP on the process, from the node: the Pod stays Running and
     Ready, its feed and tunnel go silent). A proxy in the relay's roster without a fresh feed makes the pool
-    totals absent, so each relay's `l2_relay_proxies` shows fewer `fresh` than `expected` proxies within
-    SILENT_BOUND_S and the oldest value Stargate holds for the pool ages past the freshness window. The
-    proxy is then resumed (SIGCONT): both relays count it fresh again within SILENT_BOUND_S and the values are
-    fresh. Requests that start more than 20 s after the freeze (its tunnel has timed out) all succeed. Chart
-    mode only (the harness reaches the process through the node).
+    totals absent; Stargate has no series for the totals themselves, so this is observed through the relay's
+    own rule and the age of the values: each relay's `l2_relay_proxies` shows fewer `fresh` than `expected`
+    proxies within SILENT_BOUND_S and the oldest value Stargate holds for the pool ages past the freshness
+    window. The proxy is then resumed (SIGCONT): both relays count it fresh again within SILENT_BOUND_S and the
+    values are fresh. At least 5 requests start more than SILENT_LATE_S (17 s, the tunnel client's idle timeout
+    is 15 s, so Stargate has dropped the tunnel) after the freeze and all succeed. Chart mode only (the harness
+    reaches the process through the node).
     """
     require_l2_path("silent-proxy")
     if operators_mode() or pool_kind(BY_NAME["pool-pylon"]) == "dynamo":
@@ -8370,7 +8424,7 @@ def scenario_silent_proxy(args) -> None:
         t_back, last_age = wait_fleet_metric(view_age_ms(pool_id), lambda v: 0 <= v <= VIEW_FRESH_MS + VIEW_SLACK_MS, 60)
         time.sleep(3)
     results = [r for l in loads for r in l.results]
-    late = [r for r in results if t_stop + 20 < r[0] < t_cont]
+    late = [r for r in results if t_stop + SILENT_LATE_S < r[0] < t_cont]
     late_failed = [r for r in late if not r[1]]
     print(f"  froze {victim_pod}: both relays read fewer fresh proxies than expected after {t_absent if t_absent is not None else nan:.1f}s "
           f"(bound {SILENT_BOUND_S:.0f}s; at the end (expected, fresh) per relay {counts_end}); oldest load value age peaked at {peak} ms; "
@@ -8385,6 +8439,9 @@ def scenario_silent_proxy(args) -> None:
         problems.append("the relays did not read the resumed proxy fresh again")
     if t_back is None:
         problems.append(f"the pool's values were not fresh again: {last_age}")
+    if len(late) < 5:
+        problems.append(f"only {len(late)} request(s) started after the frozen proxy's tunnel timed out: the claim that they "
+                        "all succeed is not shown")
     if late_failed:
         problems.append(f"{len(late_failed)} request(s) started after the freeze timed out its tunnel failed, e.g. "
                         f"status={late_failed[0][2]} err={late_failed[0][4]}")
@@ -8407,6 +8464,9 @@ def scenario_drain_proxy_shutdown(args) -> None:
     pylon, dyn = drain_targets(args, "drain-proxy-shutdown")
     pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
     entry_name = DRAIN_ENTRY_PREFIX + "proxy-shutdown"
+    if len(pool_pods(pylon)) < 2:
+        raise L2Error(f"drain-proxy-shutdown: {pylon.name} runs {len(pool_pods(pylon))} proxy Pod(s); the scenario needs a "
+                      "sibling to take the continuing turns (use the default pool-pylon)")
     victim_pod = pool_pods(pylon)[0]
     victim_id = server_id(pylon, victim_pod)
     deadline_s = 90.0

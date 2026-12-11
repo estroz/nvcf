@@ -2742,6 +2742,21 @@ class RelayHarnessTest(unittest.TestCase):
         self.assertEqual(l2.scenario_pool(mock.Mock(pool=None)).name, "pool-pylon")
         self.assertEqual(l2.scenario_pool(mock.Mock(pool="pool-dyn")).name, "pool-dyn")
 
+    def test_membership_problem_compares_relays_and_proxies_apart(self):
+        ok = {"a": 2, "b": 2}
+        self.assertIsNone(l2.membership_problem(ok, {"a": 1, "b": 1}, 1))     # one proxy, two relays: fine
+        self.assertIsNone(l2.membership_problem(ok, {"a": 2, "b": 2}, 2))
+        self.assertIn("relay", l2.membership_problem({"a": 1, "b": 2}, {"a": 2, "b": 2}, 2))
+        self.assertIn("proxy tunnels", l2.membership_problem(ok, {"a": 2, "b": 1}, 2))  # a missing tunnel no longer passes
+        self.assertIsNotNone(l2.membership_problem({}, {}, 2))
+
+    def test_scenarios_that_need_a_sibling_refuse_a_single_proxy_pool(self):
+        l2.set_pool_path("l2")
+        with mock.patch.object(l2, "wait_fleet", lambda *a, **k: None), mock.patch.object(l2, "pool_pods", lambda c: ["only-0"]):
+            with self.assertRaises(l2.L2Error) as e:
+                l2.scenario_proxy_leaves_roster(mock.Mock(pool="pool-dyn"))
+            self.assertIn("sibling", str(e.exception))
+
     def test_never_unroutable_is_read_from_relay_member_samples(self):
         samples = [(0.0, {"a": 2}), (1.0, {"a": 1}), (2.0, {"a": -1}), (2.3, {"a": 2})]
         self.assertEqual(l2.unroutable_windows(samples, 0.0, 3.0), [(2.0, 2.0, 1.3)])

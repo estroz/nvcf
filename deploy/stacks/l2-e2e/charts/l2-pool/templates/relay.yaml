@@ -1,0 +1,313 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{- if eq .Values.path "l2" }}
+{{- /* D-PRL-09 (SRD PRL-01, PRL-03), D-DEP-09, D-DEP-10 (SRD PSA-08), D-PXY-15 (SRD PXY-07): the pool's relay, rendered as the
+operators render it: Deployment `<release>-relay` (2 replicas, RollingUpdate maxUnavailable 0 /
+maxSurge 1), its own ServiceAccount with only the `publish` right, a projected token for Stargate
+(audience stargate) and one for the proxies' feed (audience l2-feed). With declaration.perReplica
+(the pool-withdraw scenario's test device) each relay replica is a Deployment of its own with its
+own copy of the declaration, so one relay can be shown a deletion before the other. */}}
+{{- $dyn := eq .Values.proxy.kind "dynamo" }}
+{{- $relay := include "l2-pool.relayName" . }}
+{{- $perReplica := .Values.declaration.perReplica | default false }}
+{{- $copies := list }}
+{{- if $perReplica }}
+{{- range $i := until (int .Values.relay.replicas) }}{{- $copies = append $copies $i }}{{- end }}
+{{- else }}
+{{- $copies = list "" }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.relay.serviceAccount }}
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $relay }}
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+rules:
+  # the proxy roster (and, for Dynamo, the runtime's Kubernetes discovery)
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  {{- if $dyn }}
+  - apiGroups: [nvidia.com]
+    resources: [dynamoworkermetadatas]
+    verbs: [get, list, watch, create, patch, delete]
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $relay }}
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.relay.serviceAccount }}, namespace: {{ .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $relay }}}
+{{- range $copy := $copies }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $relay }}{{ if ne (toString $copy) "" }}-{{ $copy }}{{ end }}
+  labels:
+    {{- include "l2-pool.labels" $ | nindent 4 }}
+    l2-e2e/role: relay
+spec:
+  replicas: {{ if ne (toString $copy) "" }}1{{ else }}{{ $.Values.relay.replicas }}{{ end }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  selector:
+    matchLabels:
+      {{- include "l2-pool.selectorLabels" $ | nindent 6 }}
+      l2-e2e/role: relay
+      {{- if ne (toString $copy) "" }}
+      l2-e2e/relay-index: {{ $copy | quote }}
+      {{- end }}
+  template:
+    metadata:
+      labels:
+        {{- include "l2-pool.selectorLabels" $ | nindent 8 }}
+        l2-e2e/role: relay
+        {{- if ne (toString $copy) "" }}
+        l2-e2e/relay-index: {{ $copy | quote }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $.Values.relay.serviceAccount }}
+      # The relay reads the Kubernetes API (EndpointSlices) with its own pod token.
+      automountServiceAccountToken: true
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: relay
+          {{- if $dyn }}
+          image: {{ $.Values.images.dynamo | quote }}
+          command: [dynamo-l2-relay]
+          {{- else }}
+          image: {{ $.Values.images.pylon | quote }}
+          command: [pylon-relay]
+          {{- end }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - {name: RUST_LOG, value: {{ $.Values.relay.logLevel | quote }}}
+            - {name: NO_COLOR, value: "1"}
+            - {name: L2_RELAY_DECLARATION, value: /etc/l2/pool/pool.json}
+            {{- if $.Values.relay.stargate.address }}
+            # One fixed Stargate replica, no replica list (the coverage scenario).
+            - {name: L2_RELAY_STARGATE, value: {{ $.Values.relay.stargate.address | quote }}}
+            - {name: L2_RELAY_STARGATE_SERVER_NAME, value: {{ required "relay.stargate.serverName" $.Values.relay.stargate.serverName | quote }}}
+            {{- else }}
+            - {name: L2_RELAY_SEED, value: {{ $.Values.l2.discoverySeed | quote }}}
+            {{- end }}
+            - {name: L2_RELAY_STARGATE_CA, value: /var/run/l2/tls/ca.crt}
+            - {name: L2_RELAY_STARGATE_TOKEN, value: /var/run/l2/auth/token}
+            - {name: L2_RELAY_FEED_TOKEN, value: /var/run/l2/feed/token}
+            - {name: L2_RELAY_FEED_CA, value: /var/run/l2/feed-ca/ca.crt}
+            - {name: L2_RELAY_PROXY_SERVICE, value: {{ include "l2-pool.proxyService" $ | quote }}}
+            - {name: L2_RELAY_FEED_PORT, value: {{ $.Values.feed.port | quote }}}
+            {{- if $dyn }}
+            # D-PRL-09: the graph's component namespaces, Kubernetes discovery in pod mode.
+            - {name: L2_RELAY_DYNAMO_NAMESPACES, value: {{ include "l2-pool.dynNamespace" $ | quote }}}
+            - {name: DYN_NAMESPACE, value: {{ include "l2-pool.dynNamespace" $ | quote }}}
+            - {name: DYN_DISCOVERY_BACKEND, value: kubernetes}
+            - {name: DYN_KUBE_DISCOVERY_MODE, value: pod}
+            - {name: HOME, value: /home/dynamo}
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            {{- else }}
+            - {name: L2_RELAY_ENGINE_URL, value: "http://{{ $.Release.Name }}-engine.{{ $.Release.Namespace }}.svc:8090"}
+            - {name: L2_RELAY_ENGINE_HEALTH_PATHS, value: /health}
+            {{- end }}
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+            {{- range $name, $value := $.Values.relay.env }}
+            - {name: {{ $name | quote }}, value: {{ $value | quote }}}
+            {{- end }}
+          ports:
+            - {name: http, containerPort: 8080, protocol: TCP}
+          readinessProbe:
+            httpGet: {path: /health, port: http}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /live, port: http}
+            periodSeconds: 10
+          resources:
+            {{- toYaml $.Values.relay.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: pool-declaration, mountPath: /etc/l2/pool, readOnly: true}
+            - {name: router-ca, mountPath: /var/run/l2/tls, readOnly: true}
+            - {name: stargate-token, mountPath: /var/run/l2/auth, readOnly: true}
+            - {name: feed-token, mountPath: /var/run/l2/feed, readOnly: true}
+            - {name: feed-ca, mountPath: /var/run/l2/feed-ca, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: pool-declaration
+          configMap:
+            name: {{ $.Release.Name }}-declaration{{ if ne (toString $copy) "" }}-relay-{{ $copy }}{{ end }}
+        - name: router-ca
+          secret:
+            secretName: stargate-router-ca
+            items:
+              - {key: ca.crt, path: ca.crt}
+        - name: stargate-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ $.Values.auth.tokenAudience | quote }}
+                  expirationSeconds: {{ $.Values.auth.tokenExpirySeconds }}
+        - name: feed-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: {{ $.Values.feed.tokenAudience | quote }}
+                  expirationSeconds: {{ $.Values.auth.tokenExpirySeconds }}
+        - name: feed-ca
+          secret:
+            secretName: {{ $.Values.feed.caSecret }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+{{- end }}
+---
+# D-PXY-15: the proxies' Service. Its EndpointSlices are the relay's expected roster (one proxy per
+# pod, keyed by the pod UID) and its DNS name is on the feed certificate; it lists the feed port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "l2-pool.proxyService" . }}
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "l2-pool.selectorLabels" . | nindent 4 }}
+    l2-e2e/role: proxy
+  ports:
+    - {name: l2-feed, port: {{ .Values.feed.port }}, targetPort: {{ .Values.feed.port }}, protocol: UDP}
+{{- if not $dyn }}
+---
+# The engine's Service, for the Pylon relay's pool-wide engine checks (each Pod's mock-dynamo).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-engine
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "l2-pool.selectorLabels" . | nindent 4 }}
+    l2-e2e/role: proxy
+  ports:
+    - {name: http, port: 8090, targetPort: mock-http}
+{{- else }}
+---
+# Kubernetes discovery of the graph (D-PRL-09: the relay requires it): the runtime reads the
+# EndpointSlices that carry these two labels (the EndpointSlice controller copies a Service's
+# labels). Not-ready Pods are listed too: a frontend is ready only once the worker beside it
+# registered, which needs this listing.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-workers
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-discovery-enabled: "true"
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "l2-pool.selectorLabels" . | nindent 4 }}
+    l2-e2e/role: proxy
+  ports:
+    - {name: http, port: 8000, targetPort: http}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-discovery
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [nvidia.com]
+    resources: [dynamoworkermetadatas]
+    # update: the worker's registration replaces its CR (the operator's worker Role grants it)
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-discovery
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.auth.serviceAccount }}, namespace: {{ .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ .Release.Name }}-discovery}
+{{- end }}
+---
+# D-PXY-15, D-SEC-05: the proxies check the relay's feed token with the Kubernetes TokenReview API
+# (their pod token), which needs create on tokenreviews.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-feed-tokenreview
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+subjects:
+  - {kind: ServiceAccount, name: {{ .Values.auth.serviceAccount }}, namespace: {{ .Release.Namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:auth-delegator"}
+{{- if .Values.feed.networkPolicy }}
+---
+# D-PXY-15: UDP on the feed port only from the relay pods. Being an Ingress policy it also has to
+# keep the proxies' other ports open (requests, health and metrics).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-feed
+  labels:
+    {{- include "l2-pool.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "l2-pool.selectorLabels" . | nindent 6 }}
+      l2-e2e/role: proxy
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "l2-pool.selectorLabels" . | nindent 14 }}
+              l2-e2e/role: relay
+      ports:
+        - {protocol: UDP, port: {{ .Values.feed.port }}}
+    - ports:
+        - {protocol: TCP, port: 8000}
+        - {protocol: TCP, port: 8090}
+        - {protocol: TCP, port: 9089}
+{{- end }}
+{{- end }}

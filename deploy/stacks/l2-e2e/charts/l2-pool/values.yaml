@@ -49,6 +49,37 @@ l2:
   # Instead of the seed above: fixed `HOST:PORT=SNI` replicas (the coverage scenario only).
   seeds: []
 
+# l2 path only: the separate pool relay (SDD 3.6, D-PRL-09, D-DEP-09/10) and the accounting feed
+# (D-PXY-15). The relay is its own Deployment with its own service account (the `publish` right
+# only, `publishes_for` the proxies' account): it announces the pool, holds the lease, dials every
+# proxy pod's feed port and publishes the pool's state. The proxies (Pylon or the Dynamo frontend)
+# carry requests only and serve the feed. Production checks stay off here: the harness keeps a
+# plaintext http seed (no TLS terminator locally), so the relay's and the proxies' production
+# configuration checks would refuse it; the feed itself is verified (harness-generated feed CA).
+relay:
+  replicas: 2
+  serviceAccount: pool-relay
+  # one fixed Stargate replica for the relay instead of the replica list (HOST:PORT and its SNI);
+  # the coverage scenario uses it to leave the other replicas without an announcement
+  stargate:
+    address: ""
+    serverName: ""
+  logLevel: info
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: "1", memory: 512Mi}
+  # Extra relay environment, name: value (a scenario's tuning, for example freshness windows)
+  env: {}
+feed:
+  port: 4434
+  # Secret with tls.crt/tls.key for <release>-proxy.<namespace>.svc, signed by the feed CA
+  # (created by l2.py), and the Secret with the feed CA (ca.crt) the relay verifies it with
+  certSecret: ""
+  caSecret: l2-feed-ca
+  tokenAudience: l2-feed
+  # NetworkPolicy: UDP on the feed port only from the relay pods (the other ports stay open)
+  networkPolicy: true
+
 # l2 path only: the pool declaration (docs/pylon-pool-path.md), rendered to
 # pool.json. Unknown fields are refused by Pylon. routing_key must be the
 # namespace's single key in the issuer registry (leave it out for an unscoped

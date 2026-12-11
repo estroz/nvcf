@@ -203,6 +203,9 @@ pub(super) const WEBTRANSPORT_STREAM_HEADER_TIMEOUT: Duration = Duration::from_s
 pub struct PylonRetryConfig {
     pub retryable_upstream_status_codes: Vec<StatusCode>,
     pub propagate_retry_after: bool,
+    /// Whether a failed connection to the local engine is marked retryable on the legacy path
+    /// (released Pylons: `false` by default). On the L2 pool path it is always retryable
+    /// (D-PXY-03): the request never reached the engine, so another replica or pool can serve it.
     pub local_connect_failures_retryable: bool,
 }
 
@@ -1239,7 +1242,13 @@ pub(super) async fn forward_tunnel_request(
             if let Some(lifecycle) = lifecycle.as_mut() {
                 lifecycle.fail();
             }
-            let retryable = app.retry.local_connect_failures_retryable;
+            // D-PXY-03 (SRD PXY-04, OVL-03), D-SG-04 (SRD ING-08, SEL-08): on the pool path an
+            // engine that cannot be reached is always a retryable refusal, whatever the legacy
+            // flag says. The engine request was never sent, so another replica or pool can serve
+            // it, and a replica no relay has listed yet (routed with unknown load, D-PRL-09)
+            // relies on exactly this refusal. The flag keeps its meaning on the legacy path
+            // (released Pylons: not retryable by default).
+            let retryable = app.pool_link() || app.retry.local_connect_failures_retryable;
             let status = record_local_connect_failure(app, &error, retryable);
             let refusal = if retryable {
                 Refusal::new(status, RetryReason::LocalConnectFailure)
@@ -3257,7 +3266,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_path_refusals_are_unchanged_and_the_pool_path_uses_pool_link() {
         let chat = br#"{"messages":[],"stream":true}"#.as_slice();
-        // Local connect failure (not retryable by default).
+        // Local connect failure (not retryable by default on the legacy path).
         let (app, _observations) = observed_app("http://127.0.0.1:0");
         let request = || observed_request("/v1/chat/completions");
         let (status, headers, body) =
@@ -3281,6 +3290,8 @@ mod tests {
                 "detail": "local upstream connection failed",
             })
         );
+        // D-PXY-03 (SRD PXY-04, OVL-03): on the pool path the same failure is retryable
+        // whatever the legacy flag says (the engine was never reached).
         let (status, headers, body) = answer(app, TunnelPath::PoolLink, request(), chat).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
@@ -3289,8 +3300,9 @@ mod tests {
                 ("content-type", "application/json"),
                 ("x-stargate-error-code", "local_connect_failure"),
                 ("x-request-id", "req-observed"),
-                ("x-stargate-retryable", "false"),
+                ("x-stargate-retryable", "true"),
                 ("x-stargate-retry-reason", "local_connect_failure"),
+                ("x-stargate-refusal-scope", "transient"),
             ])
         );
         assert_eq!(body["error"]["code"], "local_connect_failure");
@@ -3419,6 +3431,233 @@ mod tests {
         assert_eq!(headers["x-stargate-refusal-scope"], "transient");
         assert_eq!(headers["x-request-id"], "req-observed");
         upstream.shutdown().await;
+    }
+
+    /// An engine that counts the requests that reach it and answers `status` with `body`.
+    async fn counting_engine(
+        status: u16,
+        body: &'static str,
+    ) -> (TestHttpServer, Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = TestHttpServer::spawn(Router::new().fallback({
+            let hits = hits.clone();
+            move || {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    AxumResponse::builder()
+                        .status(status)
+                        .body(Body::from(body))
+                        .unwrap()
+                }
+            }
+        }))
+        .await;
+        (engine, hits)
+    }
+
+    /// Asserts the refusal Stargate retries on the pool path: `status`, `x-stargate-retryable:
+    /// true`, `reason`, scope `transient`, and the request ID echoed.
+    fn assert_pool_refusal(
+        (status, headers, _): &(StatusCode, HeaderMap, serde_json::Value),
+        expected_status: u16,
+        reason: &str,
+    ) {
+        assert_eq!(status.as_u16(), expected_status, "{reason}");
+        assert_eq!(headers["x-stargate-retryable"], "true", "{reason}");
+        assert_eq!(headers["x-stargate-retry-reason"], reason);
+        assert_eq!(headers["x-stargate-refusal-scope"], "transient", "{reason}");
+        assert_eq!(headers["x-request-id"], "req-observed", "{reason}");
+    }
+
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-SG-04 (SRD ING-08, SEL-08), D-PRL-09 (SRD PRL-04): a pool
+    // proxy refuses what it cannot serve before any response byte, retryably, so Stargate serves
+    // the request from another replica or pool. This is the contract a never-listed replica (routed
+    // with unknown load) relies on. Each refusal is one complete response (head, then its body),
+    // and the engine is not reached when the refusal is Pylon's own.
+    //
+    // Cases (REFUSAL verification, docs/l2-verify/refusals.md): 1 model not served, 2 engine
+    // unreachable or failing, 3 overloaded, 6 Stargate's deadline.
+    #[tokio::test]
+    async fn the_pool_path_refuses_what_it_cannot_serve_retryably_before_any_byte() {
+        let chat = br#"{"messages":[],"stream":true}"#.as_slice();
+        let request = || observed_request("/v1/chat/completions");
+
+        // Case 1: a model this Pylon does not serve (not in its runtime state, or declared and
+        // not admitted yet) is refused before the engine is contacted.
+        let (engine, hits) = counting_engine(200, "served").await;
+        let empty = TunnelServerApp::new(
+            "serves-nothing".to_string(),
+            engine.as_str().to_string(),
+            TunnelForwardingConfig {
+                runtime_state: PylonRuntimeState::new(InferenceServerStatus::Active, &[]),
+                ..TunnelForwardingConfig::default()
+            },
+        );
+        let refused = answer(empty, TunnelPath::PoolLink, request(), chat).await;
+        assert_pool_refusal(&refused, 503, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE);
+        let pending = TunnelServerApp::new(
+            "pending".to_string(),
+            engine.as_str().to_string(),
+            TunnelForwardingConfig::default(),
+        );
+        assert!(
+            pending
+                .runtime_state
+                .begin_generation(ModelGeneration::new("model-a", 1))
+        );
+        let refused = answer(pending, TunnelPath::PoolLink, request(), chat).await;
+        assert_pool_refusal(&refused, 503, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        engine.shutdown().await;
+
+        // Case 2: an engine that cannot be reached is a retryable refusal on the pool path even
+        // with the legacy flag off (the default); the engine saw nothing.
+        let (app, _observations) = observed_app("http://127.0.0.1:1");
+        assert!(!app.retry.local_connect_failures_retryable);
+        let refused = answer(app, TunnelPath::PoolLink, request(), chat).await;
+        assert_pool_refusal(&refused, 503, RETRY_REASON_LOCAL_CONNECT_FAILURE);
+
+        // Case 2 and 3: an engine whose health is failing (503) or that is overloaded (529) is
+        // refused retryably with the engine's status; a 500 is the engine's own answer.
+        for (engine_status, reason) in [(503, "upstream_unavailable"), (529, "upstream_overloaded")]
+        {
+            let (engine, hits) = counting_engine(engine_status, "busy").await;
+            let (app, _observations) = observed_app(engine.as_str());
+            let refused = answer(app, TunnelPath::PoolLink, request(), chat).await;
+            assert_pool_refusal(&refused, engine_status, reason);
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            engine.shutdown().await;
+        }
+        let (engine, _) = counting_engine(500, "boom").await;
+        let (app, _observations) = observed_app(engine.as_str());
+        let (status, headers, _) = answer(app, TunnelPath::PoolLink, request(), chat).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers.get("x-stargate-retryable"), None, "not a refusal");
+        engine.shutdown().await;
+
+        // Case 6: a deadline Stargate sent that has already passed is refused before the engine
+        // (retryable 504 `queue_deadline`, no retry-after).
+        let (engine, hits) = counting_engine(200, "served").await;
+        let (app, _observations) = observed_app(engine.as_str());
+        let mut late = request();
+        late.headers
+            .insert("x-stargate-deadline-ms", HeaderValue::from_static("1"));
+        let refused = answer(app, TunnelPath::PoolLink, late, chat).await;
+        assert_pool_refusal(&refused, 504, "queue_deadline");
+        assert!(!refused.1.contains_key("x-stargate-retry-after-ms"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        engine.shutdown().await;
+    }
+
+    // D-PXY-03 (SRD PXY-04, OVL-03), D-SG-04 (SRD ING-08, SEL-08): case 3, Pylon's own admission:
+    // a local queue far behind Stargate's estimate is refused before the engine, retryably,
+    // with the retry-after the operator configured. Pylon's admission is this check only: a
+    // request without Stargate's estimate (`x-stargate-expected-queue-ms`) is admitted, so a
+    // replica Stargate routes to with unknown load never refuses for a full queue.
+    #[tokio::test]
+    async fn the_pool_path_refuses_a_local_queue_far_behind_stargates_estimate() {
+        let (engine, hits) = counting_engine(200, "served").await;
+        let runtime_state = PylonRuntimeState::new(InferenceServerStatus::Active, &[]);
+        let app = TunnelServerApp::new(
+            "queue-mismatch".to_string(),
+            engine.as_str().to_string(),
+            TunnelForwardingConfig {
+                runtime_state: runtime_state.clone(),
+                queue_mismatch_retry: crate::PylonQueueMismatchRetryConfig {
+                    retry_after_ms: Some(125),
+                    ..crate::PylonQueueMismatchRetryConfig::strict()
+                },
+                ..TunnelForwardingConfig::default()
+            },
+        );
+        let generation = ModelGeneration::new("model-a", 0);
+        assert!(runtime_state.begin_generation(generation.clone()));
+        assert!(runtime_state.publish_generation(&generation));
+        runtime_state.update_model_throughput("model-a", 100.0);
+        let _queued =
+            runtime_state.track_request(&crate::request_observer::RequiredTunnelHeaders {
+                request_id: "req-already-queued".to_string(),
+                routing_key: None,
+                model_id: "model-a".to_string(),
+                priority: None,
+                input_tokens: 100,
+                accepted_at: Instant::now(),
+            });
+        let chat = br#"{"messages":[],"stream":true}"#.as_slice();
+        let mut estimated = observed_request("/v1/chat/completions");
+        estimated.headers.insert(
+            HEADER_STARGATE_EXPECTED_QUEUE_MS,
+            HeaderValue::from_static("0"),
+        );
+        let refused = answer(app.clone(), TunnelPath::PoolLink, estimated, chat).await;
+        assert_pool_refusal(&refused, 429, RETRY_REASON_QUEUE_ESTIMATE_MISMATCH);
+        assert_eq!(refused.1["x-stargate-retry-after-ms"], "125");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // No estimate from Stargate (an unlisted replica's pool has none): admitted.
+        let (status, headers, _) = answer(
+            app,
+            TunnelPath::PoolLink,
+            observed_request("/v1/chat/completions"),
+            chat,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-stargate-retryable"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.shutdown().await;
+    }
+
+    // D-PXY-05 (SRD PXY-08, MDL-02), D-PXY-03 (SRD PXY-04): case 1, declared and admitted but
+    // not ready. GAP, characterised so the fix flips this test: a model Pylon reports inactive (its
+    // canary failed, `bringup_ready` is false) is still admitted and forwarded to the engine, so a
+    // replica Stargate does not know is inactive (no relay lists it) gets requests the engine
+    // alone decides; the readiness Pylon reports on its feed is not enforced at the tunnel.
+    #[tokio::test]
+    async fn a_model_reported_inactive_is_still_forwarded_to_the_engine_today() {
+        let (engine, hits) = counting_engine(200, "served").await;
+        let (app, _observations) = observed_app(engine.as_str());
+        app.runtime_state.set_model_bringup_ready("model-a", false);
+        assert_eq!(
+            app.runtime_state.model_bringup_ready("model-a"),
+            Some(false)
+        );
+        let (status, headers, _) = answer(
+            app,
+            TunnelPath::PoolLink,
+            observed_request("/v1/chat/completions"),
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!headers.contains_key("x-stargate-retryable"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.shutdown().await;
+    }
+
+    // D-PXY-14 (SRD PXY-16), D-PXY-03 (SRD PXY-04): case 5, a format the engine does not serve.
+    // GAP, characterised so the day D-PXY-14 is built this test flips: Pylon does not know the
+    // engine's formats (no `formats` in the declaration, no `format_not_served` refusal), forwards
+    // `/v1/messages` to the engine and relays the engine's 404 unmarked, so Stargate does not
+    // retry it and the caller gets the engine's own error.
+    #[tokio::test]
+    async fn a_format_the_engine_lacks_is_relayed_not_refused_today() {
+        let (engine, hits) = counting_engine(404, r#"{"error":"no such route"}"#).await;
+        let (app, _observations) = observed_app(engine.as_str());
+        let (status, headers, _) = answer(
+            app,
+            TunnelPath::PoolLink,
+            observed_request("/v1/messages"),
+            br#"{"model":"model-a","max_tokens":1,"messages":[]}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            !headers.contains_key("x-stargate-retryable"),
+            "no format_not_served refusal exists yet: {headers:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.shutdown().await;
     }
 
     // D-PXY-08 (SRD PXY-14): only the pool path gives the engine the conversation key as its

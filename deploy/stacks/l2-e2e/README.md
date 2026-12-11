@@ -1009,6 +1009,115 @@ Findings of stage 3 (closed by the fence in stage 4; kept for the record):
   once" wording of the SDD summary; an operator deleting the declaration sees the pool linger as long
   as the slowest Pod takes to see it.
 
+## Measured with the separate relay (2026-12-10, MacBook, Colima 8 CPU, arm64)
+
+Sources: this tree (`l2/e2e-relay`, `nvcf` `l2-sdd-poc` `6ad9e3b65` merged: Stargate and Pylon on wire protocol 4, `pylon-relay`, the
+pylon-operator rendering the relay, the relay answering Stargate's drain at the pool level) with Stargate, Pylon and `pylon-relay`
+built from it (`L2_STARGATE_SRC` at this worktree's `src/libraries/rust/stargate`), and `dynamo-l2` `l2-sdd-poc` `8ca2a1e669` (pool-link
+relay core, the frontend's feed, `dynamo-l2-relay`, the Dynamo operator rendering the relay) for the Dynamo image and operator. The images
+carry the relays: `docker/Dockerfile` builds `pylon-relay` into the Pylon image; `docker/Dockerfile.dynamo` builds `dynamo-l2-relay` in the
+root cargo workspace with its lockfile (and `--cfg tokio_unstable`, which the checkout's `.cargo/config.toml` sets and the staging does not
+copy) and smoke-checks it in the runtime stage; the staging now also copies `Cargo.lock`, `examples/` and `deploy/inference-gateway/` (the
+other workspace members cargo loads, 3 MB). First build of the relay layer 201 s from a warm cache. Every run below used `caffeinate`; a
+host that goes to sleep expires the projected tokens (see the notes).
+
+Chart mode: `down`, `up --auth projected --dyn-pool dynamo` (2 min 57 s with the images cached: images 18 s, infra 106 s, deploy and
+convergence 53 s; all 3 Stargate replicas saw all 3 proxies 0 s after the deploy), then `smoke` and every scenario, run one after the other
+(each `scenario <name>` on its own):
+
+| Check or scenario | Result |
+|---|---|
+| `smoke` | PASSED in 20 s. Both pools placed by weight (1000 and 1000, source `max-input-tps`), the Dynamo pool served 3 of 3 hinted requests per replica, replica IDs are Pod UIDs |
+| `conversation` | PASSED in 32 s (placement 12 and 12 of 24; Pylon-side counters equal Stargate's attribution). The first run, right after the fresh `up`, failed on the span check ("no request span placed by weight": the collector log held 5 spans); the rerun passed, not reproduced |
+| `stateful` | PASSED in 6 s |
+| `replica-shutdown` | PASSED; 106 requests, 0 failed; proxy tunnels 2 to 1 at 13.9 s, back to 2 at 15.5 s; nothing served by the victim from 3 s on, 26 by the sibling |
+| `drain` | PASSED in 26 s; 123 requests, 0 failed; the long stream on the victim completed; relay members 2 and proxy tunnels 2 on every replica |
+| `pool-join` | PASSED in 10 s |
+| `stargate-restart` | PASSED in 17 s; 75 requests, 0 failed; the replacement held both relays and every tunnel of both pools at 2.8 s, Ready at 7.5 s; relay members and tunnels on the survivors never dipped; pool Pods unchanged |
+| `coverage` | PASSED in 76 s; relays pointed at one region-a replica: gauge 0 at 10 s, 2 at 28.9 s, `/debug/state` names the other two; `tunnels_without_announcement` reported at 60.3 s on both; cleared 0.5 s after the discovery seed returned |
+| `pool-withdraw` (pool-dyn, one frontend) | PASSED in 430 s. Relay 0 withdrew 83.8 s after the edit (kubelet sync), every Stargate replica dropped the pool at 83.4 s (-0.4 s from it); relay 1 withdrew by the tombstone's refusal at 99 s; the frontend stayed `/health` 200; sampled 244 times over 29.6 s after the drop (longest gap 0.13 s), never re-admitted; no announcement or connection of the pool in the settled window; 3031 requests, 0 failed, 225 after the drop all on pool-pylon; (b) recreated at generation 1796959848894 (the wall clock), rejoined without a restart after 60.1 s, announcements by both relays; (c) relay 0 at N+1 announced after 63.9 s, relay 1 shown the deletion of N withdrew after 69.9 s, no unroutable window on any replica; Pods unchanged |
+| `pool-withdraw --pool pool-pylon` (two Pylons) | PASSED in 396 s. Relay 0 withdrew after 88.2 s, the pool dropped at 88.1 s; the two Pylons turned unready together at 103.3 s; 2754 requests, 0 failed, 180 after the drop on pool-dyn; (b) rejoined without a restart after 41.0 s, both Pylons served 10 requests; (c) both routable again 85.5 s after relay 0's N+1; no unroutable window; Pods unchanged |
+| `relay-failover` | PASSED in 22 s; the relay members dipped to 1 on every replica at 0.0 to 0.2 s and were back at 2 at 0.5 s (the Deployment starts the replacement at once); 147 requests, 0 failed, 41 pool-hint requests served by the pool after the delete; never unroutable; the oldest value stayed under 0.5 s old; the survivor published on (673 to 2086 `pool_state` events) and was the same Pod |
+| `relay-outage` | PASSED in 49 s; relays scaled to 0: members gone on every replica at 0.7 s, the pool kept serving (59 pool-hint requests in 25 s, 340 requests, 0 failed) on its tunnels (never below 2), its values aged to 25.3 s; the replacement proxy (new UID, no roster entry) served 3 pool-hint requests; relays back: 2 members and fresh values on every replica within 0.3 s, none missing. (First run failed on a race of the harness's own sampler, fixed: it must wait for it.) |
+| `proxy-leaves-roster` | PASSED in 33 s; the relays dropped the Pod from the roster 0.7 s after it left its Service; 0 requests served by it from 6 s on, 72 by the sibling; its tunnel never dropped on any replica; listed again 0.9 s and served again 1.9 s after it returned; same Pod; 232 requests, 0 failed |
+| `join-rule` | PASSED in 63 s; pool-pylon uninstalled, gone from every Stargate view after 30.2 s (its lease), reinstalled with relays at 0: 6 of 6 tunnels logged "accepted but not routed", no relay member, 0 of 142 requests reached it, 0 failed; relays started: member everywhere after 0.2 s, took traffic after 2.7 s. (A reinstall inside the lease is not this case: the tunnels attach to the pool the lease still holds; the first version of the scenario did that and rightly saw traffic.) |
+| `silent-proxy` | PASSED in 33 s; one Pylon frozen with SIGSTOP: both relays read 1 fresh of 2 expected after 5.2 s, the oldest value at Stargate aged to 9.0 s, 14 requests started after 20 s all succeeded; resumed: all fresh again after 0.2 s, values fresh after 0.3 s |
+| `drain-proxy-shutdown` | PASSED in 52 s; pool drain in force with 6 conversations, one proxy deleted 8 s after: 272 continuing turns reached the pool (192 through the sibling after the delete, 0 by the shutting-down proxy from 3 s after its delete), 0 failed, 0 new conversations landed, both relays logged the drain, 8 new conversations back after the entry was deleted |
+| `drain-topdown` | PASSED in 85 s (the relays logged start and end; 2 drain frames per Stargate replica, one per relay) |
+| `drain-topdown --drain-pool pool-dyn` | PASSED in 85 s (the Dynamo frontend's pool) |
+| `drain-deadline`, `drain-eject`, `drain-breakglass`, `drain-selector` | PASSED in 33 s, 35 s, 107 s, 45 s |
+| `drain-restart`, `drain-watch-outage` | PASSED in 92 s and 321 s |
+
+Operator mode: `down`, `up --operators` (6 min 19 s the first time, including the first build of the relay layers: images 187 s, infra 105 s, deploy and
+convergence 87 s; 3 min 36 s from a fresh `down` with the images cached: images 30 s, infra 102 s, deploy and convergence 83 s). Both owners read
+`L2Accepted`, `L2Routable` (`Member`, "2 of 2 relay pods are members of at least one Stargate replica", the endpoint adds "the relay's feed
+reads 2 of 2 expected Pylon pods fresh") and `L2Coverage` (`AllStargates`) True on the first deploy, with these harness inputs: the feed CA
+and the feed Secrets before the owners, `productionConfigCheck: false`, one seed, the relay binaries in the images. The first run showed
+the Dynamo operator problem below (the frontend never became Ready); the runs after it use the harness's workaround, and a fresh
+`up --operators` with the workaround in the code followed by `smoke` and `op-status` PASSED (19 s, 1 s).
+
+| Scenario | Result |
+|---|---|
+| `smoke` | PASSED in 17 s |
+| `conversation`, `stateful` | PASSED in 33 s and 9 s |
+| `replica-shutdown` | PASSED in 23 s; the Deployment's replacement joins at once under a new name, the replicas count 1, 2 or 3 meanwhile and settle at 2 at 14.0 s; nothing served by the victim from 3 s on; the replacement held every tunnel (Pylon's view) |
+| `drain`, `pool-join`, `stargate-restart` | PASSED in 25 s, 34 s, 18 s |
+| `coverage` | PASSED in 71 s (one fixed region-a `l2.seeds` entry for the relays AND the Pylons: gauge 2 at 33.0 s, cleared 4.7 s after the operator's discovery seed returned; the split is not asserted) |
+| `relay-failover` (pool-pylon, and `--pool pool-dyn`) | PASSED in 22 s and 23 s |
+| `relay-outage` | PASSED in 59 s, with the Pylon Operator stopped meanwhile (it puts the relay replicas back within a second); the values aged to 25.4 s, 58 pool-hint requests served, 313 requests, 0 failed, the replacement proxy served 4 |
+| `proxy-leaves-roster` | PASSED in 49 s (the Pylon Operator reverts a Service selector edit within a second, so it is stopped meanwhile; the other Pods get a label the Service requires); left the roster 0.3 s after, 0 requests by it from 6 s on, 65 by the sibling, tunnel never dropped |
+| `drain-proxy-shutdown` | PASSED in 50 s |
+| `drain-topdown` (both pools), `drain-deadline`, `drain-eject`, `drain-breakglass`, `drain-selector`, `drain-watch-outage` | PASSED (88 s, 85 s, 32 s, 37 s, 107 s, 46 s, 87 s) |
+| `drain-restart` | PASSED in 93 s on the second run; the first run failed: the replacement Stargate Pod appeared 2.5 minutes after the delete (the scenario waits 150 s), not seen again |
+| `op-status` | PASSED: both owners `L2Accepted=True/Accepted`, `L2Routable=True/Member`, `L2Coverage=True/AllStargates` |
+| `op-tuning` | PASSED: weight 50 in `pool.json` after 0.1 s, announced by both relays (the relays announce, so the check reads their Pod UIDs) after 73.6 s (graph) and 57.4 s (endpoint), removed again after 65.3 s and 74.7 s; Pods, generation and the 2 relay members unchanged. One run saw the endpoint's relays announce the change only after more than 240 s (the scenario's bound; the kubelet's ConfigMap refresh), the rerun took 57 s |
+| `op-delete` (both) | PASSED in 186 s; graph: pool left every replica at 52.7 s, re-declared at a higher generation, rejoined 4.3 s later, 12 hinted requests served; endpoint: left at 71.1 s |
+| `op-label` (both) | PASSED in 256 s; graph: dropped at 37.0 s, same ServiceAccount UID, no Warning between the re-declaration and the member, rejoined 84.8 s after; the Pods were the same |
+| `op-label-late` (both) | PASSED in 325 s; graph dropped at 67.6 s, re-declared 402 s later, rejoined 1.1 s after, ServiceAccount UID unchanged, no Warning |
+| `op-spec` (pool-dyn) | PASSED; dropped at 75.0 s, rejoined 0.7 s after `spec.l2` returned, same ServiceAccount, no Warning |
+| `op-no-label` (both) | PASSED in 119 s (after two harness fixes: the namespace needs the feed Secret before the owner, and the graph needs a worker, `NoWorkers`); unlabelled `NoRoutingKey`, labelled with a key the registry does not bind `NotMember` with the refusal code named |
+| `op-partial` (both) | PASSED; one Stargate region refusing: both owners `L2Routable=True/Member` with `not_authorized (2)` / `(4)` in the message, the refusing region counts no relay member |
+| `op-frontend-start` | PASSED in 61 s |
+
+Legacy (`down`, `up --auth legacy`, the host busy at the time so cluster creation alone took 18 minutes): `smoke` PASSED in 7 s and `drain` PASSED (126 requests, 0 failed, 3 registration streams, Pod gone at 15.7 s): the gRPC path and the chart without the relay are unchanged.
+
+Findings of this run (nothing was changed in dynamo or in nvcf product code):
+
+1. Dynamo operator: the L2 wiring drops the frontend's default `http` port. `components/l2/frontend.go` appends the feed port to the authored
+   podTemplate's `main.Ports`; a DGD that authors no ports then has a non-nil list, and `dynamo/graph.go` ("an explicitly empty port list
+   clears generated ports", `if main.Ports != nil { container.Ports = main.Ports }`) replaces the generated `http` port with just
+   `l2-feed`. The probes still name `http`, so the kubelet reports `Startup probe errored and resulted in unknown state: strconv.Atoi:
+   parsing "http": invalid syntax` and the frontend Pod stays 0/1 for ever (its `/health` answers `healthy, ready`); requests reach it but the
+   workers' responses do not (see 2). Seen with `up --operators` on `dynamo-l2` `8ca2a1e669`: Pod `containers[0].ports` is
+   `[{name: l2-feed, containerPort: 4434, protocol: UDP}]`. The harness authors `ports: [{name: http, containerPort: 8000}]` in the graph's
+   frontend (`dynamo_graph`) as a workaround; the operator should add the feed port after the default list is built.
+2. Dynamo operator NetworkPolicy (`l2.feed.networkPolicy`, off by default): as its values say, a policy isolates the frontends for ingress, so
+   with it on the harness (the "platform") must allow the rest: without it the workers' response streams to the frontend were refused
+   (`Failed to create response stream: Connection refused`, the smoke's hinted requests hung for 30 s). The harness adds
+   `l2-e2e-platform-allow-tcp` (all TCP ingress; UDP 4434 stays restricted to the relays).
+3. Both operators own their relay Deployment's replicas and the Pylon Operator also the proxy Service's selector: a `kubectl scale` or a selector
+   edit is put back within a second. The relay-outage and proxy-leaves-roster scenarios stop the operator while they act.
+4. Dynamo operator: a graph with spec.l2 and no worker is now `L2Accepted=False/NoWorkers` (earlier a bare frontend was accepted); the
+   op-no-label scenario's graph has a worker now.
+5. Stargate has no per-pool series for the pool totals (complete or absent): `silent-proxy` observes them through the relay's
+   `l2_relay_proxies{expected,fresh}` and the age of the oldest value (`stargate_l2_pool_view_age_seconds`). A pool that is in no replica's
+   view has no `stargate_pool_members`, `stargate_l2_pool_tunnels` or `stargate_l2_pool_info` series at all, so the join rule is read from
+   Stargate's log (`serving tunnel accepted but not routed until its pool's relay announces the pool`).
+6. The mock engine's `/test-control/discovery-models` does not make Pylon unready (its model source is the flag), so "scale a proxy's engine
+   unhealthy" was not available; `proxy-leaves-roster` takes the Pod out of its Service instead (the relay's roster is the Service's
+   EndpointSlices), and `silent-proxy` freezes the process.
+7. A Dynamo relay's Role (as the operator renders it: get, list, watch, create, patch, delete on DynamoWorkerMetadata) worked without `update`;
+   the proxies' account needs `update` for the worker's registration, which the chart's Role grants.
+8. Environment, not product: while the host was asleep or heavily loaded (load average above 50 from other work) projected tokens expired
+   (`reason="expired"` refusals at Stargate), two scenarios ran 15 minutes, and a killed `pool-join` left a third StatefulSet behind that a
+   later `helm upgrade` did not remove (it was created by a failed revision). Those runs were discarded and repeated on an idle host.
+
+What could not be run: `pool-withdraw --pool pool-dyn --replicas 2` (two Dynamo frontend replicas) and `relay-outage`/`proxy-leaves-roster` on the
+single-frontend pool-dyn (they need a sibling proxy); `join-rule` and `silent-proxy` in operator mode (chart mode only by design); the
+`DeclarationNotApplied` reason (unchanged from stage 6); a production-clean TLS seed (the harness keeps a plaintext http seed, so both
+production configuration checks stay off; the feed is TLS-verified with the harness's feed CA); the `up --operators` first-run problem in 1
+was worked around, not fixed in the operator.
+
 ## Measured with top-down drains (2026-12-09, MacBook, Colima 8 CPU, arm64)
 
 Images built from the merged `l2-sdd-poc` (Stargate and Pylon with B2: pool-level drain evaluation, the `drain`

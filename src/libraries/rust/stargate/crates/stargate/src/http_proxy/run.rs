@@ -88,6 +88,9 @@ pub(super) struct ProxyRequestRun<'a> {
     // D-SEC-05 (SRD PSA-09): retry exclusion is scoped by pool like registrations.
     pub(super) failed_backend_ids: HashSet<RegistrationKey>,
     failed_cluster_ids: HashSet<String>,
+    /// Clusters this request already hopped to a sibling replica in, after a replica-level
+    /// refusal (D-SG-04): a second such refusal in the cluster excludes it.
+    sibling_hops: HashSet<String>,
     /// The clusters placement must not use in this routing attempt: the failed ones, and the
     /// pools a drain closes to this request (D-SG-23).
     routing_exclusions: HashSet<String>,
@@ -120,6 +123,7 @@ impl<'a> ProxyRequestRun<'a> {
             routing_retry_attempts: 0,
             failed_backend_ids: HashSet::new(),
             failed_cluster_ids: HashSet::new(),
+            sibling_hops: HashSet::new(),
             routing_exclusions: HashSet::new(),
             attempt_counters: ProxyAttemptCounters::default(),
             last_attempt_capacity_rejected: false,
@@ -340,6 +344,19 @@ impl<'a> ProxyRequestRun<'a> {
                 ProxyAttemptOutcome::RetrySameBackend(retry_backend) => chosen = retry_backend,
                 ProxyAttemptOutcome::RetryAlternateBackend(registration_key) => {
                     self.failed_backend_ids.insert(registration_key);
+                    chosen = self.select_unfailed_backend(selected_cluster)?;
+                }
+                // D-SG-04 (SRD ING-08, SEL-08): at most one sibling hop per pool for a
+                // replica-level refusal; when the sibling refuses too, the pool is excluded and
+                // the request moves to another pool, so a pool whose replicas all refuse (none
+                // admits the model yet) cannot spend the whole attempt bound.
+                ProxyAttemptOutcome::RetrySiblingAfterRefusal(registration_key) => {
+                    self.failed_backend_ids.insert(registration_key);
+                    let cluster_id = selected_cluster.cluster.snapshot().cluster_id.clone();
+                    if !self.sibling_hops.insert(cluster_id.clone()) {
+                        self.failed_cluster_ids.insert(cluster_id);
+                        return None;
+                    }
                     chosen = self.select_unfailed_backend(selected_cluster)?;
                 }
                 ProxyAttemptOutcome::RetryAlternateCluster(cluster_id) => {

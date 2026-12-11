@@ -322,7 +322,9 @@ response byte. Stargate retries it on another backend of the same cluster
 on another cluster only when the cluster has no untried backend left (SDD
 D-SG-04). `queue_estimate_mismatch`, `local_connect_failure` (the replica cannot
 reach its own engine) and `model_generation_unavailable` (the replica does not
-serve the model) are retried the same way, because they concern one replica:
+serve the model) are retried the same way, because they concern one replica (one
+sibling hop per pool: when the sibling refuses too, the pool is excluded and another pool is
+tried, so a pool whose replicas all refuse cannot use up the retries):
 a replica no relay has listed yet is routed with unknown load and answers with
 them when it cannot serve ([refusals verification](l2-verify/refusals.md)).
 On the L2 pool path a local connect failure is always retryable; on the legacy

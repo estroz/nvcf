@@ -2575,3 +2575,68 @@ async fn every_refusal_of_an_unlisted_replica_is_retried_on_another_pool() {
     pools.stop().await;
     fixture.shutdown().await;
 }
+
+// D-SG-04 (SRD ING-08, SEL-08), D-SG-14 (SRD SEL-09), D-PXY-03 (SRD PXY-04, OVL-03), D-PRL-09
+// (SRD PRL-04): a pool whose replicas ALL refuse (three unlisted replicas, none admits the model
+// yet or none can reach its engine, or all are draining) must not spend the request's attempt
+// bound: a replica-level refusal is retried on one sibling of the pool, and when that refuses
+// too the pool is excluded and the healthy other pool serves the request. Every request is served,
+// with at most two refusals, each from a different replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pool_whose_replicas_all_refuse_does_not_starve_a_healthy_pool() {
+    const PER_REASON: usize = 10;
+    let (fixture, _lb) = round_robin_fixture("sg-refuse-all-replicas").await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let initial = Refusal::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        RetryReason::ModelGenerationUnavailable,
+    );
+    let refusing: Vec<_> = (0..3)
+        .map(|index| {
+            start_refusing_replica(&fixture, &format!("unlisted-a{index}"), POOL_A_SA, initial)
+        })
+        .collect();
+    let good = Replica::start(
+        &fixture,
+        "replica-b",
+        &declaration,
+        healthy_options(Healthy::OtherPool),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        Healthy::OtherPool,
+        &good,
+        &["replica-b", "unlisted-a0", "unlisted-a1", "unlisted-a2"],
+    )
+    .await;
+    for refusal in [
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RetryReason::ModelGenerationUnavailable,
+        ),
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RetryReason::LocalConnectFailure,
+        ),
+        Refusal::new(StatusCode::SERVICE_UNAVAILABLE, RetryReason::Draining),
+        Refusal::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            RetryReason::QueueEstimateMismatch,
+        ),
+    ] {
+        let reason = refusal.reason.as_str();
+        for (handler, _) in &refusing {
+            *handler.refusal.lock() = refusal;
+        }
+        let hits_before = good.engine.hits();
+        every_request_is_served_by(&fixture, reason, PER_REASON, "replica-b").await;
+        assert_eq!(good.engine.hits() - hits_before, PER_REASON, "{reason}");
+    }
+    for (_, stop) in &refusing {
+        stop.cancel();
+    }
+    pools.stop().await;
+    fixture.shutdown().await;
+}

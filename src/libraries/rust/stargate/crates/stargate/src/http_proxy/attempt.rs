@@ -70,6 +70,9 @@ pub(super) enum ProxyAttemptOutcome {
     /// Retry on another backend; carries the failed backend's registration
     /// key, since `inference_server_id` is unique only per pool (D-SEC-05).
     RetryAlternateBackend(RegistrationKey),
+    /// A replica-level refusal (`retries_same_pool_first`): retry on a sibling of the same
+    /// cluster, but only one hop per cluster per request (`run.rs`), then exclude the cluster.
+    RetrySiblingAfterRefusal(RegistrationKey),
     RetryAlternateCluster(String),
 }
 
@@ -262,9 +265,12 @@ impl ProxyRequestRun<'_> {
             return finish_attempt(self, chosen, disposition, Ok(upstream));
         }
         let (outcome, retry_reason, message) = match retry {
-            // D-SG-04 (SRD ING-08, SEL-08): queue mismatch and draining stay in the pool first.
+            // D-SG-04 (SRD ING-08, SEL-08): replica-level refusals stay in the pool first, one
+            // sibling hop per pool (`run.rs`).
             UpstreamRetry::AlternateBackend(reason) => (
-                ProxyAttemptOutcome::RetryAlternateBackend(chosen.registration.registration_key()),
+                ProxyAttemptOutcome::RetrySiblingAfterRefusal(
+                    chosen.registration.registration_key(),
+                ),
                 reason,
                 "retrying request on a sibling backend of the same cluster",
             ),

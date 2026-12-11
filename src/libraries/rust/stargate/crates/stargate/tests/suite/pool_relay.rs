@@ -1204,12 +1204,14 @@ async fn an_unlisted_proxys_refusal_in_a_single_pool_is_retried_on_the_sibling_o
 }
 
 // D-SG-14 (SRD SEL-09), D-SG-04 (SRD ING-08, SEL-08), D-PXY-03 (SRD PXY-04): a request is
-// retried at most twice (three attempts) and never on a replica it already tried. Three unlisted
-// replicas refuse (`draining`) next to one healthy listed replica: a request whose first three
-// picks all refuse ends there, because the bound is reached before the healthy replica is tried;
-// every other request is served after at most two refusals, each from a different replica.
+// retried at most twice (three attempts), never on a replica it already tried, and a
+// replica-level refusal hops to one sibling per pool at most. Three unlisted replicas refuse
+// (`draining`) next to one healthy listed replica in the same pool: a request whose first pick
+// and its one sibling both refuse ends there (the pool is excluded and there is no other pool),
+// because the hop is bounded before the healthy replica is tried; every other request is served
+// after at most one refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retries_stop_at_three_attempts_and_never_revisit_a_replica() {
+async fn a_pool_gets_one_sibling_hop_and_no_replica_is_revisited() {
     use http::StatusCode as S;
     const REQUESTS: usize = 16;
     let lb_dir = tempfile::tempdir().unwrap();
@@ -1258,13 +1260,17 @@ async fn retries_stop_at_three_attempts_and_never_revisit_a_replica() {
             "{id}: never revisited: {per_replica:?}"
         );
         let visits: usize = per_replica.iter().sum();
-        assert!(visits <= 3, "{id}: at most three attempts: {visits}");
-        if visits == 3 {
-            // The bound is reached before the healthy replica is tried: a complete answer, the
-            // last pool refusal (503), not a broken stream. GAP (D-API-03, D-SG-16): it is the
-            // pool's own `draining` refusal, not a capacity refusal.
+        assert!(visits <= 2, "{id}: one sibling hop per pool: {visits}");
+        if visits == 2 {
+            // The hop bound is reached before the healthy replica is tried: the pool is
+            // excluded and, with no other pool, the caller gets Stargate's capacity answer
+            // (503 `no_ready_backends`), not the pool's raw refusal and not a broken stream.
             assert_eq!(answer.status, 503, "{id}: {}", answer.body);
-            assert_eq!(answer.error_code.as_deref(), Some("draining"), "{id}");
+            assert_eq!(
+                answer.error_code.as_deref(),
+                Some("no_ready_backends"),
+                "{id}"
+            );
         } else {
             assert_eq!(answer.status, 200, "{id}: {}", answer.body);
         }
@@ -1277,7 +1283,7 @@ async fn retries_stop_at_three_attempts_and_never_revisit_a_replica() {
         "{outcomes:?}"
     );
     assert!(
-        outcomes.iter().any(|(visits, _)| *visits == 3),
+        outcomes.iter().any(|(visits, _)| *visits == 2),
         "{outcomes:?}"
     );
     shutdown.cancel();

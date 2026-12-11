@@ -29,6 +29,10 @@
 //! - Every other retryable refusal is about the pool: the attempt retries on another pool,
 //!   excluding the refusing one.
 //!
+//! The sibling hop is bounded to one per pool for a request (`run.rs`): when the sibling refuses
+//! too, the pool is excluded and the request moves to another pool. So a pool whose replicas all
+//! refuse (none admits the model yet) never spends the whole attempt bound.
+//!
 //! D-PRL-09 (SRD PRL-04), D-PXY-03 (SRD PXY-04, OVL-03): a proxy replica no relay has listed yet is
 //! routed with unknown load, with no time limit (decided 2026-12-10), so it may be a replica that
 //! cannot serve at all. Its refusals reach the caller as a served response only because they are

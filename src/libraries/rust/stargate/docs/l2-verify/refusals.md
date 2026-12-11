@@ -53,17 +53,18 @@ Code: `http_proxy/retry.rs` (`decide_upstream_response_retry`, `retries_same_poo
 - Attempts: at most 3 refusal attempts (`--proxy-max-request-retries`, default 2 retries), plus a
   separate transport-retry budget (D-SG-14 POC state). No retry once the request's first-byte
   deadline passed (`retry_budget_exhausted`).
-- Where: a replica-level reason retries on a sibling replica of the same pool first and on
-  another pool only when none is left; every other reason excludes the whole pool for this
-  request and retries on another pool. A replica or pool is never tried twice for one request
+- Where: a replica-level reason retries on one sibling replica of the same pool; when that
+  sibling refuses too, or none is left, the pool is excluded for this request and it retries on
+  another pool (one sibling hop per pool: `ProxyRequestRun::sibling_hops`, `run.rs`). Every other
+  reason excludes the whole pool at once and retries on another pool. A replica or pool is never tried twice for one request
   (`failed_backend_ids`, `failed_cluster_ids`).
 
 | Reason | Level in Stargate | Notes |
 |---|---|---|
-| `draining` | replica | pool-link `draining_refusal` (503) |
-| `queue_estimate_mismatch` | replica | counted as a capacity rejection |
-| `local_connect_failure` | replica (fixed) | was pool-level |
-| `model_generation_unavailable` | replica (fixed) | was pool-level |
+| `draining` | replica (one sibling hop) | pool-link `draining_refusal` (503) |
+| `queue_estimate_mismatch` | replica (one sibling hop) | counted as a capacity rejection |
+| `local_connect_failure` | replica (one sibling hop, fixed) | was pool-level |
+| `model_generation_unavailable` | replica (one sibling hop, fixed) | was pool-level |
 | `upstream_unavailable` | pool | GAP 1: Pylon's own engine 503 is one replica's; Dynamo's 503 is the pool's |
 | `upstream_overloaded` | pool | every attempt overloaded: caller gets 503 `overloaded_error` |
 | `upstream_admission_rejected` | pool | |
@@ -123,7 +124,8 @@ byte; nothing precedes it. Direct HTTP clients never go through this code (D-PXY
 | Property | Test | Classification |
 |---|---|---|
 | Every refusal either proxy builds is retried whatever its status, within the retry bound and the deadline; a caller's error (`x-stargate-retryable: false`), a served response and an engine 500 are final | `RT:every_pool_proxy_refusal_is_retried_before_the_caller_sees_it` | CORRECT |
-| At most three attempts, never on a replica already tried; a request whose first three attempts all refuse ends with the last refusal | `PR:retries_stop_at_three_attempts_and_never_revisit_a_replica` | CORRECT; the caller then gets the pool's raw `draining` (GAP 2) |
+| Never on a replica already tried; one sibling hop per pool: with a pool of three refusing replicas and one healthy sibling, a request whose first pick and its one sibling both refuse ends with 503 `no_ready_backends` (the pool is excluded, no other pool) | `PR:a_pool_gets_one_sibling_hop_and_no_replica_is_revisited` | CORRECT (the healthy sibling can be missed: GAP 6) |
+| A pool whose replicas ALL refuse (three unlisted replicas, each of the four replica-level reasons) next to a healthy other pool: every request is served, at most two refusals each | `PP:a_pool_whose_replicas_all_refuse_does_not_starve_a_healthy_pool` | CORRECT (found in review: without the hop bound the attempt bound was spent inside the refusing pool and 5 of 10 requests failed) |
 | Each request reaches the healthy engine once; each refusal is retried once | `PP:an_unlisted_replica_refuses_and_the_request_is_served_elsewhere` (the helper of the `an_unlisted_pylon_*` tests; it counts engine hits and retries) | CORRECT |
 | Nothing is retried after the first response byte: a `200` head and a chunk, then a failed stream, is delivered as far as it went, and no second attempt or retry is counted | `PR:a_response_that_fails_after_its_first_byte_is_not_retried` | CORRECT |
 | A refusal that cannot be retried elsewhere is a complete answer, never a broken stream | `PR:an_unlisted_proxys_refusal_in_a_single_pool_is_retried_on_the_sibling_or_refused_cleanly` | CORRECT; raw refusals GAP 2 |
@@ -146,16 +148,20 @@ round-robin so both are tried; the healthy replica's requests are always served)
    retryable refusal. It was `x-stargate-retryable: false` unless `--pylon-local-connect-failures-retryable`
    was set (the default is false), so a never-listed Pylon whose engine was down failed the
    caller for every request routed to it. The flag keeps its meaning on the legacy path.
-2. Stargate (`http_proxy/retry.rs`, `retries_same_pool_first`): `local_connect_failure` and
-   `model_generation_unavailable` retry on a sibling replica of the pool first, like `draining`
-   and `queue_estimate_mismatch`. They concern one replica by construction (its engine socket, its
+2. Stargate (`http_proxy/retry.rs`, `retries_same_pool_first`; `run.rs`, `sibling_hops`):
+   `local_connect_failure` and `model_generation_unavailable` retry on a sibling replica of the
+   pool first, like `draining` and `queue_estimate_mismatch`, with at most one sibling hop per
+   pool for a request. They concern one replica by construction (its engine socket, its
    model generation). Before, the whole pool was excluded for the request, so a pool with one
    never-listed bad replica and healthy siblings answered 503 for each request that reached the bad one
    (verified: `an_unlisted_pylon_without_the_model_is_retried_on_its_sibling` and
    `an_unlisted_pylon_with_its_engine_down_is_retried_on_its_sibling` fail without this change,
    and the engine-down tests also fail without change 1). Design call, not a pure bug: the previous unit test asserted the pool-level behaviour
-   for `model_generation_unavailable`. A pool whose replicas all lack the model now spends up to
-   three attempts in the pool before another pool is tried.
+   for `model_generation_unavailable`. The hop bound is what keeps a pool whose replicas all
+   lack the model (or all drain) from spending the three-attempt bound inside that pool: after
+   one sibling also refused, the pool is excluded and another pool is tried (the first version of
+   this change did not bound it; review found 5 of 10 requests failing with 3 refusing replicas
+   next to a healthy pool).
 3. Tests and docs only otherwise: the tests above (nvcf and dynamo), the harness extensions
    (`ReplicaOptions::models` and `engine`, `EngineKind`, `RefusingHandler`, `Fixture::start_with`
    in `pool_relay.rs`; dynamo `frontend_with_anthropic` and engines for the failure kinds), and a
@@ -176,8 +182,8 @@ round-robin so both are tried; the healthy replica's requests are always served)
 2. Raw pool refusals reach the caller when no other option is left (D-API-03, D-SG-16, the POC
    state): `upstream_unavailable` and `upstream_model_unregistered` come out with their own status
    (503, or 404 for a model that a sibling serves), `x-stargate-error-code` set to the reason and
-   the pool-link body "The pool refused the request"; a request that used its three attempts on
-   `draining` refusals gets the last `draining` 503. The capacity answers are 503
+   the pool-link body "The pool refused the request"; (a request refused twice in a single pool now gets 503 `no_ready_backends`, as the other
+   replica-level cases). The capacity answers are 503
    (`no_ready_backends` or `overloaded_error`), never 529 `capacity_exhausted`, and Stargate's
    `no_ready_backends` and `overloaded_error` are the old alias names. Tests pin today's answers.
 3. Dynamo frontend: a 504 (engine connection timeout) and a 500 are not refusals. A connect timeout
@@ -197,8 +203,10 @@ round-robin so both are tried; the healthy replica's requests are always served)
    `x-stargate-retry-after-ms`: nothing remembers a refusing replica across requests. A never-listed
    bad replica (no time limit, by decision) is chosen again by the policy for every request and
    refuses again, one wasted attempt and round trip each time; with three or more such replicas in
-   a pool a request can use its three attempts on them before reaching a healthy one
-   (`PR:retries_stop_at_three_attempts_and_never_revisit_a_replica`). Outlier ejection (D-SG-15) and the
+   a pool a request is refused twice (the one sibling hop) and then ends without reaching a
+   healthy replica of the same pool, which a third attempt could have reached
+   (`PR:a_pool_gets_one_sibling_hop_and_no_replica_is_revisited`); with another pool the request
+   is served. Outlier ejection (D-SG-15) and the
    fleet retry budget (D-SG-14, SEL-10) are unbuilt, so a pool of such replicas multiplies load
    with retries.
 7. Pylon's own admission is the queue-mismatch check only: a request without Stargate's

@@ -15,17 +15,23 @@
 
 //! A short per-replica penalty after a replica-level refusal: the first step of outlier ejection.
 //!
-//! D-SG-15 (SDD 3.3; SRD SEL-11): a proxy replica that refused a request for a reason that is
-//! about itself (`draining`, `queue_estimate_mismatch`, `local_connect_failure`,
-//! `model_generation_unavailable`, `upstream_unavailable`; `retry::retries_same_pool_first`) is
-//! not offered for new requests for a window (`--proxy-refusal-penalty-ms`, Proposed 5 s,
-//! 0 disables), so a replica no relay has listed (routed with unknown load, with no time limit,
+//! D-SG-15 (SDD 3.3; SRD SEL-11): a proxy replica that refused a request because it is faulty
+//! (`draining`, `local_connect_failure`, `model_generation_unavailable`,
+//! `upstream_unavailable`; the replica-level reasons of `retry::retries_same_pool_first` except
+//! `queue_estimate_mismatch`) is not offered for new requests for a window
+//! (`--proxy-refusal-penalty-ms`, Proposed 5 s, 0 disables), so a replica no relay has listed (routed with unknown load, with no time limit,
 //! D-PRL-09) does not cost every request an attempt. The window is the larger of the setting and
 //! the refusal's `x-stargate-retry-after-ms`, capped (`--proxy-refusal-penalty-max-ms`, 30 s).
 //!
 //! - Scope: `draining` and `local_connect_failure` are about the replica, so they penalise it
 //!   for every model; the other reasons are about the model on that replica and penalise it for
 //!   that model only.
+//! - Not `queue_estimate_mismatch`: it is a load signal, not a fault. The relay's next report
+//!   corrects Stargate's estimate, and a penalty would herd the next requests onto the sibling,
+//!   which would mismatch in turn. It still retries on a sibling first (`retry.rs`).
+//! - Also for replicas that register over the legacy gRPC path (released Pylons): the penalty
+//!   keys on the proxy replica, whatever path it registered by; `--proxy-refusal-penalty-ms 0`
+//!   turns it off.
 //! - Per Stargate replica: the state is this process's, nothing is published.
 //! - Never a refusal by itself: the penalty only ranks. Inside a pool the next backend is a
 //!   replica that is not penalised, falling back to a penalised one when every unfailed
@@ -48,7 +54,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use stargate_protocol::tunnel_contract::{
     RETRY_REASON_LOCAL_CONNECT_FAILURE, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE,
-    RETRY_REASON_QUEUE_ESTIMATE_MISMATCH, RETRY_REASON_UPSTREAM_UNAVAILABLE,
+    RETRY_REASON_UPSTREAM_UNAVAILABLE,
 };
 
 use crate::metrics::StargateMetrics;
@@ -64,9 +70,9 @@ pub(crate) const DEFAULT_REFUSAL_PENALTY_MAX: Duration = Duration::from_secs(30)
 fn replica_wide(reason: &str) -> Option<bool> {
     match reason {
         RETRY_REASON_DRAINING | RETRY_REASON_LOCAL_CONNECT_FAILURE => Some(true),
-        RETRY_REASON_QUEUE_ESTIMATE_MISMATCH
-        | RETRY_REASON_MODEL_GENERATION_UNAVAILABLE
-        | RETRY_REASON_UPSTREAM_UNAVAILABLE => Some(false),
+        RETRY_REASON_MODEL_GENERATION_UNAVAILABLE | RETRY_REASON_UPSTREAM_UNAVAILABLE => {
+            Some(false)
+        }
         _ => None,
     }
 }
@@ -217,8 +223,10 @@ mod tests {
             HashSet::from([key("a"), key("b")])
         );
         assert_eq!(penalties.active_for("m2"), HashSet::from([key("a")]));
-        // A reason that is not replica-level, and a zero window, penalise nothing.
+        // A reason that is not replica-level, a load signal (`queue_estimate_mismatch`) and a
+        // zero window penalise nothing.
         penalties.penalise(key("c"), "m1", "upstream_overloaded", None, base, max);
+        penalties.penalise(key("c"), "m1", "queue_estimate_mismatch", None, base, max);
         penalties.penalise(key("d"), "m1", "draining", None, Duration::ZERO, max);
         assert_eq!(penalties.snapshot().len(), 2);
     }

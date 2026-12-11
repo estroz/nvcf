@@ -2972,3 +2972,53 @@ async fn a_request_level_404_on_a_served_model_is_not_a_refusal() {
     relay.stop().await;
     fixture.shutdown().await;
 }
+
+// D-SG-15 (SRD SEL-11), gap 4, the production default: with Stargate's own defaults (5 s window,
+// 30 s cap; the suites turn the penalty off otherwise), a never-listed Pylon whose engine answers
+// 503 refuses once, the request is served by the sibling, and the replica is skipped for the
+// next requests (its engine is hit once) and shown with at most the 5 s window left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_default_penalty_skips_a_replica_after_a_refusal() {
+    let default = stargate::proxy::ProxyRetryConfig::default();
+    assert_eq!(default.refusal_penalty, Duration::from_secs(5));
+    assert_eq!(default.refusal_penalty_max, Duration::from_secs(30));
+    let lb_dir = tempfile::tempdir().unwrap();
+    let lb_config = lb_dir.path().join("lb.json");
+    std::fs::write(&lb_config, r#"{"default": "round-robin"}"#).unwrap();
+    let fixture = Fixture::start_with("sg-penalty-default", |config| {
+        config.lb_config_path = Some(lb_config.display().to_string());
+        // Not the suites' disabled penalty: Stargate's production configuration.
+        config.proxy_transport.retry = stargate::proxy::ProxyRetryConfig::default();
+    })
+    .await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let refusing = Replica::start(
+        &fixture,
+        "unlisted-a",
+        &declaration,
+        unlisted(&[MODEL], EngineKind::Failing(503)),
+    )
+    .await;
+    let good = Replica::start(
+        &fixture,
+        "replica-good",
+        &declaration,
+        healthy_options(Healthy::SamePool),
+    )
+    .await;
+    let mut pools = Pools::start(
+        &fixture,
+        &declaration,
+        Healthy::SamePool,
+        &good,
+        &["replica-good", "unlisted-a"],
+    )
+    .await;
+    every_request_is_served_by(&fixture, "default", 12, "replica-good").await;
+    assert_eq!(refusing.engine.hits(), 1, "refused once, then skipped");
+    let shown = fixture.penalised_replicas().await;
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0]["remaining_ms"].as_u64().unwrap() <= 5000);
+    pools.stop().await;
+    fixture.shutdown().await;
+}

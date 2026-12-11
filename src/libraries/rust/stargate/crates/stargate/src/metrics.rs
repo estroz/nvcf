@@ -146,9 +146,9 @@ define_stargate_metrics! {
         watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
         // D-SG-23 (SRD RES-12): watch errors on the drain ConfigMaps; the last set stays.
         l2_drain_watch_errors_total("l2_drain_watch_errors_total", "Watch errors on a drain ConfigMap, by source (managed, breakglass); the last drain set stays in force", ["source"]);
-        // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
         // D-SG-15 (SRD SEL-11): the first step of outlier ejection, see `http_proxy::penalty`.
         proxy_replica_penalties_total("proxy_replica_penalties_total", "Proxy replicas penalised for a window after a replica-level refusal, by model and retry reason", ["model", "reason"]);
+        // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
         l2_drain_gate_refusals_total("l2_drain_gate_refusals_total", "Inference requests answered 503 drains_not_synced because the drain set was not yet read and applied to every pool", []);
     }
     histograms {

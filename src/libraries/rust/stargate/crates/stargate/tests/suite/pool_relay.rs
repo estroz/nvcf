@@ -1445,3 +1445,76 @@ async fn the_penalty_honours_retry_after_up_to_the_cap() {
     healthy.stop().await;
     fixture.shutdown().await;
 }
+
+// D-SG-15 (SRD SEL-11), D-SG-04 (SRD ING-08, SEL-08): `queue_estimate_mismatch` is a load signal,
+// not a fault: it still retries on the sibling, but the replica is not penalised (the relay's
+// next report corrects Stargate's estimate, and a penalty would herd traffic onto the
+// sibling), so a long penalty window changes nothing for it, while a `draining` refusal from the
+// same replica is penalised.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queue_mismatch_is_not_penalised_but_a_draining_refusal_is() {
+    use http::StatusCode as S;
+    let lb_dir = tempfile::tempdir().unwrap();
+    let lb_config = lb_dir.path().join("lb.json");
+    std::fs::write(&lb_config, r#"{"default": "round-robin"}"#).unwrap();
+    let fixture = Fixture::start_with("sg-relay-no-penalty", |config| {
+        config.lb_config_path = Some(lb_config.display().to_string());
+        config.proxy_transport.retry.refusal_penalty = Duration::from_secs(30);
+    })
+    .await;
+    let healthy = Proxy::start(&fixture, "proxy-1", 0, 0).await;
+    let relay = RelayReplica::start(&fixture, "relay-1", RELAY_SA, roster_of(&[&healthy]));
+    relay.wait_member().await;
+    let handler = RefusingHandler::new(Refusal::new(
+        S::TOO_MANY_REQUESTS,
+        RetryReason::QueueEstimateMismatch,
+    ));
+    let shutdown = CancellationToken::new();
+    handler.start(&fixture, "unlisted", &shutdown);
+    fixture
+        .wait_offered(
+            "the listed and the unlisted proxy",
+            &["proxy-1", "unlisted"],
+        )
+        .await;
+
+    for index in 0..10 {
+        assert_eq!(
+            fixture.answer(&format!("mismatch-{index}")).await.status,
+            200
+        );
+    }
+    assert!(
+        handler.refused.load(Ordering::SeqCst) >= 3,
+        "offered again and again: not penalised"
+    );
+    assert_eq!(
+        fixture.metric(
+            "proxy_replica_penalties_total",
+            &[("reason", "queue_estimate_mismatch")]
+        ),
+        0.0
+    );
+
+    *handler.refusal.lock() = Refusal::new(S::SERVICE_UNAVAILABLE, RetryReason::Draining);
+    let before = handler.refused.load(Ordering::SeqCst);
+    for index in 0..10 {
+        assert_eq!(
+            fixture.answer(&format!("draining-{index}")).await.status,
+            200
+        );
+    }
+    assert_eq!(
+        handler.refused.load(Ordering::SeqCst),
+        before + 1,
+        "refused once, then skipped"
+    );
+    assert_eq!(
+        fixture.metric("proxy_replica_penalties_total", &[("reason", "draining")]),
+        1.0
+    );
+    shutdown.cancel();
+    relay.stop().await;
+    healthy.stop().await;
+    fixture.shutdown().await;
+}

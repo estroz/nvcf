@@ -65,7 +65,7 @@ Code: `http_proxy/retry.rs` (`decide_upstream_response_retry`, `retries_same_poo
 | Reason | Level in Stargate | Notes |
 |---|---|---|
 | `draining` | replica (one sibling hop) | pool-link `draining_refusal` (503) |
-| `queue_estimate_mismatch` | replica (one sibling hop) | counted as a capacity rejection |
+| `queue_estimate_mismatch` | replica (one sibling hop), never penalised | counted as a capacity rejection; a load signal |
 | `local_connect_failure` | replica (one sibling hop, fixed) | was pool-level |
 | `model_generation_unavailable` | replica (one sibling hop, fixed) | was pool-level |
 | `upstream_unavailable` | replica (one sibling hop, fixed in l2/refusal-gaps) | Pylon's own engine 503, the Dynamo frontend's 503 (no worker) and 504 (worker timeout); was pool-level. With no sibling and no other pool the model server's own answer still reaches the caller |
@@ -76,11 +76,15 @@ Code: `http_proxy/retry.rs` (`decide_upstream_response_retry`, `retries_same_poo
 | `upstream_model_unregistered` | pool | scope `evict` is not read |
 
 The replica penalty (D-SG-15, fixed in l2/refusal-gaps, `http_proxy/penalty.rs`): a replica that
-refused for a replica-level reason (the five above) is not offered for new requests for
+refused because it is faulty (the replica-level reasons above except `queue_estimate_mismatch`,
+which is a load signal: the relay's next report corrects the estimate and a penalty would herd
+traffic onto the sibling) is not offered for new requests for
 `--proxy-refusal-penalty-ms` (default 5000, 0 disables), or the refusal's
 `x-stargate-retry-after-ms` when larger, at most `--proxy-refusal-penalty-max-ms` (30000).
 `draining` and `local_connect_failure` penalise the replica for every model, the other three for
-that model. Per Stargate replica, nothing published. It only ranks: inside a pool the next
+that model. It applies to every replica, including released Pylons on the legacy gRPC path
+(`--proxy-refusal-penalty-ms 0` restores the old behaviour). Per Stargate replica, nothing
+published. It only ranks: inside a pool the next
 replica is one that is not penalised (`select_backend_avoiding`), a pool whose every replica is
 penalised is left out while another pool can take the request (`refresh_routing_exclusions`), and
 the last replica of the only eligible pool is still used. Metrics
@@ -89,9 +93,12 @@ the last replica of the only eligible pool is still used. Metrics
 `PP:a_listed_replica_that_refuses_is_penalised_too`,
 `PP:a_pool_whose_replicas_all_refused_is_left_out_while_another_pool_serves`,
 `PP:the_last_replica_of_the_only_pool_is_still_used_while_penalised`,
+`PP:the_default_penalty_skips_a_replica_after_a_refusal` (Stargate's production defaults),
+`PR:a_queue_mismatch_is_not_penalised_but_a_draining_refusal_is`, `main::refusal_penalty_cli_defaults_are_five_and_thirty_seconds`,
 `PR:the_penalty_honours_retry_after_up_to_the_cap`, and `http_proxy::penalty::tests`.
 The integration suites run with the penalty off by default (`common/mod.rs`), because the
-retry tests pick replicas by turns.
+retry tests pick replicas by turns; the tests above set their own window, and
+`the_default_penalty_skips_a_replica_after_a_refusal` uses the production default.
 
 ## Pylon
 
@@ -103,7 +110,7 @@ every refusal is one complete response (head, then body) sent before any engine 
 | Case | Refusal: status, reason, scope | Retryable | Bytes before | Stargate behaviour | Test | Classification |
 |---|---|---|---|---|---|---|
 | 1a. Model not served: not in the replica's runtime state, or declared and not admitted yet | 503 `model_generation_unavailable`, transient, no retry-after; the engine is not contacted | yes | no | sibling replica first, then another pool (fixed) | `PL:the_pool_path_refuses_what_it_cannot_serve_retryably_before_any_byte`, `PL:legacy_path_refusals_are_unchanged_and_the_pool_path_uses_pool_link`, `RT:every_pool_proxy_refusal_is_retried_before_the_caller_sees_it` | CORRECT (Stargate side was NOT RETRYABLE on a sibling, fixed) |
-| 1b. Model admitted but the engine does not have it (an engine 404 whose `/v1/models` does not list the model; a 404 for a listed model is the request's own and is relayed) | 503 `model_generation_unavailable`, transient (fixed in l2/refusal-gaps; was the engine's 404 relayed unmarked) | yes | no | sibling replica first, then another pool | `PL:an_engine_404_for_a_model_it_does_not_list_is_a_refusal`, `PP:an_unlisted_pylon_whose_engine_lacks_the_model_is_retried_on_its_sibling`, `PP:an_unlisted_pylon_whose_engine_lacks_the_model_is_retried_on_another_pool`, `PP:a_request_level_404_on_a_served_model_is_not_a_refusal` | CORRECT (was NOT RETRYABLE) |
+| 1b. Model admitted but the engine does not have it (an engine 404 whose `/v1/models` does not list the model; a 404 for a listed model is the request's own and is relayed; the list is kept for 5 s per engine and the lookup is cut by the request's stop or Stargate's deadline) | 503 `model_generation_unavailable`, transient (fixed in l2/refusal-gaps; was the engine's 404 relayed unmarked) | yes | no | sibling replica first, then another pool | `PL:an_engine_404_for_a_model_it_does_not_list_is_a_refusal`, `PP:an_unlisted_pylon_whose_engine_lacks_the_model_is_retried_on_its_sibling`, `PP:an_unlisted_pylon_whose_engine_lacks_the_model_is_retried_on_another_pool`, `PP:a_request_level_404_on_a_served_model_is_not_a_refusal` | CORRECT (was NOT RETRYABLE) |
 | 1c. Model admitted but reported inactive (status inactive, or canary failed and `bringup_ready` false) | 503 `model_generation_unavailable`, transient, before the engine (fixed in l2/refusal-gaps; was forwarded); the legacy path is unchanged | yes | no | sibling replica first, then another pool | `PL:the_pool_path_refuses_a_model_pylon_reports_inactive`, `PP:an_unlisted_pylon_that_reports_the_model_inactive_is_retried_on_its_sibling` | CORRECT (was WRONG REFUSAL, none sent) |
 | 2a. Engine down: connection refused, DNS, connect failure | 503 `local_connect_failure`, transient; the engine saw nothing | yes (fixed; was `false` unless a legacy flag was set) | no | sibling replica first, then another pool (fixed) | `PL:the_pool_path_refuses_what_it_cannot_serve_retryably_before_any_byte`, `PL:legacy_path_refusals_are_unchanged_and_the_pool_path_uses_pool_link`, `PP:an_unlisted_pylon_with_its_engine_down_is_retried_on_its_sibling`, `PP:an_unlisted_pylon_with_its_engine_down_is_retried_on_another_pool` | CORRECT (was NOT RETRYABLE, fixed) |
 | 2b. Engine health failing: it answers 503 (or another listed status) | the engine's status, `upstream_unavailable`, transient, retry-after from the engine's `Retry-After` | yes | no (classified on the head) | sibling replica first (fixed in l2/refusal-gaps), then another pool; the replica is penalised | `PL:the_pool_path_refuses_what_it_cannot_serve_retryably_before_any_byte`, `PP:an_unlisted_pylon_with_a_failing_engine_is_retried_on_its_sibling`, `PP:an_unlisted_pylon_with_a_failing_engine_is_retried_on_another_pool`, `PP:a_refusing_replica_is_not_offered_again_within_its_window` | CORRECT (the single pool was a gap, fixed) |
@@ -132,7 +139,7 @@ byte; nothing precedes it. Direct HTTP clients never go through this code (D-PXY
 | 1c. Registered, no worker ready (the frontend's 503) | 503 `upstream_unavailable`, transient, retry-after from `Retry-After` else 1000 ms | yes | no | sibling replica first, then another pool | `DT:overload_deadline_and_unavailable_become_refusals` | CORRECT |
 | 1d. Registered model, the request's own 404 (unknown adapter, backend 404) | none, passes through | no | no | final | `DT:registered_model_404_passes_through` | CORRECT by design |
 | 2a. Engine unreachable: no worker connection, connection lost, addressed worker not serving the endpoint | 503 `upstream_unavailable`, transient, retry-after 1000 ms | yes | no | sibling replica first (fixed in l2/refusal-gaps), then another pool | `DT:an_unreachable_engine_is_a_transient_refusal`, `PR:an_unlisted_proxys_refusal_in_a_single_pool_is_retried_on_the_sibling_or_refused_cleanly` | CORRECT (the single pool was a gap, fixed) |
-| 2b. Worker timeout: the frontend's 504 (connecting to a worker timed out, or no response from it; the tunnel cannot tell them apart; both before any response byte) | 504 `upstream_unavailable`, transient, retry-after 1000 ms, the frontend's own body (fixed in l2/refusal-gaps, was relayed unmarked) | yes | no | sibling replica first, then another pool | `DT:a_worker_timeout_is_a_transient_refusal_and_a_500_stays_final` | CORRECT (was NOT RETRYABLE) |
+| 2b. Worker timeout: the frontend's 504 (connecting to a worker timed out, no response from it, or a frontend deadline error; the tunnel cannot tell them apart; all before any response byte; a response timeout can leave the first attempt running on its worker: engine work only, bounded by 3 attempts, one sibling hop per pool, Stargate's deadline and the penalty; up to about 3x load when every replica is slow until the fleet retry budget exists) | 504 `upstream_unavailable`, transient, retry-after 1000 ms, the frontend's own body (fixed in l2/refusal-gaps, was relayed unmarked) | yes | no | sibling replica first, then another pool | `DT:a_worker_timeout_is_a_transient_refusal_and_a_500_stays_final` | CORRECT (was NOT RETRYABLE) |
 | 2c. Internal failure (the frontend's 500) | none | no | no | final | `DT:a_worker_timeout_is_a_transient_refusal_and_a_500_stays_final` | CORRECT by design |
 | 3a. All workers busy: the overload status (529 unless `DYN_HTTP_OVERLOAD_STATUS_CODE`: 429, 503 or 529 are accepted) | the same status, `upstream_overloaded`, transient, retry-after from `Retry-After` else 1000 ms | yes | no | another pool; every attempt overloaded: caller gets 503 `overloaded_error` | `DT:overload_deadline_and_unavailable_become_refusals`, `PP:every_refusal_of_an_unlisted_replica_is_retried_on_another_pool` (529) | CORRECT |
 | 3b. The frontend's queue deadline or rate limit (429) | 429 `queue_deadline`, transient, retry-after 1000 ms | yes | no | another pool | `DT:overload_deadline_and_unavailable_become_refusals`, `PP:every_refusal_of_an_unlisted_replica_is_retried_on_another_pool` (429) | CORRECT |
@@ -213,9 +220,14 @@ These were gaps 1, 3, 5 and 6 of the first round.
    `upstream_model_unregistered` refusal. The legacy path is unchanged. Tests: rows 1b and 1c.
 3. The Dynamo frontend's 504 is a transient `upstream_unavailable` refusal that keeps the 504
    status and the frontend's body; the 500 stays final. The frontend maps a worker connection
-   timeout and a worker response timeout to the same 504 with no marker the tunnel can read, so
-   both are refused retryably (both end before any response byte). Test: row 2b.
-4. A per-replica refusal penalty, the first step of outlier ejection (D-SG-15), described above
+   timeout, a worker response timeout and a deadline error to the same 504 with no marker the
+   tunnel can read, so all are refused retryably (all end before any response byte). A response
+   timeout can leave the first attempt running on its worker: that costs engine work only, no
+   byte reached the caller, and the retries are bounded by the attempt bound (3), one sibling hop
+   per pool, Stargate's deadline and the penalty; with every replica slow the load can still
+   amplify up to about 3x until the fleet retry budget (D-SG-14, SEL-10) exists. Test: row 2b.
+4. A per-replica refusal penalty, the first step of outlier ejection (D-SG-15, not for
+   `queue_estimate_mismatch`), described above
    under "What Stargate does", honouring `x-stargate-retry-after-ms` up to a cap, never skipping
    the last replica of the only eligible pool, with metrics and `/debug/state`.
 

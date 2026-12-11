@@ -287,6 +287,9 @@ pub(crate) enum TunnelPath {
     PoolLink,
 }
 
+/// The engine's model list and when it was read.
+pub(super) type EngineModelCache = Arc<parking_lot::Mutex<Option<(Instant, Vec<String>)>>>;
+
 #[derive(Clone)]
 pub(super) struct TunnelServerApp {
     pub(super) http_client: Client,
@@ -310,6 +313,8 @@ pub(super) struct TunnelServerApp {
     pub(super) session_header: Option<SessionHeader>,
     /// The tunnel path this app serves; [`TunnelPath::Legacy`] unless built for pool-link.
     pub(super) path: TunnelPath,
+    /// The engine's model list as last read for a 404 (`engine_lists_model`), shared by clones.
+    pub(super) engine_models: EngineModelCache,
     #[cfg(test)]
     pub(super) webtransport_stream_header_wait_tx: Option<flume::Sender<()>>,
 }
@@ -344,6 +349,7 @@ impl TunnelServerApp {
             metrics: forwarding.metrics,
             session_header: forwarding.session_header,
             path: TunnelPath::Legacy,
+            engine_models: Arc::default(),
             #[cfg(test)]
             webtransport_stream_header_wait_tx: forwarding.webtransport_stream_header_wait_tx,
         }
@@ -1292,11 +1298,34 @@ pub(super) async fn forward_tunnel_request(
                 .headers()
                 .get(CONTENT_LENGTH)
                 .is_some_and(|value| value.as_bytes() == b"0"))
-        && let Some(lifecycle) = lifecycle.as_mut()
+        && let Some(model_id) = lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.required.model_id.clone())
     {
-        let model_id = lifecycle.required.model_id.clone();
-        if engine_lists_model(app, &model_id).await == Some(false) {
-            lifecycle.fail();
+        // The lookup is cancelled by the same stops as the request: the tunnel peer stopping the
+        // stream, and Stargate's deadline.
+        let listed = tokio::select! {
+            listed = engine_lists_model(app, &model_id) => listed,
+            () = &mut response_stopped => {
+                if let Some(lifecycle) = lifecycle.as_mut() {
+                    lifecycle.cancel();
+                }
+                return Err(anyhow!("tunnel peer stopped the response stream"));
+            }
+            () = EngineDeadline::reached(deadline) => {
+                if let Some(lifecycle) = lifecycle.as_mut() {
+                    lifecycle.cancel();
+                }
+                let deadline = deadline.expect("only a deadline completes");
+                drop(response);
+                return send_deadline_response(app, transport, &request_headers, deadline, false)
+                    .await;
+            }
+        };
+        if listed == Some(false) {
+            if let Some(lifecycle) = lifecycle.as_mut() {
+                lifecycle.fail();
+            }
             drop(response);
             let legacy_headers = model_generation_unavailable_headers(app);
             return send_refusal(
@@ -1361,9 +1390,18 @@ pub(super) async fn forward_tunnel_request(
 /// How long the engine's model list is awaited to tell a model-not-found 404 from a request's own.
 const ENGINE_MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How long a read model list is reused, so a burst of 404s costs the engine one lookup.
+const ENGINE_MODEL_LIST_TTL: Duration = Duration::from_secs(5);
+
 /// Whether the engine's `GET /v1/models` lists `model_id`: `Some(true)` or `Some(false)`, and
-/// `None` when the list cannot be read (the 404 is then relayed as it is).
+/// `None` when the list cannot be read (the 404 is then relayed as it is: fail open). A list that
+/// was read is kept for [`ENGINE_MODEL_LIST_TTL`]; one failed read is not cached.
 async fn engine_lists_model(app: &TunnelServerApp, model_id: &str) -> Option<bool> {
+    if let Some((read_at, listed)) = &*app.engine_models.lock()
+        && read_at.elapsed() < ENGINE_MODEL_LIST_TTL
+    {
+        return Some(listed.iter().any(|listed| listed == model_id));
+    }
     let url = join_base_path(&app.upstream_http_base_url, "/v1/models").ok()?;
     let response = app
         .http_client
@@ -1376,11 +1414,16 @@ async fn engine_lists_model(app: &TunnelServerApp, model_id: &str) -> Option<boo
         return None;
     }
     let list: serde_json::Value = response.json().await.ok()?;
-    let data = list.get("data")?.as_array()?;
-    Some(
-        data.iter()
-            .any(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(model_id)),
-    )
+    let listed: Vec<String> = list
+        .get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(|entry| entry.get("id").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let answer = listed.iter().any(|listed| listed == model_id);
+    *app.engine_models.lock() = Some((Instant::now(), listed));
+    Some(answer)
 }
 
 struct UpstreamRequestParts<'a> {
@@ -3777,6 +3820,99 @@ mod tests {
             assert_eq!(legacy.0, StatusCode::NOT_FOUND);
             engine.shutdown().await;
         }
+    }
+
+    /// An engine that answers every chat request 404 and counts and delays its `/v1/models`.
+    async fn not_found_engine(
+        listed: &'static str,
+        models_delay: Duration,
+    ) -> (TestHttpServer, Arc<std::sync::atomic::AtomicUsize>) {
+        let lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let engine = TestHttpServer::spawn(
+            Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(|| async {
+                        AxumResponse::builder()
+                            .status(404)
+                            .body(Body::from("not found"))
+                            .unwrap()
+                    }),
+                )
+                .route(
+                    "/v1/models",
+                    axum::routing::get({
+                        let lookups = lookups.clone();
+                        move || {
+                            lookups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            async move {
+                                tokio::time::sleep(models_delay).await;
+                                axum::Json(serde_json::json!({
+                                    "object": "list",
+                                    "data": [{"id": listed, "object": "model"}],
+                                }))
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        (engine, lookups)
+    }
+
+    // D-PXY-03 (SRD PXY-04, OVL-03): the model list read for a 404 is kept for a few seconds, so
+    // a burst of 404s costs the engine one lookup (not one per request).
+    #[tokio::test]
+    async fn the_engine_model_list_is_read_once_for_a_burst_of_404s() {
+        let (engine, lookups) = not_found_engine("other-model", Duration::ZERO).await;
+        let (app, _observations) = observed_app(engine.as_str());
+        for _ in 0..5 {
+            let refused = answer(
+                app.clone(),
+                TunnelPath::PoolLink,
+                observed_request("/v1/chat/completions"),
+                br#"{"messages":[],"stream":true}"#,
+            )
+            .await;
+            assert_pool_refusal(&refused, 503, RETRY_REASON_MODEL_GENERATION_UNAVAILABLE);
+        }
+        assert_eq!(lookups.load(std::sync::atomic::Ordering::SeqCst), 1);
+        engine.shutdown().await;
+    }
+
+    // D-SG-03 (SRD ING-09), D-SG-05 (SRD ING-10): the lookup ends at Stargate's deadline like
+    // the engine request does: a slow `/v1/models` is cut at the deadline and the attempt is
+    // answered with the retryable `queue_deadline` refusal, not held for the lookup's own
+    // timeout.
+    #[tokio::test]
+    async fn the_model_lookup_ends_at_stargates_deadline() {
+        let (engine, _lookups) = not_found_engine("other-model", Duration::from_secs(5)).await;
+        let (app, _observations) = observed_app(engine.as_str());
+        let deadline_ms = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 300;
+        let mut request = observed_request("/v1/chat/completions");
+        request.headers.insert(
+            "x-stargate-deadline-ms",
+            HeaderValue::from_str(&deadline_ms.to_string()).unwrap(),
+        );
+        let started = Instant::now();
+        let refused = answer(
+            app,
+            TunnelPath::PoolLink,
+            request,
+            br#"{"messages":[],"stream":true}"#,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_pool_refusal(&refused, 504, "queue_deadline");
+        engine.shutdown().await;
     }
 
     // D-PXY-14 (SRD PXY-16), D-PXY-03 (SRD PXY-04): case 5, a format the engine does not serve.

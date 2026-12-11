@@ -3421,6 +3421,7 @@ dependencies = [
  "sfv",
  "stargate-auth",
  "stargate-forwarding",
+ "stargate-k8s-router",
  "stargate-proto",
  "stargate-protocol",
  "stargate-runtime",

@@ -13,6 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! The router's Raw QUIC listener: a TLS-terminating QUIC proxy for reverse tunnels. It accepts
+//! each tunnel client's connection with the router's own certificate, picks the ready Stargate
+//! pod named by the client's SNI (EndpointSlice snapshot), dials a separate upstream connection
+//! to it, and relays every stream (`stargate_forwarding::forward_quic_connection_until_shutdown`).
+//!
+//! L2 (SDD 3.3, D-SG-21; SRD RES-08, DSC-03, SVC-03): the relay copies an application close
+//! from either leg to the other, so a pool proxy behind the router sees Stargate's
+//! `StreamStopCode::GoAway` close (pool-link `client::is_go_away_close`) and stops redialing a
+//! replica that is leaving. A lost leg and the router's own shutdown close with code 0
+//! (`stargate_forwarding::RELAY_LEG_LOST_CLOSE_CODE`). Routing is unchanged.
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -274,6 +285,8 @@ async fn dispatch_incoming(
             return Ok(());
         }
     };
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): the relay copies either leg's application close
+    // (Stargate's GoAway included) to the other leg; see stargate-forwarding.
     let relay_result = forward_quic_connection_until_shutdown(
         connection,
         &peer,
@@ -837,9 +850,15 @@ mod tests {
             .expect("the router should close the Stargate leg once the Pylon leg goes silent");
         // The Stargate leg stays healthy, so it must be closed by the router,
         // not time out on its own.
+        // D-SG-21 (SRD RES-08, DSC-03): a lost Pylon leg is not a go-away, so the router
+        // closes the Stargate leg with code 0, never with a code the Pylon did not send.
         assert!(
-            matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
-            "the router should close the Stargate leg, got {reason:?}"
+            matches!(
+                &reason,
+                quinn::ConnectionError::ApplicationClosed(close)
+                    if close.error_code == stargate_forwarding::RELAY_LEG_LOST_CLOSE_CODE
+            ),
+            "the router should close the Stargate leg with code 0, got {reason:?}"
         );
         tokio::time::timeout(Duration::from_secs(3), router_task)
             .await
@@ -847,6 +866,89 @@ mod tests {
             .expect("router task should not panic")
             .expect("router relay should end without error");
         client_endpoint.close(0u32.into(), b"test complete");
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate closes a serve-only tunnel with
+    // `StreamStopCode::GoAway` (3) after draining; the router terminates the client's QUIC
+    // connection, so it must close that connection with the same code and reason for a
+    // protocol 4 proxy (pool-link `client::is_go_away_close`) to stop redialing.
+    #[tokio::test]
+    async fn quic_router_relays_stargate_go_away_close_to_the_tunnel_client() {
+        const GO_AWAY: quinn::VarInt = quinn::VarInt::from_u32(3);
+        install_crypto_provider();
+        let (target_cert, target_key) = cert_and_key();
+        let target_server = quinn::Endpoint::server(
+            server_config_from_pem(&target_cert, &target_key).expect("target server config"),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .expect("target server endpoint");
+        let target_addr = target_server.local_addr().expect("target local addr");
+        let router_server = quinn::Endpoint::server(
+            build_server_config(None, None, RelayEndpointConfig::default())
+                .expect("router server config"),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .expect("router server endpoint");
+        let router_addr = router_server.local_addr().expect("router local addr");
+        let (_targets_tx, targets_rx) =
+            watch::channel(snapshot_with_quic_target("stargate-1", target_addr));
+        let config = test_config();
+        let relay = Arc::new(QuicRelay {
+            endpoints: build_relay_endpoints(
+                RelayEndpointConfig::default(),
+                build_client_config(None, true).expect("relay client config"),
+            )
+            .expect("relay endpoints"),
+            hostname_matcher: matcher(&config),
+            connect_timeout: config.connect_timeout,
+        });
+        let metrics = Arc::new(RouterMetrics::new().expect("router metrics"));
+
+        let target_task = tokio::spawn(async move {
+            let incoming = target_server.accept().await.expect("target should accept");
+            let connection = incoming.await.expect("target connection should finish");
+            connection.close(GO_AWAY, b"stargate shutting down");
+            // Keep the endpoint until the close is sent.
+            target_server.wait_idle().await;
+        });
+        let router_task = tokio::spawn(async move {
+            let incoming = router_server.accept().await.expect("router should accept");
+            dispatch_incoming(
+                incoming,
+                targets_rx,
+                relay,
+                metrics,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        let mut client_endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        client_endpoint
+            .set_default_client_config(build_client_config(None, true).expect("client config"));
+        let client_connection = client_endpoint
+            .connect(router_addr, "stargate-1.stargate.external")
+            .expect("connect should start")
+            .await
+            .expect("connect to router should finish");
+
+        let reason = tokio::time::timeout(Duration::from_secs(5), client_connection.closed())
+            .await
+            .expect("the router should close the client leg once Stargate closed its leg");
+        match &reason {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, GO_AWAY, "{reason:?}");
+                assert_eq!(&close.reason[..], b"stargate shutting down", "{reason:?}");
+            }
+            other => panic!("expected Stargate's GoAway close, got {other:?}"),
+        }
+        tokio::time::timeout(Duration::from_secs(5), router_task)
+            .await
+            .expect("router relay should finish after Stargate closed")
+            .expect("router task should not panic")
+            .expect("router relay should end without error");
+        target_task.await.expect("target task should not panic");
     }
 
     #[cfg(unix)]

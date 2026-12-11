@@ -38,7 +38,9 @@
 //! - D-SEC-05 (PSA-08, PSA-10): an identity without a `publishes_for` mapping is refused as a
 //!   relay with a permanent `not_authorized` refusal.
 //! - D-SG-21 (RES-08, DSC-03, SVC-03): Stargate's shutdown closes the proxies' tunnels with the
-//!   GoAway code, which pool-link's tunnel reads as go-away (it does not redial).
+//!   GoAway code, which pool-link's tunnel reads as go-away (it does not redial); also through
+//!   the regional router (`stargate-k8s-router`'s Raw QUIC listener), which terminates the
+//!   tunnels' QUIC connections and copies Stargate's close code onto them.
 //! - D-SG-23 (MDL-07, DSC-11, UC-3): a drain entry reaches the relay's control stream and
 //!   placement; the proxies need no drain frame.
 //! - D-PXY-03, D-API-03, D-SG-04, D-PRL-09 (PXY-04, OVL-03, ING-06, ING-08, SEL-08, PRL-04):
@@ -60,8 +62,9 @@ use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPai
 use bytes::Bytes;
 use dynamo_pool_link::auth::TokenProvider;
 use dynamo_pool_link::client::{
-    BackoffConfig, ConnectedStargates, HandlerError, ReplicaEnd, ReplicaStatus, ReplicaTarget,
-    TlsTrust, TunnelClient, TunnelClientConfig, TunnelHandler, TunnelRequest, TunnelResponse,
+    BackoffConfig, ConnectedStargates, ConnectionEnd, HandlerError, ReplicaEnd, ReplicaStatus,
+    ReplicaTarget, TlsTrust, TunnelClient, TunnelClientConfig, TunnelHandler, TunnelRequest,
+    TunnelResponse, is_go_away_close,
 };
 use dynamo_pool_link::control::{PoolDeclaration, refusal_code};
 use dynamo_pool_link::feed::{
@@ -84,8 +87,12 @@ use stargate::drains::{DrainConfig, DrainFeed, DrainSourceConfig, DrainSourceKin
 use stargate::proxy::{PoolControlConfig, ReverseTunnelLiveness};
 use stargate::routing::{RoutedClusterSnapshot, RoutingTargetKey};
 use stargate::runtime::StargateHandle;
+use stargate_k8s_router::endpoints::{PodTarget, TargetSnapshot};
+use stargate_k8s_router::metrics::RouterMetrics;
+use stargate_k8s_router::quic::{QuicRouterConfig, serve_quic_router};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::common::{
     bind_ephemeral_udp, init_crypto, make_stargate_runtime_with_reverse_configured, wait_until,
@@ -494,6 +501,18 @@ impl Proxy {
     /// Starts proxy replica `name` with `queue` and `running` in its accounting: its feed port,
     /// then its tunnel to Stargate (stopping after a go-away, as a tunnel set builds it).
     async fn start(fixture: &Fixture, name: &str, queue: u64, running: u64) -> Self {
+        Self::start_at(fixture, fixture.seed(), name, queue, running).await
+    }
+
+    /// Like [`Proxy::start`], with the tunnel dialing `target` (a regional router) instead of
+    /// Stargate's reverse listener.
+    async fn start_at(
+        fixture: &Fixture,
+        target: ReplicaTarget,
+        name: &str,
+        queue: u64,
+        running: u64,
+    ) -> Self {
         let accounting = Arc::new(Accounting::default());
         accounting.set(queue, running);
         let config = fixture.tunnel_config(name, PROXY_SA);
@@ -530,7 +549,7 @@ impl Proxy {
             },
         )
         .unwrap();
-        let (tunnel, status) = client.replica(fixture.seed()).unwrap();
+        let (tunnel, status) = client.replica(target).unwrap();
         let tunnel = tokio::spawn(tunnel.stop_after_go_away().run(shutdown.clone()));
         Self {
             name: name.to_owned(),
@@ -594,6 +613,18 @@ impl RelayReplica {
         service_account: &str,
         roster: Arc<InMemoryRoster>,
     ) -> Self {
+        Self::start_at(fixture, fixture.seed(), name, service_account, roster)
+    }
+
+    /// Like [`RelayReplica::start`], with the control connection dialing `target` (a regional
+    /// router) instead of Stargate's reverse listener.
+    fn start_at(
+        fixture: &Fixture,
+        target: ReplicaTarget,
+        name: &str,
+        service_account: &str,
+        roster: Arc<InMemoryRoster>,
+    ) -> Self {
         let source = Arc::new(InMemoryPoolState::new());
         source.update_model(MODEL, |snapshot| {
             snapshot.readiness = Some(ModelReadiness::Ready);
@@ -619,7 +650,7 @@ impl RelayReplica {
             .unwrap()
             .with_connected_stargates(connected)
             .with_control_hook(relay.hook());
-        let (tunnel, _status) = client.replica(fixture.seed()).unwrap();
+        let (tunnel, _status) = client.replica(target).unwrap();
         let shutdown = CancellationToken::new();
         let mut tasks = vec![tokio::spawn({
             let shutdown = shutdown.clone();
@@ -667,6 +698,74 @@ impl RelayReplica {
         for task in self.tasks {
             let _ = task.await;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The regional router
+// ---------------------------------------------------------------------------
+
+/// The regional router's Raw QUIC listener (`stargate-k8s-router`) in front of the fixture's
+/// Stargate: it terminates each tunnel's QUIC connection with its own (self-signed) certificate,
+/// routes it by SNI `<pod>.router.test` to the reverse listener, and dials Stargate separately.
+struct RegionalRouter {
+    addr: SocketAddr,
+    server_name: String,
+    shutdown: CancellationToken,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl RegionalRouter {
+    /// Starts the router with one ready target: pod `pod_name` at the fixture's reverse listener.
+    async fn start(fixture: &Fixture, pod_name: &str) -> Self {
+        // serve_quic_router binds by address: take a free port and release it for the router.
+        let (addr, socket) = bind_ephemeral_udp();
+        drop(socket);
+        let config = QuicRouterConfig {
+            listen_addr: addr,
+            advertised_hostname_template: "{pod_name}.router.test".to_owned(),
+            target_namespace: String::new(),
+            connect_timeout: Duration::from_secs(2),
+            relay_max_idle_timeout: stargate_forwarding::DEFAULT_RELAY_MAX_IDLE_TIMEOUT,
+            relay_keep_alive_interval: Some(stargate_forwarding::DEFAULT_RELAY_KEEP_ALIVE_INTERVAL),
+            tls_cert_pem: None,
+            tls_key_pem: None,
+            upstream_tls_cert_pem: None,
+            server_identity_reloader: None,
+            tls_reload_interval: stargate_tls::DEFAULT_TLS_RELOAD_INTERVAL,
+            quic_insecure: true,
+        };
+        let (_targets, targets_rx) =
+            tokio::sync::watch::channel(TargetSnapshot::initialized([PodTarget {
+                pod_name: pod_name.to_owned(),
+                grpc_addr: "127.0.0.1:9".to_owned(),
+                quic_addr: fixture.reverse_addr.to_string(),
+            }]));
+        let shutdown = CancellationToken::new();
+        let task = tokio::spawn(serve_quic_router(
+            config,
+            targets_rx,
+            Arc::new(RouterMetrics::new().unwrap()),
+            shutdown.clone(),
+            TaskTracker::new(),
+        ));
+        Self {
+            addr,
+            server_name: format!("{pod_name}.router.test"),
+            shutdown,
+            task,
+        }
+    }
+
+    /// The replica as a pool dials it through this router: the router's address, the
+    /// replica's SNI name.
+    fn target(&self) -> ReplicaTarget {
+        ReplicaTarget::new(self.addr.to_string(), &self.server_name)
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        let _ = tokio::time::timeout(WAIT, self.task).await;
     }
 }
 
@@ -907,6 +1006,74 @@ async fn stargate_shutdown_closes_proxy_tunnels_with_go_away() {
     );
     p1.shutdown.cancel();
     relay.stop().await;
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): the same shutdown through the regional router. The router
+// terminates the proxies' and the relay's QUIC connections and dials Stargate separately, so
+// Stargate's GoAway close reaches a proxy only because the router copies it onto the proxy's
+// connection: pool-link reads it as go-away (`client::is_go_away_close`) and the tunnel stops
+// instead of redialing a replica that is leaving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stargate_shutdown_go_away_reaches_proxies_through_the_router() {
+    let fixture = Fixture::start("sg-router-go-away").await;
+    let router = RegionalRouter::start(&fixture, "sg-router-go-away").await;
+    let p1 = Proxy::start_at(&fixture, router.target(), "proxy-1", 0, 0).await;
+    let relay = RelayReplica::start_at(
+        &fixture,
+        router.target(),
+        "relay-1",
+        RELAY_SA,
+        roster_of(&[&p1]),
+    );
+    relay.wait_member().await;
+    fixture
+        .wait_offered("routed through the router", &["proxy-1"])
+        .await;
+    let (status, body) = fixture.chat("through-the-router").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(p1.served(), 1, "served over the tunnel through the router");
+
+    // A second proxy replica's single connection through the router, to read its close.
+    let p2 = TunnelClient::new(
+        fixture.tunnel_config("proxy-2", PROXY_SA),
+        EchoHandler {
+            name: "proxy-2".to_owned(),
+            served: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .unwrap();
+    let p2 = p2
+        .connect(&router.target())
+        .await
+        .expect("the handshake through the router is accepted");
+    let p2 = tokio::spawn(async move { p2.serve(&CancellationToken::new()).await });
+
+    fixture.handle.begin_shutdown();
+    match tokio::time::timeout(WAIT, p2)
+        .await
+        .expect("the second proxy's connection ends")
+        .unwrap()
+    {
+        ConnectionEnd::Closed(error) => assert!(
+            is_go_away_close(&error),
+            "Stargate's GoAway close, copied by the router: {error:?}"
+        ),
+        other => panic!("expected the connection to be closed by Stargate, got {other:?}"),
+    }
+    let end = tokio::time::timeout(WAIT, p1.tunnel)
+        .await
+        .expect("the proxy's tunnel ends")
+        .unwrap();
+    assert_eq!(end, ReplicaEnd::GoneAway, "read as go-away: no redial");
+    assert!(
+        fixture
+            .handle
+            .wait_for_shutdown(Duration::from_secs(10))
+            .await
+    );
+    p1.shutdown.cancel();
+    relay.stop().await;
+    router.stop().await;
 }
 
 // D-SG-23 (SRD MDL-07, DSC-11, UC-3): a drain entry reaches the relay's control stream (the relay

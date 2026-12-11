@@ -13,6 +13,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Forwarding primitives shared by Stargate's backend-facing relays: the QUIC connection relay
+//! that `stargate-k8s-router` runs in Raw QUIC mode (and Stargate's development peer relay), its
+//! client endpoints and transport settings, the SNI hostname templates, and stream message
+//! forwarding.
+//!
+//! The QUIC relay is a TLS-terminating proxy, not a packet forwarder: it accepts the downstream
+//! connection (the tunnel client: Pylon, a pool proxy or a pool relay) with its own certificate,
+//! dials a separate upstream connection to the selected Stargate pod, and copies every stream
+//! between the two legs, passing stream stops and resets on.
+//!
+//! Close codes (SDD 3.3, D-SG-21; SRD RES-08, DSC-03, SVC-03): the two legs are separate QUIC
+//! connections, so neither side sees the other's CONNECTION_CLOSE unless the relay copies it.
+//! When a leg's far end closes it with an application close, the relay closes the other leg with
+//! the same error code and reason (the reason cut to [`MAX_RELAYED_CLOSE_REASON_BYTES`]), in both
+//! directions. That is how a pool proxy of wire protocol 4, which has no control stream, sees
+//! Stargate's `StreamStopCode::GoAway` close through the regional router (pool-link
+//! `client::is_go_away_close`) and stops redialing a replica that is leaving. Every other end of
+//! a leg (idle timeout, transport error, stateless reset, a local close) and the relay's own
+//! shutdown close what is still open with [`RELAY_LEG_LOST_CLOSE_CODE`] (0), as a dropped relay
+//! connection always did, so a lost leg never reads as a go-away.
+//!
+//! Design note (D-SG-21, D-SEC-02): the SDD's D-SEC-02 POC state describes
+//! `stargate-k8s-router` as relaying by SNI without terminating TLS. In Raw QUIC mode it
+//! terminates TLS and runs two QUIC connections per tunnel, which is why D-SG-21's close code
+//! must be copied here. pool-link's `StreamStopCode` has no "upstream lost" code, so a lost leg
+//! keeps code 0, which a proxy reads as a plain close and redials with backoff, as it does
+//! without a router.
+
 use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -20,7 +48,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use futures::{Stream, StreamExt};
-use quinn::{ClientConfig, Endpoint, TransportConfig};
+use quinn::{ClientConfig, Endpoint, TransportConfig, VarInt};
 use tracing::{info, warn};
 
 /// Silence after which a relayed tunnel leg closes. QUIC uses the lower idle
@@ -29,6 +57,30 @@ use tracing::{info, warn};
 pub const DEFAULT_RELAY_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keep-alive that holds a quiet but healthy relayed tunnel leg open.
 pub const DEFAULT_RELAY_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): a lost leg or the relay's own shutdown is not a go-away.
+/// Close code the relay sends on a leg whose other leg ended without an application close (idle
+/// timeout, transport error, stateless reset, a local close), and on both legs when the relay
+/// shuts down. pool-link's `StreamStopCode` (`Ok` 0, `Cancelled` 1, `Unknown` 2, `GoAway` 3)
+/// has no code for a lost leg, so this is 0, what a dropped relay connection always sent; it is
+/// never `GoAway`, so a proxy redials as it would after any other lost tunnel.
+pub const RELAY_LEG_LOST_CLOSE_CODE: VarInt = VarInt::from_u32(0);
+
+/// Longest close reason, in bytes, that the relay copies from one leg to the other. A QUIC
+/// CONNECTION_CLOSE frame must fit one packet, QUIC guarantees only 1200-byte datagrams
+/// (RFC 9000, section 14), and quinn cuts a longer reason to what fits (it recommends staying
+/// under 1 KiB). The relay cuts first, at a character boundary when the reason is UTF-8, so the
+/// copied reason is the same on every path.
+pub const MAX_RELAYED_CLOSE_REASON_BYTES: usize = 1000;
+
+/// Reason sent with [`RELAY_LEG_LOST_CLOSE_CODE`] to the tunnel client when the upstream
+/// (Stargate) leg ended without an application close.
+const UPSTREAM_LOST_REASON: &[u8] = b"upstream connection lost";
+/// Reason sent with [`RELAY_LEG_LOST_CLOSE_CODE`] to Stargate when the downstream (tunnel
+/// client) leg ended without an application close.
+const DOWNSTREAM_LOST_REASON: &[u8] = b"downstream connection lost";
+/// Reason sent with [`RELAY_LEG_LOST_CLOSE_CODE`] on both legs when the router shuts down.
+const RELAY_SHUTDOWN_REASON: &[u8] = b"router shutdown";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RelayEndpointConfig {
@@ -165,13 +217,8 @@ pub async fn forward_quic_connection(
         "QUIC connection relay started"
     );
 
-    relay_connections(client_connection, peer_connection).await;
-
-    info!(
-        peer = %peer.dial_addr,
-        server_name = %peer.server_name,
-        "QUIC connection relay finished"
-    );
+    let end = relay_connections(client_connection, peer_connection).await;
+    end.log_finished(peer);
     Ok(())
 }
 
@@ -201,13 +248,8 @@ where
         "QUIC connection relay started"
     );
 
-    relay_connections_until_shutdown(client_connection, peer_connection, shutdown).await;
-
-    info!(
-        peer = %peer.dial_addr,
-        server_name = %peer.server_name,
-        "QUIC connection relay finished"
-    );
+    let end = relay_connections_until_shutdown(client_connection, peer_connection, shutdown).await;
+    end.log_finished(peer);
     Ok(())
 }
 
@@ -244,7 +286,7 @@ where
         .context("peer QUIC connect failed")
 }
 
-async fn relay_connections(client: quinn::Connection, peer: quinn::Connection) {
+async fn relay_connections(client: quinn::Connection, peer: quinn::Connection) -> RelayEnd {
     let client_to_peer = relay_direction(client.clone(), peer.clone());
     let peer_to_client = relay_direction(peer.clone(), client.clone());
 
@@ -254,13 +296,15 @@ async fn relay_connections(client: quinn::Connection, peer: quinn::Connection) {
         _ = client.closed() => {}
         _ = peer.closed() => {}
     }
+    close_surviving_leg(&client, &peer)
 }
 
 async fn relay_connections_until_shutdown<S>(
     client: quinn::Connection,
     peer: quinn::Connection,
     shutdown: S,
-) where
+) -> RelayEnd
+where
     S: Future<Output = ()>,
 {
     let (drain_tx, drain_rx) = tokio::sync::watch::channel(());
@@ -274,12 +318,130 @@ async fn relay_connections_until_shutdown<S>(
         _ = &mut shutdown => {
             let _ = drain_tx.send(());
             tokio::join!(&mut client_to_peer, &mut peer_to_client);
+            // D-SG-21 (SRD RES-08, SVC-03): a leg that closed by itself during the drain is
+            // still copied; the router's own shutdown closes what is open with code 0.
+            return match close_surviving_leg(&client, &peer) {
+                RelayEnd::BothOpen => {
+                    client.close(RELAY_LEG_LOST_CLOSE_CODE, RELAY_SHUTDOWN_REASON);
+                    peer.close(RELAY_LEG_LOST_CLOSE_CODE, RELAY_SHUTDOWN_REASON);
+                    RelayEnd::Shutdown
+                }
+                end => end,
+            };
         }
         _ = &mut client_to_peer => {}
         _ = &mut peer_to_client => {}
         _ = client.closed() => {}
         _ = peer.closed() => {}
     }
+    close_surviving_leg(&client, &peer)
+}
+
+/// How a relayed connection ended: which leg ended first and what the relay sent on the other.
+#[derive(Debug)]
+enum RelayEnd {
+    /// `leg` (`"downstream"`, the tunnel client, or `"upstream"`, Stargate) ended with `error`;
+    /// the relay closed the other leg with `code` (copied from an application close, else
+    /// [`RELAY_LEG_LOST_CLOSE_CODE`]).
+    LegClosed {
+        leg: &'static str,
+        error: quinn::ConnectionError,
+        code: VarInt,
+    },
+    /// Both legs had ended before the relay looked; there was nothing left to close.
+    BothClosed,
+    /// Both legs were still open. Only the shutdown path sees this (a relay direction ends only
+    /// once its accepting leg closed); it then closes both legs, see [`RelayEnd::Shutdown`].
+    BothOpen,
+    /// The router shut down after draining; both legs were closed with
+    /// [`RELAY_LEG_LOST_CLOSE_CODE`].
+    Shutdown,
+}
+
+impl RelayEnd {
+    fn log_finished(&self, peer: &PeerTarget) {
+        match self {
+            Self::LegClosed { leg, error, code } => info!(
+                peer = %peer.dial_addr,
+                server_name = %peer.server_name,
+                ended_leg = *leg,
+                %error,
+                relayed_close_code = code.into_inner(),
+                "QUIC connection relay finished"
+            ),
+            Self::BothClosed | Self::BothOpen | Self::Shutdown => info!(
+                peer = %peer.dial_addr,
+                server_name = %peer.server_name,
+                end = ?self,
+                "QUIC connection relay finished"
+            ),
+        }
+    }
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): copies one leg's application close (Stargate's GoAway
+// included) onto the other leg, in both directions, so a proxy behind the router reads it.
+/// Closes the leg that is still open after the other one ended, with the close
+/// [`relayed_close`] maps the ended leg's error to. Closing a leg that already ended would only
+/// overwrite its local error with `LocallyClosed`, so a leg that ended is left alone.
+fn close_surviving_leg(client: &quinn::Connection, peer: &quinn::Connection) -> RelayEnd {
+    match (client.close_reason(), peer.close_reason()) {
+        (Some(error), None) => {
+            let (code, reason) = relayed_close(&error, DOWNSTREAM_LOST_REASON);
+            peer.close(code, reason);
+            RelayEnd::LegClosed {
+                leg: "downstream",
+                error,
+                code,
+            }
+        }
+        (None, Some(error)) => {
+            let (code, reason) = relayed_close(&error, UPSTREAM_LOST_REASON);
+            client.close(code, reason);
+            RelayEnd::LegClosed {
+                leg: "upstream",
+                error,
+                code,
+            }
+        }
+        (Some(_), Some(_)) => RelayEnd::BothClosed,
+        (None, None) => RelayEnd::BothOpen,
+    }
+}
+
+// D-SG-21 (SRD RES-08, DSC-03, SVC-03): the close-code mapping of the relay.
+/// The close code and reason for the surviving leg when the other leg ended with `ended`. An
+/// application close from the far end (Stargate's `StreamStopCode::GoAway` on shutdown, a
+/// proxy's own close) is copied: its code, and its reason cut to
+/// [`MAX_RELAYED_CLOSE_REASON_BYTES`]. Everything else (`TimedOut`, `Reset`, a transport-level
+/// `ConnectionClosed` or `TransportError`, `LocallyClosed`, ...) maps to
+/// [`RELAY_LEG_LOST_CLOSE_CODE`] with `lost_reason`: the relay does not invent an application
+/// code the far end never sent.
+fn relayed_close<'a>(
+    ended: &'a quinn::ConnectionError,
+    lost_reason: &'a [u8],
+) -> (VarInt, &'a [u8]) {
+    match ended {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            (close.error_code, bounded_close_reason(&close.reason))
+        }
+        _ => (RELAY_LEG_LOST_CLOSE_CODE, lost_reason),
+    }
+}
+
+/// `reason` cut to [`MAX_RELAYED_CLOSE_REASON_BYTES`]; a UTF-8 reason is cut at a character
+/// boundary so it stays UTF-8 (RFC 9000 asks for a UTF-8 reason phrase), any other at the limit.
+fn bounded_close_reason(reason: &[u8]) -> &[u8] {
+    if reason.len() <= MAX_RELAYED_CLOSE_REASON_BYTES {
+        return reason;
+    }
+    let mut end = MAX_RELAYED_CLOSE_REASON_BYTES;
+    if let Ok(text) = std::str::from_utf8(reason) {
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    &reason[..end]
 }
 
 macro_rules! spawn_stream_relay {
@@ -1013,9 +1175,12 @@ mod tests {
                 .expect("write response");
             send.finish().expect("finish response");
 
-            if connection.accept_bi().await.is_ok() {
+            let Err(error) = connection.accept_bi().await else {
                 panic!("a stream opened after shutdown must not reach the peer");
-            }
+            };
+            // D-SG-21 (SRD RES-08, SVC-03): the router's own shutdown is not Stargate's
+            // go-away; Stargate's leg closes with code 0.
+            assert_application_close(&error, RELAY_LEG_LOST_CLOSE_CODE, b"router shutdown");
         });
 
         let peer = PeerTarget {
@@ -1160,5 +1325,267 @@ mod tests {
         client_connection.close(0u32.into(), b"test complete");
         relay_task.abort();
         peer_task.abort();
+    }
+
+    /// pool-link's `StreamStopCode::GoAway`, the code Stargate closes a tunnel with when it
+    /// leaves (D-SG-21).
+    const GO_AWAY: VarInt = VarInt::from_u32(3);
+
+    fn assert_application_close(error: &quinn::ConnectionError, code: VarInt, reason: &[u8]) {
+        match error {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code, code, "close code: {error:?}");
+                assert_eq!(&close.reason[..], reason, "close reason: {error:?}");
+            }
+            other => panic!("expected an application close, got {other:?}"),
+        }
+    }
+
+    /// Forwards UDP datagrams between the first client and `server_addr` until `cut` is set,
+    /// then drops everything, like a network path that went silent.
+    async fn spawn_cuttable_udp_path(
+        server_addr: SocketAddr,
+        cut: Arc<std::sync::atomic::AtomicBool>,
+    ) -> SocketAddr {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("UDP path should bind"),
+        );
+        let path_addr = socket.local_addr().expect("UDP path local addr");
+        tokio::spawn(async move {
+            let mut client_addr = None;
+            let mut buf = vec![0_u8; 65_535];
+            loop {
+                let Ok((len, from)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                if cut.load(std::sync::atomic::Ordering::SeqCst) {
+                    continue;
+                }
+                let to = if from == server_addr {
+                    let Some(client) = client_addr else { continue };
+                    client
+                } else {
+                    client_addr = Some(from);
+                    server_addr
+                };
+                let _ = socket.send_to(&buf[..len], to).await;
+            }
+        });
+        path_addr
+    }
+
+    /// A tunnel client connected through the relay to an upstream standing in for Stargate,
+    /// with a cuttable network path on each leg and short relay liveness settings.
+    struct RelayedTunnel {
+        client: quinn::Connection,
+        upstream: quinn::Connection,
+        cut_downstream: Arc<std::sync::atomic::AtomicBool>,
+        cut_upstream: Arc<std::sync::atomic::AtomicBool>,
+        relay_task: tokio::task::JoinHandle<Result<()>>,
+        _endpoints: [Endpoint; 2],
+    }
+
+    impl RelayedTunnel {
+        async fn start() -> Self {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            // Short liveness, so a cut leg times out within a test; quinn's defaults on the
+            // client and the upstream, like a released Pylon and Stargate.
+            let liveness = RelayEndpointConfig {
+                max_idle_timeout: Duration::from_millis(600),
+                keep_alive_interval: Some(Duration::from_millis(150)),
+            };
+            let upstream_server =
+                Endpoint::server(test_server_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+            let cut_upstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let upstream_path = spawn_cuttable_udp_path(
+                upstream_server.local_addr().unwrap(),
+                cut_upstream.clone(),
+            )
+            .await;
+            let mut relay_server_config = test_server_config();
+            relay_server_config.transport_config(build_relay_transport_config(liveness).unwrap());
+            let relay_server =
+                Endpoint::server(relay_server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let cut_downstream = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let downstream_path =
+                spawn_cuttable_udp_path(relay_server.local_addr().unwrap(), cut_downstream.clone())
+                    .await;
+            let relay_endpoints = build_relay_endpoints(
+                liveness,
+                stargate_tls::build_insecure_quic_client_config().unwrap(),
+            )
+            .expect("relay endpoints");
+            let peer = PeerTarget {
+                dial_addr: upstream_path.to_string(),
+                server_name: "stargate".to_string(),
+            };
+            let relay_task = tokio::spawn(async move {
+                let incoming = relay_server.accept().await.expect("relay should accept");
+                let connection = incoming.await.expect("relay connection should complete");
+                forward_quic_connection_until_shutdown(
+                    connection,
+                    &peer,
+                    &relay_endpoints,
+                    Duration::from_secs(5),
+                    std::future::pending(),
+                )
+                .await
+            });
+
+            let mut client_endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client_endpoint.set_default_client_config(
+                stargate_tls::build_insecure_quic_client_config().unwrap(),
+            );
+            let client = client_endpoint
+                .connect(downstream_path, "stargate")
+                .unwrap()
+                .await
+                .expect("the client should reach the relay");
+            let upstream = tokio::time::timeout(Duration::from_secs(5), async {
+                upstream_server
+                    .accept()
+                    .await
+                    .expect("the upstream should accept the relay")
+                    .await
+                    .expect("the relay's upstream connection should complete")
+            })
+            .await
+            .expect("the relay should dial the upstream");
+            Self {
+                client,
+                upstream,
+                cut_downstream,
+                cut_upstream,
+                relay_task,
+                _endpoints: [client_endpoint, upstream_server],
+            }
+        }
+
+        async fn relay_finished(self) {
+            tokio::time::timeout(Duration::from_secs(5), self.relay_task)
+                .await
+                .expect("the relay should finish once a leg ended")
+                .expect("the relay task should not panic")
+                .expect("the relay should end without error");
+        }
+    }
+
+    async fn closed_within(connection: &quinn::Connection, what: &str) -> quinn::ConnectionError {
+        tokio::time::timeout(Duration::from_secs(5), connection.closed())
+            .await
+            .unwrap_or_else(|_| panic!("{what}"))
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): Stargate closes a serve-only tunnel with the GoAway
+    // code after draining; through the relay the tunnel client sees that code and reason, which
+    // is how a protocol 4 proxy (no control stream) learns the replica is leaving.
+    #[tokio::test]
+    async fn quic_relay_copies_an_upstream_go_away_close_to_the_client() {
+        let tunnel = RelayedTunnel::start().await;
+        tunnel.upstream.close(GO_AWAY, b"stargate shutting down");
+
+        let error = closed_within(&tunnel.client, "the client leg should close").await;
+        assert_application_close(&error, GO_AWAY, b"stargate shutting down");
+        tunnel.relay_finished().await;
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): the copy works in the other direction too: the
+    // tunnel client's application close reaches Stargate with its code and reason.
+    #[tokio::test]
+    async fn quic_relay_copies_a_client_application_close_upstream() {
+        let tunnel = RelayedTunnel::start().await;
+        tunnel.client.close(GO_AWAY, b"proxy leaving");
+
+        let error = closed_within(&tunnel.upstream, "the upstream leg should close").await;
+        assert_application_close(&error, GO_AWAY, b"proxy leaving");
+        tunnel.relay_finished().await;
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03): a lost upstream leg (idle timeout) is not a go-away; the
+    // client gets code 0, so a proxy redials as after any other lost tunnel.
+    #[tokio::test]
+    async fn quic_relay_closes_the_client_with_code_zero_when_the_upstream_is_lost() {
+        let tunnel = RelayedTunnel::start().await;
+        tunnel
+            .cut_upstream
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = closed_within(&tunnel.client, "the client leg should close").await;
+        assert_application_close(
+            &error,
+            RELAY_LEG_LOST_CLOSE_CODE,
+            b"upstream connection lost",
+        );
+        tunnel.relay_finished().await;
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03): a lost client leg reaches Stargate as code 0, never GoAway.
+    #[tokio::test]
+    async fn quic_relay_closes_the_upstream_with_code_zero_when_the_client_is_lost() {
+        let tunnel = RelayedTunnel::start().await;
+        tunnel
+            .cut_downstream
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let error = closed_within(&tunnel.upstream, "the upstream leg should close").await;
+        assert_application_close(
+            &error,
+            RELAY_LEG_LOST_CLOSE_CODE,
+            b"downstream connection lost",
+        );
+        tunnel.relay_finished().await;
+    }
+
+    // D-SG-21 (SRD RES-08, DSC-03, SVC-03): the mapping: an application close is copied, every
+    // other end of a leg maps to code 0 with the relay's own reason.
+    #[test]
+    fn relayed_close_copies_application_closes_and_maps_other_ends_to_code_zero() {
+        let go_away = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: GO_AWAY,
+            reason: (&b"stargate shutting down"[..]).into(),
+        });
+        assert_eq!(
+            relayed_close(&go_away, b"lost"),
+            (GO_AWAY, &b"stargate shutting down"[..])
+        );
+        let transport_close = quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+            error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+            frame_type: None,
+            reason: (&b"bad frame"[..]).into(),
+        });
+        for ended in [
+            quinn::ConnectionError::TimedOut,
+            quinn::ConnectionError::Reset,
+            quinn::ConnectionError::LocallyClosed,
+            quinn::ConnectionError::VersionMismatch,
+            transport_close,
+        ] {
+            assert_eq!(
+                relayed_close(&ended, b"lost"),
+                (RELAY_LEG_LOST_CLOSE_CODE, &b"lost"[..]),
+                "{ended:?}"
+            );
+        }
+    }
+
+    // D-SG-21 (SRD RES-08): a copied reason fits one QUIC packet and stays UTF-8.
+    #[test]
+    fn relayed_close_reason_is_bounded_at_a_character_boundary() {
+        let short = "stargate shutting down".as_bytes();
+        assert_eq!(bounded_close_reason(short), short);
+
+        // "x" then two-byte characters: the limit falls inside a character.
+        let utf8 = format!("x{}", "\u{e9}".repeat(MAX_RELAYED_CLOSE_REASON_BYTES));
+        let bounded = bounded_close_reason(utf8.as_bytes());
+        assert_eq!(bounded.len(), MAX_RELAYED_CLOSE_REASON_BYTES - 1);
+        assert!(std::str::from_utf8(bounded).is_ok());
+
+        let binary = vec![0xff_u8; MAX_RELAYED_CLOSE_REASON_BYTES * 2];
+        assert_eq!(
+            bounded_close_reason(&binary).len(),
+            MAX_RELAYED_CLOSE_REASON_BYTES
+        );
     }
 }

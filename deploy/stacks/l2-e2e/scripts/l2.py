@@ -1284,18 +1284,22 @@ def declaration_text(c: Cluster, generation: int) -> str:
     return json.dumps(declaration_for(c, generation), sort_keys=True, separators=(",", ":"))
 
 
-def declaration_names(c: Cluster) -> list:
-    """The ConfigMaps that hold pool `c`'s declaration: one per replica for a multi-replica pool
-    (so a scenario can show the replicas different states), else the one shared ConfigMap."""
-    if c.backends > 1:
-        return [f"{c.name}-declaration-{i}" for i in range(c.backends)]
+def declaration_names(c: Cluster, relays: bool = False) -> list:
+    """The ConfigMaps that hold pool `c`'s declaration. The proxies mount the one shared
+    `<pool>-declaration`. With `relays` (the chart deployed with `declaration.perReplica`, the
+    pool-withdraw scenario's test device) each relay replica has its own copy, so a scenario can show
+    the relays different states."""
+    if relays:
+        return [f"{c.name}-declaration-relay-{i}" for i in range(RELAY_REPLICAS)]
     return [f"{c.name}-declaration"]
 
 
-def patch_declaration(c: Cluster, mode: str, replicas=None, generation: int | None = None) -> None:
+def patch_declaration(c: Cluster, mode: str, replicas=None, generation: int | None = None,
+                      relays: bool = False) -> None:
     """Remove (`mode` remove) or write (`add`, replacing any content) `pool.json` in the declaration
-    ConfigMap of each replica in `replicas` (indexes; all by default)."""
-    names = declaration_names(c)
+    ConfigMap of each replica in `replicas` (indexes; all by default): the proxies' shared one, or with
+    `relays` the relay replicas' own copies."""
+    names = declaration_names(c, relays)
     for i in (range(len(names)) if replicas is None else replicas):
         # a merge patch: a JSON `add` of /data/pool.json fails once the removal left no `data`
         text = None if mode == "remove" else declaration_text(c, generation)
@@ -1304,7 +1308,7 @@ def patch_declaration(c: Cluster, mode: str, replicas=None, generation: int | No
 
 
 def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
-                path: str | None = None) -> dict:
+                path: str | None = None, relay_copies: bool = False) -> dict:
     mode = mode or get_auth_mode()
     path = path or get_pool_path()
     kind = pool_kind(c)
@@ -1334,7 +1338,8 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
         # D-PRL-02 (SRD PRL-02): the creation time of the declaration, as a string (Helm would
         # print a large number from a values file in exponent form, which Pylon refuses).
         values["declaration"]["generation"] = str(stamped_generation(c))
-        if c.backends > 1:
+        if relay_copies:
+            # a ConfigMap per relay replica (one Deployment each): see declaration_names
             values["declaration"]["perReplica"] = True
     return values
 
@@ -1491,6 +1496,79 @@ def pod_uids(c: Cluster) -> dict:
                                "jsonpath={.metadata.uid}").stdout.strip()
         return out
     return {p["metadata"]["name"]: p["metadata"]["uid"] for p in pool_pod_items(c)}
+
+
+def relay_selector(c: Cluster) -> str:
+    """Label selector of a pool's relay Pods. Chart mode: the chart's relay Deployment(s). Operator
+    mode: the Deployment `<dgd>-l2-relay` / `pylon-<endpoint>-l2-relay` (the operators label its Pods
+    with the Deployment's name)."""
+    if not operators_mode():
+        return f"app.kubernetes.io/instance={c.name},l2-e2e/role=relay"
+    return relay_deployment_selector(c)
+
+
+def relay_deployment(c: Cluster) -> str:
+    """The relay Deployment's name in operator mode (`<dgd>-l2-relay`, `pylon-<endpoint>-l2-relay`)."""
+    return relay_service_account(c) if operators_mode() else f"{c.name}-relay"
+
+
+def relay_deployment_selector(c: Cluster) -> str:
+    """Operator mode: the Pods of the relay Deployment, found through its own selector."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "deployment", relay_deployment(c), "-o",
+                "jsonpath={.spec.selector.matchLabels}", check=False)
+    labels = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+    return ",".join(f"{k}={v}" for k, v in sorted(labels.items())) or f"app.kubernetes.io/name={relay_deployment(c)}"
+
+
+def relay_pod_items(c: Cluster) -> list:
+    """The live (not terminating) relay Pod objects of a pool, by name."""
+    out = json.loads(kubectl(c.context, "-n", NAMESPACE, "get", "pods", "-l", relay_selector(c), "-o", "json").stdout)
+    return sorted((p_ for p_ in out["items"] if not p_["metadata"].get("deletionTimestamp")),
+                  key=lambda p_: p_["metadata"]["name"])
+
+
+def relay_pods(c: Cluster) -> list:
+    """Names of a pool's live relay Pods, sorted."""
+    return [p_["metadata"]["name"] for p_ in relay_pod_items(c)]
+
+
+def relay_ids(c: Cluster) -> dict:
+    """{relay Pod name: replica ID} of a pool's live relay Pods: the relay's replica ID is its Pod UID."""
+    return {p_["metadata"]["name"]: p_["metadata"]["uid"] for p_ in relay_pod_items(c)}
+
+
+def relay_metrics(c: Cluster, pod: str, timeout: float = 10) -> str:
+    """The `/metrics` body of one relay Pod (port 8080), read through the API server's pod proxy: the
+    relay images have no shell and no host port is published."""
+    r = kubectl(c.context, "get", "--raw", f"/api/v1/namespaces/{NAMESPACE}/pods/{pod}:8080/proxy/metrics",
+                check=False, timeout=timeout + 20)
+    if r.returncode != 0:
+        raise L2Error(f"{c.name}/{pod}: relay metrics unavailable: {r.stderr.strip()[-200:]}")
+    return r.stdout
+
+
+def relay_sample(body: str, name: str, **labels) -> float | None:
+    """The value of one `l2_relay_*` (or other un-prefixed) series in a relay `/metrics` body, None
+    when the series is absent. `labels` must all match."""
+    for m in re.finditer(rf"^{re.escape(name)}(?:\{{([^}}]*)\}})?\s+([0-9.eE+-]+|NaN)\s*$", body, re.M):
+        have = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1) or ""))
+        if all(have.get(k) == v for k, v in labels.items()):
+            return float(m.group(2))
+    return None
+
+
+def relay_withdrawn_cause(body: str) -> str | None:
+    """The cause (`deleted`, `refused`, `undeclared`) of a relay's current withdrawal, None when the
+    relay is not withdrawn (`l2_relay_withdrawn{cause}` is 1 for the current cause)."""
+    for cause in ("deleted", "refused", "undeclared"):
+        if relay_sample(body, "l2_relay_withdrawn", cause=cause) == 1.0:
+            return cause
+    return None
+
+
+def relay_member_count(body: str) -> int:
+    """Stargate replicas that count this relay replica a member (`l2_relay_stargate_replicas{state="member"}`)."""
+    return int(relay_sample(body, "l2_relay_stargate_replicas", state="member", refusal="") or 0)
 
 
 def tagged_ref(repo: str, tag: str) -> str:
@@ -3877,36 +3955,47 @@ def scenario_replica_shutdown(args) -> None:
     log("scenario replica-shutdown PASSED")
 
 
+def relay_members_or_gone(pool_id: str):
+    """FleetWatcher extractor: the pool's relay members on each Stargate replica, -1 once there is none
+    (the series is absent or at 0): "the pool is not announced here"."""
+    inner = relay_members(pool_id)
+
+    def extract(port: int) -> int:
+        v = inner(port)
+        return v if v > 0 else -1
+    return extract
+
+
 def scenario_pool_withdraw(args) -> None:
-    """D-TST-03 (SRD RES-05): pool withdraw and the withdrawal fence, exercising D-SG-08 (SRD DSC-06)
-    and D-PRL-02 (SRD PRL-02).
+    """D-TST-03 (SRD RES-05): pool withdraw and the withdrawal fence, exercising D-SG-08 (SRD DSC-06),
+    D-PRL-02 (SRD PRL-02) and D-PRL-09 (SRD PRL-01).
 
-    Deletes `pool.json` from a pool's declaration ConfigMap(s) (`--pool pool-dyn`, the default, or
-    `--pool pool-pylon`, two replicas with a ConfigMap each). Every declaration carries a
-    `generation`, the creation time in Unix milliseconds, stamped by the harness. A replica
-    withdraws when its own copy disappears (Pylon reads every second, the Dynamo frontend every 5 s,
-    withdraw after two misses) and the kubelet updates each Pod's volume on its own schedule.
+    Since the separate relay the RELAY announces, renews and withdraws a pool; the proxies (Pylon,
+    the Dynamo frontend) only close their tunnels when their own copy of the declaration disappears.
+    The scenario deploys the pool with a ConfigMap of its own per relay replica (`declaration.perReplica`,
+    one relay Deployment each; the proxies keep the shared one) and deletes `pool.json` from
+    them (`--pool pool-dyn`, the default, or `--pool pool-pylon`, `--replicas N` proxies). Every declaration
+    carries a `generation`, the creation time in Unix milliseconds, stamped by the harness. The kubelet
+    updates each Pod's volume on its own schedule, and a relay reads the file every 5 s (withdraw after two
+    misses).
 
-    (a) With two replicas the deletion is shown to replica 0 first and to replica 1 WITHDRAW_SKEW_S
-    (15 s) after replica 0 withdrew, as a slow kubelet sync would. The pool leaves every Stargate
-    replica within WITHDRAW_BOUND_S (10 s; for a frontend
-    WITHDRAW_BOUND_DYNAMO_S, 15 s, from the declaration file disappearing from the Pod) of the first
-    replica withdrawing, and stays gone: routing state is sampled every SAMPLE_BOUND_S (0.5 s) or
-    faster from the drop until every replica has seen the deletion (plus 5 s), and no sample shows
-    the pool in any replica's view, so a sibling that still has the old declaration is refused
-    instead of re-admitted. A Pylon replica turns /ready 503; a Dynamo frontend stays 200 (sticky
-    readiness). At least 50 load requests, 0 failed, and after the drop every request goes to the
-    other pool.
-    Pylon pools only:
-    (b) a recreation within the tombstone hold has a new generation, strictly above the deleted one
-    and the time of the recreation; every replica rejoins without a restart (counted a member by every
-    Stargate replica, /ready 200), serves, and Stargate logged each replica's announcement at it.
-    Two replicas only:
-    (c) a recreation that reaches one replica before the other sees the deletion (replica 0 is given
-    generation N+1, replica 1 is then shown the deletion of N and, after it withdrew, N+1) ends
-    routable at N+1 with no unroutable window beyond one heartbeat (UNROUTABLE_BOUND_S) on any
-    Stargate replica: the withdrawal of N ends only the members that announced N or lower. A
-    Dynamo frontend is restored with a restart (its rejoin follows the frontend's own fence).
+    (a) The deletion is shown to the proxies and relay 0, and to relay 1 WITHDRAW_SKEW_S (15 s) after
+    relay 0 withdrew, as a slow kubelet sync would. The pool leaves every Stargate replica within
+    WITHDRAW_BOUND_S (10 s) of relay 0 withdrawing (read from its `l2_relay_withdrawn`), and stays gone:
+    the relay membership is sampled every SAMPLE_BOUND_S (0.5 s) or faster from the drop until every relay
+    and proxy has seen the deletion (plus 5 s), and no sample shows a member, so relay 1, which still has
+    the old declaration, is refused instead of re-admitted. A Pylon replica turns /ready 503; the Dynamo
+    frontend stays 200 (sticky readiness) and logs that it closed its tunnels. At least 50 load requests,
+    0 failed, and after the drop every request goes to the other pool; Stargate logs no announcement and no
+    connection of the pool until a higher generation exists.
+    (b) a recreation within the tombstone hold has a new generation, strictly above the deleted one and the
+    time of the recreation; both relays rejoin without a restart (a member on every Stargate replica), the
+    proxies dial again without a restart (`/ready` 200, a tunnel on every replica), every proxy serves, and
+    Stargate logged each relay's announcement at it.
+    (c) a recreation that reaches relay 0 before relay 1 sees the deletion (relay 0 is given generation N+1,
+    relay 1 is then shown the deletion of N and, after it withdrew, N+1) ends routable at N+1 with no
+    unroutable window beyond one heartbeat (UNROUTABLE_BOUND_S) on any Stargate replica: the withdrawal of
+    N ends only the members that announced N or lower.
     """
     require_l2_path("pool-withdraw")
     if operators_mode():
@@ -3914,46 +4003,54 @@ def scenario_pool_withdraw(args) -> None:
     base = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
     pool = copy.copy(base)
     pool.backends = getattr(args, "replicas", None) or base.backends
-    scaled = pool.backends != base.backends
     other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
     pool_id, other_id = pool_identity(pool), pool_identity(other)
-    pods = [f"{pool.name}-{i}-0" for i in range(pool.backends)]
-    server_ids = [f"{pool.name}-{i}" for i in range(pool.backends)]
     frontend = pool_kind(pool) == "dynamo"
-    multi = pool.backends > 1
     wait_fleet(TOTAL_BACKENDS, 60)
     imgs = load_images()
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == pool.seed_region))
     gen_deleted = stamped_generation(pool)
 
-    def settle_members(n, timeout=180):
-        """Wait until every Stargate replica counts `n` members of the pool."""
+    def deploy(target: Cluster, relay_copies: bool, wait: bool = True) -> None:
+        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, *(["--wait"] if wait else []),
+             "--timeout", "5m", "-f", write_values(pool.name, pool_values(target, imgs, seed_ip, relay_copies=relay_copies)))
+
+    def settle(timeout=240):
+        """Wait until every Stargate replica holds every relay's control stream and every proxy's tunnel."""
         end = time.monotonic() + timeout
+        relays = tunnels = {}
         while time.monotonic() < end:
-            counts = fleet_metric(metric_extractor("pool_members", pool_id))
-            if all(v == n for v in counts.values()):
+            relays = fleet_metric(relay_members(pool_id))
+            tunnels = fleet_metric(proxy_tunnels(pool_id))
+            if all(v == RELAY_REPLICAS for v in relays.values()) and all(v == pool.backends for v in tunnels.values()):
                 return
             time.sleep(2)
-        raise L2Error(f"pool-withdraw: the pool did not settle at {n} member(s): {counts}")
+        raise L2Error(f"pool-withdraw: the pool did not settle at {RELAY_REPLICAS} relay(s) and {pool.backends} "
+                      f"proxy tunnel(s): relays {relays}, tunnels {tunnels}")
 
-    if scaled:
-        log(f"pool-withdraw: scaling {pool.name} to {pool.backends} replicas")
-        helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait", "--timeout", "5m",
-             "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
-        settle_members(pool.backends)
+    log(f"pool-withdraw: deploying {pool.name} with a declaration per relay replica ({pool.backends} proxy replica(s))")
+    deploy(pool, True)
+    settle()
+    pods = pool_pods(pool)
+    server_ids_ = [server_id(pool, pod) for pod in pods]
+    relay_by_index = {}
+    for p_ in relay_pod_items(pool):
+        relay_by_index[int(p_["metadata"]["labels"]["l2-e2e/relay-index"])] = (p_["metadata"]["name"], p_["metadata"]["uid"])
+    relay_names = [relay_by_index[i][0] for i in range(RELAY_REPLICAS)]
+    relay_uids = {relay_by_index[i][1] for i in range(RELAY_REPLICAS)}
+    pods_before = {pod: pod_uid_and_restarts(pool, pod) for pod in [*pods, *relay_names]}
     problems, evidence, say = [], [], []
-    state = {"rejoined": False, "recreated": False}
-    t_del = t_restore = first_drop = t_window_end = None
-    unready_at, gone_at, withdrawn_at = {}, {}, {}
+    state = {"rejoined": False}
+    t_del = t_restore = first_drop = t_window_end = t_settle = None
+    unready_at, withdrawn_at, relay_withdrawn_at, relay_cause = {}, {}, {}, {}
     status_after = {}
     gens = {}
-    t_settle = None
     with contextlib.ExitStack() as stack:
-        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=metric_extractor("pool_members", pool_id)))
+        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=relay_members_or_gone(pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
         # Placement spreads over both pools, and a load with the gateway's pool hint additionally
         # keeps traffic on this pool until it is withdrawn, so the drop happens under load whatever
-        # the placement draws, and the replicas' serving after a rejoin is observable.
+        # the placement draws, and the proxies' serving after a rejoin is observable.
         hint_cluster = L2_CLUSTERS[0]
         hinted = stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
                                           headers={"x-stargate-last-cluster-id": pool_id}))
@@ -3966,21 +4063,39 @@ def scenario_pool_withdraw(args) -> None:
 
         tracker = stack.enter_context(ReadinessTracker({pod: (lambda pod=pod: probe(pod)) for pod in pods}))
 
-        def withdrew(pod, since):
-            """Whether the replica withdrew since monotonic time `since`: a Pylon replica turns unready,
-            a Dynamo frontend stays ready, so its log says so."""
+        def proxy_withdrew_since(pod, since):
+            """A Pylon replica turns unready when its copy of the declaration is gone; the Dynamo frontend
+            stays ready, so its log says so."""
             if frontend:
                 return proxy_withdrew(pool, pod, time.monotonic() - since + 5)
             return probe(pod) == 503
+
+        def relay_state(i):
+            try:
+                return relay_withdrawn_cause(relay_metrics(pool, relay_names[i]))
+            except L2Error:
+                return None
+
+        def wait_relay_withdrawn(i, since, timeout):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                cause = relay_state(i)
+                if cause:
+                    relay_cause[i] = cause
+                    relay_withdrawn_at[i] = time.monotonic()
+                    return True
+                time.sleep(0.5)
+            return False
 
         def all_ready():
             return all(probe(pod) == 200 for pod in pods)
 
         def wait_rejoined(since, timeout):
-            """Time when every Stargate replica counts every replica a member and every Pod is ready."""
+            """Time when every Stargate replica holds every relay and every proxy tunnel, every proxy is ready."""
             end = time.monotonic() + timeout
             while time.monotonic() < end:
-                if all_ready() and watcher.first(watcher.all_equal(pool.backends), since) is not None:
+                if (all_ready() and watcher.first(watcher.all_equal(RELAY_REPLICAS), since) is not None
+                        and all(v == pool.backends for v in fleet_metric(proxy_tunnels(pool_id)).values())):
                     return time.monotonic()
                 time.sleep(1)
             return None
@@ -3994,193 +4109,157 @@ def scenario_pool_withdraw(args) -> None:
                 raise L2Error(f"pool-withdraw: {pool_id} served nothing before the withdraw")
             # ---- (a) the deletion ----------------------------------------------------------
             t_del = time.monotonic()
-            if multi:
-                # A real kubelet shows each Pod the deletion on its own schedule, 0 to about 60 s
-                # apart; the harness makes the skew deterministic: replica 0 first, the others
-                # WITHDRAW_SKEW_S after it withdrew. Throughout, they still hold the old declaration.
-                patch_declaration(pool, "remove", replicas=[0])
-                log(f"pool-withdraw: declaration of {pool.name} deleted for replica 0 (generation {gen_deleted})")
-                end = time.monotonic() + 240
-                while time.monotonic() < end and not withdrew(pods[0], t_del):
-                    if frontend and pods[0] not in gone_at:
-                        r = kubectl(pool.context, "-n", NAMESPACE, "exec", pods[0], "-c", "frontend", "--", "sh", "-c",
-                                    f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
-                        if r.returncode == 0 and r.stdout.strip() == "gone":
-                            gone_at[pods[0]] = time.monotonic()
-                    time.sleep(0.5)
-                if not withdrew(pods[0], t_del):
-                    raise L2Error("pool-withdraw: replica 0 never withdrew after its declaration was deleted (240 s)")
-                withdrawn_at[pods[0]] = time.monotonic()
-                if probe(pods[0]) == 503:
-                    unready_at[pods[0]] = withdrawn_at[pods[0]]
-                log(f"pool-withdraw: replica 0 withdrew; replica 1 still has the declaration for {WITHDRAW_SKEW_S:.0f}s")
-                time.sleep(WITHDRAW_SKEW_S)
-                patch_declaration(pool, "remove", replicas=range(1, pool.backends))
-            else:
-                patch_declaration(pool, "remove")
-            log(f"pool-withdraw: declaration of {pool.name} deleted (generation {gen_deleted}); waiting for every replica to withdraw")
+            patch_declaration(pool, "remove")                                  # the proxies' copy
+            patch_declaration(pool, "remove", replicas=[0], relays=True)      # relay 0's copy
+            log(f"pool-withdraw: declaration of {pool.name} deleted for the proxies and relay 0 (generation {gen_deleted})")
+            if not wait_relay_withdrawn(0, t_del, 240):
+                raise L2Error("pool-withdraw: relay 0 never withdrew after its declaration was deleted (240 s)")
+            log(f"pool-withdraw: relay 0 withdrew ({relay_cause[0]}); relay 1 still has the declaration for {WITHDRAW_SKEW_S:.0f}s")
+            first_drop = watcher.first(watcher.all_equal(-1), t_del)
+            time.sleep(WITHDRAW_SKEW_S)
+            patch_declaration(pool, "remove", replicas=[1], relays=True)
+            log("pool-withdraw: declaration deleted for relay 1; waiting for it and every proxy to withdraw")
             deadline = time.monotonic() + 240
             while time.monotonic() < deadline:
+                if 1 not in relay_withdrawn_at and relay_state(1):
+                    relay_cause[1] = relay_state(1)
+                    relay_withdrawn_at[1] = time.monotonic()
                 for pod in pods:
                     if pod not in unready_at and probe(pod) == 503:
                         unready_at[pod] = time.monotonic()
-                    if pod not in withdrawn_at and withdrew(pod, t_del):
+                    if pod not in withdrawn_at and proxy_withdrew_since(pod, t_del):
                         withdrawn_at[pod] = time.monotonic()
-                    if frontend and pod not in gone_at:
-                        # the frontend stays ready, so its readiness marks nothing: watch the file itself
-                        r = kubectl(pool.context, "-n", NAMESPACE, "exec", pod, "-c", "frontend", "--", "sh", "-c",
-                                    f"test -f {DECLARATION_PATH} && echo present || echo gone", check=False, timeout=20)
-                        if r.returncode == 0 and r.stdout.strip() == "gone":
-                            gone_at[pod] = time.monotonic()
-                marks = gone_at if frontend else unready_at
                 if first_drop is None:
                     first_drop = watcher.first(watcher.all_equal(-1), t_del)
-                # the full kubelet sync window: until every replica has seen the deletion and withdrew
-                if first_drop is not None and len(marks) == len(pods) and len(withdrawn_at) == len(pods) and (
-                        not frontend or time.monotonic() > first_drop + 15):
+                if 1 in relay_withdrawn_at and len(withdrawn_at) == len(pods) and first_drop is not None:
                     break
                 time.sleep(1)
-            log(f"pool-withdraw: (a) dropped at {(first_drop - t_del) if first_drop else float('nan'):.1f}s; replicas unready at "
+            log(f"pool-withdraw: (a) dropped at {(first_drop - t_del) if first_drop else float('nan'):.1f}s; relays withdrew at "
+                f"{sorted(round(v - t_del, 1) for v in relay_withdrawn_at.values())}s ({relay_cause}); proxies unready at "
                 f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s")
-            # the fence must also hold after the slowest replica withdrew, and nobody redials
-            t_settle = (max(withdrawn_at.values()) if withdrawn_at else time.monotonic()) + 6
+            gens["a_relays"] = (dict(relay_withdrawn_at), dict(relay_cause))
+            # the fence must also hold after the slowest relay and proxy withdrew, and nobody redials
+            t_settle = max([*relay_withdrawn_at.values(), *withdrawn_at.values()], default=time.monotonic()) + 6
             time.sleep(max(5, t_settle + 8 - time.monotonic()))
             t_window_end = time.monotonic()
-            gens["redials"] = redial_lines(stargate_log_text(t_window_end - t_settle + 1), pool_id, server_ids)
+            window_log = stargate_log_text(t_window_end - t_settle + 1)
+            gens["redials"] = redial_lines(window_log, pool_id, server_ids_)
+            gens["announced_after"] = [e for e in parse_pool_log(window_log) if e["event"] == "announced" and e["pool_id"] == pool_id]
             status_after = {pod: probe(pod) for pod in pods}
             t_restore = t_window_end
             # ---- (b) a recreation within the hold ---------------------------------------------
-            if first_drop is not None and len(withdrawn_at) == len(pods):
+            if first_drop is not None and 1 in relay_withdrawn_at and len(withdrawn_at) == len(pods):
                 gen_b = new_generation(pool, floor=gen_deleted)
                 wall_b = int(time.time() * 1000)
                 gens["b"] = (gen_b, wall_b)
                 t_b = time.monotonic()
                 patch_declaration(pool, "add", generation=gen_b)
-                state["recreated"] = True
+                patch_declaration(pool, "add", generation=gen_b, relays=True)
                 log(f"pool-withdraw: (b) declaration recreated at generation {gen_b}")
                 t_rejoin = wait_rejoined(t_b, 240)
                 gens["b_rejoin"] = t_rejoin - t_b if t_rejoin else None
                 if t_rejoin:
                     state["rejoined"] = True
-                    time.sleep(8)  # serve for a while on every replica
-                    gens["b_served"] = {sid: served_since(t_rejoin, sid) for sid in server_ids}
-                    time.sleep(3)  # Stargate's log batches nothing, but give the last lines a moment
-                    gens["b_announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_b + 5),
-                                                             pool_id, gen_b)
-                # ---- (c) a recreation that reaches one replica before the other sees the deletion
+                    time.sleep(8)  # serve for a while on every proxy
+                    gens["b_served"] = {sid: served_since(t_rejoin, sid) for sid in server_ids_}
+                    time.sleep(3)
+                    gens["b_announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_b + 5), pool_id, gen_b)
                 log(f"pool-withdraw: (b) rejoined after {gens['b_rejoin'] or float('nan'):.1f}s" if t_rejoin else
-                    "pool-withdraw: (b) the replicas did not rejoin")
-                if multi and t_rejoin:
+                    "pool-withdraw: (b) the pool did not rejoin")
+                # ---- (c) a recreation that reaches relay 0 before relay 1 sees the deletion
+                if t_rejoin:
                     gen_c = new_generation(pool, floor=gen_b)
                     t_c0 = time.monotonic()
-                    patch_declaration(pool, "add", replicas=[0], generation=gen_c)
+                    patch_declaration(pool, "add", replicas=[0], generation=gen_c, relays=True)
                     t_ann = None
                     end = time.monotonic() + 240
                     while time.monotonic() < end and t_ann is None:
                         got = announced_replicas(stargate_pool_events(time.monotonic() - t_c0 + 5), pool_id, gen_c)
-                        if server_ids[0] in got:
+                        if relay_by_index[0][1] in got:
                             t_ann = time.monotonic()
                         else:
                             time.sleep(1)
                     gens["c"] = (gen_c, t_ann - t_c0 if t_ann else None)
-                    log(f"pool-withdraw: (c) replica 0 announced generation {gen_c}" if t_ann else
-                        f"pool-withdraw: (c) replica 0 never announced generation {gen_c}")
+                    log(f"pool-withdraw: (c) relay 0 announced generation {gen_c}" if t_ann else
+                        f"pool-withdraw: (c) relay 0 never announced generation {gen_c}")
                     if t_ann:
-                        # replica 1 is shown the deletion of N only now: its withdrawal must end only
-                        # members that announced N or lower, not replica 0 at N+1
+                        # relay 1 is shown the deletion of N only now: its withdrawal must end only members
+                        # that announced N or lower, not relay 0 at N+1
                         t_c1 = time.monotonic()
-                        patch_declaration(pool, "remove", replicas=[1])
-                        end = time.monotonic() + 240
-                        t_c1_unready = None
-                        while time.monotonic() < end and t_c1_unready is None:
-                            if withdrew(pods[1], t_c1):
-                                t_c1_unready = time.monotonic()
-                            else:
-                                time.sleep(1)
-                        gens["c_unready"] = t_c1_unready - t_c1 if t_c1_unready else None
-                        log("pool-withdraw: (c) replica 1 saw the deletion and withdrew" if t_c1_unready else
-                            "pool-withdraw: (c) replica 1 never withdrew")
+                        relay_withdrawn_at.pop(1, None)
+                        patch_declaration(pool, "remove", replicas=[1], relays=True)
+                        ok = wait_relay_withdrawn(1, t_c1, 240)
+                        gens["c_withdrawn"] = (relay_withdrawn_at[1] - t_c1) if ok else None
+                        log("pool-withdraw: (c) relay 1 saw the deletion and withdrew" if ok else
+                            "pool-withdraw: (c) relay 1 never withdrew")
                         t_c2 = time.monotonic()
-                        patch_declaration(pool, "add", replicas=[1], generation=gen_c)
+                        patch_declaration(pool, "add", replicas=[1], generation=gen_c, relays=True)
                         t_final = wait_rejoined(t_c2, 240)
                         gens["c_final"] = t_final - t_c2 if t_final else None
                         if t_final:
                             time.sleep(8)
-                            t_c_end = time.monotonic()
-                            gens["c_window"] = (t_ann, t_c_end)
-                            gens["c_served"] = {sid: served_since(t_final, sid) for sid in server_ids}
+                            gens["c_window"] = (t_ann, time.monotonic())
+                            gens["c_served"] = {sid: served_since(t_final, sid) for sid in server_ids_}
                             gens["c_announced"] = announced_replicas(
                                 stargate_pool_events(time.monotonic() - t_c0 + 5), pool_id, gen_c)
         finally:
             with contextlib.suppress(Exception):
-                evidence = withdraw_evidence(pool, pods)
+                evidence = [f"relay {relay_names[i]} cause {relay_cause.get(i)}" for i in range(RELAY_REPLICAS)]
                 for name, v in fleet_metric(lambda port: fence_metrics(http_get(f"http://127.0.0.1:{port}/metrics"))).items():
                     evidence.append(f"stargate {name}: fence {v}")
+                for name, v in fleet_metric(lambda port: withdraw_frames(http_get(f"http://127.0.0.1:{port}/metrics"))).items():
+                    evidence.append(f"stargate {name}: withdraw frames {v}")
             if t_restore is None:
                 t_restore = time.monotonic()
-            if not state["rejoined"]:
-                # No --wait: a withdrawn replica stays unready until it is restarted, so helm would
-                # wait for a Pod that only the restart below brings back. The new generation also
-                # lets a proxy that rejoins on its own do so.
-                new_generation(pool, floor=gens.get("b", (gen_deleted,))[0])
-                helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE,
-                     "--timeout", "3m", "-f", write_values(pool.name, pool_values(pool, imgs, seed_ip)))
-                for pod in pods:
-                    kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=true", timeout=120)
-                t_back = time.monotonic()
-                rejoined = None
-                while time.monotonic() < t_back + 90 and rejoined is None:
-                    rejoined = watcher.first(watcher.all_equal(pool.backends), t_back)
-                    time.sleep(1)
-                state["rejoined"] = rejoined is not None
-        if scaled:
-            # back to the topology's replica count (the removed replica leaves the pool)
-            log(f"pool-withdraw: scaling {pool.name} back to {base.backends} replica(s)")
-            new_generation(pool, floor=gens.get("c", gens.get("b", (gen_deleted,)))[0])
-            with contextlib.suppress(Exception):
-                helm(pool.context, "upgrade", "--install", pool.name, POOL_CHART, "-n", NAMESPACE, "--wait",
-                     "--timeout", "5m", "-f", write_values(pool.name, pool_values(base, imgs, seed_ip)))
+    pods_after = {pod: pod_uid_and_restarts(pool, pod) for pod in pods_before}
+    # back to the topology's deployment (one relay Deployment, a shared declaration); a generation above
+    # everything written so a relay that is still withdrawn rejoins by itself
+    log(f"pool-withdraw: restoring {pool.name}")
+    new_generation(pool, floor=max([gen_deleted, *[g[0] for g in (gens.get("b"), gens.get("c")) if g]]))
+    with contextlib.suppress(Exception):
+        deploy(base, False)
+        pool.backends = base.backends
+        settle()
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
-    first_unready = min(unready_at.values()) if len(unready_at) == len(pods) else None
-    t_file_gone = min(gone_at.values()) if len(gone_at) == len(pods) else None
-    t_unready = (min(unready_at.values()) if unready_at else None) if frontend else first_unready
     after = requests_after_drop(results, first_drop, t_restore)
     stray = [r for r in after if r[5] != other_id]
-    ref_time, ref_what, ref_bound = withdraw_reference(pool_kind(pool), t_unready, t_file_gone)
-    if frontend:
-        say.append(f"pool.json removed at 0s; gone from the Pod at "
-                   f"{(t_file_gone - t_del) if t_file_gone else float('nan'):.1f}s (kubelet volume sync); the frontend's "
-                   f"/health: first 503 {'never' if t_unready is None else f'at {t_unready - t_del:.1f}s'}, "
-                   f"status {list(status_after.values())} after the drop (a withdrawn frontend stays ready)")
-    else:
-        say.append(f"pool.json removed at 0s (generation {gen_deleted}); readiness -> 503 per replica at "
-                   f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s (kubelet volume sync + Pylon's 2 reads)")
-    if multi:
-        say.append(f"(a) replica 1 was shown the deletion {WITHDRAW_SKEW_S:.0f}s after replica 0 withdrew")
-    say.append(f"(a) every replica dropped {pool_id} at {(first_drop - t_del) if first_drop else float('nan'):.1f}s, "
-               f"{(first_drop - ref_time) if first_drop and ref_time else float('nan'):+.1f}s after {ref_what} "
-               f"(bound {ref_bound:.0f}s)")
+    t_unready = min(unready_at.values()) if unready_at else None
+    a_at, a_cause = gens.get("a_relays", (relay_withdrawn_at, relay_cause))
+    say.append(f"pool.json removed at 0s (generation {gen_deleted}) from the proxies and relay 0; relay 0 withdrew "
+               f"{('after %.1fs' % (a_at[0] - t_del)) if 0 in a_at else 'never'} "
+               f"({a_cause.get(0)}); the proxies: "
+               + (f"/health status {list(status_after.values())} after the drop (a withdrawn frontend stays ready), "
+                  f"withdrew at {sorted(round(v - t_del, 1) for v in withdrawn_at.values())}s (log)" if frontend else
+                  f"readiness 503 at {sorted(round(v - t_del, 1) for v in unready_at.values())}s"))
+    say.append(f"(a) relay 1 was shown the deletion {WITHDRAW_SKEW_S:.0f}s after relay 0 withdrew; it withdrew at "
+               f"{(a_at[1] - t_del) if 1 in a_at else float('nan'):.1f}s ({a_cause.get(1)}: it was refused by the "
+               f"tombstone before its own deletion arrived, or read the deletion first)")
+    w0 = a_at.get(0)
+    say.append(f"(a) every Stargate replica dropped {pool_id} at {(first_drop - t_del) if first_drop else float('nan'):.1f}s, "
+               f"{(first_drop - w0) if first_drop and w0 else float('nan'):+.1f}s after relay 0 withdrew (bound {WITHDRAW_BOUND_S:.0f}s)")
     if first_drop is not None and t_window_end is not None:
         gap = sampling_gaps(watcher.samples, first_drop, t_window_end)
         back = readmissions(watcher.samples, first_drop, t_window_end)
         n = len([1 for t, _ in watcher.samples if first_drop <= t <= t_window_end])
-        say.append(f"(a) routing state sampled {n} times over {t_window_end - first_drop:.1f}s after the drop (longest gap "
+        say.append(f"(a) relay membership sampled {n} times over {t_window_end - first_drop:.1f}s after the drop (longest gap "
                    f"{gap:.2f}s), re-admitted: {back[:3] if back else 'never'}")
         redials = gens.get("redials") or []
-        say.append(f"(a) after every replica withdrew (+{t_window_end - t_settle:.0f}s window): Stargate logged "
-                   f"{len(redials)} connection(s) of the pool's proxies")
-        if redials:
-            problems.append(f"a proxy redialed or re-announced after the pool was withdrawn, before a higher generation: "
-                            f"{len(redials)} Stargate log line(s), e.g. {redials[0]}")
+        announced_after = gens.get("announced_after") or []
+        say.append(f"(a) after every relay and proxy withdrew (+{t_window_end - t_settle:.0f}s window): Stargate logged "
+                   f"{len(redials)} proxy connection(s) and {len(announced_after)} announcement(s) of the pool")
+        if redials or announced_after:
+            problems.append(f"the pool was announced or a proxy redialed after the withdrawal, before a higher generation: "
+                            f"{len(redials)} connection line(s), {len(announced_after)} announcement(s), e.g. "
+                            f"{(redials or announced_after)[0]}")
         if gap > SAMPLE_BOUND_S:
-            problems.append(f"the routing state was sampled with a {gap:.2f}s gap (bound {SAMPLE_BOUND_S}s), "
+            problems.append(f"the relay membership was sampled with a {gap:.2f}s gap (bound {SAMPLE_BOUND_S}s), "
                             "so 'stays gone' is not shown")
         if back:
             problems.append(f"the pool was re-admitted after it left every Stargate replica: first at +{back[0][0]}s, "
-                            f"{len(back)} sample(s), e.g. {back[0][1]} (the fence did not hold while the slower "
-                            f"replica's Pod still had the declaration; replicas unready at "
-                            f"{sorted(round(v - t_del, 1) for v in unready_at.values())}s)")
+                            f"{len(back)} sample(s), e.g. {back[0][1]} (the fence did not hold while relay 1 still "
+                            f"had the declaration; relays withdrew at "
+                            f"{sorted(round(v - t_del, 1) for v in relay_withdrawn_at.values())}s)")
     if "b" in gens:
         gen_b, wall_b = gens["b"]
         say.append(f"(b) recreated at generation {gen_b} (deleted {gen_deleted}; wall clock {wall_b}); rejoined without a restart "
@@ -4191,64 +4270,64 @@ def scenario_pool_withdraw(args) -> None:
         if abs(gen_b - wall_b) > 2000:
             problems.append(f"(b) the generation {gen_b} is not the creation time (wall clock {wall_b})")
         if gens.get("b_rejoin") is None:
-            problems.append("(b) the replicas did not all rejoin within 240 s of the recreation (no restart)")
+            problems.append("(b) the relays and proxies did not all rejoin within 240 s of the recreation (no restart)")
         else:
             if any(v < 2 for v in (gens.get("b_served") or {}).values()) or not gens.get("b_served"):
-                problems.append(f"(b) not every replica served after the rejoin: {gens.get('b_served')}")
-            if (gens.get("b_announced") or set()) != set(server_ids):
+                problems.append(f"(b) not every proxy served after the rejoin: {gens.get('b_served')}")
+            if (gens.get("b_announced") or set()) != relay_uids:
                 problems.append(f"(b) Stargate logged announcements at generation {gen_b} for "
-                                f"{sorted(gens.get('b_announced') or [])}, expected {server_ids}")
+                                f"{sorted(gens.get('b_announced') or [])}, expected the relays {sorted(relay_uids)}")
     else:
-        problems.append("(b) the declaration was not recreated (the deletion did not reach every replica)")
+        problems.append("(b) the declaration was not recreated (the deletion did not reach every relay and proxy)")
     if "c" in gens:
         gen_c, t_ann_s = gens["c"]
-        say.append(f"(c) replica 0 given generation {gen_c} (announced at Stargate {t_ann_s or float('nan'):.1f}s later); "
-                   f"replica 1 shown the deletion of {gen_b} and unready after {gens.get('c_unready') or float('nan'):.1f}s, "
-                   f"then {gen_c}: both routable again after {gens.get('c_final') or float('nan'):.1f}s; "
+        say.append(f"(c) relay 0 given generation {gen_c} (announced at Stargate {t_ann_s or float('nan'):.1f}s later); "
+                   f"relay 1 shown the deletion of {gen_b} and withdrew after {gens.get('c_withdrawn') or float('nan'):.1f}s "
+                   f"({relay_cause.get(1)}), then {gen_c}: both routable again after {gens.get('c_final') or float('nan'):.1f}s; "
                    f"served {gens.get('c_served')}; announced at it: {sorted(gens.get('c_announced') or [])}")
         if "c_window" in gens:
             windows = unroutable_windows(watcher.samples, *gens["c_window"])
-            say.append(f"(c) unroutable windows on any Stargate replica from the announcement of {gen_c} to the end: "
-                       f"{windows or 'none'} (bound {UNROUTABLE_BOUND_S}s)")
             t_c0w, t_c_endw = gens["c_window"]
             c_failed = [r for r in results if t_c0w <= r[0] <= t_c_endw and not r[1]]
-            c_503 = [r for r in c_failed if r[2] == 503]
             ready_windows = status_windows(tracker.samples, t_c0w, t_c_endw)
-            say.append(f"(c) 503 windows: client requests failed {len(c_failed)} (503: {len(c_503)}"
-                       + (f", {round(c_503[0][0] - t_c0w, 1)}..{round(c_503[-1][0] - t_c0w, 1)}s" if c_503 else "")
-                       + f"); readiness not 200 per replica: {ready_windows or 'none'}; unroutable on Stargate: "
-                       f"{[(a, b) for a, b, _ in windows] or 'none'}")
+            say.append(f"(c) unroutable windows on any Stargate replica from the announcement of {gen_c} to the end: "
+                       f"{windows or 'none'} (bound {UNROUTABLE_BOUND_S}s); client requests failed {len(c_failed)}; "
+                       f"readiness not 200 per proxy: {ready_windows or 'none'}")
             for first_bad, last_bad, bound in windows:
                 if bound > UNROUTABLE_BOUND_S:
                     problems.append(f"(c) the pool was unroutable for up to {bound}s ({first_bad}..{last_bad}s) after "
-                                    f"replica 0 announced {gen_c}; one heartbeat is {HEARTBEAT_S}s")
+                                    f"relay 0 announced {gen_c}; one heartbeat is {HEARTBEAT_S}s")
             if any(v < 2 for v in (gens.get("c_served") or {}).values()) or not gens.get("c_served"):
-                problems.append(f"(c) not every replica served at the end: {gens.get('c_served')}")
-            if (gens.get("c_announced") or set()) != set(server_ids):
+                problems.append(f"(c) not every proxy served at the end: {gens.get('c_served')}")
+            if (gens.get("c_announced") or set()) != relay_uids:
                 problems.append(f"(c) Stargate logged announcements at generation {gen_c} for "
-                                f"{sorted(gens.get('c_announced') or [])}, expected {server_ids}")
+                                f"{sorted(gens.get('c_announced') or [])}, expected the relays {sorted(relay_uids)}")
         else:
-            problems.append("(c) the replicas did not both rejoin at the new generation within 240 s")
+            problems.append("(c) the relays did not both rejoin at the new generation within 240 s")
         if t_ann_s is None:
-            problems.append(f"(c) Stargate never logged replica 0's announcement at {gen_c}")
-    elif multi and "b" in gens and state["rejoined"] and gens.get("b_rejoin") is not None:
+            problems.append(f"(c) Stargate never logged relay 0's announcement at {gen_c}")
+    elif "b" in gens and state["rejoined"]:
         problems.append("(c) was not run")
     say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the recreation): "
                f"{len(after)} requests, {len(after) - len(stray)} on {other_id}; pool restored and rejoined: {state['rejoined']}")
+    say.append(f"relay and proxy Pods (UID, restarts) unchanged through the scenario: {pods_before == pods_after}")
     for line in say:
         print(f"  {line}")
-    unready = withdraw_unready_problem(pool_kind(pool), t_unready)
-    if unready:
-        problems.append(unready)
+    if pods_before != pods_after:
+        problems.append(f"a Pod was replaced or restarted: {pods_before} -> {pods_after}")
+    if not frontend:
+        unready = withdraw_unready_problem("pylon", t_unready)
+        if unready:
+            problems.append(unready)
+        if len(unready_at) != len(pods):
+            problems.append(f"only {len(unready_at)} of {len(pods)} Pylon replicas turned unready after their declaration was deleted")
+    elif any(v != 200 for v in status_after.values()):
+        problems.append(f"the Dynamo frontend's /health was {status_after} after the withdraw, expected 200 (sticky readiness)")
     if first_drop is None:
         problems.append(f"{pool_id} was not dropped by every Stargate replica within 240 s")
-    if ref_time is None and first_drop is not None:
-        problems.append(f"no reference time for the withdraw lag: {ref_what} was never observed")
-    lag = withdraw_lag_problem(ref_time, first_drop, ref_bound, ref_what)
-    if lag:
-        problems.append(lag)
-    if frontend and any(v != 200 for v in status_after.values()):
-        problems.append(f"the Dynamo frontend's /health was {status_after} after the withdraw, expected 200 (sticky readiness)")
+    if first_drop is not None and w0 is not None and first_drop - w0 > WITHDRAW_BOUND_S:
+        problems.append(f"the pool stayed {first_drop - w0:.0f}s after relay 0 withdrew (bound {WITHDRAW_BOUND_S:.0f}s: "
+                        "a withdraw removes it at once, the 30 s lease must not be what drops it)")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
     if failed:
@@ -4258,7 +4337,6 @@ def scenario_pool_withdraw(args) -> None:
     if not state["rejoined"]:
         problems.append("the pool did not rejoin after the restore")
     if problems:
-        # evidence: where the stray requests went, what each Stargate replica counted, and the logs
         by = {}
         for r in stray:
             by.setdefault((r[5], r[3]), []).append(round(r[0] - t_del, 1))
@@ -4267,13 +4345,22 @@ def scenario_pool_withdraw(args) -> None:
         for line in evidence:
             print(f"  evidence: {line}")
         for rel, snap in membership_changes(watcher.samples, t_del)[:40]:
-            print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
+            print(f"  relay members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
         for p_ in problems:
             print("FAIL", p_)
         raise L2Error("pool-withdraw: " + "; ".join(problems[:3]))
     for line in evidence:
         print(f"  evidence: {line}")
     log("scenario pool-withdraw PASSED")
+
+
+def pod_uid_and_restarts(c: Cluster, pod: str) -> tuple:
+    """(UID, sum of container restart counts) of a Pod, None while it does not exist."""
+    r = kubectl(c.context, "-n", NAMESPACE, "get", "pod", pod, "-o", "json", check=False)
+    if r.returncode != 0:
+        return None
+    info = json.loads(r.stdout)
+    return (info["metadata"]["uid"], sum(cs.get("restartCount", 0) for cs in info["status"].get("containerStatuses", [])))
 
 
 def scenario_stateful(args) -> None:
@@ -5923,7 +6010,7 @@ DRAIN_LOG_MARKERS = ("L2 pool drain started", "L2 pool drain changed", "L2 pool 
 
 
 def drain_log_lines(text: str) -> list:
-    """The lines of a proxy log (pool-link's role logs them at info) that say the pool's drain
+    """The lines of a relay log (pool-link's relay logs them at info) that say the pool's drain
     started, changed or ended, without terminal colours."""
     return [line.strip() for line in ANSI_RE.sub("", text or "").splitlines()
             if any(marker in line for marker in DRAIN_LOG_MARKERS)]
@@ -5937,12 +6024,13 @@ def proxy_container(pool: Cluster) -> str:
     return "main" if operators_mode() else "frontend"
 
 
-def proxy_drain_events(pool: Cluster, since_s: float) -> dict:
-    """{pod: drain log lines} of every proxy Pod of `pool` over the last `since_s` seconds."""
-    container = proxy_container(pool)
+def relay_drain_events(pool: Cluster, since_s: float) -> dict:
+    """{relay pod: drain log lines} of every relay Pod of `pool` over the last `since_s` seconds. Since
+    wire protocol 4 Stargate sends its `drain` frames to the relay's control streams (D-SG-23, D-PRL-09):
+    the relay logs the pool's drain and reports the models as draining; the proxies take no part."""
     out = {}
-    for pod in pool_pods(pool):
-        r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, "-c", container, f"--since={max(1, int(since_s))}s",
+    for pod in relay_pods(pool):
+        r = kubectl(pool.context, "-n", NAMESPACE, "logs", pod, f"--since={max(1, int(since_s))}s",
                     check=False, timeout=60)
         out[pod] = drain_log_lines(r.stdout)
     return out
@@ -6446,8 +6534,9 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
     (d) the long streams complete (a drain never cuts an in-flight request), the pool's row is
     draining and `complete` follows its rule (in_flight 0 or the deadline passed), and it is
     complete after the deadline; the metrics show the entry in force and one pool draining; every
-    replica sent at least as many `drain` frames as the pool has members after the apply and again
-    after the delete, and every proxy logged the start and the end of the drain;
+    replica sent at least as many `drain` frames as the pool has relay members after the apply and again
+    after the delete, and every relay logged the start and the end of the drain (the proxies take no
+    part since wire protocol 4);
     (e) deleting the entry ends the drain on every replica within 10 s and new conversations land on
     the pool again within DRAIN_RETURN_BOUND_S (15 s).
     The `drain-deadline` scenario is this one with a deadline of 5 s, shorter than the long streams;
@@ -6548,7 +6637,7 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
         for c, pod, _ in entries:
             k = f"{c.name}/{pod}"
             frames2[k] = wait_frames(c, pod, frames_pre[k] + members[k], 10)
-        proxy_logs = proxy_drain_events(pylon, time.monotonic() - t_scenario + 5)
+        proxy_logs = relay_drain_events(pylon, time.monotonic() - t_scenario + 5)
         results = [list(l.results) for l in loads]
         records = list(turns.records)
         samples = list(sampler.samples)
@@ -6637,7 +6726,7 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
     # the drain frame and the proxy's own view of it
     sent = {k: (frames1[k] - frames0[k]) if frames1[k] is not None else None for k in keys}
     sent_end = {k: (frames2[k] - frames_pre[k]) if frames2[k] is not None else None for k in keys}
-    print(f"  drain frames sent to the pool's proxies, per replica (the pool has {members} members in its view): "
+    print(f"  drain frames sent to the pool's relays, per replica (the pool has {members} relay members in its view): "
           f"{sent} after the apply, {sent_end} after the delete; "
           f"drained capacity share of {MODEL}: { {k: (m or {}).get('drained_capacity_share') for k, m in impact.items()} }")
     for k in keys:
@@ -6648,14 +6737,14 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
                             "(the pool stops draining)")
     started = {pod: [l for l in lines if "started" in l] for pod, lines in proxy_logs.items()}
     ended = {pod: [l for l in lines if "ended" in l] for pod, lines in proxy_logs.items()}
-    print(f"  the pool's proxies logged: drain started on {sorted(p for p, l in started.items() if l)}, "
+    print(f"  the pool's relays logged: drain started on {sorted(p for p, l in started.items() if l)}, "
           f"ended on {sorted(p for p, l in ended.items() if l)}, of {sorted(proxy_logs)}")
     if any(proxy_logs.values()):
         for pod in proxy_logs:
             if not started[pod] or not ended[pod]:
-                problems.append(f"proxy {pod} did not log both the start and the end of the pool drain: {proxy_logs[pod]}")
+                problems.append(f"relay {pod} did not log both the start and the end of the pool drain: {proxy_logs[pod]}")
     else:
-        problems.append("no proxy of the pool logged a drain (the proxies did not follow Stargate's drain frame, "
+        problems.append("no relay of the pool logged a drain (the relays did not follow Stargate's drain frame, "
                         "or their logs could not be read)")
     # (e) the pool returns
     returned = {}

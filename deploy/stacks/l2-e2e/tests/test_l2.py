@@ -1793,6 +1793,9 @@ class OperatorModeTest(unittest.TestCase):
         self.assertEqual(v["l2"]["discoverySeed"], "http://172.18.0.7:50071")
         self.assertEqual((v["l2"]["caConfigMap"], v["l2"]["inputTPSCapacity"]), ("l2-ca", 1000))
         self.assertNotIn("seeds", v["l2"])
+        # D-PXY-15: the relay verifies the feed against the harness's feed CA; production checks off (http seed)
+        self.assertEqual((v["l2"]["feedCAConfigMap"], v["l2"]["productionConfigCheck"]), ("l2-feed-ca", False))
+        self.assertNotIn("feedTLSInsecure", v["l2"])
         self.assertEqual(fixed["l2"]["seeds"], ["172.18.0.4:50072=a.router"])
         self.assertNotIn("discoverySeed", fixed["l2"])
         self.assertEqual(fixed["transport"]["replicas"], 3)
@@ -1804,6 +1807,8 @@ class OperatorModeTest(unittest.TestCase):
         self.assertEqual(v["l2"]["discoverySeed"], "http://172.18.0.4:50071")
         self.assertEqual(v["discoveryBackend"], "kubernetes")
         self.assertEqual(v["controllerManager"]["manager"]["image"]["tag"], "d2")
+        self.assertIs(v["l2"]["productionConfigCheck"], False)   # the harness's seed is plaintext http
+        self.assertNotIn("insecure", v["l2"].get("feed", {}))     # the feed is verified: the CA comes by --set-file
 
     def test_split_ref_reads_tags_and_digests(self):
         self.assertEqual(l2.split_ref("reg:5000/x@sha256:abc"), ("reg:5000/x", "sha256:abc"))

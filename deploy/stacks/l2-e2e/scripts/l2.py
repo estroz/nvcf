@@ -143,6 +143,7 @@ OPERATOR_REPOS = (PYLON_OPERATOR_REPO, DYNAMO_OPERATOR_REPO)
 PYLON_OPERATOR_NS = "pylon-operator"
 DYNAMO_OPERATOR_NS = "dynamo-system"
 OPERATOR_CA_CONFIGMAP = "l2-ca"
+OPERATOR_FEED_CA_CONFIGMAP = "l2-feed-ca"
 ROUTING_KEY_LABEL = "l2.nvidia.com/routing-key"
 L2_FINALIZER = "l2.nvidia.com/pool"
 # Owner resource names are the cluster names, so the identities the operators choose are
@@ -1719,7 +1720,11 @@ def pylon_operator_values(c: Cluster, imgs: dict, seed: str | None = None, seeds
     op_repo, op_tag = split_ref(imgs[PYLON_OPERATOR_REPO])
     py_repo, py_tag = split_ref(imgs["pylon"])
     seed_ip = node_ip(next(x for x in L2_CLUSTERS if x.region == c.seed_region))
-    l2 = {"caConfigMap": OPERATOR_CA_CONFIGMAP, "inputTPSCapacity": 1000, "allowedFeatures": []}
+    l2 = {"caConfigMap": OPERATOR_CA_CONFIGMAP, "inputTPSCapacity": 1000, "allowedFeatures": [],
+          # D-PXY-15: the relay verifies the Pylons' feed certificates (Secrets pylon-<ep>-l2-feed-tls, made
+          # by the harness) against the feed CA; the production configuration check stays off because the
+          # harness's seed is plaintext http (no TLS terminator locally)
+          "feedCAConfigMap": OPERATOR_FEED_CA_CONFIGMAP, "productionConfigCheck": False, "feedNetworkPolicy": True}
     if seeds:
         l2["seeds"] = seeds
     else:
@@ -1736,6 +1741,9 @@ def install_pylon_operator(c: Cluster, imgs: dict, **kw) -> None:
     kubectl(c.context, "create", "namespace", PYLON_OPERATOR_NS, check=False)
     apply_manifest(c.context, ["-n", PYLON_OPERATOR_NS, "create", "configmap", OPERATOR_CA_CONFIGMAP,
                                f"--from-file=ca.crt={STATE_DIR / 'ca.crt'}"])
+    ensure_feed_pki()
+    apply_manifest(c.context, ["-n", PYLON_OPERATOR_NS, "create", "configmap", OPERATOR_FEED_CA_CONFIGMAP,
+                               f"--from-file=ca.crt={STATE_DIR / 'feed-ca.crt'}"])
     helm(c.context, "upgrade", "--install", "pylon-operator", PYLON_OPERATOR_CHART, "-n", PYLON_OPERATOR_NS,
          "--wait", "--timeout", "3m", "-f", write_values(f"{c.name}-pylon-operator",
                                                           pylon_operator_values(c, imgs, **kw)))
@@ -1752,7 +1760,9 @@ def dynamo_operator_values(c: Cluster, imgs: dict, seed: str | None = None) -> d
             "resources": {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}}}},
         "l2": {"discoverySeed": seed or f"http://{seed_ip}:50071", "clusterID": c.name,
                "defaultInputTPSCapacity": "1000", "allowedFeatures": [],
-               "withdrawalTimeout": "2m", "statusInterval": "5s"},
+               "withdrawalTimeout": "2m", "statusInterval": "5s",
+               # D-PXY-15: the feed CA arrives as --set-file l2.feed.caBundle; production checks off (http seed)
+               "productionConfigCheck": False, "feed": {"networkPolicy": True}},
         "metricsService": {"enabled": False},
     }
 
@@ -1762,6 +1772,7 @@ def install_dynamo_operator(c: Cluster, imgs: dict, **kw) -> None:
     chart = DYNAMO_SRC / "deploy/helm/charts/platform/components/operator"
     helm(c.context, "upgrade", "--install", "dynamo-operator", chart, "-n", DYNAMO_OPERATOR_NS,
          "--wait", "--timeout", "5m", "--set-file", f"l2.tls.caBundle={STATE_DIR / 'ca.crt'}",
+         "--set-file", f"l2.feed.caBundle={STATE_DIR / 'feed-ca.crt'}",
          "-f", write_values(f"{c.name}-dynamo-operator", dynamo_operator_values(c, imgs, **kw)))
 
 
@@ -5002,7 +5013,7 @@ def scenario_op_tuning(args) -> None:
         gen0 = state0.get("generation")
         before = track.snapshot()
         weight = 50
-        with FleetWatcher(extract=metric_extractor("pool_members", pool_id)) as watcher, track:
+        with FleetWatcher(extract=relay_members(pool_id)) as watcher, track:
             time.sleep(2)
             t0 = time.monotonic()
             wall0 = time.time()
@@ -5035,15 +5046,15 @@ def scenario_op_tuning(args) -> None:
                     time.sleep(4)
         after = track.snapshot()
         state1 = owner_state(pool)
-        dip = never_below(watcher.samples, [k for k in watcher.samples[-1][1]], pool.backends, t0, 3) \
+        dip = never_below(watcher.samples, [k for k in watcher.samples[-1][1]], RELAY_REPLICAS, t0, 3) \
             if watcher.samples else None
         print(f"  {pool.name}: weight {weight} in pool.json after {t_decl if t_decl is not None else float('nan'):.1f}s, "
               f"logged by Stargate for {len(got)}/{len(ids)} replicas after "
               f"{t_stargate if t_stargate is not None else float('nan'):.1f}s; removed again, logged for "
               f"{len(back)}/{len(ids)} after {t_back if t_back is not None else float('nan'):.1f}s")
         print(f"    Pods unchanged (UID and restarts): {pods_unchanged(before, after)}; generation {gen0} -> "
-              f"{state1.get('generation')}; conditions during: {cond_text(conds_mid)}; members never below "
-              f"{pool.backends}: {dip is None}")
+              f"{state1.get('generation')}; conditions during: {cond_text(conds_mid)}; relay members never below "
+              f"{RELAY_REPLICAS}: {dip is None}")
         if t_decl is None:
             problems.append(f"{pool.name}: pool.json did not carry weight {weight} within 60 s")
         if not ids <= got:
@@ -5055,7 +5066,7 @@ def scenario_op_tuning(args) -> None:
         if state1.get("generation") != gen0:
             problems.append(f"{pool.name}: the generation changed on a tuning change: {gen0} -> {state1.get('generation')}")
         if dip:
-            problems.append(f"{pool.name}: members dipped during the tuning change: {dip}")
+            problems.append(f"{pool.name}: relay members dipped during the tuning change: {dip}")
         if conds_mid.get("L2Routable", ("",))[0] == "False":
             problems.append(f"{pool.name}: L2Routable turned False during the tuning change")
     if problems:
@@ -5124,7 +5135,7 @@ def pool_withdraw_operator_once(args) -> None:
     conds_during, finalizers_seen, cm_kept = {}, None, None
     restore = {}
     with contextlib.ExitStack() as stack:
-        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=metric_extractor("pool_members", pool_id)))
+        watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=relay_members_or_gone(pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
         hint_cluster = L2_CLUSTERS[0]
         hinted = stack.enter_context(Load(hint_cluster.context, expect_replicas(hint_cluster)[1 % hint_cluster.replicas],
@@ -5219,7 +5230,7 @@ def pool_withdraw_operator_once(args) -> None:
             t_rejoin = None
             end = time.monotonic() + OP_WITHDRAW_BOUND_S
             while time.monotonic() < end and t_rejoin is None:
-                t_rejoin = watcher.first(watcher.all_equal(pool.backends), t_restore)
+                t_rejoin = watcher.first(watcher.all_equal(RELAY_REPLICAS), t_restore)
                 time.sleep(1)
             restore["rejoin"] = (t_rejoin - t_restore) if t_rejoin else None
             wall_rejoin = wall_restore + (t_rejoin - t_restore) if t_rejoin else time.time()
@@ -5266,7 +5277,7 @@ def pool_withdraw_operator_once(args) -> None:
                 while time.monotonic() < end:
                     restore["announced"] = announced_replicas(stargate_pool_events(time.monotonic() - t_restore + 5),
                                                               pool_id, gen1)
-                    if set(restore["ids"].values()) <= restore["announced"]:
+                    if set(relay_ids(pool).values()) <= restore["announced"]:
                         break
                     time.sleep(3)
             restore["events"] = [e for e in owner_events(pool) if e["time"] >= wall_del - 2]
@@ -5314,7 +5325,7 @@ def pool_withdraw_operator_once(args) -> None:
     say.append(f"stays gone: {len([1 for t, _ in watcher.samples if t_drop <= t <= t_stay_end])} samples over "
                f"{t_stay_end - t_drop:.1f}s (longest gap {gap:.2f}s), re-admitted {back[:2] if back else 'never'}; proxy "
                f"connections logged by Stargate after the drop: {len(redials)}")
-    say.append(f"re-declared: generation {gen0} -> {gen1}; rejoined (every Stargate replica counts {pool.backends}) after "
+    say.append(f"re-declared: generation {gen0} -> {gen1}; rejoined (every Stargate replica counts {RELAY_REPLICAS} relay members) after "
                f"{restore.get('rejoin') if restore.get('rejoin') is not None else float('nan'):.1f}s; the pool served "
                f"{restore.get('served')} hinted request(s) after (the fifth after {restore.get('first_served') or float('nan'):.1f}s); announced at the new generation by "
                f"{len(restore.get('announced') or [])} replica(s); pool.json {json.dumps(restore.get('decl'), sort_keys=True)}; "
@@ -5441,23 +5452,28 @@ def set_registry(c: Cluster, doc: dict) -> None:
 
 
 def restart_pool_pods(c: Cluster) -> list:
-    """Delete the pool's proxy Pods; returns their names."""
-    old = pool_pods(c)
+    """Delete the pool's proxy Pods and its relay Pods (the relay holds the control streams that a registry
+    change judges, the proxies the tunnels); returns their names."""
+    old = [*pool_pods(c), *relay_pods(c)]
     for pod in old:
         kubectl(c.context, "-n", NAMESPACE, "delete", "pod", pod, "--wait=false", check=False)
     return old
 
 
 def wait_pods_replaced(c: Cluster, old: list, timeout: float = 240) -> None:
-    """Wait until none of `old` runs any more and the pool has all its proxy Pods Ready again."""
+    """Wait until none of `old` runs any more and the pool has all its proxy Pods and its relay Pods Ready again."""
     end = time.monotonic() + timeout
+    is_ready = lambda p: any(x["type"] == "Ready" and x["status"] == "True" for x in p["status"].get("conditions", []))  # noqa: E731
     while time.monotonic() < end:
         items = [p for p in pool_pod_items(c)]
-        ready = [p for p in items if any(x["type"] == "Ready" and x["status"] == "True" for x in p["status"].get("conditions", []))]
-        if len(ready) == c.backends and not {p["metadata"]["name"] for p in items} & set(old):
+        relays = [p for p in relay_pod_items(c)]
+        ready = [p for p in items if is_ready(p)]
+        relays_ready = [p for p in relays if is_ready(p)]
+        names = {p["metadata"]["name"] for p in [*items, *relays]}
+        if len(ready) == c.backends and len(relays_ready) == RELAY_REPLICAS and not names & set(old):
             return
         time.sleep(2)
-    raise L2Error(f"{c.name}: the proxy Pods were not replaced and Ready within {timeout:.0f}s")
+    raise L2Error(f"{c.name}: the proxy and relay Pods were not replaced and Ready within {timeout:.0f}s")
 
 
 def scenario_op_partial(args) -> None:
@@ -5539,8 +5555,8 @@ def scenario_op_partial(args) -> None:
     wait_fleet(TOTAL_BACKENDS, 120)
     for c in pools:
         counts = fleet_metric(metric_extractor("pool_members", pool_identity(c)))
-        if any(v != c.backends for v in counts.values()):
-            problems.append(f"{c.name}: after the restore not every Stargate replica counts {c.backends} members: {counts}")
+        if any(v != RELAY_REPLICAS for v in counts.values()):
+            problems.append(f"{c.name}: after the restore not every Stargate replica counts {RELAY_REPLICAS} relay members: {counts}")
     if problems:
         for p_ in problems:
             print("FAIL", p_)
@@ -5566,7 +5582,7 @@ def scenario_op_frontend_start(args) -> None:
     sa0 = pool_sa_uid(pool)
     timeline, problems = [], []
     track = PodTrack(pool)
-    with FleetWatcher(interval=0.2, extract=metric_extractor("pool_members", pool_id)) as watcher:
+    with FleetWatcher(interval=0.2, extract=relay_members_or_gone(pool_id)) as watcher:
         try:
             t0 = time.monotonic()
             label_namespace(pool, None)
@@ -5596,7 +5612,7 @@ def scenario_op_frontend_start(args) -> None:
         t1 = time.monotonic()
         back = None
         while time.monotonic() < t1 + 150 and back is None:
-            back = watcher.first(watcher.all_equal(pool.backends), t1)
+            back = watcher.first(watcher.all_equal(RELAY_REPLICAS), t1)
             time.sleep(2)
         stuck = None
         if back is None:
@@ -5606,7 +5622,7 @@ def scenario_op_frontend_start(args) -> None:
                 kubectl(pool.context, "-n", NAMESPACE, "delete", "pod", entry[0], "--wait=false", check=False)
             t2 = time.monotonic()
             while time.monotonic() < t2 + 240 and back is None:
-                back = watcher.first(watcher.all_equal(pool.backends), t2)
+                back = watcher.first(watcher.all_equal(RELAY_REPLICAS), t2)
                 time.sleep(2)
         # the end state: the rollout (a re-wired frontend replaces the plain one) must finish, all Ready
         end = time.monotonic() + 180

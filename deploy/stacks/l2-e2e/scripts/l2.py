@@ -4684,7 +4684,9 @@ def scenario_coverage(args) -> None:
     coverage grace (10 s after the pool joined), reports 2 within 75 s of the join (about 30 s) and
     `/debug/state` names exactly the other two replicas; on those two replicas, which hold the
     proxies' tunnels and no announcement, the pool is a `tunnels_without_announcement` split (the
-    split grace is the coverage grace plus a lease, 60 s) and is not routed there. Then restores the
+    split grace is the coverage grace plus a lease, 60 s) while it stays routable there on its lease, which the
+    proxies' live tunnels renew (pool-hint requests through those replicas are served by it: the rule of a relay
+    outage; a pool that was never announced is not routed, that is `join-rule`). Then restores the
     discovery seed and expects the relays to reach every listed replica again and coverage to clear:
     the gauge present at 0, a relay member on every replica, `reached == listed`, no split.
     """
@@ -4784,15 +4786,18 @@ def scenario_coverage(args) -> None:
             members_here = metric_series(body, "pool_members").get(pool_id, 0)
             if members_here:
                 problems.append(f"{pod}: {members_here} relay member(s), expected none")
-            # not routed there: a pool-hint request through that replica is never served by the pool
+            # The pool was a member here before the relays moved, so its live tunnels renew its lease (D-SG-08): it
+            # stays routable on this replica although no relay announces it (the same rule as a relay outage; only
+            # a pool that was never announced is not routed, see join-rule). Pool-hint requests through it show that.
             with forward(c.context, pod, [8000]) as ports:
+                served_here = 0
                 for i in range(6):
                     r = chat(ports[8000], f"cov-{uuid.uuid4().hex[:8]}", affinity=f"cov-{uuid.uuid4().hex}",
                              messages=first_turn(f"coverage {uuid.uuid4().hex}"),
                              headers={"x-stargate-last-cluster-id": pool_id})
-                    if r["headers"].get("x-stargate-cluster-id") == pool_id:
-                        problems.append(f"{pod}: a pool-hint request was served by {pool_id}, which has no announcement there")
-                        break
+                    served_here += r["headers"].get("x-stargate-cluster-id") == pool_id and chat_ok(r)
+            if served_here < 1:
+                problems.append(f"{pod}: no pool-hint request was served by {pool_id}, although its tunnels hold its lease there")
     finally:
         if operators_mode():
             install_pylon_operator(pool, imgs)

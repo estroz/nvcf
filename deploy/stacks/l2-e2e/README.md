@@ -545,12 +545,15 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
   fixed ones) while the proxies still follow the list and dial all three. Asserts on the replica the relays reach:
   `stargate_pool_coverage_missing_stargates` stays 0 inside the grace (10 s after the join), becomes 2 within 75 s (about 30 s)
   and `/debug/state` names exactly the other two replicas; on those two, which hold the proxies' tunnels and no announcement,
-  the pool is a `tunnels_without_announcement` split after the split grace (coverage grace plus a lease, 60 s; chart mode).
+  the pool is a `tunnels_without_announcement` split after the split grace (coverage grace plus a lease, 60 s; chart mode) while
+  it stays routable there on its lease, which the proxies' live tunnels renew (pool-hint requests through those replicas are served by
+  it: the relay-outage rule; only a pool that was never announced is not routed, see `join-rule`).
   Then the discovery seed is restored and coverage clears: the gauge present at 0, a relay member on every replica, `/debug/state`
   shows every listed replica reached, no split.
 
 `drain` and `pool-join` run in both modes (on the L2 path the drain precondition is that
-every Stargate replica holds the pool's relays in `stargate_pool_members` and its proxies in `stargate_l2_pool_tunnels`) (the load and the long streams use
+every Stargate replica holds both of the pool's relays (`stargate_pool_members` equal to 2) and every proxy's tunnel
+(`stargate_l2_pool_tunnels` equal to the pool's proxy count), asserted apart) (the load and the long streams use
 distinct first messages on the L2 path, since placement is by conversation key).
 
 - `stargate-restart`: deletes one of the two region-a Stargate Pods under load through
@@ -1117,6 +1120,34 @@ single-frontend pool-dyn (they need a sibling proxy); `join-rule` and `silent-pr
 `DeclarationNotApplied` reason (unchanged from stage 6); a production-clean TLS seed (the harness keeps a plaintext http seed, so both
 production configuration checks stay off; the feed is TLS-verified with the harness's feed CA); the `up --operators` first-run problem in 1
 was worked around, not fixed in the operator.
+
+## Re-run after the review and the refusal fixes (2026-12-11)
+
+`nvcf` `l2-sdd-poc` had gained the refusal fixes (Pylon pool-path connect failures retryable, one sibling hop per pool for replica-level
+refusals; `1da48133a`), merged into this branch (`8b395e519`); Stargate, Pylon and `pylon-relay` rebuilt from it, the Dynamo image rebuilt
+from `dynamo-l2` `l2-sdd-poc` (which had moved). The review's changes: `drain` compares the relays' control streams to 2 and the proxy
+tunnels to the pool's proxy count, apart; `relay-failover` needs the age series to exist, the dip on every replica and a replacement relay
+that is a member; `silent-proxy` needs at least 5 late requests (17 s after the freeze: the tunnel client's idle timeout is 15 s);
+`join-rule` and `pool-withdraw` fail cleanly (a stuck wait, a failed restore); `relay-outage` and `scale_relays` restore what they scaled; the
+scenarios that need a sibling refuse a one-proxy pool.
+
+Chart mode (fresh `down`, `up --auth projected --dyn-pool dynamo`, 2 min 53 s): `smoke` PASSED in 19 s, `drain` PASSED in 28 s (relay members 2
+and proxy tunnels 2 asserted apart), `relay-failover` PASSED in 23 s (also `--pool pool-dyn`, 23 s, a one-frontend pool: the dip
+on every replica, the replacement relay a member), `relay-outage` PASSED in 50 s, `proxy-leaves-roster` PASSED in 33 s, `join-rule` PASSED in
+62 s, `silent-proxy` PASSED in 33 s (37 late requests, 0 failed; both relays read fewer fresh proxies after 5.8 s), `drain-proxy-shutdown`
+PASSED in 51 s, `coverage` PASSED in 80 s, `pool-withdraw` PASSED in 391 s. Operator mode (fresh `down`, `up --operators`, 3 min 38 s):
+`smoke` PASSED in 18 s, `drain` PASSED in 28 s, `op-status` PASSED.
+
+The reviewer's coverage point turned out wrong in the other direction. Pool-hint requests through the two replicas the relays do NOT reach
+are served by the pool: it was a member of them before the relays moved, and its live tunnels renew its lease there (the relay-outage
+rule), so it stays routable although no relay announces it and `tunnels_without_announcement` is reported (60.2 s). Only a pool that was
+never announced is not routed (`join-rule`). The scenario now asserts that, instead of "not routed there". Debug runs showed the requests
+proxied to the pool's Pods on those replicas (Stargate log `proxying request ... inference_server_id=<Pylon pod UID>`).
+
+Host trouble during this re-run, not the harness: the machine's `cfprefsd` processes ran at about 90 % CPU each (load average 30 to 65), the
+clock jumped by half an hour inside single commands, the projected tokens expired and the first stack went to 0 active servers; two scenarios
+stalled for over 30 minutes and `perl alarm` under `caffeinate` did not kill them. The stack was recreated and the batch repeated; the runs
+above are from the recreated stack.
 
 ## Measured with top-down drains (2026-12-09, MacBook, Colima 8 CPU, arm64)
 

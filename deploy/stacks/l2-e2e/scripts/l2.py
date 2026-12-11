@@ -1352,14 +1352,14 @@ def pool_values(c: Cluster, imgs: dict, seed_ip: str, mode: str | None = None,
     return values
 
 
-def ensure_model_configmap(c: Cluster) -> None:
+def ensure_model_configmap(c: Cluster, namespace: str = NAMESPACE) -> None:
     """The tokenizer files the mocker serves, from the dynamo checkout's sample model
-    (a few KiB), as the ConfigMap the dynamo pool mounts."""
+    (a few KiB), as the ConfigMap the dynamo pool mounts (in `namespace`)."""
     model_dir = DYNAMO_SRC / SAMPLE_MODEL_DIR
     files = sorted(p for p in model_dir.glob("*.json")) if model_dir.is_dir() else []
     if not files:
         raise L2Error(f"{model_dir} has no sample model files; set L2_DYNAMO_SRC to a dynamo checkout")
-    apply_manifest(c.context, ["-n", NAMESPACE, "create", "configmap", MODEL_CONFIGMAP,
+    apply_manifest(c.context, ["-n", namespace, "create", "configmap", MODEL_CONFIGMAP,
                                *[f"--from-file={p.name}={p}" for p in files]])
 
 
@@ -5727,11 +5727,24 @@ def scenario_op_no_label(args) -> None:
             apply_manifest(pool.context, ["-n", NOLABEL_NS, "create", "secret", "tls", secret,
                                           f"--cert={crt}", f"--key={key}"])
             if dynamo:
-                spec = {"components": [{"name": "Frontend", "type": "frontend", "replicas": 1,
-                                        "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
-                                        "podTemplate": {"spec": {"containers": [{
-                                            "name": "main", "image": imgs[DYNAMO_REPO], "imagePullPolicy": "IfNotPresent",
-                                            "env": [{"name": "HOME", "value": "/tmp"}]}]}}}],
+                # an L2 graph needs a worker (the operator refuses one without as L2Accepted=False/NoWorkers), so the
+                # graph is a frontend and the CPU mocker, as the live pool's
+                ensure_model_configmap(pool, NOLABEL_NS)
+                model_mount = {"name": "model", "mountPath": f"/models/{MODEL}", "readOnly": True}
+                model_volume = {"name": "model", "configMap": {"name": MODEL_CONFIGMAP}}
+                env = [{"name": "HOME", "value": "/tmp"}, {"name": "NO_COLOR", "value": "1"}]
+                spec = {"components": [
+                    {"name": "Frontend", "type": "frontend", "replicas": 1, "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
+                     "podTemplate": {"spec": {"volumes": [model_volume], "containers": [{
+                         "name": "main", "image": imgs[DYNAMO_REPO], "imagePullPolicy": "IfNotPresent", "env": env,
+                         "ports": [{"name": "http", "containerPort": 8000, "protocol": "TCP"}],   # see dynamo_graph
+                         "volumeMounts": [model_mount]}]}}},
+                    {"name": "decode", "type": "decode", "replicas": 1, "runtimeVersionOverride": DYNAMO_RUNTIME_VERSION,
+                     "podTemplate": {"spec": {"volumes": [model_volume], "containers": [{
+                         "name": "main", "image": imgs[DYNAMO_REPO], "imagePullPolicy": "IfNotPresent",
+                         "command": ["python3", "-m", "dynamo.mocker"],
+                         "args": [f"--model-path=/models/{MODEL}", f"--model-name={MODEL}", "--speedup-ratio=0.3",
+                                  "--max-num-seqs=64"], "env": env, "volumeMounts": [model_mount]}]}}}],
                         "l2": {"models": [MODEL]}}
                 owner.update({"kind": "DynamoGraphDeployment", "metadata": {"name": NOLABEL_NAME, "namespace": NOLABEL_NS},
                               "spec": spec})

@@ -5439,10 +5439,12 @@ def pool_withdraw_operator_once(args) -> None:
     elif (restore.get("served") or 0) < 2:
         problems.append(f"the pool served only {restore.get('served')} hinted request(s) after rejoining")
     if restore.get("announced") is not None and restore.get("rejoin") is not None:
-        want_ids = set((restore.get("ids") or {}).values())
-        if restore["announced"] != want_ids:
+        # the relays announce (wire protocol 4): every relay replica running now must have announced at the new
+        # generation (a relay Pod that rolled meanwhile may have announced too, so a superset is fine)
+        want_ids = set(relay_ids(pool).values())
+        if not want_ids <= restore["announced"]:
             problems.append(f"Stargate logged announcements at generation {gen1} for {sorted(restore['announced'])}, "
-                            f"expected {sorted(want_ids)}")
+                            f"expected at least the relays {sorted(want_ids)}")
     if len(results) < DRAIN_MIN_LOAD_REQUESTS:
         problems.append(f"only {len(results)} load requests ran")
     if failed:

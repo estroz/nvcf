@@ -319,7 +319,9 @@ synchronously, and only then starts the shutdown that makes every relay control
 stream send `goAway` and every proxy serving tunnel close with the GoAway code
 after draining ([pool control stream](pool-control-stream.md#graceful-shutdown-d-sg-21)). Every open stream sends the `DRAINING` list before it
 ends with the shutdown. Local peers that follow this replica list it as
-`DRAINING` until DNS drops it.
+`DRAINING` until DNS drops it. Pools that reach the replica through
+stargate-k8s-router see the same close code: the router terminates their QUIC
+connections and copies Stargate's application close onto them.
 
 ## Coverage (D-DSC-05)
 

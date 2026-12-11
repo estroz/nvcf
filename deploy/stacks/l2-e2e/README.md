@@ -64,6 +64,11 @@ Stargate advertises each replica as `<pod>.router.<region>.l2-e2e.test`. That
 name is only the TLS and routing identity (SNI / gRPC authority); nothing
 resolves it. The router certificate covers `router.<region>.l2-e2e.test` and
 `*.router.<region>.l2-e2e.test`, signed by one local CA that every pool trusts.
+The router terminates each reverse tunnel's QUIC connection (TLS included)
+with that certificate and dials the named Stargate pod over a second QUIC
+connection. It copies application close codes between the two, so a pool proxy
+sees Stargate's GoAway close when a replica shuts down (D-SG-21) and does not
+redial it; a lost leg closes the other with code 0.
 
 ### How pools register with every Stargate replica (today)
 

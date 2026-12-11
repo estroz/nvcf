@@ -41,6 +41,9 @@ MDL-07, MDL-20, SLO-07, PSA-02, PSA-06, PSA-08 to PSA-11, OBS-11.
   `goAway`
 - `crates/stargate/src/tunnel/reverse/serve.rs`: `run_serve_session` (a
   proxy's serving tunnel: attach, route, refuse a control stream, GoAway close)
+- `crates/stargate-forwarding/src/lib.rs`: the router's Raw QUIC relay copies
+  the GoAway close onto the proxy's connection (`close_surviving_leg`,
+  `relayed_close`)
 - `crates/stargate/src/routing_state/relay_state.rs`: `RelayReport` (one relay
   replica's `poolState`), `ProxyBackend` (the merged routing state of one proxy
   replica, mapping to `ModelStats`)
@@ -476,6 +479,16 @@ a request still in flight closes with GoAway before the process exits. The
 listener waits for the sessions (the goAway drain plus 250 ms) before it closes
 the remaining connections (v1 tunnels), also with the GoAway code; released v1
 Pylons read no close code.
+
+Through `stargate-k8s-router` the close code still reaches the proxy. The
+router terminates each tunnel's QUIC connection (TLS included) and dials the
+Stargate pod over a separate one, so it copies an application close from
+either connection to the other: the proxy's connection closes with
+`StreamStopCode::GoAway` and Stargate's reason. When the router loses a leg
+for any other reason (idle timeout, transport error) or shuts down itself, it
+closes the other leg with code 0, which a proxy reads as a lost tunnel and
+redials ([tunnel transports](tunnel-transports.md#kubernetes);
+`crates/stargate-forwarding`, `RELAY_LEG_LOST_CLOSE_CODE`).
 
 ## Command-Line Options
 

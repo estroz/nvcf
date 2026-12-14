@@ -9,7 +9,7 @@ per pool announces the pool, holds its lease, reads every proxy's accounting fee
 publishes the pool's state (SDD 3.6, D-PRL-09; "The separate relay" below).
 
 It extends `deploy/stacks/stargate-dev` (`scripts/local.py`): same charts, same
-reverse-tunnel TLS design, same ServiceLB addressing. It differs in using four
+reverse-tunnel TLS design, same ServiceLB addressing. It differs in using five
 clusters, Docker (not Bazel) image builds, and Python standard library only.
 
 ## Topology
@@ -28,12 +28,17 @@ clusters, Docker (not Bazel) image builds, and Python standard library only.
         ^  seed (gRPC) + QUIC                      ^  seed (gRPC) + QUIC
         |  (all replicas, both regions)            |
   +-------------------------------+      +-------------------------------+
-  | pool-dyn                      |      | pool-pylon                    |
+  | pool-dyn       (region a)     |      | pool-pylon     (region b)     |
   |  1 x [mock-dynamo + Pylon]    |      |  2 x [mock-dynamo + Pylon]    |
   |  cluster id "pool-dyn"        |      |  cluster id "pool-pylon"      |
   |  (placeholder for the Dynamo  |      |  (shared cluster id, per      |
   |   frontend pool proxy)        |      |   multi-backend-clusters.md)  |
   +-------------------------------+      +-------------------------------+
+  | pool-alt       (region a)     |
+  |  1 x [mock-dynamo + Pylon]    |
+  |  a second region-a pool, so   |
+  |  keys choose between two      |
+  +-------------------------------+
 ```
 
 | Cluster | Context | API port | Role |
@@ -42,6 +47,18 @@ clusters, Docker (not Bazel) image builds, and Python standard library only.
 | `l2-b` | `k3d-l2-b` | `127.0.0.1:6442` | region b, 1 Stargate replica + router |
 | `pool-dyn` | `k3d-pool-dyn` | `127.0.0.1:6443` | pool, 1 Pylon + mock-dynamo (Dynamo placeholder) |
 | `pool-pylon` | `k3d-pool-pylon` | `127.0.0.1:6444` | pool, 2 Pylon + mock-dynamo, one cluster id |
+| `pool-alt` | `k3d-pool-alt` | `127.0.0.1:6445` | pool in region a, 1 Pylon + mock-dynamo |
+
+Why `pool-alt`: Stargate's first-turn placement prefers the pools of the receiving replica's
+region (D-SG-12). With one pool per region every keyed placement would have a single local
+candidate, and a balancer that ignored the conversation key would pass every scenario. Region a
+has two pools and two Stargate replicas, so `conversation` and smoke check 3 show that a key lands
+on the same pool through either l2-a replica and that keys spread over both (SRD SEL-06). The
+fifth cluster costs one more k3s node (traefik and metrics-server off) and four small Pods (the
+Pylon and mock-dynamo Pod and two relays), roughly 0.6 GiB of memory (estimated, not measured) and
+under a minute of `up`. A second pool inside an existing pool cluster would save the node but needs
+a second registry namespace or identity and a pool abstraction apart from the cluster throughout
+`l2.py`.
 
 Everything shares the Docker network `l2-e2e` and the registry
 `k3d-l2-e2e-registry` (host `127.0.0.1:5055`, in-network `:5000`). Ports are
@@ -80,6 +97,7 @@ seeds differ per pool on purpose, so the two entry points are both exercised:
 
 - `pool-dyn` seeds from `l2-a`
 - `pool-pylon` seeds from `l2-b`
+- `pool-alt` seeds from `l2-a`
 
 The target design (D-DSC-02) is one seed name for the environment. On the L2 pool path
 each pool passes its regional router as `--l2-discovery-seed` and the list it serves spans
@@ -107,8 +125,10 @@ struct `deny_unknown_fields`):
 
 The issuer host names do not resolve, so keys are pinned inline. A namespace
 has exactly one routing key (several are refused as `ambiguous_routing_key`).
-The pool "region" is a nominal placement label (a, b); pools have no region of
-their own in the current code. The generated document is checked with
+The pool "region" is the region of the pool's cluster (pool-dyn a, pool-pylon b).
+On the L2 path Stargate's first-turn placement prefers the pools of the receiving
+replica's own region (`--region`, D-SG-12): l2-a places new conversations on
+pool-dyn and l2-b on pool-pylon while they have headroom. The generated document is checked with
 Stargate's own parser (see `--check` below); an offline Python mirror of that
 schema in the unit tests is an approximation that guards the harness's output.
 
@@ -175,7 +195,7 @@ What the L2 path changes:
   on its outbound watches (patched in with the registry:
   `STARGATE_WATCH_CLIENT_TOKEN_PATH`), and both regions' registries trust both L2
   clusters, listing the Stargate service account as a discovery-only identity
-  (right `publish`, no routing keys, no models). The registry now has four issuers.
+  (right `publish`, no routing keys, no models). The registry now has five issuers.
 - Assertions use the pool ID (`<cluster>/l2-e2e/pool-proxy`) as Stargate's cluster for
   a pool (`x-stargate-cluster-id`) and the proxy Pods' UIDs as backend IDs
   (`x-inference-server-id`; `server_id`, `server_ids` map Pods to them, also for a replaced Pod).
@@ -269,7 +289,8 @@ ConfigMap, then converges.
 
 ### Operator mode (`up --operators`)
 
-`up --operators` deploys both pools through the new operators instead of the `l2-pool` test chart (it implies
+`up --operators` deploys the pools through the new operators instead of the `l2-pool` test chart (pool-dyn through
+the Dynamo operator, pool-pylon and pool-alt through the Pylon Operator; it implies
 `--auth projected`, `--pool-path l2` and `--dyn-pool dynamo`; switching a running chart deployment is not supported:
 `down` first). The chart mode keeps working. Stargate, the routers, the issuer registry (modulo the identities) and the
 span collector are the same in both modes.
@@ -343,7 +364,7 @@ How the scenarios differ in operator mode (the others run as in chart mode):
   other pool, the conditions return to True, and Stargate logs each relay replica's announcement at the new generation (the relays withdraw and announce; the proxies only close and reopen their tunnels).
   A kubelet needs up to about 90 s to show a Pod a changed ConfigMap, so a run takes one to four minutes.
 
-Operator checks (`scenario op-...`, each on both pools unless `--pools` names one):
+Operator checks (`scenario op-...`, each on every pool unless `--pools` names one):
 
 - `op-status`: `L2Accepted`, `L2Routable` and `L2Coverage` reach True; `status.l2` and `pool.json` agree on the
   generation; `Unknown`/`MetricsUnavailable` is waited out, never counted as False.
@@ -373,7 +394,7 @@ Operator checks (`scenario op-...`, each on both pools unless `--pools` names on
   `kubectl`, `helm` 3.x, `python3` 3.9+, and OpenSSL 3. On macOS install
   Homebrew `openssl@3`; the script prefers it over the system LibreSSL (see
   Troubleshooting).
-- Roughly 5 GiB of memory for the four idle clusters plus the Rust build, and
+- Roughly 6 GiB of memory for the five idle clusters plus the Rust build, and
   enough free disk for the build cache (the Stargate image build is about
   10 GiB of cache the first time).
 - Network access for the first build (Rust toolchain image, crates, the
@@ -407,7 +428,7 @@ python3 deploy/stacks/l2-e2e/scripts/l2.py status    # clusters, pods, node addr
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario list
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario pool-join
 python3 deploy/stacks/l2-e2e/scripts/l2.py scenario drain
-python3 deploy/stacks/l2-e2e/scripts/l2.py up --operators   # both pools through the operators (see "Operator mode")
+python3 deploy/stacks/l2-e2e/scripts/l2.py up --operators   # the pools through the operators (see "Operator mode")
 python3 deploy/stacks/l2-e2e/scripts/l2.py down      # delete clusters, registry, network (--purge also deletes .state)
 ```
 
@@ -444,22 +465,24 @@ kubectl --context k3d-l2-a -n l2-e2e get pods
 ### What `smoke` checks
 
 1. Every Stargate replica (3 across both regions) reports
-   `active_inference_servers` equal to 3 on its metrics port (pool-dyn x1 plus
-   pool-pylon x2). That is the registration check: every pool backend is
+   `active_inference_servers` equal to 4 on its metrics port (pool-dyn x1,
+   pool-pylon x2, pool-alt x1). That is the registration check: every pool backend is
    registered with every replica in both regions.
 2. One OpenAI streaming chat completion per replica, with `x-request-id`,
    `x-model`, `x-input-tokens` (and `x-routing-key`, the dev-auth routing key),
    returns 200 with a complete SSE stream from a pool backend.
-3. With `x-routing-method: round-robin`, each replica serves from both
-   `pool-dyn` and `pool-pylon`. The default power-of-n policy keeps choosing the
-   larger `pool-pylon` while the mocks are idle, so round-robin is used to
-   exercise both pools.
+3. With `x-routing-method: round-robin`, each replica serves from every pool.
+   The default power-of-n policy keeps choosing the larger `pool-pylon` while the
+   mocks are idle, so round-robin is used to exercise every pool.
 
-On the L2 path check 3 uses distinct first messages instead (first-turn placement
-spreads them over both pools by capacity weight: at least 24 conversations per replica, stopping
-once both pools served, so a pool of equal weight is missed with a chance of about 2^-23). With
-`--dyn-pool dynamo` the Dynamo pool must be placed too, not only reached through the
-gateway's pool hint, which is a separate sub-check (3 hinted requests per replica). The check ends
+On the L2 path check 3 uses distinct first messages instead (at least 8 per replica, at most
+24). First-turn placement prefers the replica's own region (D-SG-12), and an idle fleet has
+headroom everywhere, so every replica must place them on the pools of its region and on no other
+(l2-a on pool-dyn and pool-alt, both, by key; l2-b on pool-pylon), and each pool is placed by its
+region's replicas. With
+`--dyn-pool dynamo` the Dynamo pool is placed by l2-a, and reached from every replica through the
+gateway's pool hint, which is a separate sub-check (3 hinted requests per replica; from l2-b the
+hint crosses regions). The check ends
 by printing each pool's weight and weight source from Stargate's request spans (below) and fails
 when a pool's weight was not its published `max-input-tps`. A fourth check asserts that every replica lists all
 three replicas of both regions in its WatchStargates v2 list (`/debug/state`
@@ -483,7 +506,8 @@ so times are measured from the event, not upper bounds.
   traffic in this run (Stargate's `x-inference-server-id` and Pylon's own request
   counter and registration-stream gauge are both checked). Load runs through a
   Stargate replica in each region (at least 50 requests, round-robin), long
-  streams (`max_tokens` 600, about 12 s) are pinned until one is on the victim, then
+  streams (`max_tokens` 600, about 12 s) are pinned until one is on the victim (on the
+  L2 path through the l2-b replica: only the pool's own region places on it), then
   the victim Pod is deleted. It asserts: 0 failed load requests, every long
   stream (including the one on the victim) completes with `[DONE]`, every
   replica's count dropped by one (old registration gone) and recovered when the
@@ -495,16 +519,35 @@ L2-path scenarios (need `up --auth projected`; they refuse legacy mode):
 
 - `conversation`: N (default 24, `--conversations`) conversations, each sends turn 1
   through one Stargate replica and turn 2 (same first message, an assistant message,
-  a follow-up) through a different replica, crossing regions. Asserts every request
-  succeeds, both turns of a conversation land on the same pool (`x-stargate-cluster-id`)
-  and on a replica of it, some conversation crosses regions, and every pool gets at
-  least one conversation by placement alone (no hint; both kinds of pool publish a
-  capacity of 1000, so the miss chance is about 2^-23). It prints the placement share and each
+  a follow-up) through a different replica, crossing regions. Placement is local first
+  (D-SG-12). Asserts every request succeeds, turn 1 lands on a pool of its replica's region
+  (`x-stargate-cluster-id`), turn 2 lands on turn 1's pool when it goes through the same region
+  and on a pool of its own region when it crosses regions without a hint, each turn is served by
+  a replica of its pool, some conversation crosses regions, some unhinted conversation has both
+  turns through the two l2-a replicas (region a's two pools make the conversation key choose, so
+  landing on one pool there shows SRD SEL-06 end to end; about a third of the conversations do),
+  and every pool gets at least one conversation by placement alone (no hint; region a's are spread
+  over pool-dyn and pool-alt by key and capacity). It prints the placement share and each
   pool's weight and weight source, and fails when a source is not `max-input-tps`. A Dynamo
-  pool also gets 6 hinted conversations (the hint path, kept separate). Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
+  pool also gets 6 hinted conversations (the hint path, kept separate: both turns on it, in any
+  region). Pylon's own `pylon_request_duration_seconds_count` per pool must have grown by
   at least the number of requests Stargate's headers attributed to that pool.
+- `region-placement` (D-SG-12, SRD SEL-05, SEL-07; about 1 minute): through one replica of each
+  region. (1) 6 conversations start through l2-a (turn 1 on a region-a pool) and send their next
+  turn through l2-b with the gateway's hint (`x-stargate-last-cluster-id`) naming that pool: it
+  serves the turn, on one of its proxy replicas. (2) The same turn through l2-b without the hint
+  lands on a region-b pool (an unhinted continuing turn follows the local-first order). (3) New
+  conversations through l2-b: 8 idle ones all land on region b; then long streams (about 12 s
+  each) go through l2-b one at a time until one lands outside region b, which must happen only once
+  at least the pool's engine concurrency (`pylon.maxEngineConcurrency`, 25) is in flight there;
+  8 new conversations sent while as many are still in flight land on a region-a pool; once the
+  streams end, new conversations return to region b within 15 s and the next 8 all land there.
+  Stargate's request spans (the collector) must
+  show `routing.placement` and `selected_cluster.region` for each: `hint` and `a` for the hinted
+  turns, `home` or `walk` and `b` for the unhinted turns and the idle conversations, `home` or
+  `walk` and `a` while region b is full (the widened rendezvous, not a spill or the fallback).
 - `replica-shutdown`: deletes `pool-pylon-0` (one of two replicas) under load with
-  long streams pinned on it. Asserts at least 50 load requests and 0 failed, every
+  long streams pinned on it (started through l2-b, the pool's region). Asserts at least 50 load requests and 0 failed, every
   long stream completes including the one on the victim, every Stargate replica's
   `stargate_l2_pool_tunnels` for the pool (the proxies with a serving tunnel) dips 2 to 1 and
   recovers to 2 (a replacement is a new Pod with a new UID, so it is a new replica; the pool's
@@ -612,6 +655,13 @@ back a Role rule a killed run left revoked and deletes leftover `e2e-` entries (
 and every drain scenario removes its own entries on exit. "New conversations" are first turns (the load of
 every Stargate replica, a fresh first message each); "continuing turns" are the next turns of running
 conversations (same first message); the pool a request reached is read from `x-stargate-cluster-id`.
+Placement prefers the receiving replica's region (D-SG-12): a replica places new conversations on its own
+region's pool while that pool has headroom and does not drain, and a continuing turn without the gateway's
+hint follows the same local-first order. So the scenarios start a pool's conversations, send their
+continuing turns and pin long streams through the replicas of the pool's region (pool-dyn and pool-alt:
+l2-a, pool-pylon: l2-b), and "new conversations land on the pool again" is read on those replicas; the other
+region's replicas move to the drained pool's region only through the hint (`drain-eject`'s hinted load,
+`drain-breakglass`'s l2-b load).
 Times are measured on the harness's monotonic clock from just before the `kubectl` call that wrote the
 entry. Deadlines and endsAt are written on the cluster's clock: `require_drains` measures the Docker VM's
 clock against the host's once per run (it writes an entry that selects nothing and compares the time Stargate
@@ -623,7 +673,7 @@ use the same clock.
   managed entry selecting pool-pylon's pool ID is written to `l2-drains` in BOTH L2 clusters with a
   deadline 60 s ahead, while two long streams are in flight on the pool. Asserts: every replica shows the
   pool draining within 10 s (entry in force, deadline and name as written), with the pool's cluster, region,
-  routing key and model and `drains.models` showing 2 pools, 1 draining; no new conversation lands on the
+  routing key and model and `drains.models` showing 3 pools, 1 draining; no new conversation lands on the
   pool later than 10 s after the apply (a bound, not a measurement: the scenario prints the last landing
   after the apply per replica, or "none" when there was none, and the maximum with the number of replicas)
   and none later than 1 s after a replica showed the drain; continuing turns of the conversations on the
@@ -648,21 +698,23 @@ use the same clock.
   fails on a broken fleet: the other pool's own counters must move over the window, every replica's load must
   have reached it at least 10 times, no load or hinted request may fail from 1 s after the apply, and every
   hinted request must get 200 (placed elsewhere, not refused). Deleting the entry returns the pool within 15 s.
-- `drain-breakglass`: an entry in `l2-drains-breakglass` in l2-a only, endsAt 90 s ahead, no deadline (the
-  entry shows `deadline` null and `default_deadline_ms` 300000). The pool drains on both l2-a replicas (source
-  `breakglass`, in force) and on no l2-b replica; from 1 s after a replica showed the drain until 1 s before
-  endsAt no new conversation through l2-a lands on it; l2-b (the other region's entry point) keeps routing at
-  least 10 to it over the window, the l2-b replicas are re-read 2 s before endsAt and still show no drain, and
-  each takes at least one in the last 10 s; after endsAt the entry is `expired`,
+- `drain-breakglass`: an entry in `l2-drains-breakglass` in l2-a only, selecting one of l2-a's own pools (pool-dyn),
+  endsAt 90 s ahead, no deadline (the entry shows `deadline` null and `default_deadline_ms` 300000). The pool
+  drains on both l2-a replicas (source `breakglass`, in force) and on no l2-b replica; from 1 s after a
+  replica showed the drain until 1 s before endsAt no new conversation through l2-a lands on it; l2-b (the
+  other region's entry point, whose new conversations carry the gateway's hint naming the pool, since l2-b
+  places its own on pool-pylon; a hint naming a draining pool is not followed) keeps routing at least 10 to
+  it over the window, the l2-b replicas are re-read 2 s before endsAt and still show no drain, and each takes
+  at least one in the last 10 s; after endsAt the entry is `expired`,
   `l2_drain_entries{source="breakglass"}` is `expired` 1 and `in_force` 0, and each l2-a replica takes new
   conversations on the pool again within 10 s (the delay is printed). Then two invalid break-glass entries are
   written to l2-a, endsAt 5 h ahead (over the 4 h limit) and no endsAt: both are reported `invalid` with an
   error that names endsAt, the metric shows `invalid` 2, the pool does not drain and keeps taking new
   conversations.
 - `drain-selector`: on l2-a only, one managed entry is rewritten through ten selector cases (pool ID; clusters
-  ORed with an unknown one; region b; region a; region a AND cluster pool-pylon, which selects nothing; models
-  AND cluster pool-dyn, which drains the whole pool; a model nobody serves; routing key AND cluster; a routing
-  key nobody has; the model alone, which drains both pools). For each: both l2-a replicas show exactly the
+  ORed with an unknown one; region b; region a, which drains pool-dyn and pool-alt; region a AND cluster
+  pool-pylon, which selects nothing; models AND cluster pool-dyn, which drains the whole pool; a model nobody
+  serves; routing key AND cluster; a routing key nobody has; the model alone, which drains every pool). For each: both l2-a replicas show exactly the
   expected pools draining, `l2_pools_draining` and `drains.models` agree, new conversations land only on pools
   that do not drain (all get 503 when both drain), and `models_without_capacity` and
   `l2_models_without_capacity` name the model exactly when both drain. Then a valid entry next to an entry with
@@ -670,7 +722,8 @@ use the same clock.
   others are reported `invalid` with an error (`l2_drain_entries{source="managed",state="invalid"}` 3) and
   have no effect. The topology has one routing key and one model, so the routing-key and model selectors are
   tested with ANDed `clusters` and with values nobody has.
-- `drain-restart`, in two phases on l2-a. Phase 1: with a managed drain in force (deadline 15 min ahead), one
+- `drain-restart`, in two phases on l2-a. Phase 1: with a managed drain of one of l2-a's own pools (pool-dyn, which
+  l2-a would place new conversations on if it missed the drain) in force (deadline 15 min ahead), one
   l2-a Stargate Pod is deleted and the replacement is probed (about every 0.3 s) from the moment its container
   runs: a new conversation straight to the Pod (a port-forward reaches a Pod that is not Ready; no client
   does), its `/readyz`, `/debug/state` and metrics. Asserts: no new conversation reaches the pool through the
@@ -693,7 +746,8 @@ use the same clock.
   pool; phase 1's "pool in view and not draining" counts only probes of a synced replica. After the rule is back
   the replacement must read the ConfigMaps, turn Ready within 120 s, and show the entry in force and the pool
   draining.
-- `drain-watch-outage` (about 5 minutes): on l2-a, (1) an entry edited to an invalid one is reported `invalid`
+- `drain-watch-outage` (about 5 minutes): on l2-a, with an entry selecting one of l2-a's own pools (pool-dyn), (1) an
+  entry edited to an invalid one is reported `invalid`
   with an error, still applies with its last valid reason, the pool stays drained on both replicas and takes no
   new conversations, `l2_drain_entries{state="invalid"}` is 1; editing it back makes it `in_force` with the new
   reason. (2) Deleting the whole `l2-drains` ConfigMap is an empty set: the entry and the drain are gone within
@@ -701,7 +755,7 @@ use the same clock.
   Role rule revoked, the scenario waits until `l2_drain_watch_errors_total` rises on both replicas (a watch that
   is already open survives the revoke until the apiserver ends it, at most 290 s), checking every 5 s that the
   pool keeps draining, `drains.synced` and `l2_drain_synced` hold and `/readyz` stays 200. Then the entry is
-  edited to select pool-dyn instead; 10 s later the edit must not be applied (pool-pylon still drains, the
+  edited to select pool-pylon instead; 10 s later the edit must not be applied (pool-dyn still drains, the
   entry still shows the old reason). The rule is restored and the edit must land on both replicas within 120 s
   (the watch backs off at most 30 s); the time is printed.
 
@@ -1329,7 +1383,7 @@ smoke PASSED in 6s
 - Pods Evicted or Pending right after `up` with the Docker VM disk at 100%: the
   VM disk is full. The topology needs about 2 GiB plus the build cache; free
   space (`docker system df`) or use `up --prune-build-cache`.
-- Port `6441-6444` or `5055` busy: set `L2_API_PORT_BASE` / `L2_REGISTRY_PORT`.
+- Port `6441-6445` or `5055` busy: set `L2_API_PORT_BASE` / `L2_REGISTRY_PORT`.
 - Build fails pulling `nvcr.io/nvidia/distroless/cc`: log in or mirror the image
   and edit the `FROM` in your local copy; this topology does not change it.
 - `smoke` check 1 times out: `l2.py status`, then `kubectl --context k3d-pool-dyn

@@ -615,6 +615,7 @@ fn build_candidates(count: usize) -> Vec<RoutedClusterSnapshot> {
                 status: InferenceServerStatus::Active,
                 active_backend_count: 1,
                 drain_deadline: None,
+                region: None,
             }
         })
         .collect()

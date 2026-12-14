@@ -532,6 +532,15 @@ Each candidate cluster is one pool. For each request, in order:
      have a free engine slot; only if there are none, among the first `top_d`
      ranked clusters without a free slot. Draining and hard-full clusters are
      never spill targets.
+   - Local clusters first: step 2 runs over the clusters in the receiving
+     replica's region (`--region`), and over every cluster only when none of
+     them takes the request with headroom (a `home` or `walk` placement, not
+     a `spill`). A cluster's region is its pool principal's region in the
+     issuer registry. A cluster counts as local when its region equals the
+     replica's, and also when either region is unknown or empty: clusters
+     registered over the gRPC registration stream have none, and a replica
+     without `--region` treats every cluster as local. The hint in step 1
+     applies in any region.
 3. Otherwise, the `fallback` algorithm chooses, with its default settings.
    This covers requests without a conversation key and a step 2 that found
    no eligible cluster (for example every cluster hard-full). Placement
@@ -567,13 +576,15 @@ per second, since it is ranked and averaged with measured rates.
 
 Until pools publish an admission state, a cluster is hard-full when it has no
 free engine slot and its queue-time estimate for the request priority is above
-10 s (a provisional value). Drain state, region, and ramp weight are not
-published yet: every cluster counts as serving, local, and fully weighted.
+10 s (a provisional value). The ramp weight is not published yet: every
+cluster counts as fully weighted.
 Retries skip clusters already tried.
 
 The step that chose the cluster (`hint`, `home` for rank 1, `walk` for a later
 rank, `spill`, or `fallback`) is recorded in the `routing.placement` span field
-and as the `selection` label of `stargate_routing_selections_total`. The key
+and as the `selection` label of `stargate_routing_selections_total`; the
+chosen cluster's region, when known, in the `selected_cluster.region` span
+field (every algorithm). The key
 decision is recorded in the `routing.conversation_key.source`, `.result` and
 `.turn` span fields and counted in `stargate_conversation_keys_total`.
 

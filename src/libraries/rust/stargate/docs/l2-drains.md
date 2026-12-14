@@ -758,7 +758,8 @@ side); it is not what drains the pool.
 - Completion (SDD D-SG-23) is reported per pool in `/debug/state`; it is not a
   metric today.
 - Region in placement. Selectors match the pool principal's region from the
-  issuer registry. Placement itself does not use region yet.
+  issuer registry; `first-turn-rendezvous` prefers pools of the same region as
+  the receiving replica (`--region`), from the same value.
 - Break-glass window. The SDD says a break-glass entry's end time is "no more
   than 4 h away"; Stargate counts the limit from this replica's first sight of a
   valid value of the key (kept across edits), per replica. An `endsAt` at most

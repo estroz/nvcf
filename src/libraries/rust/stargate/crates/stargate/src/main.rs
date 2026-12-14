@@ -523,7 +523,8 @@ struct Args {
     )]
     production_config_check: bool,
     /// Region of this replica, listed in WatchStargates v2 for it and its local peers (SDD
-    /// D-DSC-01). Empty: not known.
+    /// D-DSC-01); `first-turn-rendezvous` prefers pools of this region (D-SG-12). Empty: not
+    /// known, and every pool counts as local.
     #[arg(
         long,
         env = "STARGATE_REGION",

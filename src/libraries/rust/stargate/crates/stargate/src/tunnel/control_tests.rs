@@ -99,12 +99,14 @@ fn install_crypto_provider() {
 /// Every token is valid one hour (or `<seconds>`) after the test start and bound to
 /// `<routing key>` (unscoped without one). `authenticate_for` refuses a purpose the identity may
 /// not use (`AuthPurpose::allows`, `missing_right`), as the real projected authenticator does.
-/// Revalidation uses a controllable clock, the current rights, the current relay mapping and
-/// the current declared-model list.
+/// Revalidation uses a controllable clock, the current rights, the current relay mapping, the
+/// current declared-model list and the current registry region.
 struct PoolTokens {
     start: SystemTime,
     now: parking_lot::Mutex<SystemTime>,
     models: parking_lot::Mutex<Option<BTreeSet<String>>>,
+    /// The registry region of every pool's cluster (`test` by default).
+    region: parking_lot::Mutex<String>,
     rights: parking_lot::Mutex<BTreeSet<PoolRight>>,
     relay_rights: parking_lot::Mutex<BTreeSet<PoolRight>>,
     /// When set, relay identities lost their `publishes_for` mapping.
@@ -129,6 +131,7 @@ impl PoolTokens {
             start,
             now: parking_lot::Mutex::new(start),
             models: parking_lot::Mutex::new(None),
+            region: parking_lot::Mutex::new("test".to_string()),
             rights: parking_lot::Mutex::new([PoolRight::Serve].into()),
             relay_rights: parking_lot::Mutex::new([PoolRight::Publish].into()),
             mapping_revoked: AtomicBool::new(false),
@@ -142,6 +145,11 @@ impl PoolTokens {
 
     fn declare_models(&self, models: &[&str]) {
         *self.models.lock() = Some(models.iter().map(|model| (*model).to_owned()).collect());
+    }
+
+    /// The registry moves every pool's cluster to `region`.
+    fn set_region(&self, region: &str) {
+        *self.region.lock() = region.to_string();
     }
 
     fn set_rights(&self, rights: &[PoolRight]) {
@@ -181,7 +189,7 @@ impl PoolTokens {
                 service_account: next(),
             },
             issuer: "https://issuer.test".to_string(),
-            region: "test".to_string(),
+            region: self.region.lock().clone(),
             scopes: BTreeMap::new(),
             rights,
             allowed_models: self.allowed_models(),
@@ -320,6 +328,7 @@ impl WorkerAuthenticator for PoolTokens {
         }
         Ok(Arc::new(PoolPrincipal {
             allowed_models: self.allowed_models(),
+            region: self.region.lock().clone(),
             ..(**principal).clone()
         }))
     }
@@ -2687,6 +2696,38 @@ async fn the_earliest_deadline_wins_and_the_default_counts_from_first_sight() {
         "a reconnect does not restart the default"
     );
     drop(again);
+    server.shutdown();
+}
+
+// D-SG-12 (SRD SEL-07): the pool's registry region reaches placement: the relay's principal
+// announces it, the pool view keeps it and the proxies' serving sessions publish it to the pool's
+// snapshots. A registry change follows on revalidation; an empty region is unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pool_region_reaches_placement_from_the_announcement() {
+    let server = Server::start().await;
+    server.tokens.set_region("eu-1");
+    let (_relay, _proxies) = routable_pool(&server, POOL_A, &["p1", "p2"]).await;
+    let region = |cluster: Option<&RoutedClusterSnapshot>| {
+        cluster.and_then(|cluster| cluster.region.as_deref().map(ToOwned::to_owned))
+    };
+    assert_eq!(
+        region(server.pool_cluster(MODEL, POOL_A).await.as_ref()),
+        Some("eu-1".to_owned()),
+        "routable with its region from the start"
+    );
+
+    server.tokens.set_region("eu-2");
+    server
+        .wait_for_pool(MODEL, POOL_A, "the new registry region", |cluster| {
+            region(cluster).as_deref() == Some("eu-2")
+        })
+        .await;
+    server.tokens.set_region("");
+    server
+        .wait_for_pool(MODEL, POOL_A, "an empty region: unknown", |cluster| {
+            cluster.is_some() && region(cluster).is_none()
+        })
+        .await;
     server.shutdown();
 }
 

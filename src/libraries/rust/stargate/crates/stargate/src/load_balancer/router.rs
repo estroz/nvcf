@@ -20,9 +20,9 @@ use crate::routing_state::RoutedClusterSnapshot;
 use super::target_state::LoadBalancerDefinition;
 use super::{
     LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerAlgorithmOverride,
-    LoadBalancerCandidateChoice, LoadBalancerConfig, LoadBalancerDecision, LoadBalancerModelConfig,
-    LoadBalancerRequest, LoadBalancerRoutingAlgorithmError, LoadBalancerTargetState,
-    RequestTimeDefaults, StatefulRequests,
+    LoadBalancerCandidateChoice, LoadBalancerConfig, LoadBalancerContext, LoadBalancerDecision,
+    LoadBalancerModelConfig, LoadBalancerRequest, LoadBalancerRoutingAlgorithmError,
+    LoadBalancerTargetState, RequestTimeDefaults, StatefulRequests,
 };
 
 #[cfg(test)]
@@ -69,17 +69,30 @@ impl LoadBalancerAlgorithmResolution {
 }
 
 impl LoadBalancerRouter {
+    /// [`Self::from_config_with_context`] for a replica without a region: it ignores the region,
+    /// so `first-turn-rendezvous` counts every pool as local, as with `--region` unset. Stargate
+    /// itself builds its router with the replica's context; this is for tests and the benchmarks.
     pub fn from_config(config: &LoadBalancerConfig) -> anyhow::Result<Self> {
+        Self::from_config_with_context(config, &LoadBalancerContext::default())
+    }
+
+    /// [`Self::from_config`] on the replica `context` describes: every load balancer the router
+    /// builds, routing expressions included, sees it.
+    pub fn from_config_with_context(
+        config: &LoadBalancerConfig,
+        context: &LoadBalancerContext,
+    ) -> anyhow::Result<Self> {
         let default_config = Self::build_algorithm_config_set(
             LoadBalancerAlgorithmConfig::from(config.default),
             &config.request_algorithms,
+            context,
         )?;
         let mut per_model_config = HashMap::new();
         for (model_id, model_config) in &config.models {
             let mut algorithm_config = model_config.clone().into_algorithm_config();
             let request_algorithms = std::mem::take(&mut algorithm_config.request_algorithms);
             let config_set =
-                Self::build_algorithm_config_set(algorithm_config, &request_algorithms)?;
+                Self::build_algorithm_config_set(algorithm_config, &request_algorithms, context)?;
             per_model_config.insert(model_id.clone(), config_set);
         }
         Ok(Self {
@@ -91,9 +104,11 @@ impl LoadBalancerRouter {
     fn build_algorithm_config_set(
         configured: LoadBalancerAlgorithmConfig,
         request_algorithms: &HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
+        context: &LoadBalancerContext,
     ) -> anyhow::Result<LoadBalancerAlgorithmConfigSet> {
-        let configured = LoadBalancerDefinition::new(configured)?;
-        let request_algorithms = Self::build_request_algorithm_configs(request_algorithms)?;
+        let configured = LoadBalancerDefinition::new(configured, context.clone())?;
+        let request_algorithms =
+            Self::build_request_algorithm_configs(request_algorithms, context)?;
         Ok(LoadBalancerAlgorithmConfigSet {
             configured,
             request_algorithms,
@@ -102,6 +117,7 @@ impl LoadBalancerRouter {
 
     fn build_request_algorithm_configs(
         request_algorithms: &HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
+        context: &LoadBalancerContext,
     ) -> anyhow::Result<HashMap<LoadBalancerAlgorithm, LoadBalancerDefinition>> {
         let mut configs = HashMap::new();
         for (algorithm, model_config) in request_algorithms {
@@ -125,7 +141,10 @@ impl LoadBalancerRouter {
                 );
             }
             algorithm_config.request_algorithms.clear();
-            configs.insert(*algorithm, LoadBalancerDefinition::new(algorithm_config)?);
+            configs.insert(
+                *algorithm,
+                LoadBalancerDefinition::new(algorithm_config, context.clone())?,
+            );
         }
         Ok(configs)
     }

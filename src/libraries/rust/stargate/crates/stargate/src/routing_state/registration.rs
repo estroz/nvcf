@@ -115,6 +115,8 @@ pub(super) struct RegistrationClusterGeneration {
     /// The pool's drain deadline, shared by every model the cluster serves; see
     /// [`PoolDrainDeadline`].
     pub(super) drain: PoolDrainDeadline,
+    /// The pool's region, shared by every model the cluster serves; see [`PoolRegion`].
+    pub(super) region: PoolRegion,
 }
 
 /// A pool's drain deadline (D-SG-23), read lock-free on every routing snapshot.
@@ -145,6 +147,31 @@ impl PoolDrainDeadline {
             0 => None,
             encoded => Some(drain_base() + Duration::from_millis(encoded - 1)),
         }
+    }
+}
+
+/// A pool's region (D-SG-12): `PoolPrincipal::region` from the issuer registry, as the pool view
+/// knows it. `None` (unknown) until a control-stream session sets it, so always for
+/// registration-stream clusters, and when the region is empty. Read when a cluster snapshot is
+/// rebuilt (on each backend update, under the routing target's generation lock), never on the
+/// routing read path, which only clones the snapshot.
+// D-SG-12 (SRD SEL-07): the region first-turn placement compares with the replica's own.
+#[derive(Debug, Default)]
+pub(super) struct PoolRegion(RwLock<Option<Arc<str>>>);
+
+impl PoolRegion {
+    /// Sets the region, trimmed; an empty one is unknown. Takes the write lock only when the
+    /// region changes, so the control sessions can set it on every state update.
+    pub(super) fn set(&self, region: &str) {
+        let region = Some(region.trim()).filter(|region| !region.is_empty());
+        if self.0.read().as_deref() == region {
+            return;
+        }
+        *self.0.write() = region.map(Arc::from);
+    }
+
+    pub(super) fn get(&self) -> Option<Arc<str>> {
+        self.0.read().clone()
     }
 }
 
@@ -235,6 +262,15 @@ impl RegistrationGeneration {
     // D-SG-23 (SRD MDL-07, UC-3): placement reads the pool's drain from its snapshots.
     pub(crate) fn set_pool_drain_deadline(&self, deadline: Option<Instant>) {
         self.cluster_generation.drain.set(deadline);
+    }
+
+    /// Publishes the region of this registration's pool to the routing snapshots of its cluster;
+    /// an empty region is unknown. Unlike the drain deadline, a snapshot takes it when it is next
+    /// rebuilt, so the control sessions set it right before they apply a backend update. Every
+    /// control-stream session of the pool writes the same pool-level value.
+    // D-SG-12 (SRD SEL-07): placement reads the pool's region from its snapshots.
+    pub(crate) fn set_pool_region(&self, region: &str) {
+        self.cluster_generation.region.set(region);
     }
 
     pub(crate) fn tunnel_connections(&self) -> &RegistrationConnections {

@@ -161,7 +161,7 @@ impl RoutingExpression {
             .resolve_algorithm_override(model_id, Some(&self.algorithm))
             .map_err(|error| RejectionError::algorithm(error, &self.raw))?;
         let config = self.overlay(base.config())?;
-        LoadBalancerDefinition::new(config)
+        LoadBalancerDefinition::new(config, base.definition.context().clone())
             .map_err(|error| self.reject("invalid_value", error.to_string()))
     }
 

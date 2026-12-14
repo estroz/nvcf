@@ -419,8 +419,12 @@ pub(crate) struct AttachedProxy {
     pub(crate) superseded: Option<Arc<PoolProxy>>,
     /// The pool's drain, updated whenever the pool view re-evaluates it to a new value.
     pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
-    /// Changes whenever the pool's announced models or a relay report change: the backend's
-    /// routing state is to be computed again ([`PoolView::proxy_routing`]).
+    /// The pool's region at the attachment (`PoolPrincipal::region`; empty when unknown); later
+    /// changes arrive with [`ProxyRouting::region`].
+    // D-SG-12 (SRD SEL-07): set on the registration with the drain, before it becomes routable.
+    pub(crate) region: String,
+    /// Changes whenever the pool's announced models, its region or a relay report change: the
+    /// backend's routing state is to be computed again ([`PoolView::proxy_routing`]).
     pub(crate) changes: watch::Receiver<u64>,
 }
 
@@ -431,6 +435,10 @@ pub(crate) struct ProxyRouting {
     pub(crate) models: BTreeSet<String>,
     /// The relays' reports merged for this replica and tunnel.
     pub(crate) backend: ProxyBackend,
+    /// The pool's region (`PoolPrincipal::region` of its relays' principals, the last one known
+    /// while no relay is a member); empty when the registry gives none.
+    // D-SG-12 (SRD SEL-07): the region placement prefers, from the same source as drains.
+    pub(crate) region: String,
 }
 
 /// What a member announced in its latest accepted `poolHello`, with its principal's
@@ -1466,6 +1474,7 @@ impl PoolView {
             proxy,
             superseded,
             drain: pool.drain.subscribe(),
+            region: pool.known.region.clone(),
             changes: pool.changes.subscribe(),
         };
         // D-SG-23 (SRD MDL-20): a pool held only by its proxies counts as serving.
@@ -1497,6 +1506,7 @@ impl PoolView {
         Some(ProxyRouting {
             models: pool.known.models.clone(),
             backend,
+            region: pool.known.region.clone(),
         })
     }
 

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use scc::HashMap as SccHashMap;
 
 use super::factory::effective_config;
-use super::{LoadBalancer, LoadBalancerAlgorithmConfig, create_load_balancer_with_config};
+use super::{LoadBalancer, LoadBalancerAlgorithmConfig, LoadBalancerContext, create_load_balancer};
 
 #[derive(Clone, Debug)]
 pub(crate) struct LoadBalancerDefinition(Arc<CompiledDefinition>);
@@ -29,6 +29,7 @@ pub(crate) struct LoadBalancerDefinition(Arc<CompiledDefinition>);
 #[derive(Debug)]
 struct CompiledDefinition {
     config: LoadBalancerAlgorithmConfig,
+    context: LoadBalancerContext,
     is_retired: AtomicBool,
 }
 
@@ -47,16 +48,25 @@ impl Hash for LoadBalancerDefinition {
 }
 
 impl LoadBalancerDefinition {
-    pub(crate) fn new(config: LoadBalancerAlgorithmConfig) -> anyhow::Result<Self> {
-        let _ = create_load_balancer_with_config(&config)?;
+    pub(crate) fn new(
+        config: LoadBalancerAlgorithmConfig,
+        context: LoadBalancerContext,
+    ) -> anyhow::Result<Self> {
+        let _ = create_load_balancer(&config, &context)?;
         Ok(Self(Arc::new(CompiledDefinition {
             config,
+            context,
             is_retired: AtomicBool::new(false),
         })))
     }
 
     pub(crate) fn config(&self) -> &LoadBalancerAlgorithmConfig {
         &self.0.config
+    }
+
+    /// The replica the definition's load balancers run on.
+    pub(crate) fn context(&self) -> &LoadBalancerContext {
+        &self.0.context
     }
 
     pub(crate) fn effective_config(&self) -> String {
@@ -87,7 +97,7 @@ impl LoadBalancerTargetState {
             return lb;
         }
 
-        let lb = create_load_balancer_with_config(definition.config())
+        let lb = create_load_balancer(definition.config(), definition.context())
             .expect("load balancer config validated during router construction");
         if definition.0.is_retired.load(Ordering::SeqCst) {
             return lb;

@@ -27,7 +27,7 @@ use stargate_protocol::common::valid_last_mean_input_tps;
 use crate::metrics::StargateMetrics;
 
 use super::keys::{RegistrationKey, RoutingTargetKey};
-use super::registration::{CapacityDomain, RegistrationClusterGeneration, RegistrationGeneration};
+use super::registration::{RegistrationClusterGeneration, RegistrationGeneration};
 use super::reservations::{
     PendingClusterReservation, RoutingReservation, apply_pending_cluster_reservations,
 };
@@ -266,7 +266,12 @@ impl ClusterRoutingGeneration {
         Some((backend_stats, rtt, active_backend_count))
     }
 
-    fn refresh_snapshot(&mut self, updated_backend_id: Option<&str>, capacity: &CapacityDomain) {
+    fn refresh_snapshot(
+        &mut self,
+        updated_backend_id: Option<&str>,
+        cluster_generation: &RegistrationClusterGeneration,
+    ) {
+        let capacity = &cluster_generation.capacity;
         let Some((backend_stats, rtt, active_backend_count)) = self.backend_aggregate() else {
             capacity.replace_reported_running(&mut self.capacity_share, 0);
             if let Some(state) = self.snapshot_state.take() {
@@ -339,6 +344,9 @@ impl ClusterRoutingGeneration {
             active_backend_count,
             // Filled from the cluster generation on every read (`routing_snapshot`).
             drain_deadline: None,
+            // D-SG-12 (SRD SEL-07): read here, under this target's generation lock, so the read
+            // path only clones it. A control session sets it right before applying its update.
+            region: cluster_generation.region.get(),
         };
 
         self.snapshot_state = Some(ClusterSnapshotState {
@@ -441,7 +449,7 @@ impl RoutedClusterState {
         let updated_backend_id = backend.inference_server_id.clone();
         let mut generation = self.generation.lock();
         let upsert = generation.upsert_backend(backend);
-        generation.refresh_snapshot(Some(&updated_backend_id), &self.cluster_generation.capacity);
+        generation.refresh_snapshot(Some(&updated_backend_id), &self.cluster_generation);
         upsert
     }
 
@@ -453,7 +461,7 @@ impl RoutedClusterState {
         if !generation.remove_backend(registration) {
             return ClusterBackendRemoval::Missing;
         }
-        generation.refresh_snapshot(None, &self.cluster_generation.capacity);
+        generation.refresh_snapshot(None, &self.cluster_generation);
         if generation.backends.is_empty() {
             ClusterBackendRemoval::Emptied
         } else {

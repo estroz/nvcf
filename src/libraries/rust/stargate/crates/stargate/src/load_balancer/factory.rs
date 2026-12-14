@@ -30,8 +30,43 @@ use super::{
     WaitAndWidenAlgorithmConfig,
 };
 
+/// What placement knows about the Stargate replica that runs it: fixed for the process, and
+/// shared by every load balancer a router builds, routing expressions included.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadBalancerContext {
+    local_region: Option<Arc<str>>,
+}
+
+impl LoadBalancerContext {
+    /// The context of a replica in `region` (`--region`), trimmed; an empty region is unset.
+    pub fn in_region(region: &str) -> Self {
+        let region = region.trim();
+        Self {
+            local_region: (!region.is_empty()).then(|| Arc::from(region)),
+        }
+    }
+
+    // D-SG-12 (SRD SEL-07): "the receiving Stargate's region".
+    /// The replica's region; `None` when `--region` is unset.
+    pub fn local_region(&self) -> Option<&Arc<str>> {
+        self.local_region.as_ref()
+    }
+}
+
+/// [`create_load_balancer`] for a replica without a region: it ignores the region, so
+/// `first-turn-rendezvous` counts every pool as local, as with `--region` unset. Stargate builds
+/// its load balancers through [`super::LoadBalancerRouter::from_config_with_context`]; this is for
+/// tests, the benchmarks and the routing simulator.
 pub fn create_load_balancer_with_config(
     config: &LoadBalancerAlgorithmConfig,
+) -> anyhow::Result<Arc<dyn LoadBalancer>> {
+    create_load_balancer(config, &LoadBalancerContext::default())
+}
+
+/// The load balancer `config` describes, on the replica `context` describes.
+pub(crate) fn create_load_balancer(
+    config: &LoadBalancerAlgorithmConfig,
+    context: &LoadBalancerContext,
 ) -> anyhow::Result<Arc<dyn LoadBalancer>> {
     if config.algorithm() == LoadBalancerAlgorithm::PulsarWaitAndWiden
         && config
@@ -76,7 +111,7 @@ pub fn create_load_balancer_with_config(
             PulsarWaitAndWidenLoadBalancer::new(config.clone())?,
         )),
         LoadBalancerAlgorithm::FirstTurnRendezvous => Ok(Arc::new(
-            FirstTurnRendezvousLoadBalancer::from_algorithm_config(config)?,
+            FirstTurnRendezvousLoadBalancer::from_algorithm_config(config, context)?,
         )),
     }
 }
@@ -349,7 +384,7 @@ mod tests {
             let parsed: LoadBalancerAlgorithmConfig = serde_json::from_str(&actual)
                 .unwrap_or_else(|error| panic!("{label}: not static config: {error}"));
             assert_eq!(
-                LoadBalancerDefinition::new(parsed)
+                LoadBalancerDefinition::new(parsed, LoadBalancerContext::default())
                     .unwrap()
                     .effective_config(),
                 actual,

@@ -41,7 +41,7 @@ use crate::drains::DrainConfig;
 use crate::http_proxy::{
     DebugConfig, ProxyAppState, ProxyTrafficState, ProxyTransportConfig, make_router,
 };
-use crate::load_balancer::{LoadBalancerConfig, LoadBalancerRouter};
+use crate::load_balancer::{LoadBalancerConfig, LoadBalancerContext, LoadBalancerRouter};
 use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::{PoolControlConfig, QuicHttpProxy};
@@ -418,13 +418,16 @@ impl StargateRuntime {
             }
             None => LoadBalancerConfig::permissive_default(),
         };
+        // D-SG-12 (SRD SEL-07): first-turn placement prefers pools in this replica's region.
+        let lb_context = LoadBalancerContext::in_region(&self.config.watch_stargates.list.region);
         let lb_router = Arc::new(
-            LoadBalancerRouter::from_config(&lb_config)
+            LoadBalancerRouter::from_config_with_context(&lb_config, &lb_context)
                 .context("failed to create load balancer router")?,
         );
         info!(
             default_lb = %lb_config.default,
             model_overrides = lb_config.models.len(),
+            local_region = lb_context.local_region().map_or("", |region| region),
             "load balancer config loaded"
         );
 

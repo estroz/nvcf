@@ -129,16 +129,27 @@ def validate_registry(doc: dict) -> None:
 
 
 class TopologyTest(unittest.TestCase):
-    def test_four_clusters_with_distinct_ports_and_contexts(self):
-        self.assertEqual([c.name for c in l2.CLUSTERS], ["l2-a", "l2-b", "pool-dyn", "pool-pylon"])
-        self.assertEqual(len({c.api_port for c in l2.CLUSTERS}), 4)
-        self.assertEqual(len({c.context for c in l2.CLUSTERS}), 4)
-        self.assertEqual(len({c.issuer for c in l2.CLUSTERS}), 4)
+    def test_five_clusters_with_distinct_ports_and_contexts(self):
+        self.assertEqual([c.name for c in l2.CLUSTERS], ["l2-a", "l2-b", "pool-dyn", "pool-pylon", "pool-alt"])
+        self.assertEqual(len({c.api_port for c in l2.CLUSTERS}), 5)
+        self.assertEqual(len({c.context for c in l2.CLUSTERS}), 5)
+        self.assertEqual(len({c.issuer for c in l2.CLUSTERS}), 5)
+
+    def test_region_a_has_two_pools_so_keys_choose_between_them(self):
+        # SRD SEL-06: with one pool per region every keyed placement would have one candidate.
+        by_region = {}
+        for c in l2.POOL_CLUSTERS:
+            by_region.setdefault(c.region, []).append(c.name)
+        self.assertEqual(by_region, {"a": ["pool-dyn", "pool-alt"], "b": ["pool-pylon"]})
+        self.assertEqual(l2.BY_NAME["l2-a"].replicas, 2)
+        # no pool name is a prefix of another (legacy replica IDs are matched by prefix)
+        names = [c.name for c in l2.POOL_CLUSTERS]
+        self.assertFalse([(x, y) for x in names for y in names if x != y and y.startswith(x)])
 
     def test_replica_and_backend_counts(self):
         self.assertEqual(l2.BY_NAME["l2-a"].replicas, 2)
         self.assertEqual(l2.BY_NAME["l2-b"].replicas, 1)
-        self.assertEqual(l2.TOTAL_BACKENDS, 3)
+        self.assertEqual(l2.TOTAL_BACKENDS, 4)
         self.assertEqual(l2.TOTAL_STARGATE_REPLICAS, 3)
 
     def test_pool_seeds_cover_both_regions(self):
@@ -650,9 +661,10 @@ class DynamoPoolTest(unittest.TestCase):
         with mock.patch.object(l2, "forward", fake_forward), \
                 mock.patch.object(l2, "http_get", lambda url, timeout=5: bodies[8000] if ":1/" in url and seen[-1][1] == 8000 else bodies[9089]):
             counts = l2.pylon_pool_requests()
-        self.assertEqual(counts, {"pool-dyn": 5, "pool-pylon": 14})
+        self.assertEqual(counts, {"pool-dyn": 5, "pool-pylon": 14, "pool-alt": 7})
         self.assertIn(("pool-dyn-0-0", 8000), seen)
         self.assertIn(("pool-pylon-0-0", 9089), seen)
+        self.assertIn(("pool-alt-0-0", 9089), seen)   # the second region-a pool is a Pylon pool
 
     def make_checkout(self):
         """A git checkout with tracked build inputs and untracked or out-of-tree extras."""
@@ -946,7 +958,7 @@ class L2PathTest(unittest.TestCase):
             self.assertEqual(l2.DEBUG_PORTS, {43000: 43001})
 
     def test_l2_only_scenarios_refuse_legacy_mode(self):
-        for name in ("conversation", "replica-shutdown", "pool-withdraw", "stateful", "coverage"):
+        for name in ("conversation", "region-placement", "replica-shutdown", "pool-withdraw", "stateful", "coverage"):
             with self.assertRaises(l2.L2Error, msg=name) as cm:
                 l2.SCENARIOS[name][0](mock.Mock())
             self.assertIn("L2 pool path", str(cm.exception))
@@ -1063,6 +1075,7 @@ Attributes:
 """
 DYN_ID = "pool-dyn/l2-e2e/pool-proxy"
 PYL_ID = "pool-pylon/l2-e2e/pool-proxy"
+ALT_ID = "pool-alt/l2-e2e/pool-proxy"
 
 
 class TraceWeightTest(unittest.TestCase):
@@ -1157,6 +1170,236 @@ class TraceWeightTest(unittest.TestCase):
         self.assertIn(DYN_ID, one_sided[0])
         self.assertEqual(len(l2.spread_problems({}, [DYN_ID, PYL_ID])), 2)
         self.assertEqual(len(l2.spread_problems({DYN_ID: 1, PYL_ID: 5}, [DYN_ID, PYL_ID], minimum=2)), 1)
+
+
+REGION_SPAN_LOG = """\
+Span #0
+    Name           : proxy_openai_request
+Attributes:
+     -> request.id: Str(region-turn2-0-aa)
+     -> selected_cluster.id: Str(pool-dyn/l2-e2e/pool-proxy)
+     -> selected_cluster.region: Str(a)
+     -> routing.placement: Str(hint)
+Span #1
+    Name           : connect_upstream
+Attributes:
+     -> request.id: Str(region-turn3-0-bb)
+     -> selected_cluster.region: Str(b)
+     -> routing.placement: Str(home)
+Span #2
+    Name           : proxy_openai_request
+Attributes:
+     -> request.id: Str(region-turn3-0-bb)
+     -> selected_cluster.id: Str(pool-pylon/l2-e2e/pool-proxy)
+     -> selected_cluster.region: Str(b)
+     -> routing.placement: Str(home)
+Span #3
+    Name           : proxy_openai_request
+Attributes:
+     -> request.id: Str(region-full-0-cc)
+     -> selected_cluster.id: Str(pool-dyn/l2-e2e/pool-proxy)
+     -> selected_cluster.region: Str(a)
+     -> routing.placement: Str(spill)
+"""
+
+
+class RegionPlacementTest(unittest.TestCase):
+    """D-SG-12 (SRD SEL-05, SEL-07): the region expectations of smoke check 3, the conversation scenario
+    and the region-placement scenario (offline)."""
+
+    def setUp(self):
+        p = mock.patch.object(l2, "operators_mode", lambda: False)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_each_region_places_on_the_pools_the_registry_puts_there(self):
+        self.assertEqual({c.name: c.region for c in l2.POOL_CLUSTERS},
+                         {"pool-dyn": "a", "pool-pylon": "b", "pool-alt": "a"})
+        self.assertEqual(l2.region_placement_pools("a", "projected"), {DYN_ID, ALT_ID})
+        self.assertEqual(l2.region_placement_pools("b", "projected"), {PYL_ID})
+        # a region without a pool places on every pool (they are all remote, placement widens)
+        self.assertEqual(l2.region_placement_pools("c", "projected"), {DYN_ID, PYL_ID, ALT_ID})
+
+    def test_served_problems_name_a_missed_pool_and_a_pool_outside_the_region(self):
+        self.assertEqual(l2.served_problems("l2-a/p", {DYN_ID, None}, {DYN_ID}), [])
+        outside = l2.served_problems("l2-a/p", {DYN_ID, PYL_ID}, {DYN_ID})
+        self.assertEqual(len(outside), 1)
+        self.assertIn(f"on {PYL_ID}, outside", outside[0])
+        never = l2.served_problems("l2-b/p", set(), {PYL_ID})
+        self.assertEqual(never, [f"l2-b/p: never served from {PYL_ID}"])
+
+    def test_unhinted_turns_follow_the_local_first_order(self):
+        turns = lambda pools, regions: l2.conversation_turn_problems(7, pools, regions, mode="projected")
+        self.assertEqual(turns((DYN_ID, DYN_ID), ("a", "a")), [])
+        self.assertEqual(turns((ALT_ID, ALT_ID), ("a", "a")), [])
+        self.assertEqual(turns((ALT_ID, PYL_ID), ("a", "b")), [])
+        self.assertEqual(turns((PYL_ID, ALT_ID), ("b", "a")), [])
+        # region a has two pools: the key, not the replica, chooses, so both turns are on one of them
+        self.assertIn("both turns through region a", turns((DYN_ID, ALT_ID), ("a", "a"))[0])
+        self.assertEqual(turns((PYL_ID, PYL_ID), ("b", "b")), [])
+        self.assertEqual(turns((DYN_ID, PYL_ID), ("a", "b")), [])
+        self.assertEqual(turns((PYL_ID, DYN_ID), ("b", "a")), [])
+        stayed = turns((DYN_ID, DYN_ID), ("a", "b"))
+        self.assertEqual(len(stayed), 1)
+        self.assertIn("local-first", stayed[0])
+        self.assertIn("turn 1 through region a", turns((PYL_ID, PYL_ID), ("a", "a"))[0])
+        self.assertIn("both turns through region a", turns((DYN_ID, PYL_ID), ("a", "a"))[0])
+
+    def test_hinted_turns_stay_on_the_hinted_pool_in_any_region(self):
+        hinted = lambda pools, regions: l2.conversation_turn_problems(3, pools, regions, DYN_ID, "projected")
+        self.assertEqual(hinted((DYN_ID, DYN_ID), ("b", "a")), [])
+        self.assertEqual(hinted((DYN_ID, DYN_ID), ("b", "b")), [])
+        self.assertIn("hinted to", hinted((DYN_ID, PYL_ID), ("a", "b"))[0])
+        self.assertIn("hinted to", hinted((PYL_ID, PYL_ID), ("b", "b"))[0])
+
+    def test_region_spans_need_the_step_and_the_region_of_each_request(self):
+        spans = l2.parse_collector_spans(REGION_SPAN_LOG)
+        self.assertEqual(spans[0]["attrs"]["selected_cluster.region"], "a")
+        placed, hint = ("home", "walk"), ("hint",)
+        self.assertEqual(l2.region_span_problems(spans, {
+            "region-turn2-0-aa": (hint, "a"), "region-turn3-0-bb": (placed, "b")}), [])
+        problems = l2.region_span_problems(spans, {
+            "region-turn2-0-aa": (placed, "a"),    # the hint is not a placed step
+            "region-turn3-0-bb": (placed, "a"),    # the wrong region (the connect span does not count)
+            "region-full-0-cc": (placed, "a"),     # a spill is not the widened rendezvous
+            "region-missing": (placed, "a")})
+        self.assertEqual(len(problems), 4)
+        self.assertIn("placement step hint", problems[0])
+        self.assertIn("selected_cluster.region 'b', want 'a'", problems[1])
+        self.assertIn("placement step spill", problems[2])
+        self.assertIn("no request span", problems[3])
+
+    @staticmethod
+    def streams(count: int, pool: str, start: float = 0.0, step: float = 0.1, length: float = 12.0,
+                status: int = 200) -> list:
+        return [{"pool": pool, "started": start + k * step, "ended": start + k * step + length,
+                 "status": status, "done": status == 200} for k in range(count)]
+
+    def test_in_flight_counts_the_streams_of_the_pools_running_at_a_time(self):
+        streams = self.streams(25, PYL_ID) + self.streams(1, DYN_ID, start=2.5)
+        self.assertEqual(l2.in_flight(streams, {PYL_ID}, 2.5), 25)
+        self.assertEqual(l2.in_flight(streams, {PYL_ID}, 12.05), 24)  # the first one ended at 12.0
+        self.assertEqual(l2.in_flight(streams, {PYL_ID}, 30.0), 0)
+        self.assertEqual(l2.in_flight(streams, {DYN_ID}, 3.0), 1)
+
+    def test_the_region_is_left_only_when_full_and_while_full_probes_go_to_the_other_region(self):
+        streams = self.streams(25, PYL_ID) + self.streams(1, DYN_ID, start=2.5)
+        probes = [(3.0, DYN_ID, True), (3.5, DYN_ID, True), (20.0, PYL_ID, True)]  # the last one after the streams
+        problems, counted = l2.region_fill_problems(streams, (2.5, DYN_ID), probes, {PYL_ID}, {DYN_ID}, 25)
+        self.assertEqual((problems, counted), ([], 2))
+        # left with headroom: fewer streams in flight than the engine concurrency
+        problems, _ = l2.region_fill_problems(self.streams(10, PYL_ID), (1.0, DYN_ID), probes, {PYL_ID}, {DYN_ID}, 25)
+        self.assertTrue(any("only 10 stream(s)" in p_ for p_ in problems))
+        # unknown concurrency (a Dynamo pool): the count is not judged
+        problems, _ = l2.region_fill_problems(self.streams(10, PYL_ID), (1.0, DYN_ID), probes, {PYL_ID}, {DYN_ID}, None)
+        self.assertEqual(problems, [])
+        # a probe sent while full that stays in the region
+        problems, _ = l2.region_fill_problems(streams, (2.5, DYN_ID), [(3.0, PYL_ID, True)], {PYL_ID}, {DYN_ID}, 25)
+        self.assertIn("landed on " + PYL_ID, problems[0])
+        # a failed probe, a failed fill stream, a switch to no pool
+        problems, _ = l2.region_fill_problems(streams + self.streams(1, PYL_ID, status=503), (2.5, None),
+                                              [(3.0, None, False)], {PYL_ID}, {DYN_ID}, 25)
+        self.assertEqual(len(problems), 3)
+
+    def test_a_slow_fill_still_judges_the_probes_while_the_region_is_full(self):
+        # 30 streams over 11.6 s: the first ones end soon after the switch, so fewer than at the
+        # switch are in flight when the probes run, but still the region's engine concurrency.
+        streams = self.streams(30, PYL_ID, step=0.4) + self.streams(1, DYN_ID, start=11.7)
+        probes = [(12.5, DYN_ID, True), (13.0, DYN_ID, True)]
+        self.assertEqual(l2.in_flight(streams, {PYL_ID}, 11.7), 30)
+        self.assertEqual(l2.in_flight(streams, {PYL_ID}, 12.5), 28)
+        problems, counted = l2.region_fill_problems(streams, (11.7, DYN_ID), probes, {PYL_ID}, {DYN_ID}, 25)
+        self.assertEqual((problems, counted), ([], 2))
+        # without a known concurrency the count at the switch is the threshold
+        _, counted = l2.region_fill_problems(streams, (11.7, DYN_ID), probes, {PYL_ID}, {DYN_ID}, None)
+        self.assertEqual(counted, 0)
+
+    def test_the_full_threshold_is_the_concurrency_capped_by_the_count_at_the_switch(self):
+        self.assertEqual(l2.full_threshold(30, 25), 25)
+        self.assertEqual(l2.full_threshold(10, 25), 10)
+        self.assertEqual(l2.full_threshold(30, None), 30)
+
+    def test_a_region_that_never_fills_or_no_probe_while_full_is_a_problem(self):
+        problems, counted = l2.region_fill_problems(self.streams(5, PYL_ID), None, [], {PYL_ID}, {DYN_ID}, 25)
+        self.assertEqual(counted, 0)
+        self.assertIn("never filled", problems[0])
+        streams = self.streams(25, PYL_ID)
+        problems, _ = l2.region_fill_problems(streams, (2.5, DYN_ID), [(13.0, PYL_ID, True)], {PYL_ID}, {DYN_ID}, 25)
+        self.assertEqual(problems, ["no new conversation was sent while the region was full: the check did not run"])
+
+    def test_engine_concurrency_is_known_for_pylon_pools_only(self):
+        pylon = l2.BY_NAME["pool-pylon"]
+        self.assertEqual(l2.region_engine_concurrency([pylon]), l2.PYLON_ENGINE_CONCURRENCY)
+        self.assertIsNone(l2.region_engine_concurrency([]))
+        with mock.patch.object(l2, "get_dyn_pool", lambda: "dynamo"):
+            self.assertIsNone(l2.region_engine_concurrency([l2.BY_NAME["pool-dyn"]]))
+
+    def test_the_engine_concurrency_constant_is_the_charts(self):
+        values = (STACK / "charts" / "l2-pool" / "values.yaml").read_text()
+        self.assertRegex(values, rf"maxEngineConcurrency: {l2.PYLON_ENGINE_CONCURRENCY}\b")
+
+    def test_long_streams_record_each_landing_as_its_headers_arrive(self):
+        def fake_chat(port, rid, on_headers=None, **kw):
+            on_headers({"x-stargate-cluster-id": PYL_ID, "x-inference-server-id": "uid-1"})
+            return {"status": 200, "done": True}
+        with mock.patch.object(l2, "chat", fake_chat):
+            streams = l2.LongStreams()
+            self.assertEqual(streams.start(1234), "uid-1")
+            streams.join(5)
+        self.assertEqual([(pool, server) for _, pool, server in streams.landings], [(PYL_ID, "uid-1")])
+        self.assertEqual(streams.results[0]["pool"], PYL_ID)
+
+    def test_the_scenario_is_registered(self):
+        self.assertIn("region-placement", l2.SCENARIOS)
+        self.assertIn("region", l2.SCENARIOS["region-placement"][1])
+
+
+class DrainRegionTest(unittest.TestCase):
+    """D-SG-12 (SRD SEL-07): the drain scenarios send a pool's traffic through the replicas of its region."""
+
+    def setUp(self):
+        for name, value in (("operators_mode", False), ("get_auth_mode", "projected")):
+            p = mock.patch.object(l2, name, lambda value=value: value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.a, self.b = l2.BY_NAME["l2-a"], l2.BY_NAME["l2-b"]
+        self.entries = [(self.a, "sg-a-0", 1), (self.a, "sg-a-1", 2), (self.b, "sg-b-0", 3)]
+
+    def test_region_entries_are_the_replicas_of_the_pools_region(self):
+        dyn, pylon = l2.BY_NAME["pool-dyn"], l2.BY_NAME["pool-pylon"]
+        self.assertEqual(l2.region_entries(self.entries, dyn), self.entries[:2])
+        self.assertEqual(l2.region_entries(self.entries, pylon), self.entries[2:])
+        # no replica of the pool's region: every replica (they all widen to it)
+        self.assertEqual(l2.region_entries(self.entries[:2], pylon), self.entries[:2])
+        self.assertEqual(l2.region_pools("a"), (dyn, pylon))
+        self.assertEqual(l2.region_pools("b"), (pylon, dyn))
+
+    def test_conversations_are_found_through_a_replica_of_each_pools_region(self):
+        calls = []
+
+        def fake_find(port, want):
+            calls.append((port, want))
+            return {pid: [f"text-{pid}"] * n for pid, n in want.items()}
+        dyn, pylon = l2.BY_NAME["pool-dyn"], l2.BY_NAME["pool-pylon"]
+        with mock.patch.object(l2, "find_conversations", fake_find):
+            found = l2.find_pool_conversations(self.entries, {pylon: 2, dyn: 1})
+        self.assertEqual(calls, [(3, {PYL_ID: 2}), (1, {DYN_ID: 1})])
+        self.assertEqual(found, {PYL_ID: [f"text-{PYL_ID}"] * 2, DYN_ID: [f"text-{DYN_ID}"]})
+
+    def test_turns_of_a_conversation_go_through_the_replicas_of_its_pools_region(self):
+        routes = l2.pool_routes(self.entries, (l2.BY_NAME["pool-dyn"], l2.BY_NAME["pool-pylon"]))
+        self.assertEqual(routes, {DYN_ID: self.entries[:2], PYL_ID: self.entries[2:]})
+
+        def fake_chat(port, rid, messages=None, **kw):
+            return {"status": 200, "done": True, "events": 1, "headers": {"x-stargate-cluster-id": f"via-{port}"}}
+        with mock.patch.object(l2, "chat", fake_chat):
+            with l2.Turns(self.entries, {"t-dyn": DYN_ID, "t-pyl": PYL_ID}, interval=0.01, routes=routes) as turns:
+                time.sleep(0.2)
+            with l2.Turns(self.entries, {"t-any": DYN_ID}, interval=0.01) as unrouted:
+                time.sleep(0.1)
+        self.assertEqual({r["via"] for r in turns.of(DYN_ID)}, {"l2-a/sg-a-0", "l2-a/sg-a-1"})
+        self.assertEqual({r["via"] for r in turns.of(PYL_ID)}, {"l2-b/sg-b-0"})
+        self.assertEqual({r["via"] for r in unrouted.records}, {"l2-a/sg-a-0", "l2-a/sg-a-1", "l2-b/sg-b-0"})
 
 
 class WithdrawReferenceTest(unittest.TestCase):
@@ -2152,18 +2395,21 @@ class DrainHarnessTest(unittest.TestCase):
                 and field("routingKeys", pool["routing_key"])
                 and (not select.get("models") or any(m in select["models"] for m in pool["models"])))
 
+    IDS = {"pool-pylon": PYL, "pool-dyn": DYN, "pool-alt": "pool-alt/l2-e2e/pool-proxy"}
+
     def test_selector_cases_expect_what_the_documented_semantics_select(self):
         pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
-        pools = [{"pool_id": self.PYL, "cluster": pylon.name, "region": pylon.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]},
-                 {"pool_id": self.DYN, "cluster": dyn.name, "region": dyn.region, "routing_key": l2.ROUTING_KEY, "models": [l2.MODEL]}]
-        cases = l2.selector_cases(pylon, dyn, self.PYL, self.DYN)
+        pools = [{"pool_id": self.IDS[c.name], "cluster": c.name, "region": c.region, "routing_key": l2.ROUTING_KEY,
+                  "models": [l2.MODEL]} for c in l2.POOL_CLUSTERS]
+        cases = l2.selector_cases(pylon, dyn, self.IDS)
         self.assertGreaterEqual(len(cases), 8)
         for label, select, expected in cases:
             got = {p["pool_id"] for p in pools if self.selects(select, p)}
             self.assertEqual(got, expected, label)
         fields = {f for _, select, _ in cases for f in select}
         self.assertEqual(fields, {"pools", "clusters", "regions", "models", "routingKeys"})
-        self.assertTrue(any(not e for _, _, e in cases) and any(len(e) == 2 for _, _, e in cases))
+        sizes = {len(e) for _, _, e in cases}
+        self.assertTrue({0, 1, 2, len(l2.POOL_CLUSTERS)} <= sizes, sizes)   # none, one, a region's two, every pool
         self.assertNotEqual(pylon.region, dyn.region)
 
     def test_every_selector_case_is_a_valid_entry(self):
@@ -2173,7 +2419,7 @@ class DrainHarnessTest(unittest.TestCase):
         except ImportError:
             self.skipTest("PyYAML is not installed")
         pylon, dyn = l2.BY_NAME["pool-pylon"], l2.BY_NAME["pool-dyn"]
-        for label, select, _ in l2.selector_cases(pylon, dyn, self.PYL, self.DYN):
+        for label, select, _ in l2.selector_cases(pylon, dyn, self.IDS):
             doc = yaml.safe_load(l2.drain_entry_yaml("r", select))
             self.assertEqual(doc["select"], select, label)
 

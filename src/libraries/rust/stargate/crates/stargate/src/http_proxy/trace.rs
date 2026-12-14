@@ -59,6 +59,8 @@ pub(super) fn proxy_openai_request_span(headers: &HeaderMap) -> Span {
         routing.requested_algorithm = field::Empty,
         routing.invalid_requested_algorithm = field::Empty,
         selected_cluster.id = field::Empty,
+        // D-SG-12 (SRD SEL-07): the chosen pool's region, when known.
+        selected_cluster.region = field::Empty,
         selected_inst.id = field::Empty,
         selected_inst.output_tps = field::Empty,
         selected_inst.last_mean_input_tps = field::Empty,
@@ -174,6 +176,9 @@ pub(super) fn record_routing_to_span(
         "selected_inst.snapshot_age_ms" = routing.cluster.snapshot_updated_at.elapsed().as_secs_f64() * 1000.0,
     );
 
+    if let Some(region) = &routing.cluster.region {
+        span.record("selected_cluster.region", &**region);
+    }
     if let Some(comparator) = routing.comparator {
         span.record("routing.comparator", comparator.as_str());
     }
@@ -267,6 +272,7 @@ mod tests {
         assert!(fields.field("routing.session_state").is_some());
         assert!(fields.field("routing.placement").is_some());
         assert!(fields.field("selected_inst.pulsar_weight_source").is_some());
+        assert!(fields.field("selected_cluster.region").is_some());
     }
 
     fn cluster(stats: stargate_proto::pb::ModelStats) -> RoutedClusterSnapshot {
@@ -278,6 +284,7 @@ mod tests {
             status: stargate_proto::pb::InferenceServerStatus::Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         }
     }
 

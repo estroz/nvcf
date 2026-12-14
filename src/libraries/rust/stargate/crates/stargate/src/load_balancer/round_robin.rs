@@ -153,6 +153,7 @@ mod tests {
             status: InferenceServerStatus::Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         }
     }
 

@@ -60,7 +60,8 @@ pub use config::{
     MAX_POWER_OF_N_SAMPLE_COUNT, PowerOfNAlgorithmConfig, RequestTimeDefaults, StatefulRequests,
     WaitAndWidenAlgorithmConfig,
 };
-pub use factory::create_load_balancer_with_config;
+pub(crate) use factory::create_load_balancer;
+pub use factory::{LoadBalancerContext, create_load_balancer_with_config};
 pub(crate) use first_turn_rendezvous::drain_admits;
 pub(crate) use first_turn_rendezvous::weight_source as first_turn_weight_source;
 #[cfg(test)]

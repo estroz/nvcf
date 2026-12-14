@@ -4,18 +4,20 @@
 
 """Local multi-cluster k3d topology for L2 end-to-end tests.
 
-D-TST-01 (SRD PRC-01): four k3d clusters on one Docker network.
+D-TST-01 (SRD PRC-01): five k3d clusters on one Docker network.
 
     l2-a        region a: 2 Stargate replicas behind stargate-k8s-router
     l2-b        region b: 1 Stargate replica behind its router
-    pool-dyn    pool "pool-dyn": placeholder for the Dynamo frontend pool;
+    pool-dyn    pool "pool-dyn" (region a): placeholder for the Dynamo frontend pool;
                 today a Pylon + mock-dynamo pair (legacy registration path)
-    pool-pylon  pool "pool-pylon": two Pylon + mock-dynamo pairs that share one
+    pool-pylon  pool "pool-pylon" (region b): two Pylon + mock-dynamo pairs that share one
                 cluster id (docs/multi-backend-clusters.md)
+    pool-alt    pool "pool-alt" (region a): one Pylon + mock-dynamo pair, so region a has two
+                pools and first-turn placement ranks keys between them (SRD SEL-06)
 
 Commands: up, images, deploy, issuers, status, smoke, scenario, down.
 
-`up --operators` (operator mode) deploys both pools through the Pylon Operator
+`up --operators` (operator mode) deploys the pools through the Pylon Operator
 (an InferenceEndpoint over a mock-dynamo Service) and the Dynamo operator (a
 DynamoGraphDeployment with spec.l2) instead of the l2-pool test chart; the
 scenarios then edit the owner resource or the namespace's routing-key label
@@ -174,13 +176,16 @@ class Cluster:
         return f"router.{self.region}.{DOMAIN}"
 
 
-# Pool region is the nominal placement label for the issuer registry; pools
-# have no region of their own in the current code.
+# Pool region is the pool cluster's region in the issuer registry. On the L2 path Stargate's
+# first-turn placement prefers the pools of the receiving replica's region (D-SG-12). Region a has
+# two pools (pool-dyn, pool-alt), so a key placed through l2-a is ranked between two candidates and
+# the scenarios show it lands on the same pool through either l2-a replica (SRD SEL-06).
 CLUSTERS = [
     Cluster("l2-a", "l2", "a", 0, replicas=2),
     Cluster("l2-b", "l2", "b", 1, replicas=1),
     Cluster("pool-dyn", "pool", "a", 2, backends=1, seed_region="a"),
     Cluster("pool-pylon", "pool", "b", 3, backends=2, seed_region="b"),
+    Cluster("pool-alt", "pool", "a", 4, backends=1, seed_region="a"),
 ]
 BY_NAME = {c.name: c for c in CLUSTERS}
 L2_CLUSTERS = [c for c in CLUSTERS if c.role == "l2"]
@@ -382,7 +387,7 @@ def delete_cluster(c: Cluster) -> None:
 
 
 def ensure_clusters() -> None:
-    """Create or reuse the four clusters.
+    """Create or reuse the clusters of the topology.
 
     Ownership rule (D-TST-01 (SRD PRC-01) harness safety): a cluster with a harness name that lacks
     the harness label is foreign and stops the run. A reused (pre-existing,
@@ -2606,7 +2611,7 @@ def cmd_smoke(args) -> None:
     mode = get_auth_mode()
     log(f"smoke with pool authentication {mode}")
     log(f"check 1/3: every Stargate replica sees all {TOTAL_BACKENDS} backends "
-        f"(pool-dyn x{BY_NAME['pool-dyn'].backends}, pool-pylon x{BY_NAME['pool-pylon'].backends})")
+        f"({', '.join(f'{c.name} x{c.backends}' for c in POOL_CLUSTERS)})")
     took = wait_fleet(TOTAL_BACKENDS, args.timeout)
     counts = fleet_active_servers()
     if len(counts) != TOTAL_STARGATE_REPLICAS or any(v != TOTAL_BACKENDS for v in counts.values()):
@@ -2633,22 +2638,29 @@ def cmd_smoke(args) -> None:
                         print(f"  {c.name}/{pod}: status={r['status']} events={r['events']} "
                               f"done={r['done']} usage={r['usage']} served_by={served} cluster={cluster}")
     if l2_path():
-        log("check 3/3: first-turn placement spreads conversations over both pools from every Stargate replica")
+        log("check 3/3: first-turn placement keeps every Stargate replica's new conversations on the pools of "
+            "its region, and both pools are placed")
     else:
         log("check 3/3: both pool clusters are routable from every Stargate replica (x-routing-method: round-robin)")
     # The legacy default power-of-n policy keeps choosing the larger pool-pylon when the
     # mocks are idle, so ask for round-robin across clusters to exercise both. On the
-    # L2 path placement is first-turn-rendezvous: distinct first messages spread by capacity
-    # weight. Both kinds of pool publish the same capacity (the chart's `--initial-input-tps` for
-    # Pylon, `--l2-input-tps-capacity` for the Dynamo frontend, 1000), so every Stargate replica
-    # must place conversations on both pools; 24 distinct conversations leave a chance of about
-    # 2^-23 that a pool of equal weight gets none. A Dynamo pool is also reached through the
-    # gateway's pool hint, which is a separate path (a hint, not placement).
+    # L2 path placement is first-turn-rendezvous, local pools first (D-SG-12, SRD SEL-07): the
+    # registry puts pool-dyn and pool-alt in region a and pool-pylon in region b, and an idle fleet
+    # has headroom everywhere, so every replica places its new conversations on its own region's
+    # pools, spread over region a's two by key (a region without a pool would place on every pool).
+    # At least REGION_SMOKE_REQUESTS distinct first messages per replica (at most 24, so a pool of
+    # equal weight is missed with a chance of about 2^-23) show that none leaves the region.
+    # Both kinds of pool publish the same capacity (the chart's `--initial-input-tps` for Pylon,
+    # `--l2-input-tps-capacity` for the Dynamo frontend, 1000), and the weights are checked below.
+    # A Dynamo pool is also reached through the gateway's pool hint, which is a separate path (a
+    # hint, not placement) and crosses regions.
     want_ids = [pool_identity(c, mode) for c in POOL_CLUSTERS]
     hinted = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
     spread = max(24, args.spread_requests * 2) if l2_path() else args.spread_requests
     t_placement = time.monotonic()
     for c in L2_CLUSTERS:
+        expected = region_placement_pools(c.region, mode) if l2_path() else set(want_ids)
+        least = REGION_SMOKE_REQUESTS if l2_path() else 1
         for pod in pods[c.name]:
             with forward(c.context, pod, [8000]) as ports:
                 got = set()
@@ -2661,12 +2673,10 @@ def cmd_smoke(args) -> None:
                         got.add(r["headers"].get("x-stargate-cluster-id"))
                     else:
                         failures.append(f"{c.name}/{pod} round-robin: status={r['status']} err={r['error']}")
-                    if set(want_ids) <= got:
+                    if expected <= got and i + 1 >= least:
                         break
                 print(f"  {c.name}/{pod}: clusters served = {sorted(g for g in got if g)}")
-                for want in want_ids:
-                    if want not in got:
-                        failures.append(f"{c.name}/{pod}: never served from {want} in {spread} requests")
+                failures += served_problems(f"{c.name}/{pod}", got, expected)
                 for dc in hinted:
                     pid = pool_identity(dc, mode)
                     unhinted = pid in got
@@ -3478,8 +3488,9 @@ def scenario_drain(args) -> None:
     Victim: pool-pylon-0, chosen because it served traffic in this run (shown
     by the load's x-inference-server-id and by Pylon's own request counter).
     Sequence: start load through a Stargate replica in each region (round-robin
-    so both pools and both backends are used), pin long streams on the victim,
-    delete the victim pod, then assert:
+    so every pool and both backends are used), pin long streams on the victim
+    (on the L2 path through a replica of the pool's region, which places new
+    conversations on its own pool, D-SG-12), delete the victim pod, then assert:
 
     - at least 50 load requests ran and none failed;
     - every long stream, including the one on the victim, completed with [DONE];
@@ -3535,7 +3546,9 @@ def scenario_drain(args) -> None:
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher())
         loads = [stack.enter_context(Load(c.context, p)) for c, p in entry]
-        long_fwd = stack.enter_context(forward(entry[0][0].context, entry[0][1], [8000]))
+        # D-SG-12 (SRD SEL-07): on the L2 path only the pool's own region places new conversations on it.
+        long_entry = next((e for e in entry if e[0].region == pool.region), entry[0]) if l2_path() else entry[0]
+        long_fwd = stack.enter_context(forward(long_entry[0].context, long_entry[1], [8000]))
         # 1. Warm up until the victim has served load, and prove it from Pylon.
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline and sum(l.served_by(victim_id) for l in loads) < 3:
@@ -3712,6 +3725,7 @@ class LongStreams:
     def __init__(self, victim_id: str | None = None):
         self.victim_id = victim_id
         self.results = []
+        self.landings = []  # (started, pool, server) of each stream, as its headers arrive
         self.on_victim = threading.Event()
         self._lock = threading.Lock()
         self._threads = []
@@ -3724,6 +3738,8 @@ class LongStreams:
         def on_headers(h):
             holder["server"] = h.get("x-inference-server-id")
             holder["pool"] = h.get("x-stargate-cluster-id")
+            with self._lock:
+                self.landings.append((started, holder["pool"], holder["server"]))
             if self.victim_id and holder["server"] == self.victim_id:
                 self.on_victim.set()
             landed.set()
@@ -3749,26 +3765,292 @@ class LongStreams:
         return r["status"] == 200 and r["done"]
 
 
+def region_placement_pools(region: str, mode: str | None = None) -> set:
+    """D-SG-12 (SRD SEL-07): the pool IDs a replica of `region` places new conversations on while
+    they have headroom: the pools whose cluster the issuer registry puts in that region, or every
+    pool when the region has none (then every pool is remote and placement widens at once)."""
+    local = {pool_identity(c, mode) for c in POOL_CLUSTERS if c.region == region}
+    return local or {pool_identity(c, mode) for c in POOL_CLUSTERS}
+
+
+def served_problems(where: str, got: set, expected: set) -> list:
+    """Problems when a replica's new conversations (pool IDs `got`, from x-stargate-cluster-id) missed
+    a pool of `expected` or landed outside it while its pools had headroom (an idle fleet)."""
+    got = {g for g in got if g}
+    return ([f"{where}: never served from {want}" for want in sorted(expected - got)]
+            + [f"{where}: placed a new conversation on {pool}, outside its region's pools {sorted(expected)}, "
+               "although they had headroom" for pool in sorted(got - expected)])
+
+
+def conversation_turn_problems(i: int, pools: tuple, regions: tuple, hinted: str | None = None,
+                               mode: str | None = None) -> list:
+    """D-SG-12 (SRD SEL-05, SEL-07): where the two turns of conversation `i` must land. `pools` are the
+    pool IDs of turn 1 and turn 2, `regions` the regions of the replicas they went through. With the
+    gateway's hint (`hinted`, a pool ID) both turns are on that pool, whatever region they arrive at.
+    Without it each turn is placed local-first: turn 1 on a pool of its region; turn 2 on turn 1's pool
+    when it arrives in the same region (the key's home there), else on a pool of its own region."""
+    (p1, p2), (r1, r2) = pools, regions
+    if hinted:
+        if p1 == p2 == hinted:
+            return []
+        return [f"conversation {i}: hinted to {hinted} but its turns were on {p1} and {p2}"]
+    problems = []
+    if p1 not in region_placement_pools(r1, mode):
+        problems.append(f"conversation {i}: turn 1 through region {r1} on {p1}, not a pool of region {r1}")
+    if r1 == r2:
+        if p2 != p1:
+            problems.append(f"conversation {i}: both turns through region {r1}, but on {p1} and {p2}")
+    elif p2 not in region_placement_pools(r2, mode):
+        problems.append(f"conversation {i}: turn 2 through region {r2} without a hint on {p2}, not a pool of "
+                        f"region {r2} (an unhinted continuing turn follows the local-first order)")
+    return problems
+
+
+def region_span_problems(spans: list, expected: dict) -> list:
+    """Problems with Stargate's request spans for the requests in `expected`, {request ID: (placement
+    steps allowed, region)}: the span of each request must exist, record one of those steps in
+    `routing.placement`, and the chosen pool's region in `selected_cluster.region`."""
+    found = {}
+    for sp in spans:
+        attrs = sp["attrs"]
+        if sp.get("name") == SPAN_NAME and attrs.get("request.id") in expected:
+            found[attrs["request.id"]] = attrs
+    problems = []
+    for rid, (steps, region) in expected.items():
+        attrs = found.get(rid)
+        if attrs is None:
+            problems.append(f"{rid}: no request span in the trace")
+            continue
+        step, seen = attrs.get("routing.placement"), attrs.get("selected_cluster.region")
+        if step not in steps:
+            problems.append(f"{rid}: placement step {step}, want one of {list(steps)}")
+        if seen != region:
+            problems.append(f"{rid}: selected_cluster.region {seen!r}, want {region!r}")
+    return problems
+
+
+def in_flight(streams: list, pools: set, t: float) -> int:
+    """Long streams (LongStreams.results: started, ended, pool) on `pools` in flight at time `t`."""
+    return sum(1 for r in streams if r.get("pool") in pools and r["started"] <= t < r["ended"])
+
+
+def full_threshold(full_at: int, min_in_flight: int | None) -> int:
+    """The in-flight count on the filled region at or above which it counts as full: its engine
+    concurrency when known (Stargate's own threshold), else the count at the switch; never more than
+    the count at the switch. A probe sent after some fill streams ended still counts while that many
+    are in flight, so a slow fill does not leave no probe to judge."""
+    return full_at if min_in_flight is None else min(full_at, min_in_flight)
+
+
+def region_fill_problems(streams: list, switch: tuple | None, probes: list, local: set, remote: set,
+                         min_in_flight: int | None) -> tuple:
+    """(problems, the number of probes sent while the region was full) for the fill phase of the
+    region-placement scenario. `streams` are the fill streams (LongStreams.results), `switch` the
+    (time, pool) of the first one that landed outside `local`, `probes` the new conversations sent
+    after it as (time, pool, ok). The region was left only when full: at the switch at least
+    `min_in_flight` streams (the region's engine concurrency, when known) were in flight on `local`.
+    Every probe sent while the region was still full (`full_threshold`) must land on `remote`. Every
+    fill stream must complete."""
+    problems = [f"fill stream on {r.get('pool')}: status {r['status']}, done {r['done']}"
+                for r in streams if not (r["status"] == 200 and r["done"])]
+    if switch is None:
+        return problems + [f"no fill stream left the region's pools {sorted(local)}: the region never filled"], 0
+    t_switch, pool = switch
+    full_at = in_flight(streams, local, t_switch)
+    if pool not in remote:
+        problems.append(f"the first stream outside the region landed on {pool}, not a pool of {sorted(remote)}")
+    if min_in_flight is not None and full_at < min_in_flight:
+        problems.append(f"placement left the region with only {full_at} stream(s) in flight there "
+                        f"(its engine concurrency is {min_in_flight}): it had headroom")
+    threshold = full_threshold(full_at, min_in_flight)
+    while_full = [(t, p, ok) for t, p, ok in probes if in_flight(streams, local, t) >= threshold]
+    if not while_full:
+        problems.append("no new conversation was sent while the region was full: the check did not run")
+    for t, p, ok in while_full:
+        if not ok:
+            problems.append(f"a new conversation {t - t_switch:+.1f} s after the switch failed")
+        elif p not in remote:
+            problems.append(f"a new conversation {t - t_switch:+.1f} s after the switch, with the region full, "
+                            f"landed on {p}, not a pool of {sorted(remote)}")
+    return problems, len(while_full)
+
+
+REGION_CONVERSATIONS = 6     # region-placement: conversations for the hint and no-hint parts
+REGION_SMOKE_REQUESTS = 8    # smoke check 3 on the L2 path: new conversations per replica, at least
+REGION_PROBES = 8            # region-placement: new conversations per probe phase
+REGION_FILL_MAX = 200        # region-placement: most long streams sent to fill a region
+REGION_SETTLE_S = 15.0       # after the fill streams end, Stargate sees the region's load drop within this
+PYLON_ENGINE_CONCURRENCY = 25  # the pool chart's (and the operator values') pylon.maxEngineConcurrency
+
+
+def region_engine_concurrency(pools: list) -> int | None:
+    """The engine concurrency a Pylon pool reports (one proxy replica's `--max-engine-concurrency`), the
+    smallest in-flight count at which Stargate can count the region full; None when a pool of the
+    region is not a Pylon pool (the Dynamo frontend reports its own)."""
+    return PYLON_ENGINE_CONCURRENCY if pools and all(pool_kind(c) == "pylon" for c in pools) else None
+
+
+def scenario_region_placement(args) -> None:
+    """D-TST-03 (SRD RES-05): first-turn placement across the two regions, exercising D-SG-12 (SRD SEL-05,
+    SEL-07). The issuer registry puts pool-dyn and pool-alt in region a and pool-pylon in region b, and each
+    Stargate runs with its region (`--region`, `discovery.region`). Through one replica of each region:
+
+    (1) The hint crosses regions: each of REGION_CONVERSATIONS conversations starts through the region-a
+        replica, so its first turn lands on a region-a pool (local first); its next turn goes through the
+        region-b replica with the gateway's pool hint (`x-stargate-last-cluster-id`) naming that pool and
+        must be served by it, on one of its proxy replicas.
+    (2) Without the hint the same turn, through the region-b replica, follows the local-first order: it
+        lands on a region-b pool.
+    (3) A new conversation at region b leaves the region only when its pools are full: idle, every one of
+        REGION_PROBES new conversations lands on a region-b pool; then long streams (about 12 s each) go
+        through the region-b replica one at a time until one lands outside region b, which must happen only
+        once at least the pool's engine concurrency (25 for a Pylon pool) is in flight there; new
+        conversations sent while as many are still in flight land on a region-a pool; once the streams
+        ended, new conversations return to region b within REGION_SETTLE_S (15 s, Pylon's and the relay's
+        reports), and the next REGION_PROBES all land there.
+
+    Stargate's request spans must show the steps: `home` or `walk` and region a for the first turns, `hint`
+    and region a for the hinted turns, `home` or `walk` and region b for the unhinted ones and the idle new
+    conversations, `home` or `walk` and region a while region b is full (the widened rendezvous, not a
+    spill and not the fallback algorithm).
+    """
+    require_l2_path("region-placement")
+    wait_fleet(TOTAL_BACKENDS, 60)
+    a, b = BY_NAME["l2-a"], BY_NAME["l2-b"]
+    a_ids, b_ids = region_placement_pools(a.region), region_placement_pools(b.region)
+    a_pools = [c for c in POOL_CLUSTERS if c.region == a.region]
+    b_pools = [c for c in POOL_CLUSTERS if c.region == b.region]
+    if not a_pools or not b_pools:
+        raise L2Error(f"region-placement needs a pool in each region; the registry has "
+                      f"{ {c.name: c.region for c in POOL_CLUSTERS} }")
+    owner = {pool_identity(c): c for c in POOL_CLUSTERS}
+    min_in_flight = region_engine_concurrency(b_pools)
+    t0 = time.monotonic()
+    problems, spans_expected = [], {}
+    placed_steps, hinted_steps = ("home", "walk"), ("hint",)
+
+    def new_conversation(port: int, tag: str) -> tuple:
+        rid = f"region-{tag}-{uuid.uuid4().hex[:8]}"
+        r = chat(port, rid, messages=first_turn(f"region {tag} {uuid.uuid4().hex}"))
+        return rid, r["headers"].get("x-stargate-cluster-id"), chat_ok(r)
+
+    with Replicas() as reps:
+        a_port = next(port for c, _, port in reps.entries if c is a)
+        b_port = next(port for c, _, port in reps.entries if c is b)
+        # (1) and (2)
+        for i in range(REGION_CONVERSATIONS):
+            text = f"region conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
+            rid1, rid2, rid3 = (f"region-turn{n}-{i}-{uuid.uuid4().hex[:6]}" for n in (1, 2, 3))
+            r1 = chat(a_port, rid1, messages=first_turn(text))
+            p1 = r1["headers"].get("x-stargate-cluster-id")
+            if not chat_ok(r1) or p1 not in a_ids:
+                problems.append(f"conversation {i}: turn 1 through {a.name}: status {r1['status']}, pool {p1}, "
+                                f"want a pool of region {a.region} {sorted(a_ids)}")
+                continue
+            spans_expected[rid1] = (placed_steps, a.region)
+            r2 = chat(b_port, rid2, messages=second_turn(text), headers={"x-stargate-last-cluster-id": p1})
+            p2, s2 = r2["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-inference-server-id")
+            if not chat_ok(r2) or p2 != p1 or not is_pool_server(owner[p1], s2):
+                problems.append(f"conversation {i}: hinted turn through {b.name}: status {r2['status']}, pool {p2}, "
+                                f"replica {s2}; want {p1} (the hint crosses regions)")
+            spans_expected[rid2] = (hinted_steps, a.region)
+            r3 = chat(b_port, rid3, messages=second_turn(text, follow_up="And without the hint?"))
+            p3 = r3["headers"].get("x-stargate-cluster-id")
+            if not chat_ok(r3) or p3 not in b_ids:
+                problems.append(f"conversation {i}: unhinted turn through {b.name}: status {r3['status']}, pool {p3}, "
+                                f"want a pool of region {b.region} {sorted(b_ids)} (local first)")
+            spans_expected[rid3] = (placed_steps, b.region)
+        print(f"  hint and no hint: {REGION_CONVERSATIONS} conversations started in region {a.region}, "
+              f"continued in region {b.region}")
+        # (3) idle: region b keeps its new conversations
+        idle = [new_conversation(b_port, f"idle-{k}") for k in range(REGION_PROBES)]
+        for rid, pool, ok in idle:
+            if not ok or pool not in b_ids:
+                problems.append(f"idle: new conversation {rid} through {b.name} on {pool} (ok {ok}), "
+                                f"want a pool of region {b.region}")
+            spans_expected[rid] = (placed_steps, b.region)
+        # fill region b with long streams until placement leaves it
+        fill = LongStreams()
+        switch = None
+        for k in range(REGION_FILL_MAX):
+            before = len(fill.landings)
+            fill.start(b_port)
+            if len(fill.landings) == before:
+                problems.append(f"fill stream {k} through {b.name} got no response headers within 10 s")
+                break
+            started, pool, _ = fill.landings[before]
+            if pool not in b_ids:
+                switch = (started, pool)
+                break
+        fill_s = (fill.landings[-1][0] - fill.landings[0][0]) if fill.landings else 0.0
+        print(f"  fill: {len(fill.landings)} long stream(s) through {b.name} in {fill_s:.1f} s "
+              f"(each about {LONG_STREAM_TOKENS * 0.02:.0f} s); first outside region {b.region}: "
+              f"{switch[1] if switch else None}")
+        probes = []
+        if switch is not None:
+            for k in range(REGION_PROBES):
+                t = time.monotonic()
+                rid, pool, ok = new_conversation(b_port, f"full-{k}")
+                probes.append((t, pool, ok, rid))
+        fill.join(timeout=120)
+        streams = list(fill.results)
+        if len(streams) < len(fill.landings):
+            problems.append(f"only {len(streams)} of {len(fill.landings)} fill streams ended within 120 s")
+        fill_problems, counted = region_fill_problems(streams, switch, [p[:3] for p in probes], b_ids, a_ids,
+                                                      min_in_flight)
+        problems += fill_problems
+        full_at = in_flight(streams, b_ids, switch[0]) if switch else 0
+        threshold = full_threshold(full_at, min_in_flight)
+        for t, pool, ok, rid in probes:
+            if switch and in_flight(streams, b_ids, t) >= threshold and ok:
+                spans_expected[rid] = (placed_steps, a.region)
+        print(f"  full: {full_at} stream(s) in flight on region {b.region} when placement left it "
+              f"(engine concurrency {min_in_flight}); {counted} of {len(probes)} new conversation(s) sent while "
+              f"it was full: {[p[1] for p in probes]}")
+        # after the streams: region b again, once Stargate sees the load drop (Pylon's and the relay's reports)
+        t_ended = time.monotonic()
+        back = wait_until(lambda: new_conversation(b_port, "settle")[1] in b_ids, REGION_SETTLE_S, 0.5)
+        print(f"  after the fill: new conversations back on region {b.region} "
+              f"{'after %.1f s' % (time.monotonic() - t_ended) if back else 'never'}")
+        if not back:
+            problems.append(f"new conversations through {b.name} did not return to region {b.region} within "
+                            f"{REGION_SETTLE_S:.0f} s of the fill streams' end")
+        after = [new_conversation(b_port, f"after-{k}") for k in range(REGION_PROBES)]
+        for rid, pool, ok in after:
+            if not ok or pool not in b_ids:
+                problems.append(f"after the fill: new conversation {rid} through {b.name} on {pool} (ok {ok}), "
+                                f"want a pool of region {b.region}")
+    time.sleep(7)  # the SDK's batch export (5 s)
+    problems += region_span_problems(collector_spans(time.monotonic() - t0 + 10), spans_expected)
+    print(f"  {len(spans_expected)} request spans checked for their placement step and selected_cluster.region")
+    report_problems("region-placement", problems)
+
+
 def scenario_conversation(args) -> None:
-    """D-TST-03 (SRD RES-05): conversation placement, exercising D-SG-12 (SRD SEL-05, SEL-06).
+    """D-TST-03 (SRD RES-05): conversation placement, exercising D-SG-12 (SRD SEL-05, SEL-06, SEL-07).
 
     N conversations, each sends turn 1 through one Stargate replica and turn 2
     (the same first message, an assistant message, a follow-up) through a
     different replica, so turns cross replicas and regions. first-turn-rendezvous
-    places both by the conversation key. Asserts: every request succeeds; both
-    turns of every conversation land on the same pool (`x-stargate-cluster-id`, the
-    pool ID) and on a replica of that pool; some conversation's turns cross
-    regions; every pool gets at least one conversation by placement alone (no hint). Both kinds
-    of pool publish the same capacity, so the 24 default conversations land on both with a
-    chance of about 2^-23 of missing one; the placement share and each pool's weight and weight
+    places both by the conversation key, local pools first. Asserts: every request succeeds;
+    turn 1 lands on a pool of its replica's region (`x-stargate-cluster-id`, the pool ID); turn 2
+    lands on turn 1's pool when it goes through the same region, and on a pool of its own region
+    when it crosses regions without a hint (the local-first order; `region-placement` covers the
+    hinted case); each turn is served by a replica of its pool; some conversation's turns cross
+    regions; some unhinted conversation has both turns through the two l2-a replicas, where region a's
+    two pools (pool-dyn, pool-alt) make the key choose (SRD SEL-06); every pool gets at least one
+    conversation by placement alone (no hint: each region's replicas place on their region's pools,
+    spread by key and capacity). The placement share and each pool's weight and weight
     source (`max-input-tps`, from Stargate's request spans) are printed and the source is
     asserted, so a pool placed only by a default weight does not pass. A Dynamo pool is also
-    reached through the gateway's pool hint (6 more conversations), a separate path from placement.
+    reached through the gateway's pool hint (6 more conversations, both turns on it in any
+    region), a separate path from placement.
     """
     require_l2_path("conversation")
     n = args.conversations
     t0 = time.monotonic()
     problems, per_pool, cross_region = [], {}, 0
+    keyed_across = 0   # unhinted conversations with both turns through two replicas of a region with several pools
     seen_requests = {}  # pool cluster name -> successful requests Stargate attributed to it
     before = pylon_pool_requests()
     hinted_pools = [c for c in POOL_CLUSTERS if pool_kind(c) == "dynamo"]
@@ -3777,7 +4059,7 @@ def scenario_conversation(args) -> None:
     def run_conversation(i, hint_pool, entries):
         """One two-turn conversation across two replicas; with `hint_pool` both turns carry the
         gateway's pool hint (the hinted path, separate from placement)."""
-        nonlocal cross_region
+        nonlocal cross_region, keyed_across
         hdr = {"x-stargate-last-cluster-id": pool_identity(hint_pool)} if hint_pool else None
         text = f"conversation {i} {uuid.uuid4().hex}: please explain topic {i}"
         first = entries[i % len(entries)]
@@ -3792,8 +4074,8 @@ def scenario_conversation(args) -> None:
             return
         p1, p2 = r1["headers"].get("x-stargate-cluster-id"), r2["headers"].get("x-stargate-cluster-id")
         s1, s2 = r1["headers"].get("x-inference-server-id"), r2["headers"].get("x-inference-server-id")
-        if p1 != p2:
-            problems.append(f"conversation {i}: turn 1 on {p1} via {first[0].name}, turn 2 on {p2} via {second[0].name}")
+        problems.extend(f"{p_} (via {first[0].name}, then {second[0].name})" for p_ in conversation_turn_problems(
+            i, (p1, p2), (first[0].region, second[0].region), pool_identity(hint_pool) if hint_pool else None))
         per_pool[p1] = per_pool.get(p1, 0) + 1
         if not hint_pool:
             placed_per_pool[p1] = placed_per_pool.get(p1, 0) + 1
@@ -3801,12 +4083,14 @@ def scenario_conversation(args) -> None:
             owner = next((c.name for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
             if owner:
                 seen_requests[owner] = seen_requests.get(owner, 0) + 1
-        pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == p1), None)
-        if pool_cluster is None or not is_pool_server(pool_cluster, s1) or not is_pool_server(pool_cluster, s2):
-            problems.append(f"conversation {i}: replicas {s1}/{s2} do not belong to pool {p1}")
-        if hint_pool and p1 != pool_identity(hint_pool):
-            problems.append(f"conversation {i}: hinted to {pool_identity(hint_pool)} but served by {p1}")
+        for pid, sid in ((p1, s1), (p2, s2)):
+            pool_cluster = next((c for c in POOL_CLUSTERS if pool_identity(c) == pid), None)
+            if pool_cluster is None or not is_pool_server(pool_cluster, sid):
+                problems.append(f"conversation {i}: replica {sid} does not belong to pool {pid}")
         cross_region += first[0].region != second[0].region
+        # SRD SEL-06: the key, not the replica, chooses among the region's pools.
+        keyed_across += (not hint_pool and first[0] is second[0] and first[1] != second[1]
+                         and len(region_placement_pools(first[0].region)) > 1)
 
     with Replicas() as reps:
         for i in range(n):
@@ -3821,7 +4105,8 @@ def scenario_conversation(args) -> None:
     print(f"  Pylon-side requests per pool during the run: "
           f"{ {k: after[k] - before[k] for k in after} } (Stargate attributed {seen_requests})")
     print(f"  {n} conversations, 2 turns each, in {elapsed:.1f}s; conversations per pool: {per_pool}; "
-          f"{cross_region} with turns in different regions")
+          f"{cross_region} with turns in different regions; {keyed_across} with both turns through two replicas of a "
+          f"region with several pools (same pool asserted)")
     pool_ids = [pool_identity(c) for c in POOL_CLUSTERS]
     shares = {pid: f"{placed_per_pool.get(pid, 0)}/{n} ({100 * placed_per_pool.get(pid, 0) / max(1, n):.0f}%)"
               for pid in pool_ids}
@@ -3837,6 +4122,9 @@ def scenario_conversation(args) -> None:
     problems += weight_issues
     if cross_region == 0:
         problems.append("no conversation had its turns in different regions")
+    if keyed_across == 0 and any(len(region_placement_pools(c.region)) > 1 for c in L2_CLUSTERS if c.replicas > 1):
+        problems.append("no conversation had both turns through two replicas of a region with several pools: "
+                        "key placement (SRD SEL-06) was not exercised")
     if problems:
         for p_ in problems:
             print("FAIL", p_)
@@ -3849,7 +4137,8 @@ def scenario_replica_shutdown(args) -> None:
 
     Deletes one replica of the two-replica pool (pool-pylon-0 of pool-pylon: SIGTERM,
     default grace) under load through a Stargate replica in each region, with long
-    streams pinned on it. Asserts: at least 50 load requests, 0 failed; every long
+    streams pinned on it (started through a replica of the pool's region, which places
+    new conversations on it, D-SG-12). Asserts: at least 50 load requests, 0 failed; every long
     stream completes, including one that was on the victim at the delete; every
     Stargate replica's `stargate_l2_pool_tunnels` for the pool (the proxies with an open serving
     tunnel; `stargate_pool_members` counts the pool's relays since wire protocol 4) dips from 2 to 1 and
@@ -3880,8 +4169,9 @@ def scenario_replica_shutdown(args) -> None:
             raise L2Error(f"replica-shutdown: stargate_l2_pool_tunnels for {pool_id} is not {pool.backends} "
                           f"on every replica: {watcher.samples[-1][1] if watcher.samples else None}")
         attempts = 0
+        long_port = region_entries(reps.entries, pool)[0][2]
         while not streams.on_victim.is_set() and attempts < 24:
-            streams.start(reps.entries[0][2])
+            streams.start(long_port)
             attempts += 1
         if not streams.on_victim.is_set():
             raise L2Error(f"replica-shutdown: no long stream landed on {victim_id} in {attempts} tries")
@@ -4034,7 +4324,7 @@ def scenario_pool_withdraw(args) -> None:
     and proxy has seen the deletion (plus 5 s), and no sample shows a member, so relay 1, which still has
     the old declaration, is refused instead of re-admitted. A Pylon replica turns /ready 503; the Dynamo
     frontend stays 200 (sticky readiness) and logs that it closed its tunnels. At least 50 load requests,
-    0 failed, and after the drop every request goes to the other pool; Stargate logs no announcement and no
+    0 failed, and after the drop every request goes to another pool; Stargate logs no announcement and no
     connection of the pool until a higher generation exists.
     (b) a recreation within the tombstone hold has a new generation, strictly above the deleted one and the
     time of the recreation; both relays rejoin without a restart (a member on every Stargate replica), the
@@ -4051,8 +4341,8 @@ def scenario_pool_withdraw(args) -> None:
     base = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
     pool = copy.copy(base)
     pool.backends = getattr(args, "replicas", None) or base.backends
-    other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
-    pool_id, other_id = pool_identity(pool), pool_identity(other)
+    others = [c for c in POOL_CLUSTERS if c.name != pool.name]
+    pool_id, other_ids = pool_identity(pool), sorted(pool_identity(c) for c in others)
     frontend = pool_kind(pool) == "dynamo"
     wait_fleet(TOTAL_BACKENDS, 60)
     imgs = load_images()
@@ -4096,7 +4386,7 @@ def scenario_pool_withdraw(args) -> None:
     with contextlib.ExitStack() as stack:
         watcher = stack.enter_context(FleetWatcher(interval=0.1, extract=relay_members_or_gone(pool_id)))
         loads = [stack.enter_context(Load(c.context, p)) for c, p in [(c, expect_replicas(c)[0]) for c in L2_CLUSTERS]]
-        # Placement spreads over both pools, and a load with the gateway's pool hint additionally
+        # Placement spreads over the pools, and a load with the gateway's pool hint additionally
         # keeps traffic on this pool until it is withdrawn, so the drop happens under load whatever
         # the placement draws, and the proxies' serving after a rejoin is observable.
         hint_cluster = L2_CLUSTERS[0]
@@ -4275,7 +4565,7 @@ def scenario_pool_withdraw(args) -> None:
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     after = requests_after_drop(results, first_drop, t_restore)
-    stray = [r for r in after if r[5] != other_id]
+    stray = [r for r in after if r[5] not in other_ids]
     t_unready = min(unready_at.values()) if unready_at else None
     a_at, a_cause = gens.get("a_relays", (relay_withdrawn_at, relay_cause))
     say.append(f"pool.json removed at 0s (generation {gen_deleted}) from the proxies and relay 0; relay 0 withdrew "
@@ -4361,7 +4651,7 @@ def scenario_pool_withdraw(args) -> None:
     elif "b" in gens and state["rejoined"]:
         problems.append("(c) was not run")
     say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the recreation): "
-               f"{len(after)} requests, {len(after) - len(stray)} on {other_id}; pool restored and rejoined: {state['rejoined']}")
+               f"{len(after)} requests, {len(after) - len(stray)} on {other_ids}; pool restored and rejoined: {state['rejoined']}")
     say.append(f"relay and proxy Pods (UID, restarts) unchanged through the scenario: {pods_before == pods_after}")
     for line in say:
         print(f"  {line}")
@@ -4385,7 +4675,7 @@ def scenario_pool_withdraw(args) -> None:
     if failed:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if stray or not after:
-        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to another pool {other_ids}")
     if not state["rejoined"]:
         problems.append("the pool did not rejoin after the recreation (b)")
     if restore_error is not None:
@@ -5168,19 +5458,19 @@ def pool_withdraw_operator_once(args) -> None:
       label-late  the same, but the label returns only after the operator scaled the transport to zero and the
               pool stayed gone for a while: the operator then brings the transport back itself (new Pods).
       spec    (DynamoGraphDeployment only) `spec.l2` is removed: an in-place withdrawal, then `spec.l2` is set again.
-    Under load throughout: 0 failed requests, and after the drop every request goes to the other pool. The pool
+    Under load throughout: 0 failed requests, and after the drop every request goes to another pool. The pool
     stays gone (sampled every 0.1 s, never re-admitted, no proxy connection logged by any Stargate replica).
     The kubelet needs up to about 90 s to show a Pod the ConfigMap change, so a run takes minutes."""
     require_operators("pool-withdraw")
     via = getattr(args, "via", None) or "delete"
     pool = BY_NAME[getattr(args, "pool", None) or "pool-dyn"]
-    other = BY_NAME["pool-pylon" if pool.name == "pool-dyn" else "pool-dyn"]
+    others = [c for c in POOL_CLUSTERS if c.name != pool.name]
     fast = via == "label"                     # the label returns at the drop, before the operator scales down
     label_via = via in ("label", "label-late")
     if via == "spec" and pool_kind(pool) != "dynamo":
         raise L2Error("--via spec needs a DynamoGraphDeployment (pool-dyn): an InferenceEndpoint is always a pool; "
                       "use --via label or --via delete")
-    pool_id, other_id = pool_identity(pool), pool_identity(other)
+    pool_id, other_ids = pool_identity(pool), sorted(pool_identity(c) for c in others)
     imgs = load_images()
     wait_fleet(TOTAL_BACKENDS, 90)
     state0 = owner_state(pool)
@@ -5362,7 +5652,7 @@ def pool_withdraw_operator_once(args) -> None:
     results = [r for l in loads for r in l.results]
     failed = [r for r in results if not r[1]]
     after = requests_after_drop(results, t_drop, t_restore)
-    stray = [r for r in after if r[5] != other_id]
+    stray = [r for r in after if r[5] not in other_ids]
     gone_evidence = membership_changes(watcher.samples, t_del)[:12]
     gap = sampling_gaps(watcher.samples, t_drop, t_stay_end)
     back = readmissions(watcher.samples, t_drop, t_stay_end)
@@ -5399,7 +5689,7 @@ def pool_withdraw_operator_once(args) -> None:
                f"before {sorted(before)} after {sorted(pods_after)}; container restarts after: "
                f"{ {k: v['restarts'] for k, v in pods_after.items()} }")
     say.append(f"load requests: {len(results)}, failed: {len(failed)}; after the drop (before the re-declaration) "
-               f"{len(after)} requests, {len(after) - len(stray)} on {other_id}")
+               f"{len(after)} requests, {len(after) - len(stray)} on {other_ids}")
     for line in say:
         print(f"  {line}")
     # ---- assertions ----------------------------------------------------------------------
@@ -5489,7 +5779,7 @@ def pool_withdraw_operator_once(args) -> None:
     if failed:
         problems.append(f"{len(failed)} load request(s) failed, e.g. status={failed[0][2]} err={failed[0][4]}")
     if stray or (not after and not fast):
-        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to {other_id}")
+        problems.append(f"{len(stray)} of {len(after)} requests after the drop did not go to another pool {other_ids}")
     if problems:
         for rel, snap in gone_evidence:
             print(f"  members of {pool_id} at {rel:6.1f}s: { {k.split('/')[0] + '/' + k.split('-')[-1]: v for k, v in snap.items()} }")
@@ -6286,6 +6576,11 @@ def landings(results: list, pool_id: str, since: float = 0.0, until: float | Non
     return [r for r in results if r[5] == pool_id and r[0] >= since and (until is None or r[0] < until)]
 
 
+def landings_elsewhere(results: list, pool_id: str, since: float = 0.0, until: float | None = None) -> list:
+    """The Load results that started in [since, until) and reached a pool other than `pool_id`."""
+    return [r for r in results if r[5] and r[5] != pool_id and r[0] >= since and (until is None or r[0] < until)]
+
+
 def last_landing_lag(results: list, pool_id: str, t_apply: float, until: float | None = None) -> float | None:
     """Seconds from `t_apply` to the start of the last request that reached `pool_id` in
     [t_apply, until), or None when none did."""
@@ -6366,6 +6661,36 @@ def find_conversations(port: int, want: dict, max_tries: int = 150) -> dict:
                   f"{ {p: len(t) for p, t in found.items()} } of {want}")
 
 
+def region_entries(entries: list, pool: Cluster) -> list:
+    """The replicas of `entries` (Replicas.entries) in `pool`'s region: the ones that place new
+    conversations, and continuing turns without the gateway's hint, on it while it has headroom (D-SG-12,
+    SRD SEL-07: local pools first). All of `entries` when none is in that region."""
+    return [e for e in entries if e[0].region == pool.region] or list(entries)
+
+
+def region_pools(region: str) -> tuple:
+    """(the first pool of `region`, the first pool of another region): a pool a replica of `region`
+    places new conversations on while it has headroom (D-SG-12), and one it does not."""
+    own = next(c for c in POOL_CLUSTERS if c.region == region)
+    return own, next(c for c in POOL_CLUSTERS if c.region != region)
+
+
+def find_pool_conversations(entries: list, want: dict) -> dict:
+    """`find_conversations` for each pool of `want` ({Cluster: count}), each through a replica of the pool's
+    own region, the only replicas that place new conversations on it while it has headroom (D-SG-12).
+    Returns {pool ID: [first message text]}."""
+    found = {}
+    for pool, n in want.items():
+        found.update(find_conversations(region_entries(entries, pool)[0][2], {pool_identity(pool): n}))
+    return found
+
+
+def pool_routes(entries: list, pools) -> dict:
+    """{pool ID: the replicas of its region} for Turns: a conversation's continuing turns go through the
+    replicas of its pool's region, where they follow the local-first order to that pool without a hint."""
+    return {pool_identity(c): region_entries(entries, c) for c in pools}
+
+
 def new_conversations(port: int, n: int) -> list:
     """`n` new conversations through one replica, one after the other: [(pool ID or None, status)]."""
     out = []
@@ -6379,11 +6704,13 @@ def new_conversations(port: int, n: int) -> list:
 class Turns:
     """Continuing turns of running conversations. Each conversation sends its next turn (same first
     message, an assistant message, a new follow-up) every `interval` s through the replicas in
-    turn, so turns cross replicas and regions. Records dicts: t (monotonic start), text, origin
-    (the pool the conversation started on), via (`cluster/pod`), pool, ok, status."""
+    turn: those of `routes[origin]` when given (`pool_routes`: the replicas of the pool's region, so
+    the turns follow the local-first order to it without the gateway's hint, D-SG-12), else all of
+    `entries`. Records dicts: t (monotonic start), text, origin (the pool the conversation started
+    on), via (`cluster/pod`), pool, ok, status."""
 
-    def __init__(self, entries: list, texts: dict, interval: float = 1.0):
-        self.entries, self.texts, self.interval = entries, texts, interval
+    def __init__(self, entries: list, texts: dict, interval: float = 1.0, routes: dict | None = None):
+        self.entries, self.texts, self.interval, self.routes = entries, texts, interval, routes or {}
         self.records = []
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -6399,8 +6726,9 @@ class Turns:
     def _loop(self, index: int, text: str, origin: str):
         self._stop.wait(self.interval * index / max(1, len(self.texts)))
         n = 0
+        via = self.routes.get(origin) or self.entries
         while not self._stop.is_set():
-            c, pod, port = self.entries[(index + n) % len(self.entries)]
+            c, pod, port = via[(index + n) % len(via)]
             t = time.monotonic()
             r = chat(port, f"turn-{uuid.uuid4().hex[:8]}", messages=second_turn(text, follow_up=f"and then, step {n}?"))
             rec = {"t": t, "text": text, "origin": origin, "via": f"{c.name}/{pod}",
@@ -6619,9 +6947,13 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
     view it reads is D-API-06 (SRD OBS-05).
 
     Under load (new conversations through every Stargate replica) and running conversations (their
-    next turns, every 1 s, through the replicas in turn), a managed drain entry selecting
-    pool-pylon's pool ID is written to l2-drains in BOTH L2 clusters, with a deadline
+    next turns, every 1 s, through the replicas of their pool's region in turn), a managed drain entry
+    selecting pool-pylon's pool ID is written to l2-drains in BOTH L2 clusters, with a deadline
     `--deadline` seconds ahead (60 by default), while two long streams are in flight on the pool.
+    Placement prefers the receiving replica's region (D-SG-12): conversations are started, and their
+    turns and the long streams sent, through the replicas of their pool's region, and only those
+    replicas place new conversations on the drained pool, so (e) reads them; the other region's
+    replicas place on their own pool throughout, and (b) holds for them as well.
     Asserts:
     (a) every replica shows the pool draining in /debug/state within DRAIN_VISIBLE_BOUND_S (10 s)
     of the apply, with the entry in force, its deadline and name;
@@ -6663,16 +6995,17 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
         entries = reps.entries
         keys = keyed(entries)
         require_drains(entries)
-        found = find_conversations(entries[0][2], {pylon_id: 6, dyn_id: 4})
+        home = keyed(region_entries(entries, pylon))   # the replicas that place new conversations on the pool
+        found = find_pool_conversations(entries, {pylon: 6, dyn: 4})
         texts = {t: pid for pid, ts in found.items() for t in ts}
         sampler = stack.enter_context(StateSampler(entries, pylon_id))
         loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
-        turns = stack.enter_context(Turns(entries, texts))
+        turns = stack.enter_context(Turns(entries, texts, routes=pool_routes(entries, (pylon, dyn))))
         time.sleep(5)
         landed_before = sum(len(landings(l.results, pylon_id)) for l in loads)
         if landed_before == 0:
             problems.append("no new conversation reached the pool before the drain: nothing to measure")
-        streams, pinned = pin_long_streams(entries, pylon)
+        streams, pinned = pin_long_streams(region_entries(entries, pylon), pylon)
         if not pinned:
             problems.append("could not pin a long stream on the pool")
         frames0 = {f"{c.name}/{pod}": drain_frames_sent(replica_metrics(c, pod)) for c, pod, _ in entries}
@@ -6702,8 +7035,11 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
             m = drain_model(st, MODEL)
             if attr:
                 problems.append(f"{c.name}/{pod}: pool row: " + "; ".join(attr))
-            if not m or m.get("pools") != 2 or m.get("pools_draining") != 1 or abs(m.get("drained_pool_share", -1) - 0.5) > 1e-9:
-                problems.append(f"{c.name}/{pod}: drains.models for {MODEL}: {m}, want 2 pools, 1 draining, share 0.5")
+            n_pools = len(POOL_CLUSTERS)
+            if not m or m.get("pools") != n_pools or m.get("pools_draining") != 1 \
+                    or abs(m.get("drained_pool_share", -1) - 1 / n_pools) > 1e-9:
+                problems.append(f"{c.name}/{pod}: drains.models for {MODEL}: {m}, want {n_pools} pools, 1 draining, "
+                                f"share 1/{n_pools}")
             elif m.get("drained_capacity_share") is not None and not 0.0 < m["drained_capacity_share"] < 1.0:
                 problems.append(f"{c.name}/{pod}: drained_capacity_share {m['drained_capacity_share']} is not between 0 and 1")
             impact[f"{c.name}/{pod}"] = m
@@ -6732,8 +7068,8 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
             if t is None:
                 problems.append(f"{k}: the pool still drains {DRAIN_VISIBLE_BOUND_S:.0f} s after the entry was deleted")
         back_by = DRAIN_RETURN_BOUND_S + 5
-        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, _, _) in zip(loads, entries)),
-                   back_by, 0.5)
+        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, pod, _) in zip(loads, entries)
+                               if f"{c.name}/{pod}" in home), back_by, 0.5)
         time.sleep(3)
         t_end = time.monotonic()
         for c, pod, _ in entries:
@@ -6765,9 +7101,9 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
                         f"first via {late[0][0]} (status {late[0][1][2]})")
     for k, (c, _, _) in zip(keys, entries):
         rows = results[keys.index(k)]
-        other = landings(rows, dyn_id, t_apply[c.name], t_del[c.name])
+        other = landings_elsewhere(rows, pylon_id, t_apply[c.name], t_del[c.name])
         if len(other) < 10:
-            problems.append(f"{k}: only {len(other)} load requests reached the other pool during the drain")
+            problems.append(f"{k}: only {len(other)} load requests reached another pool during the drain")
     failed = [r for rows in results for r in rows if not r[1] and t_apply["l2-a"] <= r[0] < t_del["l2-a"]]
     print(f"  load: {sum(len(r) for r in results)} requests, {len(failed)} failed during the drain")
     if failed:
@@ -6848,9 +7184,11 @@ def scenario_drain_topdown(args, deadline_s: float | None = None, name: str = "d
     else:
         problems.append("no relay of the pool logged a drain (the relays did not follow Stargate's drain frame, "
                         "or their logs could not be read)")
-    # (e) the pool returns
+    # (e) the pool returns, through the replicas of its region (the others place on their own pool)
     returned = {}
     for k, (c, _, _) in zip(keys, entries):
+        if k not in home:
+            continue
         first = landings(results[keys.index(k)], pylon_id, t_del[c.name])
         returned[k] = (min(r[0] for r in first) - t_del[c.name]) if first else None
         if returned[k] is None or returned[k] > DRAIN_RETURN_BOUND_S:
@@ -6894,9 +7232,12 @@ def scenario_drain_eject(args) -> None:
     must have reached the other pool at least 10 times, no load or hinted request may fail from 1 s
     after the apply, and every hinted request must get 200 (it is placed elsewhere, not refused). Then
     the entry is deleted: the drain ends on every replica and new conversations land on the pool again
-    within DRAIN_RETURN_BOUND_S."""
+    within DRAIN_RETURN_BOUND_S, through the replicas of its region. Placement prefers the receiving
+    replica's region (D-SG-12): conversations are started, and their turns sent, through the replicas of
+    their pool's region, and only those replicas place new conversations on the pool; the hinted load
+    through the other region's replica reaches it across regions, as the gateway's hint does."""
     pylon, dyn = drain_targets(args, "drain-eject")   # `pylon` is the pool that drains
-    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    pylon_id = pool_identity(pylon)
     entry_name = DRAIN_ENTRY_PREFIX + "eject"
     problems = []
     with contextlib.ExitStack() as stack:
@@ -6905,13 +7246,14 @@ def scenario_drain_eject(args) -> None:
         entries = reps.entries
         keys = keyed(entries)
         require_drains(entries)
-        found = find_conversations(entries[0][2], {pylon_id: 6, dyn_id: 3})
+        home = keyed(region_entries(entries, pylon))   # the replicas that place new conversations on the pool
+        found = find_pool_conversations(entries, {pylon: 6, dyn: 3})
         texts = {t: pid for pid, ts in found.items() for t in ts}
         loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
         hint = {"x-stargate-last-cluster-id": pylon_id}
         hinted_entries = [entries[0], entries[-1]]
         hinted = [stack.enter_context(Load(c.context, pod, headers=hint)) for c, pod, _ in hinted_entries]
-        turns = stack.enter_context(Turns(entries, texts))
+        turns = stack.enter_context(Turns(entries, texts, routes=pool_routes(entries, (pylon, dyn))))
         time.sleep(5)
         reached_before = sum(len(landings(l.results, pylon_id)) for l in loads + hinted)
         turns_before = sum(1 for r in turns.records if r["pool"] == pylon_id)
@@ -6937,8 +7279,8 @@ def scenario_drain_eject(args) -> None:
         t_del = {c.name: drain_remove(c, "managed", entry_name) for c in L2_CLUSTERS}
         gone = wait_drain(entries, lambda st: drain_pool(st, pylon_id) is not None and not pool_is_draining(st, pylon_id),
                           DRAIN_VISIBLE_BOUND_S)
-        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, _, _) in zip(loads, entries)),
-                   DRAIN_RETURN_BOUND_S + 5, 0.5)
+        wait_until(lambda: all(landings(l.results, pylon_id, t_del[c.name]) for l, (c, pod, _) in zip(loads, entries)
+                               if f"{c.name}/{pod}" in home), DRAIN_RETURN_BOUND_S + 5, 0.5)
         results = [list(l.results) for l in loads]
         hinted_results = [list(h.results) for h in hinted]
         records = list(turns.records)
@@ -6952,12 +7294,12 @@ def scenario_drain_eject(args) -> None:
                                 first_t_apply, before=0.0, after=DRAIN_NEW_BOUND_S)
     hint_status = sorted({r[2] for h in hinted_results for r in h if first_t_apply + 1 <= r[0] < t_gone})
     failed = [r for rows in results + hinted_results for r in rows if not r[1] and first_t_apply + 1 <= r[0] < t_gone]
-    other_landed = {k: len(landings(results[keys.index(k)], dyn_id, first_t_apply + 1, t_gone)) for k in keys}
+    other_landed = {k: len(landings_elsewhere(results[keys.index(k)], pylon_id, first_t_apply + 1, t_gone)) for k in keys}
     visible = {k: round(t - t_apply[k.split("/")[0]], 2) if t else None for k, t in seen.items()}
     print(f"  entry with a deadline in the past; the pool showed draining after {visible} s")
     print(f"  after the replicas showed it: {len(late)} new conversations, {len(late_hint)} hinted requests and "
           f"{len(late_turns)} continuing turns reached the pool; hinted requests got status {hint_status}")
-    print(f"  the other pool took {other_landed} new conversations per replica; {len(failed)} load or hinted request(s) failed "
+    print(f"  the other pools took {other_landed} new conversations per replica; {len(failed)} load or hinted request(s) failed "
           f"from 1 s after the apply")
     print(f"  the pool's own request counters over the {DRAIN_EJECT_QUIET_S:.0f} s window: {moved}; last continuing turn "
           f"on the pool {summary['last_on'] if summary['last_on'] is None else round(summary['last_on'], 1)} s after the apply")
@@ -6969,12 +7311,12 @@ def scenario_drain_eject(args) -> None:
         problems.append(f"{len(late_turns)} continuing turn(s) reached the ejected pool, first via {late_turns[0]['via']}")
     if moved.get(pylon.name):
         problems.append(f"the pool served {moved[pylon.name]} request(s) over the quiet window (its own counters)")
-    if not moved.get(dyn.name):
-        problems.append(f"the other pool {dyn.name} served nothing over the quiet window (its own counters {moved}): "
+    if not any(n for name_, n in moved.items() if name_ != pylon.name):
+        problems.append(f"no other pool served anything over the quiet window (their own counters {moved}): "
                         "the fleet is not serving")
     for k, n in other_landed.items():
         if n < 10:
-            problems.append(f"{k}: only {n} load requests reached the other pool after the eject")
+            problems.append(f"{k}: only {n} load requests reached another pool after the eject")
     if failed:
         problems.append(f"{len(failed)} load or hinted request(s) failed after the eject, e.g. status={failed[0][2]} err={failed[0][4]}")
     if hint_status != [200]:
@@ -6985,7 +7327,7 @@ def scenario_drain_eject(args) -> None:
             problems.append(f"{k}: the pool still drains {DRAIN_VISIBLE_BOUND_S:.0f} s after the entry was deleted")
     for k, (c, _, _) in zip(keys, entries):
         back = landings(results[keys.index(k)], pylon_id, t_del[c.name])
-        if not back or min(r[0] for r in back) - t_del[c.name] > DRAIN_RETURN_BOUND_S:
+        if k in home and (not back or min(r[0] for r in back) - t_del[c.name] > DRAIN_RETURN_BOUND_S):
             problems.append(f"{k}: no new conversation reached the pool within {DRAIN_RETURN_BOUND_S:.0f} s of the delete")
     report_problems("drain-eject", problems)
 
@@ -6993,22 +7335,27 @@ def scenario_drain_eject(args) -> None:
 def scenario_drain_breakglass(args) -> None:
     """D-TST-03 (SRD RES-05): break-glass drain in one region, exercising D-SG-23 (SRD MDL-07, DSC-11, UC-3).
 
-    An entry in l2-drains-breakglass in l2-a ONLY, selecting pool-pylon, with endsAt about 90 s
-    ahead (no deadline: the default of 5 minutes). Under new conversations through every replica
-    (the replicas of l2-b are the other region's entry point): the pool drains on both l2-a replicas
-    (entry source breakglass, in force) and on no l2-b replica, no new conversation through l2-a
-    lands on it from 1 s after the replica showed the drain until 1 s before endsAt, and l2-b keeps
-    routing new conversations to it (at least 10 landings in the window, and at least one through each
-    l2-b replica in its last 10 s, with the l2-b replicas re-read 2 s before endsAt still showing no
-    drain, so a drain that spread later would fail). After endsAt the entry is `expired`,
+    An entry in l2-drains-breakglass in l2-a ONLY, selecting one of l2-a's own pools (pool-dyn, a pool of
+    region a; l2-a places the rest on pool-alt), with endsAt about 90 s ahead (no deadline: the default of 5 minutes). Under new
+    conversations through every replica (the replicas of l2-b are the other region's entry point;
+    placement prefers the receiving replica's region, D-SG-12, so l2-a places its new conversations on
+    the pool while it does not drain, and l2-b's carry the gateway's hint naming the pool, the way
+    another region's traffic reaches it): the pool drains on both l2-a replicas (entry source
+    breakglass, in force) and on no l2-b replica, no new conversation through l2-a lands on it from
+    1 s after the replica showed the drain until 1 s before endsAt, and l2-b keeps routing new
+    conversations to it (at least 10 landings in the window, and at least one through each l2-b
+    replica in its last 10 s, with the l2-b replicas re-read 2 s before endsAt still showing no drain,
+    so a drain that spread later would fail: a hint naming a draining pool is not followed for a new
+    conversation). After endsAt the entry is `expired`,
     the pool no longer drains on l2-a and takes new conversations through both l2-a replicas again
     within DRAIN_ENDS_BOUND_S (10 s; the delay is printed). Then two invalid break-glass entries
     are written to l2-a: endsAt 5 h ahead (over the 4 h limit) and no endsAt (required for
     break-glass). Both are reported invalid (state, an error that names endsAt, metrics
     l2_drain_entries{source="breakglass",state="invalid"} 2) and have no effect: the pool does not
     drain and keeps taking new conversations."""
-    pylon, dyn = drain_scenario_setup("drain-breakglass")
+    drain_scenario_setup("drain-breakglass")
     a, b = BY_NAME["l2-a"], BY_NAME["l2-b"]
+    pylon, dyn = region_pools(a.region)   # `pylon` is the pool that drains: l2-a's own (D-SG-12)
     pylon_id = pool_identity(pylon)
     name = DRAIN_ENTRY_PREFIX + "breakglass"
     problems = []
@@ -7020,7 +7367,10 @@ def scenario_drain_breakglass(args) -> None:
         a_entries = [e for e in entries if e[0] is a]
         b_entries = [e for e in entries if e[0] is b]
         require_drains(entries)
-        loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
+        # D-SG-12 (SRD SEL-05, SEL-07): l2-b places its own new conversations on its own pool; the hint is how
+        # the other region's traffic reaches this pool, and it is not followed while the pool drains there.
+        hint = {"x-stargate-last-cluster-id": pylon_id}
+        loads = [stack.enter_context(Load(c.context, pod, headers=hint if c is b else None)) for c, pod, _ in entries]
         time.sleep(4)
         ends_wall = cluster_time() + DRAIN_BREAKGLASS_S
         text = drain_entry_yaml(f"l2-e2e drain-breakglass: {pylon_id} in region {a.region}", {"pools": [pylon_id]},
@@ -7093,7 +7443,8 @@ def scenario_drain_breakglass(args) -> None:
     if during:
         problems.append(f"{len(during)} new conversation(s) through l2-a reached the pool while the break-glass drain was in force")
     if b_landed < 10:
-        problems.append(f"l2-b kept routing to the pool only {b_landed} time(s) (want at least 10): the drain must not spread")
+        problems.append(f"l2-b's hinted new conversations reached the pool only {b_landed} time(s) (want at least 10): "
+                        "the drain must not spread")
     b_last = {k: len(landings(results[keys.index(k)], pylon_id, t_ends - 10.0, t_ends)) for k in keyed(b_entries)}
     print(f"  l2-b replicas 2 s before endsAt (entry shown, pool draining): {b_late}; landings through each in the last 10 s: {b_last}")
     for k, entry_shown, draining in b_late:
@@ -7135,23 +7486,24 @@ def scenario_drain_breakglass(args) -> None:
     report_problems("drain-breakglass", problems)
 
 
-def selector_cases(pylon: Cluster, dyn: Cluster, pylon_id: str, dyn_id: str) -> list:
+def selector_cases(pylon: Cluster, dyn: Cluster, ids: dict) -> list:
     """The selector cases of the drain-selector scenario as (label, select, set of pool IDs that
-    must drain). The topology has two pools, both serving MODEL under ROUTING_KEY, in regions a
-    (pool-dyn) and b (pool-pylon). Within a field values are ORed, set fields are ANDed, and a
-    `models` match drains the whole pool."""
-    both = {pylon_id, dyn_id}
+    must drain). `ids` maps every pool cluster's name to its pool ID. Every pool serves MODEL under
+    ROUTING_KEY; pool-dyn and pool-alt are in region a, pool-pylon in region b. Within a field
+    values are ORed, set fields are ANDed, and a `models` match drains the whole pool."""
+    pylon_id, dyn_id = ids[pylon.name], ids[dyn.name]
+    in_region = lambda region: {ids[c.name] for c in POOL_CLUSTERS if c.region == region}  # noqa: E731
     return [
         ("pools", {"pools": [pylon_id]}, {pylon_id}),
         ("clusters, ORed with an unknown cluster", {"clusters": [pylon.name, "no-such-cluster"]}, {pylon_id}),
-        ("region of pool-pylon", {"regions": [pylon.region]}, {pylon_id}),
-        ("region of pool-dyn", {"regions": [dyn.region]}, {dyn_id}),
+        ("region of pool-pylon", {"regions": [pylon.region]}, in_region(pylon.region)),
+        ("region of pool-dyn: every pool of that region", {"regions": [dyn.region]}, in_region(dyn.region)),
         ("region a AND cluster pool-pylon (region b): no pool", {"regions": [dyn.region], "clusters": [pylon.name]}, set()),
         ("model AND cluster pool-dyn: the whole pool", {"models": [MODEL], "clusters": [dyn.name]}, {dyn_id}),
         ("a model no pool serves", {"models": ["no-such-model"]}, set()),
         ("routing key AND cluster pool-pylon", {"routingKeys": [ROUTING_KEY], "clusters": [pylon.name]}, {pylon_id}),
         ("a routing key no pool has", {"routingKeys": ["no-such-key"]}, set()),
-        ("the model alone: both pools (no capacity for it)", {"models": [MODEL]}, both),
+        ("the model alone: every pool (no capacity for it)", {"models": [MODEL]}, set(ids.values())),
     ]
 
 
@@ -7170,6 +7522,8 @@ def scenario_drain_selector(args) -> None:
     pylon, dyn = drain_scenario_setup("drain-selector")
     a = BY_NAME["l2-a"]
     pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    ids = {c.name: pool_identity(c) for c in POOL_CLUSTERS}
+    every_pool = set(ids.values())
     name = DRAIN_ENTRY_PREFIX + "sel"
     problems = []
     with contextlib.ExitStack() as stack:
@@ -7178,7 +7532,7 @@ def scenario_drain_selector(args) -> None:
         entries = reps.entries
         require_drains(entries)
         a_entries = [e for e in entries if e[0] is a]
-        for case, (label, select, expected) in enumerate(selector_cases(pylon, dyn, pylon_id, dyn_id)):
+        for case, (label, select, expected) in enumerate(selector_cases(pylon, dyn, ids)):
             reason = f"l2-e2e drain-selector case {case}: {label}"
             t0 = time.monotonic()
             drain_set(a, "managed", name, drain_entry_yaml(reason, select))
@@ -7191,15 +7545,15 @@ def scenario_drain_selector(args) -> None:
             landed, statuses, gauges = set(), set(), []
             for c, pod, port in a_entries:
                 st = replica_state(port)
-                want_empty = [MODEL] if expected == {pylon_id, dyn_id} else []
+                want_empty = [MODEL] if expected == every_pool else []
                 if drains_of(st).get("models_without_capacity") != want_empty:
                     problems.append(f"case {case} ({label}): {c.name}/{pod} models_without_capacity is "
                                     f"{drains_of(st).get('models_without_capacity')}, want {want_empty}")
                 m = drain_model(st, MODEL)
-                if not m or m.get("pools") != 2 or m.get("pools_draining") != len(expected) \
-                        or abs(m.get("drained_pool_share", -1) - len(expected) / 2) > 1e-9:
-                    problems.append(f"case {case} ({label}): {c.name}/{pod} drains.models {MODEL} is {m}, want 2 pools, "
-                                    f"{len(expected)} draining")
+                if not m or m.get("pools") != len(every_pool) or m.get("pools_draining") != len(expected) \
+                        or abs(m.get("drained_pool_share", -1) - len(expected) / len(every_pool)) > 1e-9:
+                    problems.append(f"case {case} ({label}): {c.name}/{pod} drains.models {MODEL} is {m}, want "
+                                    f"{len(every_pool)} pools, {len(expected)} draining")
                 body = wait_until(lambda: (lambda b: b if metric_value(b, "l2_pools_draining") == len(expected)
                                            and metric_value(b, "l2_models_without_capacity") == len(want_empty) else None)(
                                                replica_metrics(c, pod)), 6, 1.0)
@@ -7211,7 +7565,7 @@ def scenario_drain_selector(args) -> None:
                     statuses.add(status)
                     if pool:
                         landed.add(pool)
-            allowed = {pylon_id, dyn_id} - expected
+            allowed = every_pool - expected
             if landed - allowed:
                 problems.append(f"case {case} ({label}): new conversations landed on drained pool(s) {sorted(landed - allowed)}")
             if allowed and 200 not in statuses:
@@ -7250,9 +7604,9 @@ def scenario_drain_selector(args) -> None:
             if g.get(("managed", "invalid")) != 3 or g.get(("managed", "in_force")) != 1:
                 problems.append(f"{c.name}/{pod}: l2_drain_entries is {g}, want managed in_force 1 and invalid 3")
             landed = {p for p, _ in new_conversations(port, 6) if p}
-            if landed != {dyn_id}:
+            if not landed or pylon_id in landed:
                 problems.append(f"{c.name}/{pod}: with only the valid entry applying, new conversations landed on {sorted(landed)}, "
-                                f"want only {dyn_id}")
+                                f"want only pools other than {pylon_id}")
     report_problems("drain-selector", problems)
 
 
@@ -7430,8 +7784,10 @@ class Replacement:
 def scenario_drain_restart(args) -> None:
     """D-TST-03 (SRD RES-05), exercising D-SG-23 (SRD MDL-07, RES-12, UC-3).
 
-    Phase 1, a restart with a drain in force. A managed entry selecting pool-pylon (deadline 15 minutes
-    ahead) is in force on l2-a, and one of the two l2-a Stargate Pods is deleted. The replacement is
+    Phase 1, a restart with a drain in force. A managed entry selecting one of l2-a's own pools (pool-dyn, a
+    pool of region a: placement prefers the receiving replica's region, D-SG-12, so a replica of l2-a that
+    missed the drain would place new conversations on it; deadline 15 minutes ahead) is in force on l2-a,
+    and one of the two l2-a Stargate Pods is deleted. The replacement is
     probed (about every 0.3 s) from the moment its container runs: a new conversation straight to the
     Pod, its /readyz, /debug/state and metrics. Asserts: no new conversation reaches the drained pool
     through the replacement at any time, nor through the surviving replica, which also serves its load
@@ -7455,9 +7811,10 @@ def scenario_drain_restart(args) -> None:
     probe of a synced replica (phase 1, and after the restore) is never refused with that code and never
     reaches the pool. Then the rule is restored: it must read the ConfigMaps (the watch backs off at most
     30 s), turn Ready, show the entry in force and the pool draining."""
-    pylon, dyn = drain_scenario_setup("drain-restart")
+    drain_scenario_setup("drain-restart")
     a = BY_NAME["l2-a"]
-    pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
+    pylon, dyn = region_pools(a.region)   # `pylon` is the pool that drains: l2-a's own (D-SG-12)
+    pylon_id = pool_identity(pylon)
     name = DRAIN_ENTRY_PREFIX + "restart"
     problems = []
     victim, survivor = expect_replicas(a)
@@ -7468,7 +7825,7 @@ def scenario_drain_restart(args) -> None:
         entries = reps.entries
         require_drains(entries)
         a_entries = [e for e in entries if e[0] is a]
-        found = find_conversations(a_entries[0][2], {pylon_id: 4, dyn_id: 2})
+        found = find_pool_conversations(entries, {pylon: 4, dyn: 2})
         text = drain_entry_yaml(f"l2-e2e drain-restart: {pylon_id}", {"pools": [pylon_id]}, deadline=cluster_time() + 900)
         drain_set(a, "managed", name, text)
         seen = wait_drain(a_entries, lambda st: pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
@@ -7506,7 +7863,7 @@ def scenario_drain_restart(args) -> None:
     gate1, counts1 = sync_gate_problems(probes, pylon_id)
     ok_probes = [p for p in probes if p["status"] == 200]
     late = landings(survivor_results, pylon_id)   # the load started after both replicas showed the drain
-    survivor_other = landings(survivor_results, dyn_id)
+    survivor_other = landings_elsewhere(survivor_results, pylon_id)
     survivor_failed = [r for r in survivor_results if not r[1]]
     rel = lambda t: "never" if t is None else f"{t - t_del:.1f} s"  # noqa: E731
     print(f"  phase 1: deleted {victim}; replacement {rep1.pod}: first answered {rel(rep1.t_first)}, drains synced "
@@ -7514,7 +7871,7 @@ def scenario_drain_restart(args) -> None:
     print(f"  {len(probes)} probes of the replacement ({len(ok_probes)} served; {counts1['unsynced']} before it synced, "
           f"{counts1['refused']} of those refused with 503 drains_not_synced): {len(on_pool)} on the drained pool, "
           f"{len(undrained)} with the pool in view, synced and not draining; survivor under load: {len(survivor_results)} requests, "
-          f"{len(late)} on the drained pool, {len(survivor_other)} on the other pool, {len(survivor_failed)} failed")
+          f"{len(late)} on the drained pool, {len(survivor_other)} on the other pools, {len(survivor_failed)} failed")
     print(f"  continuing turns through the replacement: {turn_pools}; new conversations: {new_pools}; "
           f"drain frames the replacement sent: {frames_new}")
     if rep1.pod is None or rep1.fwd is None:
@@ -7531,7 +7888,7 @@ def scenario_drain_restart(args) -> None:
     if late:
         problems.append(f"{len(late)} new conversation(s) reached the drained pool through the surviving replica")
     if len(survivor_other) < 10 or survivor_failed:
-        problems.append(f"the surviving replica's load reached the other pool {len(survivor_other)} times with "
+        problems.append(f"the surviving replica's load reached the other pools {len(survivor_other)} times with "
                         f"{len(survivor_failed)} failed (want at least 10 and none): the check on it is vacuous")
     if rep1.t_ready is None:
         problems.append("the replacement did not become Ready (/readyz 200) within 150 s")
@@ -7542,8 +7899,8 @@ def scenario_drain_restart(args) -> None:
                         f"{{frame=drain,result=sent}} is {frames_new})")
     elif not turn_pools or not all(p == pylon_id and ok for p, ok in turn_pools):
         problems.append(f"continuing turns through the replacement did not all reach the draining pool: {turn_pools}")
-    if rep1.t_in_view is not None and (len(new_pools) != 8 or any(p != dyn_id or st_ != 200 for p, st_ in new_pools)):
-        problems.append(f"the 8 new conversations through the replacement did not all succeed on the other pool: {new_pools}")
+    if rep1.t_in_view is not None and (len(new_pools) != 8 or any(p in (None, pylon_id) or st_ != 200 for p, st_ in new_pools)):
+        problems.append(f"the 8 new conversations through the replacement did not all succeed on the other pools: {new_pools}")
     if phase2 is None:
         problems.append("phase 2 (the read held back) did not run: the replacement of phase 1 was never Ready")
     report_problems("drain-restart", problems)
@@ -7636,7 +7993,9 @@ def scenario_drain_watch_outage(args) -> None:
     """D-TST-03 (SRD RES-05), exercising D-SG-23 (SRD MDL-07, RES-12, UC-3): Stargate keeps the last
     drain it read when it cannot read the drain ConfigMaps, and a missing ConfigMap is an empty set.
 
-    All on l2-a (l2-b is left alone), with one managed entry selecting pool-pylon (no deadline):
+    All on l2-a (l2-b is left alone), with one managed entry selecting one of l2-a's own pools (pool-dyn, a
+    pool of region a: placement prefers the receiving replica's region, D-SG-12, so l2-a places a share of
+    its new conversations on it exactly when it does not drain; no deadline):
     (1) An entry turning invalid. The entry is edited to carry an unknown field: it is reported
     `invalid` with an error, still `applies` with the reason of its last valid value, the pool stays
     drained on both replicas (and new conversations through them stay off it), `l2_drain_entries{state=
@@ -7649,12 +8008,13 @@ def scenario_drain_watch_outage(args) -> None:
     ends it (at most 290 s), so the scenario waits, up to WATCH_OUTAGE_WAIT_S, until
     `l2_drain_watch_errors_total` rises on both replicas, checking every few seconds that the pool keeps
     draining, `drains.synced` and `l2_drain_synced` hold and /readyz stays 200. Then the entry is edited
-    to select pool-dyn instead: while the read is refused the edit must NOT be applied (pool-pylon still
-    drains, pool-dyn does not, the entry still shows the old reason). The rule is restored in a finally
+    to select the other pool (pool-pylon) instead: while the read is refused the edit must NOT be applied
+    (pool-dyn still drains, pool-pylon does not, the entry still shows the old reason). The rule is restored in a finally
     (and by the next scenario if the run is killed); the edit must then land on both replicas (the watch
     backs off at most 30 s); the time is reported."""
-    pylon, dyn = drain_scenario_setup("drain-watch-outage")
+    drain_scenario_setup("drain-watch-outage")
     a = BY_NAME["l2-a"]
+    pylon, dyn = region_pools(a.region)   # `pylon` is the pool that drains first: l2-a's own (D-SG-12)
     pylon_id, dyn_id = pool_identity(pylon), pool_identity(dyn)
     name = DRAIN_ENTRY_PREFIX + "outage"
     problems = []
@@ -7716,7 +8076,8 @@ def scenario_drain_watch_outage(args) -> None:
         for c, pod, port in a_entries:
             st = replica_state(port)
             src = next((s_ for s_ in drains_of(st).get("sources") or [] if s_.get("source") == "managed"), {})
-            landed = {p for p, _ in new_conversations(port, 8) if p}
+            # 16 new conversations: region a has two pools, so each misses the drained one half the time
+            landed = {p for p, _ in new_conversations(port, 16) if p}
             view2[f"{c.name}/{pod}"] = (src.get("synced"), sorted(landed))
             if not src.get("synced"):
                 problems.append(f"(2) {c.name}/{pod}: the managed source is not synced after its ConfigMap was deleted")
@@ -8463,7 +8824,8 @@ def scenario_drain_proxy_shutdown(args) -> None:
     proxy Pods is then deleted. Asserts: the relays log the drain, continuing turns keep reaching the pool and no
     new conversation lands on it; no request is served by the shutting-down proxy from 3 s after its delete; the
     sibling takes the continuing turns; no turn fails; and after the entry is deleted new conversations land on
-    the pool again.
+    the pool again. Placement prefers the receiving replica's region (D-SG-12): conversations are started, and
+    their turns sent, through the replicas of their pool's region, the ones that place on it.
     """
     require_l2_path("drain-proxy-shutdown")
     pylon, dyn = drain_targets(args, "drain-proxy-shutdown")
@@ -8482,10 +8844,11 @@ def scenario_drain_proxy_shutdown(args) -> None:
         reps = stack.enter_context(Replicas())
         entries = reps.entries
         require_drains(entries)
-        found = find_conversations(entries[0][2], {pylon_id: 6, dyn_id: 2})
+        home = keyed(region_entries(entries, pylon))   # the replicas that place new conversations on the pool
+        found = find_pool_conversations(entries, {pylon: 6, dyn: 2})
         texts = {t: pid_ for pid_, ts in found.items() for t in ts}
         loads = [stack.enter_context(Load(c.context, pod)) for c, pod, _ in entries]
-        turns = stack.enter_context(Turns(entries, texts, interval=0.5))
+        turns = stack.enter_context(Turns(entries, texts, interval=0.5, routes=pool_routes(entries, (pylon, dyn))))
         time.sleep(5)
         deadline_wall = cluster_time() + deadline_s
         text = drain_entry_yaml(f"l2-e2e drain-proxy-shutdown: drain {pylon_id}", {"pools": [pylon_id]}, deadline=deadline_wall)
@@ -8500,8 +8863,8 @@ def scenario_drain_proxy_shutdown(args) -> None:
         relay_logs = relay_drain_events(pylon, time.monotonic() - t_scenario + 5)
         t_gone = {c.name: drain_remove(c, "managed", entry_name) for c in L2_CLUSTERS}
         wait_drain(entries, lambda st: drain_pool(st, pylon_id) is not None and not pool_is_draining(st, pylon_id), DRAIN_VISIBLE_BOUND_S)
-        wait_until(lambda: all(landings(l.results, pylon_id, t_gone[c.name]) for l, (c, _, _) in zip(loads, entries)),
-                   DRAIN_RETURN_BOUND_S + 5, 0.5)
+        wait_until(lambda: all(landings(l.results, pylon_id, t_gone[c.name]) for l, (c, pod, _) in zip(loads, entries)
+                               if f"{c.name}/{pod}" in home), DRAIN_RETURN_BOUND_S + 5, 0.5)
         records = list(turns.records)
         results = [list(l.results) for l in loads]
     mine = [r for r in records if r["origin"] == pylon_id and t_del - 8 <= r["t"] < t_remove]
@@ -8555,7 +8918,8 @@ SCENARIOS = {
     "silent-proxy": (scenario_silent_proxy, "a frozen proxy makes the pool totals absent (relay roster without a fresh feed); recovery (chart mode)"),
     "drain-proxy-shutdown": (scenario_drain_proxy_shutdown, "pool drain through the relay: continuing turns continue, a shutting-down proxy gets none (L2 path)"),
     "stargate-restart": (scenario_stargate_restart, "delete a Stargate Pod; pools redial through the replica list (L2 path)"),
-    "conversation": (scenario_conversation, "turns of a conversation land on one pool across replicas and regions (L2 path)"),
+    "conversation": (scenario_conversation, "turns of a conversation land on one pool per region, local first, across replicas (L2 path)"),
+    "region-placement": (scenario_region_placement, "the hint crosses regions; without it a turn stays in its region; a new conversation leaves its region only when the region is full (L2 path)"),
     "replica-shutdown": (scenario_replica_shutdown, "delete one replica of a two-replica pool under load (L2 path)"),
     "pool-withdraw": (scenario_pool_withdraw, "remove a pool's declaration; Stargate drops the pool (L2 path)"),
     "stateful": (scenario_stateful, "Responses with previous_response_id is refused 400 (L2 path)"),

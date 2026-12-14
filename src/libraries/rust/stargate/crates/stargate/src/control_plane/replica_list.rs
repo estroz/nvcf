@@ -150,7 +150,8 @@ pub struct PeerSniTemplate {
 /// the defaults documented on each field.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplicaListConfig {
-    /// Region of this replica and of its local peers (`--region`). Empty: not known.
+    /// Region of this replica and of its local peers (`--region`); also the region first-turn
+    /// placement prefers (`LoadBalancerContext`, D-SG-12). Empty: not known.
     pub region: String,
     /// This replica's SNI name (`--replica-sni-name`). Default: the reverse tunnel's
     /// advertised host; empty in direct mode.

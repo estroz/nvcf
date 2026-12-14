@@ -409,6 +409,7 @@ impl ServeSession {
         let generation = running.generation();
         generation
             .set_pool_drain_deadline(attached.drain.borrow().as_ref().map(|drain| drain.deadline));
+        generation.set_pool_region(&attached.region);
         let installed = generation
             .begin_reverse_connection_install()
             .is_some_and(|install| install.finish(self.tunnel.clone()));
@@ -527,6 +528,8 @@ impl ServeSession {
         let slot = proxy.slot().await;
         if let ProxySlot::Active(running) = &*slot {
             running.generation().set_pool_drain_deadline(drain);
+            // D-SG-12 (SRD SEL-07): set before the update, which rebuilds the cluster's snapshots.
+            running.generation().set_pool_region(&routing.region);
             self.runtime
                 .state
                 .apply_received_registration_update(

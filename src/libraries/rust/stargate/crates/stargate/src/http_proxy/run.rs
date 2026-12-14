@@ -580,6 +580,7 @@ mod tests {
             status: InferenceServerStatus::Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         }
     }
 
@@ -892,6 +893,7 @@ mod tests {
             status: stargate_proto::pb::InferenceServerStatus::Active,
             active_backend_count: 1,
             drain_deadline,
+            region: None,
         }
     }
 

@@ -398,7 +398,7 @@ it; the production check rejects a non-loopback address.
 
 | Option | Environment variable | Default | Effect |
 | --- | --- | --- | --- |
-| `--region` | `STARGATE_REGION` | empty | Region listed for this replica and its local peers |
+| `--region` | `STARGATE_REGION` | empty | Region listed for this replica and its local peers; `first-turn-rendezvous` prefers pools of this region |
 | `--replica-sni-name` | `STARGATE_REPLICA_SNI_NAME` | reverse tunnel advertised host | This replica's `sni_name` |
 | `--replica-ingress-address` | `STARGATE_REPLICA_INGRESS_ADDRESS` | Pylon dial address, else target (this replica); empty (peers) | Regional QUIC ingress `host:port` |
 | `--allow-unauthenticated-v1-watch` | `STARGATE_ALLOW_UNAUTHENTICATED_V1_WATCH` | `false` | With the registry, serve the v1 list without a token |

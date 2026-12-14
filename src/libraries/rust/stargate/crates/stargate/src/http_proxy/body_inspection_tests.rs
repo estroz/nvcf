@@ -57,7 +57,7 @@ use super::stateful::{PoolFeatures, StatefulScan, scan_stateful_members};
 use super::test_support::test_proxy_app_state_with_state;
 use super::{OpenAiProxyEndpoint, ProxyAppState, make_router, proxy_openai_request};
 use crate::auth::OpenAuthenticator;
-use crate::load_balancer::LoadBalancerConfig;
+use crate::load_balancer::{LoadBalancerConfig, LoadBalancerContext, LoadBalancerRouter};
 use crate::routing_state::{RegistrationIdentity, RunningRegistration};
 use crate::tunnel::{QuicHttpProxy, QuicTunnelConfig};
 
@@ -476,6 +476,18 @@ impl Fleet {
             .2
             .generation()
             .set_pool_drain_deadline(deadline);
+    }
+
+    /// Publishes `pool`'s region to placement as its control sessions do (D-SG-12): sets it, then
+    /// applies an update with idle stats, which rebuilds the pool's snapshots.
+    async fn set_region(&self, pool: &str, region: &str) {
+        let index = self
+            .pools
+            .iter()
+            .position(|(cluster_id, _, _)| cluster_id == pool)
+            .expect("known pool");
+        self.pools[index].2.generation().set_pool_region(region);
+        self.report(index, idle_stats()).await;
     }
 
     fn set_refusing(&self, pool: &str, refuse: bool) {
@@ -1821,6 +1833,62 @@ async fn a_draining_pool_takes_only_continuing_turns_from_any_path() {
         pool, "pool-0",
         "continuing turns keep their pool until the deadline"
     );
+    fleet.shutdown().await;
+}
+
+// D-SG-12 (SRD SEL-05, SEL-07): through the proxy of a replica in region b, new conversations
+// stay on region b's pools while one has headroom and use region a's only when none has; a
+// continuing turn follows the gateway's hint to a region-a pool, and without the hint follows
+// the local-first order back to region b.
+#[tokio::test]
+async fn placement_prefers_the_replica_region_and_follows_a_hint_across_regions() {
+    let mut fleet = Fleet::start(4, Reply::AfterBody).await;
+    fleet.app.lb_router = Arc::new(
+        LoadBalancerRouter::from_config_with_context(
+            &lb_config(),
+            &LoadBalancerContext::in_region("b"),
+        )
+        .expect("load balancer should initialize"),
+    );
+    let region_a = ["pool-0", "pool-1"];
+    let region_b = ["pool-2", "pool-3"];
+    for pool in region_a {
+        fleet.set_region(pool, "a").await;
+    }
+    for pool in region_b {
+        fleet.set_region(pool, "b").await;
+    }
+
+    let mut homes = HashSet::new();
+    for conversation in 0..16 {
+        let (pool, _) = fleet.chat(KEYED, &[], &first_turn(conversation)).await;
+        assert!(
+            region_b.contains(&pool.as_str()),
+            "conversation {conversation} on {pool}"
+        );
+        homes.insert(pool);
+    }
+    assert_eq!(homes.len(), 2, "both local pools take conversations");
+
+    let hint = [("x-stargate-last-cluster-id", "pool-0")];
+    let (pool, _) = fleet.chat(KEYED, &hint, &continuing_turn(1)).await;
+    assert_eq!(pool, "pool-0", "the hint crosses regions");
+    let (pool, _) = fleet.chat(KEYED, &[], &continuing_turn(1)).await;
+    assert!(
+        region_b.contains(&pool.as_str()),
+        "without the hint: {pool}"
+    );
+
+    for pool in region_b {
+        fleet.set_stats(pool, new_full_stats()).await;
+    }
+    for conversation in 100..108 {
+        let (pool, _) = fleet.chat(KEYED, &[], &first_turn(conversation)).await;
+        assert!(
+            region_a.contains(&pool.as_str()),
+            "region b is full: {pool}"
+        );
+    }
     fleet.shutdown().await;
 }
 

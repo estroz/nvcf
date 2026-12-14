@@ -46,6 +46,9 @@
 //!      of the first `top_d` new-full pools; never a hard-full or draining
 //!      pool. Label `spill`.
 //!    - Labels `home` (rank 1 of the order) and `walk` (a later rank).
+//!    - Local pools first (SRD SEL-07): the step runs over the pools in the
+//!      receiving replica's region, and over every pool in scope only when
+//!      none of them has headroom (see the Design note on region below).
 //! 3. No key, or step 2 found no pool (every ranked pool is tried,
 //!    hard-full or draining, or every pool's ramp weight is zero): delegate to
 //!    the configured fallback algorithm, default `power-of-n`. Label
@@ -75,7 +78,10 @@
 //! defaulted pool's weight drops from 3000 to 2000, and about 6 percent of
 //! the keys that were never the 5000 pool's move from it to the others
 //! (tested). Load, admission and drain only gate pools while walking that
-//! order.
+//! order. The receiving replica's region only restricts which pools of that
+//! order the keyed step tries first, never the order itself: replicas of one
+//! region place a key alike, and a replica of another region starts with its
+//! own region's pools (see the Design note on region below).
 //!
 //! The weight is the most stable capacity a pool reports: a declared pool
 //! capacity when one exists (seam `pool_declared_capacity`, none today),
@@ -104,7 +110,12 @@
 //! re-reads the pool's capacity (a seam call, then `pulsar_weight`), three to
 //! four times per candidate per decision. Nothing is cached across requests;
 //! the default could be computed once per routing snapshot instead if this
-//! ever shows up in the D-PERF-01 budget.
+//! ever shows up in the D-PERF-01 budget. The region check compares two short
+//! strings per candidate; when some candidate is in another region and no
+//! local pool has headroom, the keyed step runs once more over every pool in
+//! scope (a second hashing pass and score vector). On a replica with a region,
+//! each pool without one also costs a lookup in the set of pools already
+//! reported (`warn_unknown_region_once`).
 //!
 //! # Deviations and seams
 //!
@@ -134,22 +145,30 @@
 //! of them, continuing turns included: they move to another pool at once and
 //! pay one cache miss, instead of staying until the deadline.
 //!
-//! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07) is
-//! not in the snapshots yet. `pool_in_local_region` treats every pool as
-//! local. The keyed step already runs on local pools first and widens to all
-//! pools in scope only when no local pool has headroom (a `home` or `walk`
-//! placement); with no region data the widening pass never runs. Restricting
-//! the rendezvous set to one region keeps the relative order of its pools, so
-//! widening does not break determinism. Decided 2026-12-11 (SDD D-SG-12): the
-//! last-pool hint applies in any region in the request's scope, before the
-//! region preference, because a continuing turn's cache miss (hundreds of ms
-//! at 8k tokens, seconds at 100k) costs more than a cross-region round trip;
-//! so `takes_hint` has no region check. SRD SEL-07's local-first rule covers
-//! only requests no affinity holds. A continuing turn without a hint follows
-//! the local-first order: a conversation placed in another region (because its
-//! own had no headroom) returns to its local home on a later turn only when
-//! the hint is dropped or its pool can no longer take the turn (hard-full,
-//! past its drain deadline, already tried, or gone), paying one miss.
+//! Design note: region (D-SG-12 "receiving Stargate's region", SRD SEL-07).
+//! Each snapshot carries its pool's region (`RoutedClusterSnapshot::region`:
+//! `PoolPrincipal::region` from the issuer registry, as the pool view learns
+//! it from the pool's announcements, the same value drain selectors match),
+//! and the balancer carries the receiving replica's own (`--region`, through
+//! `LoadBalancerContext`). `pool_in_local_region` counts a pool as local when
+//! the two are equal, and also when either is unknown or empty:
+//! registration-stream clusters carry no region, and a replica without
+//! `--region` counts every pool as local, so single-region setups and legacy
+//! pools are placed exactly as before regions were known. The keyed step runs
+//! on local pools first and widens to all pools in scope only when no local
+//! pool has headroom (a `home` or `walk` placement); with every pool local
+//! the widening pass never runs. Restricting the rendezvous set to one region
+//! keeps the relative order of its pools, so widening does not break
+//! determinism. Decided 2026-12-11 (SDD D-SG-12): the last-pool hint applies
+//! in any region in the request's scope, before the region preference,
+//! because a continuing turn's cache miss (hundreds of ms at 8k tokens,
+//! seconds at 100k) costs more than a cross-region round trip; so `takes_hint`
+//! has no region check. SRD SEL-07's local-first rule covers only requests no
+//! affinity holds. A continuing turn without a hint follows the local-first
+//! order: a conversation placed in another region (because its own had no
+//! headroom) returns to its local home on a later turn only when the hint is
+//! dropped or its pool can no longer take the turn (hard-full, past its drain
+//! deadline, already tried, or gone), paying one miss.
 //!
 //! Design note: the ramp weight (D-SG-25) is not in the snapshots yet.
 //! `pool_ramp_weight` returns `1.0`; the decision already multiplies each
@@ -200,13 +219,15 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+use tracing::warn;
 
 use super::pulsar::{PulsarScorer, compare_ranked_candidate, pulsar_weight};
 use super::{
     FirstTurnRendezvousAlgorithmConfig, LastClusterHint, LoadBalancer, LoadBalancerAlgorithmConfig,
-    LoadBalancerCandidateChoice, LoadBalancerDecision, LoadBalancerRequest, MAX_FIRST_TURN_TOP_D,
-    PlacementLabel, PulsarRendezvousWeight, create_load_balancer_with_config,
+    LoadBalancerCandidateChoice, LoadBalancerContext, LoadBalancerDecision, LoadBalancerRequest,
+    MAX_FIRST_TURN_TOP_D, PlacementLabel, PulsarRendezvousWeight, create_load_balancer,
 };
 use crate::routing_state::RoutedClusterSnapshot;
 
@@ -300,9 +321,47 @@ pub(crate) fn drain_admits(candidate: &RoutedClusterSnapshot, continuing_turn: b
     }
 }
 
-/// D-SG-12 (SRD SEL-07) seam: whether `candidate` is in the receiving
-/// Stargate's region. Snapshots carry no region yet, so every pool is local.
-fn pool_in_local_region(_candidate: &RoutedClusterSnapshot) -> bool {
+// D-SG-12 (SRD SEL-07): local pools first; an unknown region on either side keeps today's
+// placement (see the module's Design note on region).
+/// Whether `candidate` is in the receiving replica's region `local_region`:
+/// when the two regions are equal, and also when either is unknown or empty.
+fn pool_in_local_region(candidate: &RoutedClusterSnapshot, local_region: Option<&str>) -> bool {
+    let known = |region: &str| !region.is_empty();
+    match (
+        candidate.region.as_deref().filter(|region| known(region)),
+        local_region.filter(|region| known(region)),
+    ) {
+        (Some(pool_region), Some(local_region)) => pool_region == local_region,
+        _ => true,
+    }
+}
+
+/// Pool IDs already reported by [`warn_unknown_region_once`]: one entry per pool without a region
+/// that a replica with a region has seen, for the life of the process.
+static UNKNOWN_REGION_WARNED: LazyLock<scc::HashSet<String>> = LazyLock::new(scc::HashSet::new);
+
+// D-SG-12 (SRD SEL-07): a pool without a region counts as local; say so once per pool, so a pool
+// whose registry region is missing, or a registration-stream cluster, is visible.
+/// Logs a warning the first time a replica in `local_region` sees `candidate` without a region.
+/// Returns whether it warned now.
+fn warn_unknown_region_once(candidate: &RoutedClusterSnapshot, local_region: &str) -> bool {
+    if candidate
+        .region
+        .as_deref()
+        .is_some_and(|region| !region.is_empty())
+        || UNKNOWN_REGION_WARNED.contains_sync(candidate.cluster_id.as_str())
+        || UNKNOWN_REGION_WARNED
+            .insert_sync(candidate.cluster_id.clone())
+            .is_err()
+    {
+        return false;
+    }
+    warn!(
+        cluster_id = %candidate.cluster_id,
+        local_region,
+        "pool has no region (none in the issuer registry, or a registration-stream cluster); \
+         first-turn placement counts it as local"
+    );
     true
 }
 
@@ -416,13 +475,13 @@ fn pool_ramp_weight(_candidate: &RoutedClusterSnapshot) -> f64 {
     1.0
 }
 
-/// The per-pool signals placement reads that snapshots do not carry yet.
-/// Production uses the seam functions above; tests substitute their own.
+/// The per-pool signals placement derives from a snapshot or reads through a
+/// seam. Production uses the functions above; tests substitute their own. The
+/// region is not one of them: tests set it on the snapshots and the balancer.
 #[derive(Clone, Copy)]
 pub(super) struct PoolSignals {
     pub(super) admission: fn(&RoutedClusterSnapshot, u32) -> Admission,
     pub(super) drain: fn(&RoutedClusterSnapshot) -> DrainState,
-    pub(super) in_local_region: fn(&RoutedClusterSnapshot) -> bool,
     pub(super) ramp_weight: fn(&RoutedClusterSnapshot) -> f64,
     pub(super) declared_capacity: fn(&RoutedClusterSnapshot) -> Option<f64>,
 }
@@ -432,7 +491,6 @@ impl Default for PoolSignals {
         Self {
             admission: provisional_admission,
             drain: pool_drain_state,
-            in_local_region: pool_in_local_region,
             ramp_weight: pool_ramp_weight,
             declared_capacity: pool_declared_capacity,
         }
@@ -444,6 +502,9 @@ pub(super) struct FirstTurnRendezvousLoadBalancer {
     settings: FirstTurnRendezvousAlgorithmConfig,
     fallback: Arc<dyn LoadBalancer>,
     signals: PoolSignals,
+    /// The receiving replica's region (`LoadBalancerContext`); `None` when
+    /// unset, and then every pool is local.
+    local_region: Option<Arc<str>>,
 }
 
 impl_display!(FirstTurnRendezvousLoadBalancer, "first-turn-rendezvous");
@@ -476,6 +537,7 @@ enum Placement {
 impl FirstTurnRendezvousLoadBalancer {
     pub(super) fn from_algorithm_config(
         config: &LoadBalancerAlgorithmConfig,
+        context: &LoadBalancerContext,
     ) -> anyhow::Result<Self> {
         let settings = config
             .first_turn_rendezvous_settings()
@@ -486,11 +548,12 @@ impl FirstTurnRendezvousLoadBalancer {
         // and input-work admission come from this algorithm's own config,
         // which the proxy checks before choosing.
         let fallback_config = LoadBalancerAlgorithmConfig::from(settings.fallback);
-        let fallback = create_load_balancer_with_config(&fallback_config)?;
+        let fallback = create_load_balancer(&fallback_config, context)?;
         Ok(Self {
             settings,
             fallback,
             signals: PoolSignals::default(),
+            local_region: context.local_region().cloned(),
         })
     }
 
@@ -551,8 +614,13 @@ impl FirstTurnRendezvousLoadBalancer {
             && (request.continuing_turn || (self.signals.drain)(candidate) == DrainState::Serving)
     }
 
+    /// D-SG-12 (SRD SEL-07): whether `candidate` is in this replica's region.
+    fn in_local_region(&self, candidate: &RoutedClusterSnapshot) -> bool {
+        pool_in_local_region(candidate, self.local_region.as_deref())
+    }
+
     fn in_scope(&self, scope: Scope, candidate: &RoutedClusterSnapshot) -> bool {
-        scope == Scope::All || (self.signals.in_local_region)(candidate)
+        scope == Scope::All || self.in_local_region(candidate)
     }
 
     fn place(
@@ -600,16 +668,21 @@ impl FirstTurnRendezvousLoadBalancer {
         // D-SG-12 step 2 (SRD SEL-07): local pools first; all pools in scope
         // only when no local pool has headroom.
         // D-SG-18 (SRD RES-11): under shortage this step relaxes locality before affinity:
-        // local pools first, every pool in scope only when no local pool has headroom (inert
-        // until snapshots carry a region); a walk or spill then gives up the key's home pool
-        // (affinity); with no pool left, the load policy waits or refuses. It only ranks the
-        // candidates it is given, so relaxing locality cannot widen a routing scope once the
-        // filter of D-SG-10 narrows them. Shedding low priority is not part of it.
+        // local pools first, every pool in scope only when no local pool has headroom; a walk
+        // or spill then gives up the key's home pool (affinity); with no pool left, the load
+        // policy waits or refuses. It only ranks the candidates it is given, so relaxing
+        // locality cannot widen a routing scope once the filter of D-SG-10 narrows them.
+        // Shedding low priority is not part of it.
+        if let Some(local_region) = self.local_region.as_deref() {
+            for candidate in candidates {
+                warn_unknown_region_once(candidate, local_region);
+            }
+        }
         let local = self.place_by_key(key, request, candidates, Scope::Local, default_capacity);
         if matches!(&local, Keyed::Chosen(choice) if has_headroom(choice))
             || candidates
                 .iter()
-                .all(|candidate| (self.signals.in_local_region)(candidate))
+                .all(|candidate| self.in_local_region(candidate))
         {
             return local.into_placement();
         }
@@ -814,6 +887,7 @@ impl fmt::Debug for FirstTurnRendezvousLoadBalancer {
             .debug_struct("FirstTurnRendezvousLoadBalancer")
             .field("settings", &self.settings)
             .field("fallback", &self.fallback.to_string())
+            .field("local_region", &self.local_region)
             .finish()
     }
 }
@@ -1044,11 +1118,28 @@ mod tests {
             status: InferenceServerStatus::Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         }
     }
 
     fn pools(ids: &[&str]) -> Vec<RoutedClusterSnapshot> {
         ids.iter().map(|id| pool(id, 1000.0)).collect()
+    }
+
+    /// Pools whose IDs start with `local` are in region `a`, those starting with
+    /// `remote` in region `b`; any other has no region.
+    fn regional_pools(ids: &[&str]) -> Vec<RoutedClusterSnapshot> {
+        let mut candidates = pools(ids);
+        for candidate in &mut candidates {
+            candidate.region = if candidate.cluster_id.starts_with("local") {
+                Some(Arc::from("a"))
+            } else if candidate.cluster_id.starts_with("remote") {
+                Some(Arc::from("b"))
+            } else {
+                None
+            };
+        }
+        candidates
     }
 
     fn set_running(candidates: &mut [RoutedClusterSnapshot], id: &str, running: u64) {
@@ -1101,10 +1192,26 @@ mod tests {
     fn balancer_with(
         settings: FirstTurnRendezvousAlgorithmConfig,
     ) -> FirstTurnRendezvousLoadBalancer {
+        balancer_on(settings, &LoadBalancerContext::default())
+    }
+
+    /// The default balancer on a replica in `region` (`--region`).
+    fn balancer_in_region(region: &str) -> FirstTurnRendezvousLoadBalancer {
+        balancer_on(
+            FirstTurnRendezvousAlgorithmConfig::default(),
+            &LoadBalancerContext::in_region(region),
+        )
+    }
+
+    fn balancer_on(
+        settings: FirstTurnRendezvousAlgorithmConfig,
+        context: &LoadBalancerContext,
+    ) -> FirstTurnRendezvousLoadBalancer {
         let mut config =
             LoadBalancerAlgorithmConfig::from(LoadBalancerAlgorithm::FirstTurnRendezvous);
         config.settings = LoadBalancerAlgorithmSettings::FirstTurnRendezvous(settings);
-        FirstTurnRendezvousLoadBalancer::from_algorithm_config(&config).expect("valid config")
+        FirstTurnRendezvousLoadBalancer::from_algorithm_config(&config, context)
+            .expect("valid config")
     }
 
     #[derive(Debug, PartialEq)]
@@ -1578,15 +1685,9 @@ mod tests {
     // have no headroom.
     #[test]
     fn widens_to_other_regions_only_without_local_headroom() {
-        fn local(candidate: &RoutedClusterSnapshot) -> bool {
-            !candidate.cluster_id.starts_with("remote")
-        }
-        let lb = balancer().with_signals(PoolSignals {
-            in_local_region: local,
-            ..PoolSignals::default()
-        });
+        let lb = balancer_in_region("a");
         let target = target();
-        let mut candidates = pools(&["local-a", "local-b", "remote-c", "remote-d"]);
+        let mut candidates = regional_pools(&["local-a", "local-b", "remote-c", "remote-d"]);
         let key = key_homed_on("remote-c", &candidates);
         let local_order: Vec<_> = pulsar_order(key, &candidates)
             .into_iter()
@@ -1612,15 +1713,9 @@ mod tests {
     // preference, so a continuing turn follows it to a pool in another region.
     #[test]
     fn hint_crosses_regions() {
-        fn local(candidate: &RoutedClusterSnapshot) -> bool {
-            !candidate.cluster_id.starts_with("remote")
-        }
-        let lb = balancer().with_signals(PoolSignals {
-            in_local_region: local,
-            ..PoolSignals::default()
-        });
+        let lb = balancer_in_region("a");
         let target = target();
-        let candidates = pools(&["local-a", "local-b", "remote-c"]);
+        let candidates = regional_pools(&["local-a", "local-b", "remote-c"]);
         // The key's home over all pools is remote, so the unhinted turn below
         // shows the local-first order, not just the key's home.
         let key = key_homed_on("remote-c", &candidates);
@@ -1647,6 +1742,188 @@ mod tests {
                 .id
                 .starts_with("local")
         );
+    }
+
+    // D-SG-12 (SRD SEL-05, SEL-07; decided 2026-12-11): a hint to a pool in another region is
+    // followed for every kind of request while that pool can take it, local headroom or not;
+    // only when it cannot does the request fall back to the local-first order.
+    #[test]
+    fn a_hint_to_another_region_is_followed() {
+        let lb = balancer_in_region("a");
+        let target = target();
+        let mut candidates = regional_pools(&["local-a", "local-b", "remote-c"]);
+        let key = key_homed_on("local-a", &candidates);
+        let hint = LastClusterHint::new(Some("remote-c".to_owned()));
+        for (key, continuing_turn) in [(Some(key), false), (Some(key), true), (None, false)] {
+            let hinted = LoadBalancerRequest {
+                last_cluster: Some(&hint),
+                continuing_turn,
+                ..request(&target, key)
+            };
+            let picked = pick(&lb, &hinted, &candidates).unwrap();
+            assert_eq!(
+                (picked.id.as_str(), picked.label),
+                ("remote-c", PlacementLabel::Hint),
+                "key {key:?}, continuing {continuing_turn}"
+            );
+        }
+
+        // New-full does not stop the hint of a continuing turn there either.
+        make_new_full(&mut candidates, "remote-c");
+        let continuing = LoadBalancerRequest {
+            last_cluster: Some(&hint),
+            continuing_turn: true,
+            ..request(&target, Some(key))
+        };
+        assert_eq!(
+            pick(&lb, &continuing, &candidates).unwrap().label,
+            PlacementLabel::Hint
+        );
+
+        // Hard-full: the turn falls back to the key's local home.
+        make_hard_full(&mut candidates, "remote-c");
+        assert_eq!(
+            pick(&lb, &continuing, &candidates).unwrap(),
+            Picked {
+                id: "local-a".to_owned(),
+                label: PlacementLabel::Home,
+                rank: 1
+            }
+        );
+    }
+
+    // D-SG-12 (SRD SEL-07): a pool of unknown region (a registration-stream cluster, or an empty
+    // registry region) counts as local: it is ranked with the local pools, never only after the
+    // local pools run out of headroom.
+    #[test]
+    fn unknown_pool_region_counts_as_local() {
+        let lb = balancer_in_region("a");
+        let target = target();
+        let mut candidates = regional_pools(&["local-a", "unknown", "empty", "remote-c"]);
+        candidates[2].region = Some(Arc::from(""));
+        for id in ["unknown", "empty"] {
+            let key = key_homed_on(id, &candidates);
+            let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+            assert_eq!(
+                (picked.id.as_str(), picked.label),
+                (id, PlacementLabel::Home)
+            );
+        }
+        let key = key_homed_on("remote-c", &candidates);
+        let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+        assert_ne!(
+            picked.id, "remote-c",
+            "the remote home is used only without local headroom"
+        );
+
+        let in_local_region = |region: Option<&str>, local_region: Option<&str>| {
+            let mut candidate = pool("p", 1000.0);
+            candidate.region = region.map(Arc::from);
+            pool_in_local_region(&candidate, local_region)
+        };
+        assert!(in_local_region(Some("a"), Some("a")));
+        assert!(!in_local_region(Some("b"), Some("a")));
+        assert!(
+            !in_local_region(Some("A"), Some("a")),
+            "regions are exact names"
+        );
+        assert!(in_local_region(None, Some("a")));
+        assert!(in_local_region(Some(""), Some("a")));
+        assert!(in_local_region(Some("b"), None));
+        assert!(in_local_region(Some("b"), Some("")));
+    }
+
+    // D-SG-12 (SRD SEL-07): a pool without a region is reported once, and only when it has none.
+    #[test]
+    fn a_pool_without_a_region_is_reported_once() {
+        let mut candidate = pool("unknown-region-reported-once", 1000.0);
+        assert!(warn_unknown_region_once(&candidate, "a"));
+        assert!(!warn_unknown_region_once(&candidate, "a"), "once per pool");
+        candidate.cluster_id = "empty-region-reported-once".to_owned();
+        candidate.region = Some(Arc::from(""));
+        assert!(warn_unknown_region_once(&candidate, "a"));
+        candidate.cluster_id = "known-region-never-reported".to_owned();
+        candidate.region = Some(Arc::from("b"));
+        assert!(!warn_unknown_region_once(&candidate, "a"));
+        assert!(!UNKNOWN_REGION_WARNED.contains_sync("known-region-never-reported"));
+        // Placement reports through the keyed step on a replica with a region only.
+        let target = target();
+        let candidates = vec![pool("placed-unknown-region", 1000.0)];
+        pick(&balancer(), &request(&target, Some(1)), &candidates).unwrap();
+        assert!(!UNKNOWN_REGION_WARNED.contains_sync("placed-unknown-region"));
+        pick(
+            &balancer_in_region("a"),
+            &request(&target, Some(1)),
+            &candidates,
+        )
+        .unwrap();
+        assert!(UNKNOWN_REGION_WARNED.contains_sync("placed-unknown-region"));
+    }
+
+    // D-SG-12 (SRD SEL-06, SEL-07): a replica without `--region` (or with a blank one) counts
+    // every pool as local, so it places every key on its home over all pools, as before
+    // regions were known.
+    #[test]
+    fn unset_local_region_treats_every_pool_as_local() {
+        let target = target();
+        let candidates = regional_pools(&["local-a", "local-b", "remote-c", "remote-d"]);
+        for lb in [balancer(), balancer_in_region(""), balancer_in_region("  ")] {
+            assert_eq!(lb.local_region, None);
+            for key in 0..64 {
+                let picked = pick(&lb, &request(&target, Some(key)), &candidates).unwrap();
+                assert_eq!(
+                    picked,
+                    Picked {
+                        id: pulsar_order(key, &candidates)[0].clone(),
+                        label: PlacementLabel::Home,
+                        rank: 1
+                    },
+                    "key {key}"
+                );
+            }
+        }
+        assert_eq!(
+            balancer_in_region(" a ").local_region.as_deref(),
+            Some("a"),
+            "the replica's region is trimmed"
+        );
+    }
+
+    // D-SG-12 (SRD SEL-07): the router passes the replica's region to every first-turn balancer
+    // it builds, routing expressions included.
+    #[test]
+    fn the_router_passes_the_replica_region_to_placement() {
+        let target = target();
+        let candidates = regional_pools(&["local-a", "remote-c"]);
+        let key = key_homed_on("remote-c", &candidates);
+        let request = request(&target, Some(key));
+        let config = LoadBalancerConfig {
+            default: LoadBalancerAlgorithm::FirstTurnRendezvous,
+            ..LoadBalancerConfig::permissive_default()
+        };
+        for (context, expected) in [
+            (LoadBalancerContext::default(), "remote-c"),
+            (LoadBalancerContext::in_region("a"), "local-a"),
+            (LoadBalancerContext::in_region("b"), "remote-c"),
+        ] {
+            let router = LoadBalancerRouter::from_config_with_context(&config, &context).unwrap();
+            let state = crate::load_balancer::LoadBalancerTargetState::default();
+            let choice = router
+                .choose_candidate(&state, &request, &candidates)
+                .unwrap();
+            assert_eq!(candidates[choice.candidate_index].cluster_id, expected);
+            let compiled = RoutingExpression::parse("first-turn-rendezvous;top_d=2")
+                .and_then(|expression| expression.compile(&router, "model-a"))
+                .unwrap();
+            let choice = state
+                .load_balancer(&compiled)
+                .choose_candidate(&request, &candidates)
+                .unwrap();
+            assert_eq!(
+                candidates[choice.candidate_index].cluster_id, expected,
+                "routing expression"
+            );
+        }
     }
 
     // D-SG-25 (SRD MDL-03): the ramp weight multiplies the rendezvous weight;
@@ -1811,15 +2088,9 @@ mod tests {
     // only take a spill.
     #[test]
     fn widens_when_the_local_region_only_spills() {
-        fn local(candidate: &RoutedClusterSnapshot) -> bool {
-            !candidate.cluster_id.starts_with("remote")
-        }
-        let lb = balancer().with_signals(PoolSignals {
-            in_local_region: local,
-            ..PoolSignals::default()
-        });
+        let lb = balancer_in_region("a");
         let target = target();
-        let mut candidates = pools(&["local-a", "local-b", "remote-c"]);
+        let mut candidates = regional_pools(&["local-a", "local-b", "remote-c"]);
         make_new_full(&mut candidates, "local-a");
         make_new_full(&mut candidates, "local-b");
         let picked = pick(&lb, &request(&target, Some(3)), &candidates).unwrap();

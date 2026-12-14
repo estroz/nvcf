@@ -1010,6 +1010,51 @@ async fn active_registration_keeps_connection_rtt_in_snapshot() {
     assert!(Arc::ptr_eq(&candidate.registration, &running.generation()));
 }
 
+// D-SG-12 (SRD SEL-07): a registration-stream cluster has no region; a pool's region, once its
+// control session sets it, reaches every model's snapshot of the cluster at the next backend
+// update (the snapshot is rebuilt then; reads only clone it); an empty region is unknown again.
+#[tokio::test]
+async fn pool_region_reaches_every_model_snapshot_of_the_cluster() {
+    let scenario = RegistrationScenario::new(None);
+    let first = scenario.start_in("replica-1", "pool", 7781);
+    let second = scenario.start_in("replica-2", "pool", 7782);
+    scenario.activate(&first, "model-a").await;
+    scenario.activate(&second, "model-b").await;
+    let regions = || async {
+        [
+            scenario.only_cluster("model-a").await.region,
+            scenario.only_cluster("model-b").await.region,
+        ]
+    };
+    assert_eq!(regions().await, [None, None]);
+    // As a control session does: set the region, then apply the backends' updates.
+    let publish = || async {
+        scenario.activate(&first, "model-a").await;
+        scenario.activate(&second, "model-b").await;
+    };
+
+    first.generation().set_pool_region(" eu-1 ");
+    publish().await;
+    assert_eq!(
+        regions().await,
+        [Some(Arc::from("eu-1")), Some(Arc::from("eu-1"))]
+    );
+    second.generation().set_pool_region("eu-2");
+    assert_eq!(
+        regions().await,
+        [Some(Arc::from("eu-1")), Some(Arc::from("eu-1"))],
+        "a snapshot takes the region when it is rebuilt"
+    );
+    publish().await;
+    assert_eq!(
+        regions().await,
+        [Some(Arc::from("eu-2")), Some(Arc::from("eu-2"))]
+    );
+    first.generation().set_pool_region("  ");
+    publish().await;
+    assert_eq!(regions().await, [None, None]);
+}
+
 #[tokio::test]
 async fn reservation_survives_registration_update_until_expiry() {
     let scenario = RegistrationScenario::new(Some("rk-res"));
@@ -3115,6 +3160,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             status: Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         },
         RoutedClusterSnapshot {
             cluster_id: "cluster-1".to_string(),
@@ -3124,6 +3170,7 @@ async fn routing_target_recreation_starts_fresh_load_balancer_state() {
             status: Active,
             active_backend_count: 1,
             drain_deadline: None,
+            region: None,
         },
     ];
     let first_generation = state.routing.target_state_or_insert(&target).await;

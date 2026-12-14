@@ -336,6 +336,12 @@ pub struct RoutedClusterSnapshot {
     /// `None` when not draining, and always for registration-stream clusters.
     // D-SG-23 (SRD MDL-07, UC-3): the drain field placement reads.
     pub drain_deadline: Option<Instant>,
+    /// When the cluster is a control-stream pool, its region: `PoolPrincipal::region` from the
+    /// issuer registry, as the pool view learned it from the pool's announcements. `None` when
+    /// unknown: always for registration-stream clusters, and for a pool whose registry region is
+    /// empty.
+    // D-SG-12 (SRD SEL-07): the region first-turn placement prefers.
+    pub region: Option<Arc<str>>,
 }
 
 #[derive(Debug)]

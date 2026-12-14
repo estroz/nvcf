@@ -68,6 +68,7 @@
 //! | `L2_RELAY_REPLICA_ID` (`--replica-id`) | optional | Default `POD_UID` |
 //! | `L2_RELAY_HTTP_PORT` (`--http-port`) | 8080 (default) | `/metrics`, `/health`, `/live` |
 //! | `L2_RELAY_FULL_REFRESH_SECS`, `L2_RELAY_SOURCE_FRESHNESS_SECS`, `L2_RELAY_DECLARATION_POLL_MS` | optional | 30 s, 5 s, 5000 ms |
+//! | `L2_RELAY_REMOTE_COALESCE_MS`, `L2_RELAY_REMOTE_RTT_MS` | optional: coalescing toward Stargate replicas whose RTT exceeds the threshold (D-PRL-03) | 250 ms, 20 ms |
 //! | `L2_RELAY_PRODUCTION_CONFIG_CHECK` (`--production-config-check`) | `true` | Refuses the development settings below, a missing Stargate token, and a replica ID that is not the pod UID |
 //! | `L2_RELAY_STARGATE_INSECURE`, `L2_RELAY_FEED_INSECURE`, `L2_RELAY_STARGATE` (with `L2_RELAY_STARGATE_SERVER_NAME`), `L2_RELAY_PROXIES` | development only | Skip verification; one Stargate replica without the list; fixed proxies (`ID=HOST:PORT[=NAME]`) without the EndpointSlice watch |
 //! | `POD_UID`, `POD_NAMESPACE` | downward API (`metadata.uid`, `metadata.namespace`) | The replica ID and the roster's namespace |

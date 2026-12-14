@@ -48,7 +48,7 @@ use dynamo_pool_link::auth::TokenProvider;
 use dynamo_pool_link::client::{ReplicaTarget, TlsTrust};
 use dynamo_pool_link::discovery::{DiscoveryConfig, SeedTrust};
 use dynamo_pool_link::feed::ProxyEndpoint;
-use dynamo_pool_link::relay::RelayTiming;
+use dynamo_pool_link::relay::{MAX_REMOTE_COALESCE, RelayTiming};
 
 use crate::engine::{DEFAULT_HEALTH_PATHS, DEFAULT_MODELS_PATH, EngineCheckConfig};
 
@@ -191,6 +191,13 @@ pub struct RelayArgs {
     /// How often the declaration file is read, milliseconds.
     #[arg(long, env = "L2_RELAY_DECLARATION_POLL_MS", default_value_t = 5_000)]
     pub declaration_poll_ms: u64,
+    /// Coalescing window toward a remote Stargate replica, milliseconds (D-PRL-03): one whose
+    /// connection's smoothed RTT exceeds --remote-rtt-ms. Nearby replicas get 10 ms.
+    #[arg(long, env = "L2_RELAY_REMOTE_COALESCE_MS", default_value_t = 250)]
+    pub remote_coalesce_ms: u64,
+    /// Smoothed RTT above which a Stargate replica counts as remote, milliseconds.
+    #[arg(long, env = "L2_RELAY_REMOTE_RTT_MS", default_value_t = 20)]
+    pub remote_rtt_ms: u64,
     /// Refuse development-only settings at startup (D-SEC-02): --stargate-insecure,
     /// --feed-insecure, a plaintext http --seed, no --stargate-token, --proxy, and a replica ID
     /// that is not this pod's UID.
@@ -387,8 +394,20 @@ impl RelayArgs {
         let timing = RelayTiming {
             full_refresh: Duration::from_secs(self.full_refresh_secs),
             source_freshness: Duration::from_secs(self.source_freshness_secs),
+            remote_coalesce: Duration::from_millis(self.remote_coalesce_ms),
+            remote_rtt: Duration::from_millis(self.remote_rtt_ms),
             ..RelayTiming::default()
         };
+        if self.remote_rtt_ms == 0
+            || timing.remote_coalesce < timing.coalesce
+            || timing.remote_coalesce > MAX_REMOTE_COALESCE
+        {
+            return invalid(format!(
+                "--remote-rtt-ms must not be 0, and --remote-coalesce-ms must be between {} ms and {} ms",
+                timing.coalesce.as_millis(),
+                MAX_REMOTE_COALESCE.as_millis()
+            ));
+        }
         Ok(RelayConfig {
             declaration: self.declaration.clone(),
             target,
@@ -734,6 +753,8 @@ mod tests {
         ));
         assert_eq!(config.http_addr, "0.0.0.0:8080");
         assert_eq!(config.timing.full_refresh, Duration::from_secs(30));
+        assert_eq!(config.timing.remote_coalesce, Duration::from_millis(250));
+        assert_eq!(config.timing.remote_rtt, Duration::from_millis(20));
         assert_eq!(config.timing.source_freshness, Duration::from_secs(5));
         assert_eq!(config.engine.base_url, "http://engine.team-a.svc:8000");
         assert_eq!(config.engine.health_paths, ["/health", "/v1/health/ready"]);
@@ -844,6 +865,10 @@ mod tests {
         no_scheme.engine_url = "engine.team-a.svc:8000".to_owned();
         assert!(error(&no_scheme).contains("--engine-url"));
         assert!(error(&args(&["--engine-check-interval-ms", "0"])).contains("must not be 0"));
+        // D-PRL-03: the remote window is at least the nearby one, and the RTT threshold is set.
+        assert!(error(&args(&["--remote-coalesce-ms", "5"])).contains("--remote-coalesce-ms"));
+        assert!(error(&args(&["--remote-rtt-ms", "0"])).contains("--remote-rtt-ms"));
+        assert!(error(&args(&["--remote-coalesce-ms", "1001"])).contains("--remote-coalesce-ms"));
     }
 
     // D-DSC-02 (SRD DSC-02), D-SEC-03 (SRD PSA-02): the seed is read with the Stargate token.

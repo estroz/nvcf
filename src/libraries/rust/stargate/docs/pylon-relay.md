@@ -162,6 +162,7 @@ Every flag falls back to the variable named after it (`pylon-relay --help`).
 | `L2_RELAY_REPLICA_ID` (`--replica-id`) | optional | Default `POD_UID` |
 | `L2_RELAY_HTTP_HOST`, `L2_RELAY_HTTP_PORT` | optional | `0.0.0.0`, 8080 |
 | `L2_RELAY_FULL_REFRESH_SECS`, `L2_RELAY_SOURCE_FRESHNESS_SECS`, `L2_RELAY_DECLARATION_POLL_MS` | optional | 30, 5, 5000 |
+| `L2_RELAY_REMOTE_COALESCE_MS`, `L2_RELAY_REMOTE_RTT_MS` | optional: state changes toward a Stargate replica whose connection RTT exceeds the threshold are coalesced over the wider window (10 ms otherwise) | 250, 20 |
 | `L2_RELAY_PRODUCTION_CONFIG_CHECK` (`--production-config-check`) | `true` in production | See below |
 | `POD_UID`, `POD_NAMESPACE` | downward API (`metadata.uid`, `metadata.namespace`) | |
 

@@ -140,13 +140,16 @@
 //! pools in scope only when no local pool has headroom (a `home` or `walk`
 //! placement); with no region data the widening pass never runs. Restricting
 //! the rendezvous set to one region keeps the relative order of its pools, so
-//! widening does not break determinism. Continuing turns follow the same
-//! local-first rule, as the SDD 3.4 text reads ("Candidates are the eligible
-//! pools in the receiving Stargate's region"). The cost: a conversation placed
-//! in another region (because its own had no headroom) moves back to its
-//! local home on the next turn, and so does one whose receiving region
-//! changes. SDD Appendix D (section 5) argues the candidate set should not
-//! depend on the receiving region; that conflict is open in the SDD.
+//! widening does not break determinism. Decided 2026-12-11 (SDD D-SG-12): the
+//! last-pool hint applies in any region in the request's scope, before the
+//! region preference, because a continuing turn's cache miss (hundreds of ms
+//! at 8k tokens, seconds at 100k) costs more than a cross-region round trip;
+//! so `takes_hint` has no region check. SRD SEL-07's local-first rule covers
+//! only requests no affinity holds. A continuing turn without a hint follows
+//! the local-first order: a conversation placed in another region (because its
+//! own had no headroom) returns to its local home on a later turn only when
+//! the hint is dropped or its pool can no longer take the turn (hard-full,
+//! past its drain deadline, already tried, or gone), paying one miss.
 //!
 //! Design note: the ramp weight (D-SG-25) is not in the snapshots yet.
 //! `pool_ramp_weight` returns `1.0`; the decision already multiplies each
@@ -1602,6 +1605,47 @@ mod tests {
         assert_eq!(
             (picked.id.as_str(), picked.label),
             ("remote-c", PlacementLabel::Home)
+        );
+    }
+
+    // D-SG-12 (SRD SEL-05, SEL-07; decided 2026-12-11): the hint is applied before the region
+    // preference, so a continuing turn follows it to a pool in another region.
+    #[test]
+    fn hint_crosses_regions() {
+        fn local(candidate: &RoutedClusterSnapshot) -> bool {
+            !candidate.cluster_id.starts_with("remote")
+        }
+        let lb = balancer().with_signals(PoolSignals {
+            in_local_region: local,
+            ..PoolSignals::default()
+        });
+        let target = target();
+        let candidates = pools(&["local-a", "local-b", "remote-c"]);
+        // The key's home over all pools is remote, so the unhinted turn below
+        // shows the local-first order, not just the key's home.
+        let key = key_homed_on("remote-c", &candidates);
+        let hint = LastClusterHint::new(Some("remote-c".to_owned()));
+        let hinted = LoadBalancerRequest {
+            last_cluster: Some(&hint),
+            continuing_turn: true,
+            ..request(&target, Some(key))
+        };
+        let picked = pick(&lb, &hinted, &candidates).unwrap();
+        assert_eq!(
+            (picked.id.as_str(), picked.label),
+            ("remote-c", PlacementLabel::Hint)
+        );
+
+        // Without the hint the same turn stays local.
+        let unhinted = LoadBalancerRequest {
+            continuing_turn: true,
+            ..request(&target, Some(key))
+        };
+        assert!(
+            pick(&lb, &unhinted, &candidates)
+                .unwrap()
+                .id
+                .starts_with("local")
         );
     }
 

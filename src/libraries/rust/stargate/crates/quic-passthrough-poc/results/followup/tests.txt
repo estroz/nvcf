@@ -1,0 +1,64 @@
+code: commit 5d33de67f62c93333d791211e7653b8a76f2b521 plus the flow-table limiter unit test committed with this file
+command: cargo test --locked -p quic-passthrough-poc -- --nocapture --test-threads=1
+test bounded::tests::evicts_oldest_of_the_source_then_oldest_overall ... ok
+test bounded::tests::expires_oldest_first ... ok
+test bounded::tests::stays_bounded_under_churn_from_one_source ... ok
+test bounded::tests::token_bucket_refills_at_rate ... ok
+test cid::tests::decode_rejects_other_config_and_length ... ok
+test cid::tests::encode_decode_round_trip ... ok
+test cid::tests::server_id_must_fit ... ok
+test crypto::tests::reassembles_out_of_order_fragments ... ok
+test crypto::tests::refuses_many_tiny_fragments ... ok
+test crypto::tests::seal_and_open_round_trip_v1_and_v2 ... ok
+test crypto::tests::wrong_dcid_does_not_open ... ok
+test packet::tests::long_type_bits_differ_between_versions ... ok
+test packet::tests::varint_round_trip ... ok
+test router::tests::drops_unknown_and_missing_names_with_held_datagrams ... ok
+test router::tests::expired_pending_hello_counts_as_dropped ... ok
+test router::tests::half_hello_flood_does_not_lock_out_handshakes ... ok
+test router::tests::held_datagrams_are_bounded_in_bytes ... ok
+test router::tests::initial_flows_evict_instead_of_refusing ... ok
+test router::tests::pending_table_is_bounded_per_source ... ok
+test router::tests::reassembles_client_hello_across_initials_in_any_order ... ok
+test router::tests::short_header_routes_by_server_id ... ok
+test router::tests::tiny_crypto_fragments_are_refused ... ok
+test router::tests::undecryptable_initial_needs_a_recent_first_flight ... ok
+test server::tests::new_flows_are_limited_per_source_and_kind ... ok
+test synth::tests::undecryptable_initials_carry_the_target_server_id ... ok
+test tls::tests::missing_server_name_and_truncation ... ok
+test tls::tests::parses_synthetic_client_hello ... ok
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test half_hello_flood_does_not_lock_out_new_handshakes ...   real client 0 connected in 40.780291ms
+  real client 1 connected in 18.789083ms
+  real client 2 connected in 19.249625ms
+half-hello flood: sent 8891, counters {"datagrams_in":8918,"bytes_in":10690132,"datagrams_to_backends":27,"bytes_to_backends":20932,"datagrams_to_clients":25,"bytes_to_clients":12885,"send_errors":0,"flows_opened":3,"flows_evicted":0,"client_hellos_routed":3,"held":8894,"initial_flows_evicted":0,"pending_entries":64,"initial_flow_entries":0,"flow_entries":3,"routed":{"cid_long":4,"cid_short":17,"o
+test spoofed_short_headers_create_bounded_flow_state ...   real client 0 connected in 19.192209ms
+  real client 1 connected in 19.15125ms
+spoofed short headers: sent 4000 from 2000 sources in 1.15 s, sink 1369, probe {"sent":675,"echoed":675,"continued":true,"max_gap_before_ms":3.7233330000000002,"max_gap_after_ms":12.043458,"max_gap_after_offset_ms":408.777709,"first_echo_after_event_ms":4.179125,"first_rtt_after_event_ms":2.002541,"median_rtt_before_ms":0.7182080000000001}, counters {"datagrams_in":5046,"bytes_in":4867679,"datagra
+test undecryptable_initials_with_a_server_id_are_dropped ...   real client 0 connected in 19.311083ms
+  real client 1 connected in 19.369583ms
+  real client 2 connected in 18.733292ms
+undecryptable flood: sent 5000, counters {"datagrams_in":5027,"bytes_in":6020894,"datagrams_to_backends":27,"bytes_to_backends":20894,"datagrams_to_clients":26,"bytes_to_clients":12863,"send_errors":0,"flows_opened":3,"flows_evicted":0,"client_hellos_routed":3,"held":3,"initial_flows_evicted":0,"pending_entries":0,"initial_flow_entries":0,"flow_entries":3,"routed":{"cid_long":4,"cid_short":17,"ori
+test valid_name_flood_keeps_serving_and_stays_bounded ...   real client 0 connected in 19.350583ms
+  real client 1 connected in 18.505458ms
+  real client 2 connected in 19.033417ms
+valid-name flood: sent 8691, sink 8691, counters {"datagrams_in":8723,"bytes_in":10450291,"datagrams_to_backends":8723,"bytes_to_backends":10450291,"datagrams_to_clients":26,"bytes_to_clients":15576,"send_errors":0,"flows_opened":4,"flows_evicted":0,"client_hellos_routed":8694,"held":3,"initial_flows_evicted":7667,"pending_entries":0,"initial_flow_entries":1024,"flow_entries":4,"routed":{"cid_long
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.81s
+test t3_misrouted_name_fails_the_client_certificate_check ... ok
+test t3_routes_by_name_and_client_verifies_each_backend_certificate ... ok
+test t4_after_the_handshake_every_packet_is_routed_by_server_id ... T4 counters: {"datagrams_in":783,"bytes_in":579037,"datagrams_to_backends":783,"bytes_to_backends":579037,"datagrams_to_clients":841,"bytes_to_clients":579906,"send_errors":0,"flows_opened":1,"flows_evicted":0,"client_hellos_routed":1,"held":1,"initial_flows_evicted":0,"pending_entries":0,"initial_flow_entries":0,"flow_entries":1,
+test t5_client_rebind_mid_stream_continues ... T5 rebind: {"sent":401,"echoed":401,"continued":true,"max_gap_before_ms":3.555875,"max_gap_after_ms":3.891959,"max_gap_after_offset_ms":436.67908300000005,"first_echo_after_event_ms":4.024708,"first_rtt_after_event_ms":1.5410000000000001,"median_rtt_before_ms":0.425042}
+test t6_lb_moves_flow_to_another_router_mid_stream ... T6 move (router A stopped: false): {"sent":401,"echoed":401,"continued":true,"max_gap_before_ms":3.586625,"max_gap_after_ms":4.5054170000000004,"max_gap_after_offset_ms":-1.592125,"first_echo_after_event_ms":2.914417,"first_rtt_after_event_ms":1.554584,"median_rtt_before_ms":1.189959}
+test t6_router_stops_and_lb_moves_flow_mid_stream ... T6 move (router A stopped: true): {"sent":401,"echoed":401,"continued":true,"max_gap_before_ms":3.497541,"max_gap_after_ms":3.6909159999999996,"max_gap_after_offset_ms":402.893709,"first_echo_after_event_ms":2.737875,"first_rtt_after_event_ms":0.788208,"median_rtt_before_ms":1.222375}
+test t7_backend_close_code_reaches_the_client ... ok
+test t8_initial_flood_never_reaches_a_backend ... T8 counters: {"datagrams_in":2014,"bytes_in":2409547,"datagrams_to_backends":14,"bytes_to_backends":9547,"datagrams_to_clients":14,"bytes_to_clients":8614,"send_errors":0,"flows_opened":1,"flows_evicted":0,"client_hellos_routed":1,"held":1,"initial_flows_evicted":0,"pending_entries":0,"initial_flow_entries":0,"flow_entries":1,"routed":{"cid_long":1
+test t9_unknown_or_missing_server_name_is_dropped_and_times_out ... ok
+test terminating_baseline_relays_with_its_own_certificate ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.94s
+test t1_aws_lc_rs_client_hello_spans_two_initials_and_routes ... T1 aws-lc-rs: {"client_hello":{"len":1506,"server_name":"replica-0.l2.test","supported_groups":[4588,29,23,24],"key_shares":[{"group":4588,"group_name":"X25519MLKEM768","len":1216},{"group":29,"group_name":"X25519","len":32}]},"initial_datagrams":2,"datagram_sizes":[1200,1200]}
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test t1_ring_client_hello_fits_one_initial_and_routes ... T1 ring: {"client_hello":{"len":280,"server_name":"replica-1.l2.test","supported_groups":[29,23,24],"key_shares":[{"group":29,"group_name":"X25519","len":32}]},"initial_datagrams":1,"datagram_sizes":[1200]}
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

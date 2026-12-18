@@ -1,0 +1,16 @@
+latency run 0 Direct: p50 107.5 us, p99 230.7 us
+latency run 0 PlainRelay: p50 182.0 us, p99 272.4 us
+latency run 0 Passthrough: p50 187.7 us, p99 289.3 us
+latency run 0 Terminate: p50 203.7 us, p99 342.8 us
+latency run 1 PlainRelay: p50 188.5 us, p99 277.3 us
+latency run 1 Passthrough: p50 187.5 us, p99 326.0 us
+latency run 1 Terminate: p50 206.9 us, p99 334.3 us
+latency run 1 Direct: p50 105.6 us, p99 207.1 us
+latency run 2 Passthrough: p50 188.4 us, p99 260.8 us
+latency run 2 Terminate: p50 203.5 us, p99 363.2 us
+latency run 2 Direct: p50 105.2 us, p99 196.6 us
+latency run 2 PlainRelay: p50 188.2 us, p99 296.9 us
+latency Direct: p50 105.6 [105.2..107.5] us, p99 207.1 [196.6..230.7] us; added vs direct: p50 0.0 [0.0..0.0] us, p99 0.0 [0.0..0.0] us
+latency PlainRelay: p50 188.2 [182.0..188.5] us, p99 277.3 [272.4..296.9] us; added vs direct: p50 82.9 [74.5..83.0] us, p99 70.2 [41.7..100.3] us
+latency Passthrough: p50 187.7 [187.5..188.4] us, p99 289.3 [260.8..326.0] us; added vs direct: p50 82.0 [80.2..83.2] us, p99 64.2 [58.6..118.8] us
+latency Terminate: p50 203.7 [203.5..206.9] us, p99 342.8 [334.3..363.2] us; added vs direct: p50 98.2 [96.2..101.3] us, p99 127.2 [112.0..166.6] us

@@ -2559,6 +2559,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "quic-passthrough-poc"
+version = "0.15.2"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dynamo-pool-link",
+ "quinn",
+ "rand 0.9.3",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "stargate-forwarding",
+ "stargate-tls",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,1784 @@
+{
+  "params": {
+    "interval_ms": 2,
+    "runs": 20
+  },
+  "runs": [
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.17375,
+          "first_rtt_after_event_ms": 0.6970000000000001,
+          "max_gap_after_ms": 3.636167,
+          "max_gap_after_offset_ms": 42.184916,
+          "max_gap_before_ms": 4.635458,
+          "median_rtt_before_ms": 0.575,
+          "sent": 751
+        }
+      },
+      "run": 0,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.4493750000000003,
+          "first_rtt_after_event_ms": 1.251792,
+          "max_gap_after_ms": 3.6741669999999997,
+          "max_gap_after_offset_ms": 848.0208329999999,
+          "max_gap_before_ms": 3.457375,
+          "median_rtt_before_ms": 0.581333,
+          "sent": 751
+        }
+      },
+      "run": 1,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.113833,
+          "first_rtt_after_event_ms": 0.9347500000000001,
+          "max_gap_after_ms": 3.779583,
+          "max_gap_after_offset_ms": 543.72725,
+          "max_gap_before_ms": 3.511917,
+          "median_rtt_before_ms": 0.7627499999999999,
+          "sent": 752
+        }
+      },
+      "run": 2,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.189833,
+          "first_rtt_after_event_ms": 1.2640419999999999,
+          "max_gap_after_ms": 3.597875,
+          "max_gap_after_offset_ms": 489.816041,
+          "max_gap_before_ms": 3.573125,
+          "median_rtt_before_ms": 0.7322500000000001,
+          "sent": 751
+        }
+      },
+      "run": 3,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.126375,
+          "first_rtt_after_event_ms": 0.543417,
+          "max_gap_after_ms": 3.71625,
+          "max_gap_after_offset_ms": 362.27025000000003,
+          "max_gap_before_ms": 3.414958,
+          "median_rtt_before_ms": 0.566875,
+          "sent": 752
+        }
+      },
+      "run": 4,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.6476249999999997,
+          "first_rtt_after_event_ms": 1.6315,
+          "max_gap_after_ms": 3.817292,
+          "max_gap_after_offset_ms": 781.642375,
+          "max_gap_before_ms": 3.472917,
+          "median_rtt_before_ms": 0.702375,
+          "sent": 752
+        }
+      },
+      "run": 5,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.707208,
+          "first_rtt_after_event_ms": 1.422958,
+          "max_gap_after_ms": 3.602916,
+          "max_gap_after_offset_ms": 850.03525,
+          "max_gap_before_ms": 3.539,
+          "median_rtt_before_ms": 0.797417,
+          "sent": 751
+        }
+      },
+      "run": 6,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.120917,
+          "first_rtt_after_event_ms": 1.2499580000000001,
+          "max_gap_after_ms": 3.683792,
+          "max_gap_after_offset_ms": 999.2602499999999,
+          "max_gap_before_ms": 3.4285,
+          "median_rtt_before_ms": 0.589875,
+          "sent": 752
+        }
+      },
+      "run": 7,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.5928750000000003,
+          "first_rtt_after_event_ms": 0.389542,
+          "max_gap_after_ms": 17.472834,
+          "max_gap_after_offset_ms": 86.44158300000001,
+          "max_gap_before_ms": 3.2771250000000003,
+          "median_rtt_before_ms": 0.602,
+          "sent": 751
+        }
+      },
+      "run": 8,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.782792,
+          "first_rtt_after_event_ms": 0.869125,
+          "max_gap_after_ms": 3.596167,
+          "max_gap_after_offset_ms": 150.61787500000003,
+          "max_gap_before_ms": 3.519208,
+          "median_rtt_before_ms": 0.765458,
+          "sent": 751
+        }
+      },
+      "run": 9,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.132584,
+          "first_rtt_after_event_ms": 1.2635420000000002,
+          "max_gap_after_ms": 3.663792,
+          "max_gap_after_offset_ms": -1.531333,
+          "max_gap_before_ms": 3.3755830000000002,
+          "median_rtt_before_ms": 0.601333,
+          "sent": 752
+        }
+      },
+      "run": 10,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.588542,
+          "first_rtt_after_event_ms": 0.570125,
+          "max_gap_after_ms": 3.803958,
+          "max_gap_after_offset_ms": 494.807167,
+          "max_gap_before_ms": 3.628583,
+          "median_rtt_before_ms": 0.73,
+          "sent": 751
+        }
+      },
+      "run": 11,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.812,
+          "first_rtt_after_event_ms": 0.865459,
+          "max_gap_after_ms": 20.84675,
+          "max_gap_after_offset_ms": 510.68854100000004,
+          "max_gap_before_ms": 3.6666659999999998,
+          "median_rtt_before_ms": 0.81425,
+          "sent": 751
+        }
+      },
+      "run": 12,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.2365000000000004,
+          "first_rtt_after_event_ms": 0.605583,
+          "max_gap_after_ms": 3.7365,
+          "max_gap_after_offset_ms": 880.233459,
+          "max_gap_before_ms": 3.3131250000000003,
+          "median_rtt_before_ms": 0.639708,
+          "sent": 751
+        }
+      },
+      "run": 13,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.716583,
+          "first_rtt_after_event_ms": 1.416542,
+          "max_gap_after_ms": 3.791375,
+          "max_gap_after_offset_ms": 837.915208,
+          "max_gap_before_ms": 3.567583,
+          "median_rtt_before_ms": 0.7561249999999999,
+          "sent": 751
+        }
+      },
+      "run": 14,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.481125,
+          "first_rtt_after_event_ms": 0.769459,
+          "max_gap_after_ms": 3.7504999999999997,
+          "max_gap_after_offset_ms": 804.32975,
+          "max_gap_before_ms": 3.56025,
+          "median_rtt_before_ms": 0.740083,
+          "sent": 751
+        }
+      },
+      "run": 15,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.356708,
+          "first_rtt_after_event_ms": 1.282542,
+          "max_gap_after_ms": 11.506041,
+          "max_gap_after_offset_ms": 931.61025,
+          "max_gap_before_ms": 3.6233329999999997,
+          "median_rtt_before_ms": 0.6823750000000001,
+          "sent": 752
+        }
+      },
+      "run": 16,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.698375,
+          "first_rtt_after_event_ms": 0.835708,
+          "max_gap_after_ms": 3.7715,
+          "max_gap_after_offset_ms": 244.511542,
+          "max_gap_before_ms": 3.536875,
+          "median_rtt_before_ms": 0.653292,
+          "sent": 752
+        }
+      },
+      "run": 17,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.742083,
+          "first_rtt_after_event_ms": 1.102791,
+          "max_gap_after_ms": 3.8215839999999996,
+          "max_gap_after_offset_ms": 402.309333,
+          "max_gap_before_ms": 3.5305419999999996,
+          "median_rtt_before_ms": 0.768958,
+          "sent": 751
+        }
+      },
+      "run": 18,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.495125,
+          "first_rtt_after_event_ms": 1.7697500000000002,
+          "max_gap_after_ms": 3.748208,
+          "max_gap_after_offset_ms": 27.412958,
+          "max_gap_before_ms": 3.66725,
+          "median_rtt_before_ms": 0.755667,
+          "sent": 752
+        }
+      },
+      "run": 19,
+      "scenario": "rebind"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.313583,
+          "first_rtt_after_event_ms": 1.457042,
+          "max_gap_after_ms": 4.302875,
+          "max_gap_after_offset_ms": 537.481,
+          "max_gap_before_ms": 3.9951250000000003,
+          "median_rtt_before_ms": 0.986292,
+          "sent": 752
+        }
+      },
+      "run": 0,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.0125,
+          "first_rtt_after_event_ms": 1.0831250000000001,
+          "max_gap_after_ms": 4.133833,
+          "max_gap_after_offset_ms": 830.363917,
+          "max_gap_before_ms": 12.012042000000001,
+          "median_rtt_before_ms": 0.5912499999999999,
+          "sent": 751
+        }
+      },
+      "run": 1,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.641666,
+          "first_rtt_after_event_ms": 0.93275,
+          "max_gap_after_ms": 4.230959,
+          "max_gap_after_offset_ms": 106.25454099999999,
+          "max_gap_before_ms": 3.961875,
+          "median_rtt_before_ms": 0.96575,
+          "sent": 751
+        }
+      },
+      "run": 2,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.334042,
+          "first_rtt_after_event_ms": 0.737417,
+          "max_gap_after_ms": 4.083,
+          "max_gap_after_offset_ms": 278.188667,
+          "max_gap_before_ms": 3.90275,
+          "median_rtt_before_ms": 0.926583,
+          "sent": 751
+        }
+      },
+      "run": 3,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 1.80725,
+          "first_rtt_after_event_ms": 1.7995,
+          "max_gap_after_ms": 3.9874589999999994,
+          "max_gap_after_offset_ms": 652.348208,
+          "max_gap_before_ms": 3.877708,
+          "median_rtt_before_ms": 0.9634999999999999,
+          "sent": 752
+        }
+      },
+      "run": 4,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.1324159999999996,
+          "first_rtt_after_event_ms": 1.880041,
+          "max_gap_after_ms": 12.386625,
+          "max_gap_after_offset_ms": 308.907916,
+          "max_gap_before_ms": 3.5758330000000003,
+          "median_rtt_before_ms": 0.938708,
+          "sent": 751
+        }
+      },
+      "run": 5,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.5277089999999998,
+          "first_rtt_after_event_ms": 1.5601250000000002,
+          "max_gap_after_ms": 3.904375,
+          "max_gap_after_offset_ms": 467.724959,
+          "max_gap_before_ms": 3.9737080000000002,
+          "median_rtt_before_ms": 0.757958,
+          "sent": 752
+        }
+      },
+      "run": 6,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.160666,
+          "first_rtt_after_event_ms": 0.672875,
+          "max_gap_after_ms": 4.26475,
+          "max_gap_after_offset_ms": 170.152583,
+          "max_gap_before_ms": 3.285208,
+          "median_rtt_before_ms": 0.953458,
+          "sent": 751
+        }
+      },
+      "run": 7,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.995167,
+          "first_rtt_after_event_ms": 1.231708,
+          "max_gap_after_ms": 4.815625,
+          "max_gap_after_offset_ms": 886.99125,
+          "max_gap_before_ms": 3.9828750000000004,
+          "median_rtt_before_ms": 0.975375,
+          "sent": 751
+        }
+      },
+      "run": 8,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.7915840000000003,
+          "first_rtt_after_event_ms": 0.885,
+          "max_gap_after_ms": 13.062417,
+          "max_gap_after_offset_ms": 792.8066670000001,
+          "max_gap_before_ms": 3.8235,
+          "median_rtt_before_ms": 0.654125,
+          "sent": 751
+        }
+      },
+      "run": 9,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 3.180917,
+          "first_rtt_after_event_ms": 1.09775,
+          "max_gap_after_ms": 3.817,
+          "max_gap_after_offset_ms": 736.7239169999999,
+          "max_gap_before_ms": 3.9457090000000004,
+          "median_rtt_before_ms": 0.945583,
+          "sent": 752
+        }
+      },
+      "run": 10,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.025959,
+          "first_rtt_after_event_ms": 1.9538340000000003,
+          "max_gap_after_ms": 3.9533329999999998,
+          "max_gap_after_offset_ms": 719.780959,
+          "max_gap_before_ms": 3.945125,
+          "median_rtt_before_ms": 1.005666,
+          "sent": 751
+        }
+      },
+      "run": 11,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 1.5996249999999999,
+          "first_rtt_after_event_ms": 0.920583,
+          "max_gap_after_ms": 4.227208,
+          "max_gap_after_offset_ms": -2.6277079999999997,
+          "max_gap_before_ms": 3.480083,
+          "median_rtt_before_ms": 0.699917,
+          "sent": 752
+        }
+      },
+      "run": 12,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.9580420000000003,
+          "first_rtt_after_event_ms": 1.215292,
+          "max_gap_after_ms": 3.9669170000000005,
+          "max_gap_after_offset_ms": 378.263042,
+          "max_gap_before_ms": 3.960458,
+          "median_rtt_before_ms": 0.957292,
+          "sent": 751
+        }
+      },
+      "run": 13,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 1.8977499999999998,
+          "first_rtt_after_event_ms": 0.512333,
+          "max_gap_after_ms": 4.171583,
+          "max_gap_after_offset_ms": 171.996125,
+          "max_gap_before_ms": 3.0775419999999998,
+          "median_rtt_before_ms": 0.638083,
+          "sent": 751
+        }
+      },
+      "run": 14,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.9272500000000004,
+          "first_rtt_after_event_ms": 0.459375,
+          "max_gap_after_ms": 3.98425,
+          "max_gap_after_offset_ms": 502.238541,
+          "max_gap_before_ms": 3.3297499999999998,
+          "median_rtt_before_ms": 0.603417,
+          "sent": 751
+        }
+      },
+      "run": 15,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.532833,
+          "first_rtt_after_event_ms": 1.786292,
+          "max_gap_after_ms": 4.322333,
+          "max_gap_after_offset_ms": -1.789667,
+          "max_gap_before_ms": 4.153458,
+          "median_rtt_before_ms": 0.960542,
+          "sent": 751
+        }
+      },
+      "run": 16,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.129125,
+          "first_rtt_after_event_ms": 1.339083,
+          "max_gap_after_ms": 4.092666,
+          "max_gap_after_offset_ms": 639.625709,
+          "max_gap_before_ms": 3.939542,
+          "median_rtt_before_ms": 1.017125,
+          "sent": 752
+        }
+      },
+      "run": 17,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 1.893958,
+          "first_rtt_after_event_ms": 0.833042,
+          "max_gap_after_ms": 20.3745,
+          "max_gap_after_offset_ms": 174.356583,
+          "max_gap_before_ms": 3.618292,
+          "median_rtt_before_ms": 0.765083,
+          "sent": 751
+        }
+      },
+      "run": 18,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 2,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.1539580000000003,
+          "first_rtt_after_event_ms": 1.3564580000000002,
+          "max_gap_after_ms": 4.2325,
+          "max_gap_after_offset_ms": 127.36241600000001,
+          "max_gap_before_ms": 3.9912080000000003,
+          "median_rtt_before_ms": 1.003916,
+          "sent": 752
+        }
+      },
+      "run": 19,
+      "scenario": "lb-move"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.3918749999999998,
+          "first_rtt_after_event_ms": 1.513458,
+          "max_gap_after_ms": 4.195542,
+          "max_gap_after_offset_ms": 43.402583,
+          "max_gap_before_ms": 3.965583,
+          "median_rtt_before_ms": 1.0299580000000002,
+          "sent": 752
+        }
+      },
+      "run": 0,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 1.967875,
+          "first_rtt_after_event_ms": 0.610833,
+          "max_gap_after_ms": 3.989625,
+          "max_gap_after_offset_ms": 1.967875,
+          "max_gap_before_ms": 3.900792,
+          "median_rtt_before_ms": 0.891834,
+          "sent": 751
+        }
+      },
+      "run": 1,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.136,
+          "first_rtt_after_event_ms": 1.0960830000000001,
+          "max_gap_after_ms": 10.734041999999999,
+          "max_gap_after_offset_ms": 599.243333,
+          "max_gap_before_ms": 4.014708,
+          "median_rtt_before_ms": 1.003167,
+          "sent": 751
+        }
+      },
+      "run": 2,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.99,
+          "first_rtt_after_event_ms": 1.2705,
+          "max_gap_after_ms": 3.9720830000000005,
+          "max_gap_after_offset_ms": 400.496709,
+          "max_gap_before_ms": 3.968125,
+          "median_rtt_before_ms": 0.9756250000000001,
+          "sent": 751
+        }
+      },
+      "run": 3,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 1.84525,
+          "first_rtt_after_event_ms": 0.568708,
+          "max_gap_after_ms": 4.200958,
+          "max_gap_after_offset_ms": 931.871334,
+          "max_gap_before_ms": 3.906125,
+          "median_rtt_before_ms": 0.972,
+          "sent": 751
+        }
+      },
+      "run": 4,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 1,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.448625,
+          "first_rtt_after_event_ms": 2.0985840000000002,
+          "max_gap_after_ms": 5.167458,
+          "max_gap_after_offset_ms": -1.719042,
+          "max_gap_before_ms": 3.866292,
+          "median_rtt_before_ms": 0.958333,
+          "sent": 751
+        }
+      },
+      "run": 5,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.4313339999999997,
+          "first_rtt_after_event_ms": 1.688375,
+          "max_gap_after_ms": 5.0165,
+          "max_gap_after_offset_ms": -2.585375,
+          "max_gap_before_ms": 4.014832999999999,
+          "median_rtt_before_ms": 0.899541,
+          "sent": 752
+        }
+      },
+      "run": 6,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.1342499999999998,
+          "first_rtt_after_event_ms": 1.098709,
+          "max_gap_after_ms": 3.847417,
+          "max_gap_after_offset_ms": -3.5140420000000003,
+          "max_gap_before_ms": 3.930167,
+          "median_rtt_before_ms": 0.890083,
+          "sent": 751
+        }
+      },
+      "run": 7,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 2.0965409999999998,
+          "first_rtt_after_event_ms": 1.125125,
+          "max_gap_after_ms": 4.068874999999999,
+          "max_gap_after_offset_ms": 577.918583,
+          "max_gap_before_ms": 3.5127499999999996,
+          "median_rtt_before_ms": 0.942334,
+          "sent": 752
+        }
+      },
+      "run": 8,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 1.896,
+          "first_rtt_after_event_ms": 0.6694169999999999,
+          "max_gap_after_ms": 4.151125,
+          "max_gap_after_offset_ms": 1.896,
+          "max_gap_before_ms": 3.8365,
+          "median_rtt_before_ms": 0.9656250000000001,
+          "sent": 751
+        }
+      },
+      "run": 9,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.438417,
+          "first_rtt_after_event_ms": 0.643542,
+          "max_gap_after_ms": 3.967333,
+          "max_gap_after_offset_ms": 146.791959,
+          "max_gap_before_ms": 3.945041,
+          "median_rtt_before_ms": 0.9810409999999999,
+          "sent": 751
+        }
+      },
+      "run": 10,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 11.618042,
+          "first_rtt_after_event_ms": 9.407625,
+          "max_gap_after_ms": 20.011291,
+          "max_gap_after_offset_ms": 65.199542,
+          "max_gap_before_ms": 3.8530420000000003,
+          "median_rtt_before_ms": 0.58475,
+          "sent": 751
+        }
+      },
+      "run": 11,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.39275,
+          "first_rtt_after_event_ms": 0.589834,
+          "max_gap_after_ms": 4.114375,
+          "max_gap_after_offset_ms": 262.24399999999997,
+          "max_gap_before_ms": 3.951375,
+          "median_rtt_before_ms": 0.973542,
+          "sent": 751
+        }
+      },
+      "run": 12,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 752,
+          "first_echo_after_event_ms": 1.480208,
+          "first_rtt_after_event_ms": 0.613417,
+          "max_gap_after_ms": 4.054792,
+          "max_gap_after_offset_ms": 415.82770800000003,
+          "max_gap_before_ms": 3.878625,
+          "median_rtt_before_ms": 0.962542,
+          "sent": 752
+        }
+      },
+      "run": 13,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.711041,
+          "first_rtt_after_event_ms": 1.6622080000000001,
+          "max_gap_after_ms": 4.234667,
+          "max_gap_after_offset_ms": -1.523709,
+          "max_gap_before_ms": 3.375209,
+          "median_rtt_before_ms": 0.8138340000000001,
+          "sent": 751
+        }
+      },
+      "run": 14,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.858541,
+          "first_rtt_after_event_ms": 1.8003330000000002,
+          "max_gap_after_ms": 11.829209,
+          "max_gap_after_offset_ms": 512.3494159999999,
+          "max_gap_before_ms": 3.938916,
+          "median_rtt_before_ms": 0.9839580000000001,
+          "sent": 751
+        }
+      },
+      "run": 15,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.098833,
+          "first_rtt_after_event_ms": 1.054041,
+          "max_gap_after_ms": 3.809041,
+          "max_gap_after_offset_ms": 282.712417,
+          "max_gap_before_ms": 3.8195,
+          "median_rtt_before_ms": 1.023709,
+          "sent": 751
+        }
+      },
+      "run": 16,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 1,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.499792,
+          "first_rtt_after_event_ms": 0.586375,
+          "max_gap_after_ms": 3.9511659999999997,
+          "max_gap_after_offset_ms": 594.9026670000001,
+          "max_gap_before_ms": 3.621375,
+          "median_rtt_before_ms": 0.6627080000000001,
+          "sent": 751
+        }
+      },
+      "run": 17,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 2.3290830000000002,
+          "first_rtt_after_event_ms": 0.810583,
+          "max_gap_after_ms": 4.116042,
+          "max_gap_after_offset_ms": 122.146708,
+          "max_gap_before_ms": 4.114541999999999,
+          "median_rtt_before_ms": 0.9645,
+          "sent": 751
+        }
+      },
+      "run": 18,
+      "scenario": "router-stop"
+    },
+    {
+      "result": {
+        "backend_after_event": {
+          "lost_packets": 0,
+          "path_challenges_received": 0,
+          "path_challenges_sent": 2
+        },
+        "backend_new_path": true,
+        "client_after_event": {
+          "lost_packets": 1,
+          "path_challenges_received": 1,
+          "path_challenges_sent": 0
+        },
+        "report": {
+          "continued": true,
+          "echoed": 751,
+          "first_echo_after_event_ms": 3.099917,
+          "first_rtt_after_event_ms": 1.0872499999999998,
+          "max_gap_after_ms": 11.419708,
+          "max_gap_after_offset_ms": 882.4724590000001,
+          "max_gap_before_ms": 3.986959,
+          "median_rtt_before_ms": 0.943625,
+          "sent": 751
+        }
+      },
+      "run": 19,
+      "scenario": "router-stop"
+    }
+  ],
+  "summary": {
+    "LbMove": {
+      "backend_new_path": 20,
+      "continued": 20,
+      "first_echo_after_event_ms": {
+        "max": 3.641666,
+        "median": 2.530271,
+        "min": 1.5996249999999999
+      },
+      "first_rtt_after_event_ms": {
+        "max": 1.9538340000000003,
+        "median": 1.1565210000000001,
+        "min": 0.459375
+      },
+      "max_gap_after_ms": {
+        "max": 20.3745,
+        "median": 4.1993955,
+        "min": 3.817
+      },
+      "max_gap_before_ms": {
+        "max": 12.012042000000001,
+        "median": 3.9423335,
+        "min": 3.0775419999999998
+      },
+      "median_rtt_before_ms": {
+        "max": 1.017125,
+        "median": 0.9495205,
+        "min": 0.5912499999999999
+      },
+      "runs": 20,
+      "runs_with_loss_after_event": 0
+    },
+    "Rebind": {
+      "backend_new_path": 20,
+      "continued": 20,
+      "first_echo_after_event_ms": {
+        "max": 2.812,
+        "median": 2.488125,
+        "min": 2.113833
+      },
+      "first_rtt_after_event_ms": {
+        "max": 1.7697500000000002,
+        "median": 1.0187705,
+        "min": 0.389542
+      },
+      "max_gap_after_ms": {
+        "max": 20.84675,
+        "median": 3.749354,
+        "min": 3.596167
+      },
+      "max_gap_before_ms": {
+        "max": 4.635458,
+        "median": 3.5337085,
+        "min": 3.2771250000000003
+      },
+      "median_rtt_before_ms": {
+        "max": 0.81425,
+        "median": 0.7161875,
+        "min": 0.566875
+      },
+      "runs": 20,
+      "runs_with_loss_after_event": 0
+    },
+    "RouterStop": {
+      "backend_new_path": 20,
+      "continued": 20,
+      "first_echo_after_event_ms": {
+        "max": 11.618042,
+        "median": 2.9242705000000004,
+        "min": 1.480208
+      },
+      "first_rtt_after_event_ms": {
+        "max": 9.407625,
+        "median": 1.0916665,
+        "min": 0.568708
+      },
+      "max_gap_after_ms": {
+        "max": 20.011291,
+        "median": 4.1335835,
+        "min": 3.809041
+      },
+      "max_gap_before_ms": {
+        "max": 4.114541999999999,
+        "median": 3.918146,
+        "min": 3.375209
+      },
+      "median_rtt_before_ms": {
+        "max": 1.0299580000000002,
+        "median": 0.9635210000000001,
+        "min": 0.58475
+      },
+      "runs": 20,
+      "runs_with_loss_after_event": 3
+    }
+  },
+  "test": "stall"
+}

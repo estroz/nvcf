@@ -1,0 +1,32 @@
+{
+  "captures": 20,
+  "client_hello_bytes": {
+    "max": 290.0,
+    "median": 281.5,
+    "min": 275.0
+  },
+  "datagram_sizes_first_capture": [
+    1200
+  ],
+  "default_provider_installed": false,
+  "initial_datagrams": {
+    "max": 1.0,
+    "median": 1.0,
+    "min": 1.0
+  },
+  "key_shares": [
+    {
+      "group": 29,
+      "group_name": "X25519",
+      "len": 32
+    }
+  ],
+  "preferred_key_share": "X25519",
+  "provider": "None",
+  "supported_groups": [
+    "X25519",
+    "secp256r1",
+    "secp384r1"
+  ],
+  "test": "t1"
+}

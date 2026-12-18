@@ -1,0 +1,2898 @@
+{
+  "params": {
+    "conns": [
+      8,
+      32,
+      128
+    ],
+    "router_threads": 0,
+    "runs": 3,
+    "secs": 5.0,
+    "warmup_secs": 1.0
+  },
+  "runs": [
+    {
+      "avg_datagram_bytes": 1348.2835208809838,
+      "client_rtt_us": 216272.85900000003,
+      "congestion_events": 2,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 68.16554728387771,
+      "lost_packets": 48,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 52063.60224150128,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.030174416
+    },
+    {
+      "avg_datagram_bytes": 1077.9442368377347,
+      "client_rtt_us": 418485.064,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.35440615959595967,
+      "goodput_mbyte_s": 34.96155495616561,
+      "lost_packets": 0,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 33642.04982978991,
+      "router_cpu_cores": 0.7891861698120255,
+      "router_cpu_s_per_gb": 21.790752723198892,
+      "router_cpu_us_per_datagram": 23.48921631432842,
+      "router_rx_datagrams_s": 33597.8075748156,
+      "router_user_cores": 0.01793604931390967,
+      "router_user_us_per_datagram": 0.533845825325646,
+      "run": 0,
+      "secs": 5.017827417
+    },
+    {
+      "avg_datagram_bytes": 1088.4740359266752,
+      "client_rtt_us": 390482.984,
+      "congestion_events": 26,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.34771695916230366,
+      "goodput_mbyte_s": 33.06051592472629,
+      "lost_packets": 2469,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 32162.723425731318,
+      "router_cpu_cores": 0.7606305083162688,
+      "router_cpu_s_per_gb": 21.516156831379792,
+      "router_cpu_us_per_datagram": 23.419778063883268,
+      "router_rx_datagrams_s": 32478.12623336822,
+      "router_user_cores": 0.017920614070278583,
+      "router_user_us_per_datagram": 0.5517748758506529,
+      "run": 0,
+      "secs": 5.022149333
+    },
+    {
+      "avg_datagram_bytes": 882.2965725178665,
+      "client_rtt_us": 78061.155,
+      "congestion_events": 555,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.26106390204081636,
+      "goodput_mbyte_s": 22.337659339609772,
+      "lost_packets": 2624,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.6845116207944326,
+      "router_cpu_s_per_gb": 29.52496517431367,
+      "router_cpu_us_per_datagram": 26.049775577006326,
+      "router_rx_datagrams_s": 26277.064029627913,
+      "router_user_cores": 0.08381774948503258,
+      "router_user_us_per_datagram": 3.189768438000775,
+      "run": 0,
+      "secs": 5.010871833
+    },
+    {
+      "avg_datagram_bytes": 1323.9518441598827,
+      "client_rtt_us": 652473.7000000001,
+      "congestion_events": 76,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 68.91305950411132,
+      "lost_packets": 3716,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 53981.47869872291,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.003994083
+    },
+    {
+      "avg_datagram_bytes": 1046.6446728736212,
+      "client_rtt_us": 352100.897,
+      "congestion_events": 428,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.37108132182741116,
+      "goodput_mbyte_s": 36.47277490354828,
+      "lost_packets": 9837,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34527.26455766516,
+      "router_cpu_cores": 0.7863025759191762,
+      "router_cpu_s_per_gb": 21.581456603385362,
+      "router_cpu_us_per_datagram": 22.588116586786526,
+      "router_rx_datagrams_s": 34810.453226505095,
+      "router_user_cores": 0.021952609987591215,
+      "router_user_us_per_datagram": 0.6306326965854107,
+      "run": 0,
+      "secs": 5.010793708
+    },
+    {
+      "avg_datagram_bytes": 1052.9956756966394,
+      "client_rtt_us": 305324.321,
+      "congestion_events": 447,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.37969011545189507,
+      "goodput_mbyte_s": 32.482225184623196,
+      "lost_packets": 11148,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 30402.476804858525,
+      "router_cpu_cores": 0.6843944335177414,
+      "router_cpu_s_per_gb": 21.05511257358409,
+      "router_cpu_us_per_datagram": 22.17094249128999,
+      "router_rx_datagrams_s": 30868.982398317556,
+      "router_user_cores": 0.019953190481566806,
+      "router_user_us_per_datagram": 0.6463831630113699,
+      "run": 0,
+      "secs": 5.011729833
+    },
+    {
+      "avg_datagram_bytes": 1157.6568053553399,
+      "client_rtt_us": 167443.079,
+      "congestion_events": 215,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.25207450850574714,
+      "goodput_mbyte_s": 27.347445002978475,
+      "lost_packets": 5061,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8679162415934643,
+      "router_cpu_s_per_gb": 21.930223674669616,
+      "router_cpu_us_per_datagram": 25.38767267994607,
+      "router_rx_datagrams_s": 34186.52243295378,
+      "router_user_cores": 0.1037509070410578,
+      "router_user_us_per_datagram": 3.0348482284073466,
+      "run": 0,
+      "secs": 5.012004375
+    },
+    {
+      "avg_datagram_bytes": 1319.2261260729338,
+      "client_rtt_us": 788277.2660000001,
+      "congestion_events": 291,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 69.40431484733274,
+      "lost_packets": 5584,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 54054.69066758339,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.013181958
+    },
+    {
+      "avg_datagram_bytes": 1042.3090398963702,
+      "client_rtt_us": 267639.105,
+      "congestion_events": 1278,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.35608061068702296,
+      "goodput_mbyte_s": 34.884518574062035,
+      "lost_packets": 13120,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34480.561207152976,
+      "router_cpu_cores": 0.7837442989497405,
+      "router_cpu_s_per_gb": 21.328265896549475,
+      "router_cpu_us_per_datagram": 22.230644349286976,
+      "router_rx_datagrams_s": 35255.131908710435,
+      "router_user_cores": 0.023931123632053148,
+      "router_user_us_per_datagram": 0.6787983007415871,
+      "run": 0,
+      "secs": 5.014390542
+    },
+    {
+      "avg_datagram_bytes": 1045.7469577274046,
+      "client_rtt_us": 234566.478,
+      "congestion_events": 1819,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.359655181920904,
+      "goodput_mbyte_s": 31.733928507956477,
+      "lost_packets": 14222,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 30400.858958202265,
+      "router_cpu_cores": 0.7058745176636539,
+      "router_cpu_s_per_gb": 21.83045908000081,
+      "router_cpu_us_per_datagram": 22.829136168703442,
+      "router_rx_datagrams_s": 30919.89606822444,
+      "router_user_cores": 0.021933953938701116,
+      "router_user_us_per_datagram": 0.7093799374455874,
+      "run": 0,
+      "secs": 5.015055667
+    },
+    {
+      "avg_datagram_bytes": 1123.423346303502,
+      "client_rtt_us": 140667.49300000002,
+      "congestion_events": 963,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.2500175786407767,
+      "goodput_mbyte_s": 25.67746727094711,
+      "lost_packets": 8390,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8216211807359447,
+      "router_cpu_s_per_gb": 22.831825181369616,
+      "router_cpu_us_per_datagram": 25.64980544747082,
+      "router_rx_datagrams_s": 32032.257804784254,
+      "router_user_cores": 0.10569398684224532,
+      "router_user_us_per_datagram": 3.2996108949416345,
+      "run": 0,
+      "secs": 5.014476375
+    },
+    {
+      "avg_datagram_bytes": 826.377685375212,
+      "client_rtt_us": 130994.254,
+      "congestion_events": 1149,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 44.120762198858806,
+      "lost_packets": 3029,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 56020.804328183236,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.001267
+    },
+    {
+      "avg_datagram_bytes": 1041.5248613127255,
+      "client_rtt_us": 275052.20800000004,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.33200570124069473,
+      "goodput_mbyte_s": 33.37133308038798,
+      "lost_packets": 0,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 33038.33940630085,
+      "router_cpu_cores": 0.8041146993724594,
+      "router_cpu_s_per_gb": 23.30624886971199,
+      "router_cpu_us_per_datagram": 24.274037621746647,
+      "router_rx_datagrams_s": 33126.53263139332,
+      "router_user_cores": 0.015962574677368918,
+      "router_user_us_per_datagram": 0.48186675179645944,
+      "run": 0,
+      "secs": 5.011722834
+    },
+    {
+      "avg_datagram_bytes": 1056.007910409707,
+      "client_rtt_us": 294863.382,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.34150344043715847,
+      "goodput_mbyte_s": 31.186845048094618,
+      "lost_packets": 0,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 30509.199601281733,
+      "router_cpu_cores": 0.7305775896880534,
+      "router_cpu_s_per_gb": 22.65831036434823,
+      "router_cpu_us_per_datagram": 23.927354981269982,
+      "router_rx_datagrams_s": 30533.152964878063,
+      "router_user_cores": 0.013972795431192276,
+      "router_user_us_per_datagram": 0.45762700783849686,
+      "run": 0,
+      "secs": 5.009734834
+    },
+    {
+      "avg_datagram_bytes": 1039.469541392945,
+      "client_rtt_us": 177445.40899999999,
+      "congestion_events": 176,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.3144433461728395,
+      "goodput_mbyte_s": 31.737817744390522,
+      "lost_packets": 3771,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8074667346134972,
+      "router_cpu_s_per_gb": 24.26114175413123,
+      "router_cpu_us_per_datagram": 25.21871789283602,
+      "router_rx_datagrams_s": 32018.54820870483,
+      "router_user_cores": 0.08373729099695526,
+      "router_user_us_per_datagram": 2.6152744481459576,
+      "run": 0,
+      "secs": 5.0156865
+    },
+    {
+      "avg_datagram_bytes": 827.0160329742544,
+      "client_rtt_us": 177971.543,
+      "congestion_events": 3852,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 47.41240543761855,
+      "lost_packets": 10535,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 58118.623246821946,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.000995959
+    },
+    {
+      "avg_datagram_bytes": 1023.02183507136,
+      "client_rtt_us": 317181.024,
+      "congestion_events": 484,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.34071946253229973,
+      "goodput_mbyte_s": 32.89596399193802,
+      "lost_packets": 11768,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 33287.33930906378,
+      "router_cpu_cores": 0.7723882574232348,
+      "router_cpu_s_per_gb": 22.43958702184045,
+      "router_cpu_us_per_datagram": 22.956187493326688,
+      "router_rx_datagrams_s": 33646.19049429555,
+      "router_user_cores": 0.015966682323994518,
+      "router_user_us_per_datagram": 0.47454651148995747,
+      "run": 0,
+      "secs": 5.0104335
+    },
+    {
+      "avg_datagram_bytes": 993.7711746099066,
+      "client_rtt_us": 360425.005,
+      "congestion_events": 484,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.32832019742930596,
+      "goodput_mbyte_s": 31.867323501243327,
+      "lost_packets": 11024,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 33329.54790291433,
+      "router_cpu_cores": 0.7764937704292167,
+      "router_cpu_s_per_gb": 23.057378654276658,
+      "router_cpu_us_per_datagram": 22.913758268685903,
+      "router_rx_datagrams_s": 33887.665276209984,
+      "router_user_cores": 0.017965151500933037,
+      "router_user_us_per_datagram": 0.5301383661135556,
+      "run": 0,
+      "secs": 5.009698916
+    },
+    {
+      "avg_datagram_bytes": 1081.633907301709,
+      "client_rtt_us": 151705.968,
+      "congestion_events": 224,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.31907659559471363,
+      "goodput_mbyte_s": 36.143355969259396,
+      "lost_packets": 2853,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9061988617972633,
+      "router_cpu_s_per_gb": 22.36906445497124,
+      "router_cpu_us_per_datagram": 24.195138589114322,
+      "router_rx_datagrams_s": 37453.75784724676,
+      "router_user_cores": 0.09181750582086808,
+      "router_user_us_per_datagram": 2.451489812993962,
+      "run": 0,
+      "secs": 5.009937875
+    },
+    {
+      "avg_datagram_bytes": 917.9971648831972,
+      "client_rtt_us": 113888.155,
+      "congestion_events": 1733,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 52.66499839001747,
+      "lost_packets": 2996,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 60018.16907083475,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 0,
+      "secs": 5.001218875
+    },
+    {
+      "avg_datagram_bytes": 1021.9117264175505,
+      "client_rtt_us": 424751.108,
+      "congestion_events": 1497,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.32896760906801004,
+      "goodput_mbyte_s": 32.58767109192071,
+      "lost_packets": 15785,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34404.75847147516,
+      "router_cpu_cores": 0.792483398210396,
+      "router_cpu_s_per_gb": 21.988451687328425,
+      "router_cpu_us_per_datagram": 22.470256625046698,
+      "router_rx_datagrams_s": 35268.10625416029,
+      "router_user_cores": 0.01796561859922812,
+      "router_user_us_per_datagram": 0.5094012836912348,
+      "run": 0,
+      "secs": 5.009568666
+    },
+    {
+      "avg_datagram_bytes": 1012.35465112905,
+      "client_rtt_us": 373835.475,
+      "congestion_events": 1396,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.32904940895522394,
+      "goodput_mbyte_s": 33.00134037863387,
+      "lost_packets": 13112,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 33957.50096028168,
+      "router_cpu_cores": 0.8023437084033685,
+      "router_cpu_s_per_gb": 23.044926479719457,
+      "router_cpu_us_per_datagram": 23.329638506670996,
+      "router_rx_datagrams_s": 34391.604832365585,
+      "router_user_cores": 0.02195467858815188,
+      "router_user_us_per_datagram": 0.6383731929686094,
+      "run": 0,
+      "secs": 5.010321584
+    },
+    {
+      "avg_datagram_bytes": 1022.1849353791879,
+      "client_rtt_us": 154195.897,
+      "congestion_events": 723,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.30362612747252743,
+      "goodput_mbyte_s": 34.460850882626296,
+      "lost_packets": 1638,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9079811719627289,
+      "router_cpu_s_per_gb": 25.165647064344032,
+      "router_cpu_us_per_datagram": 25.723945318241956,
+      "router_rx_datagrams_s": 35297.11950207111,
+      "router_user_cores": 0.11374709187225394,
+      "router_user_us_per_datagram": 3.2225601827248163,
+      "run": 0,
+      "secs": 5.011117125
+    },
+    {
+      "avg_datagram_bytes": 1061.6793560533781,
+      "client_rtt_us": 356792.357,
+      "congestion_events": 64,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.3686741960339944,
+      "goodput_mbyte_s": 32.45522251387748,
+      "lost_packets": 3011,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 31116.63559697828,
+      "router_cpu_cores": 0.7042580763831897,
+      "router_cpu_s_per_gb": 21.14847544804288,
+      "router_cpu_us_per_datagram": 22.452899795188845,
+      "router_rx_datagrams_s": 31366.018768502076,
+      "router_user_cores": 0.01795558834971305,
+      "router_user_us_per_datagram": 0.5724535358546731,
+      "run": 1,
+      "secs": 5.012367083
+    },
+    {
+      "avg_datagram_bytes": 1057.1283491461102,
+      "client_rtt_us": 411825.60099999997,
+      "congestion_events": 31,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.36779938051282046,
+      "goodput_mbyte_s": 35.78504051962515,
+      "lost_packets": 1497,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 34093.76443832844,
+      "router_cpu_cores": 0.7783599954895037,
+      "router_cpu_s_per_gb": 21.539861739935464,
+      "router_cpu_us_per_datagram": 22.770398481973434,
+      "router_rx_datagrams_s": 34182.9764685807,
+      "router_user_cores": 0.019957948602294964,
+      "router_user_us_per_datagram": 0.5838563713326521,
+      "run": 1,
+      "secs": 5.010535
+    },
+    {
+      "avg_datagram_bytes": 867.6559348417892,
+      "client_rtt_us": 50474.877,
+      "congestion_events": 705,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.26190474682080933,
+      "goodput_mbyte_s": 22.592163926604456,
+      "lost_packets": 4107,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.6900879560479788,
+      "router_cpu_s_per_gb": 29.419727588797638,
+      "router_cpu_us_per_datagram": 25.526201243848995,
+      "router_rx_datagrams_s": 27034.494849258786,
+      "router_user_cores": 0.07977895445641375,
+      "router_user_us_per_datagram": 2.951005924144393,
+      "run": 1,
+      "secs": 5.013853625
+    },
+    {
+      "avg_datagram_bytes": 1343.9738527941008,
+      "client_rtt_us": 196923.08,
+      "congestion_events": 1,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 70.5351024151506,
+      "lost_packets": 16,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 53968.73397894124,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.035674917
+    },
+    {
+      "avg_datagram_bytes": 1059.1179431110186,
+      "client_rtt_us": 390992.603,
+      "congestion_events": 230,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.35463506947368423,
+      "goodput_mbyte_s": 33.61985010574207,
+      "lost_packets": 9775,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 33494.381541177536,
+      "router_cpu_cores": 0.7584100502104874,
+      "router_cpu_s_per_gb": 20.755692364699033,
+      "router_cpu_us_per_datagram": 21.982726205145113,
+      "router_rx_datagrams_s": 34500.272765667236,
+      "router_user_cores": 0.021953975137672006,
+      "router_user_us_per_datagram": 0.6363420743594639,
+      "run": 1,
+      "secs": 5.010482125
+    },
+    {
+      "avg_datagram_bytes": 1044.9751750262117,
+      "client_rtt_us": 400576.564,
+      "congestion_events": 303,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.35605806700507625,
+      "goodput_mbyte_s": 34.984842035645556,
+      "lost_packets": 9247,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 34857.43881499321,
+      "router_cpu_cores": 0.7860480135707031,
+      "router_cpu_s_per_gb": 21.2535625205314,
+      "router_cpu_us_per_datagram": 22.20944521482283,
+      "router_rx_datagrams_s": 35392.51007702282,
+      "router_user_cores": 0.023940548636671166,
+      "router_user_us_per_datagram": 0.6764298034971422,
+      "run": 1,
+      "secs": 5.012416458
+    },
+    {
+      "avg_datagram_bytes": 960.5283984485312,
+      "client_rtt_us": 72949.652,
+      "congestion_events": 550,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.32566794476614697,
+      "goodput_mbyte_s": 36.452179223326034,
+      "lost_packets": 5006,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8954440818423519,
+      "router_cpu_s_per_gb": 26.94040453711453,
+      "router_cpu_us_per_datagram": 25.877023623590166,
+      "router_rx_datagrams_s": 34603.828279000445,
+      "router_user_cores": 0.1056982991929725,
+      "router_user_us_per_datagram": 3.0545261738313556,
+      "run": 1,
+      "secs": 5.014271791
+    },
+    {
+      "avg_datagram_bytes": 1309.5906070215092,
+      "client_rtt_us": 851062.558,
+      "congestion_events": 21,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 68.52830710846493,
+      "lost_packets": 564,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 54458.567347254895,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.020642542
+    },
+    {
+      "avg_datagram_bytes": 1093.613597203456,
+      "client_rtt_us": 252464.515,
+      "congestion_events": 1232,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.3585294234332425,
+      "goodput_mbyte_s": 32.8238228380146,
+      "lost_packets": 8456,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 31565.080631512497,
+      "router_cpu_cores": 0.7324101330082625,
+      "router_cpu_s_per_gb": 20.79958772610094,
+      "router_cpu_us_per_datagram": 22.746711953490102,
+      "router_rx_datagrams_s": 32198.505634828092,
+      "router_user_cores": 0.01995667937352214,
+      "router_user_us_per_datagram": 0.6198014156264332,
+      "run": 1,
+      "secs": 5.010853666
+    },
+    {
+      "avg_datagram_bytes": 1055.1097144279508,
+      "client_rtt_us": 243694.008,
+      "congestion_events": 1369,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.34217639999999994,
+      "goodput_mbyte_s": 32.93696107147545,
+      "lost_packets": 15253,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 33785.39885274084,
+      "router_cpu_cores": 0.770058041909973,
+      "router_cpu_s_per_gb": 20.695981849388005,
+      "router_cpu_us_per_datagram": 21.836531498913832,
+      "router_rx_datagrams_s": 35264.668381435775,
+      "router_user_cores": 0.023939628245905894,
+      "router_user_us_per_datagram": 0.6788559015206372,
+      "run": 1,
+      "secs": 5.012609167
+    },
+    {
+      "avg_datagram_bytes": 1139.0036745406824,
+      "client_rtt_us": 120554.57,
+      "congestion_events": 855,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.24737567328918322,
+      "goodput_mbyte_s": 27.94736078457322,
+      "lost_packets": 7316,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.903803042974323,
+      "router_cpu_s_per_gb": 22.692914116026536,
+      "router_cpu_us_per_datagram": 25.84731256419035,
+      "router_rx_datagrams_s": 34967.00249705957,
+      "router_user_cores": 0.11372356169875589,
+      "router_user_us_per_datagram": 3.2523108524477924,
+      "run": 1,
+      "secs": 5.012153959
+    },
+    {
+      "avg_datagram_bytes": 1317.1113531474987,
+      "client_rtt_us": 760149.672,
+      "congestion_events": 258,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 69.2500622246571,
+      "lost_packets": 5389,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 54040.213413579695,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.012008334
+    },
+    {
+      "avg_datagram_bytes": 1065.214534940191,
+      "client_rtt_us": 317979.738,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.33692741104294477,
+      "goodput_mbyte_s": 27.408801887317157,
+      "lost_packets": 0,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 26709.713135606766,
+      "router_cpu_cores": 0.650794230186837,
+      "router_cpu_s_per_gb": 22.8657185637279,
+      "router_cpu_us_per_datagram": 24.356895765934713,
+      "router_rx_datagrams_s": 26719.095751808843,
+      "router_user_cores": 0.013974109237140675,
+      "router_user_us_per_datagram": 0.5230008293298866,
+      "run": 1,
+      "secs": 5.009263833
+    },
+    {
+      "avg_datagram_bytes": 898.9012272061368,
+      "client_rtt_us": 291277.18600000005,
+      "congestion_events": 783,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.27924385476923086,
+      "goodput_mbyte_s": 22.64208560069394,
+      "lost_packets": 5820,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 26439.527360095904,
+      "router_cpu_cores": 0.6486684727771151,
+      "router_cpu_s_per_gb": 26.616644627811922,
+      "router_cpu_us_per_datagram": 23.92573452004976,
+      "router_rx_datagrams_s": 27111.74748819231,
+      "router_user_cores": 0.013971320952122482,
+      "router_user_us_per_datagram": 0.5153235127395334,
+      "run": 1,
+      "secs": 5.010263542
+    },
+    {
+      "avg_datagram_bytes": 1056.4697390555925,
+      "client_rtt_us": 180106.981,
+      "congestion_events": 20,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.30587729170731703,
+      "goodput_mbyte_s": 31.28620254929237,
+      "lost_packets": 1363,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8182680675551164,
+      "router_cpu_s_per_gb": 25.30449672386384,
+      "router_cpu_us_per_datagram": 26.733435050793524,
+      "router_rx_datagrams_s": 30608.41474357512,
+      "router_user_cores": 0.08382258253003633,
+      "router_user_us_per_datagram": 2.7385470052032397,
+      "run": 1,
+      "secs": 5.010582916
+    },
+    {
+      "avg_datagram_bytes": 1071.8914311199057,
+      "client_rtt_us": 162648.837,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 55.27708950492783,
+      "lost_packets": 0,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 53343.78869939171,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.002006916
+    },
+    {
+      "avg_datagram_bytes": 1025.464764889493,
+      "client_rtt_us": 310192.714,
+      "congestion_events": 514,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.3246607262872629,
+      "goodput_mbyte_s": 29.88954870718416,
+      "lost_packets": 12548,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 30842.670559055536,
+      "router_cpu_cores": 0.7365115959418536,
+      "router_cpu_s_per_gb": 22.644920170918457,
+      "router_cpu_us_per_datagram": 23.221567739012233,
+      "router_rx_datagrams_s": 31716.704238900897,
+      "router_user_cores": 0.01596773107733016,
+      "router_user_us_per_datagram": 0.5034486230680159,
+      "run": 1,
+      "secs": 5.010104417
+    },
+    {
+      "avg_datagram_bytes": 1015.0354714822186,
+      "client_rtt_us": 326412.227,
+      "congestion_events": 435,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.33106574731457805,
+      "goodput_mbyte_s": 32.29092979463967,
+      "lost_packets": 9329,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 32602.171088308347,
+      "router_cpu_cores": 0.7802904421630038,
+      "router_cpu_s_per_gb": 23.445275007469355,
+      "router_cpu_us_per_datagram": 23.79778577123693,
+      "router_rx_datagrams_s": 32788.36315545364,
+      "router_user_cores": 0.017960649563854313,
+      "router_user_us_per_datagram": 0.547775120054047,
+      "run": 1,
+      "secs": 5.010954625
+    },
+    {
+      "avg_datagram_bytes": 882.2268164904034,
+      "client_rtt_us": 92566.47,
+      "congestion_events": 815,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.2634073445783133,
+      "goodput_mbyte_s": 27.26312775130252,
+      "lost_packets": 3961,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.8280142011969436,
+      "router_cpu_s_per_gb": 28.789694293960288,
+      "router_cpu_us_per_datagram": 25.399040344692512,
+      "router_rx_datagrams_s": 32600.21599083639,
+      "router_user_cores": 0.09377510230423217,
+      "router_user_us_per_datagram": 2.8765178221699963,
+      "run": 1,
+      "secs": 5.011991333
+    },
+    {
+      "avg_datagram_bytes": 827.6411117148108,
+      "client_rtt_us": 15212.153,
+      "congestion_events": 4390,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 45.20923391372384,
+      "lost_packets": 8320,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 57778.24522367053,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.001173
+    },
+    {
+      "avg_datagram_bytes": 1009.6736819418313,
+      "client_rtt_us": 440953.37899999996,
+      "congestion_events": 1510,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.31094809283950614,
+      "goodput_mbyte_s": 31.410478650439178,
+      "lost_packets": 14758,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 33570.76252669392,
+      "router_cpu_cores": 0.8081214678271461,
+      "router_cpu_s_per_gb": 23.365333840716843,
+      "router_cpu_us_per_datagram": 23.591362648756647,
+      "router_rx_datagrams_s": 34254.972036120904,
+      "router_user_cores": 0.017958254840603247,
+      "router_user_us_per_datagram": 0.5242525033057033,
+      "run": 1,
+      "secs": 5.011622833
+    },
+    {
+      "avg_datagram_bytes": 1005.0903851176124,
+      "client_rtt_us": 410427.39499999996,
+      "congestion_events": 1325,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.32448809119170985,
+      "goodput_mbyte_s": 31.24824402583303,
+      "lost_packets": 11516,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 32225.51486756018,
+      "router_cpu_cores": 0.7704010069786221,
+      "router_cpu_s_per_gb": 23.324793820152678,
+      "router_cpu_us_per_datagram": 23.443526003486163,
+      "router_rx_datagrams_s": 32861.99383420651,
+      "router_user_cores": 0.019958575310327,
+      "router_user_us_per_datagram": 0.6073452332509367,
+      "run": 1,
+      "secs": 5.010377667
+    },
+    {
+      "avg_datagram_bytes": 1065.4735722169753,
+      "client_rtt_us": 203490.821,
+      "congestion_events": 385,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.30189770549450545,
+      "goodput_mbyte_s": 34.26825528300031,
+      "lost_packets": 6196,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9080759385532724,
+      "router_cpu_s_per_gb": 24.296500696220235,
+      "router_cpu_us_per_datagram": 25.887279389174,
+      "router_rx_datagrams_s": 35078.07540923082,
+      "router_user_cores": 0.10378010726323111,
+      "router_user_us_per_datagram": 2.9585462159055993,
+      "run": 1,
+      "secs": 5.010594166
+    },
+    {
+      "avg_datagram_bytes": 896.2603092783505,
+      "client_rtt_us": 102022.609,
+      "congestion_events": 2611,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 49.454763417915814,
+      "lost_packets": 4357,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 57565.453853169674,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 1,
+      "secs": 5.001193958
+    },
+    {
+      "avg_datagram_bytes": 1070.9702620788019,
+      "client_rtt_us": 427400.87100000004,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.36053518963730563,
+      "goodput_mbyte_s": 34.715778804894256,
+      "lost_packets": 0,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 33540.301862816545,
+      "router_cpu_cores": 0.7703165694270884,
+      "router_cpu_s_per_gb": 21.419197636190667,
+      "router_cpu_us_per_datagram": 22.939323705948773,
+      "router_rx_datagrams_s": 33580.61376619071,
+      "router_user_cores": 0.01796074902809273,
+      "router_user_us_per_datagram": 0.5348546978070957,
+      "run": 2,
+      "secs": 5.010926875
+    },
+    {
+      "avg_datagram_bytes": 885.5445727391616,
+      "client_rtt_us": 111577.518,
+      "congestion_events": 518,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.27647266735751297,
+      "goodput_mbyte_s": 26.625785711605417,
+      "lost_packets": 3852,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.7704424734955814,
+      "router_cpu_s_per_gb": 28.64549955714132,
+      "router_cpu_us_per_datagram": 25.36686666622855,
+      "router_rx_datagrams_s": 30371.999964871018,
+      "router_user_cores": 0.08782245811866732,
+      "router_user_us_per_datagram": 2.891559930865431,
+      "run": 2,
+      "secs": 5.010108
+    },
+    {
+      "avg_datagram_bytes": 1299.9795647259436,
+      "client_rtt_us": 193153.56,
+      "congestion_events": 53,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 64.64194394038205,
+      "lost_packets": 2181,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 51282.453076023085,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.020177167
+    },
+    {
+      "avg_datagram_bytes": 1060.5921463105433,
+      "client_rtt_us": 300674.841,
+      "congestion_events": 71,
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.355871901369863,
+      "goodput_mbyte_s": 32.40476789702506,
+      "lost_packets": 3874,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 31751.837985213166,
+      "router_cpu_cores": 0.7284591511111478,
+      "router_cpu_s_per_gb": 21.386505678583074,
+      "router_cpu_us_per_datagram": 22.68235995973104,
+      "router_rx_datagrams_s": 32115.6684050695,
+      "router_user_cores": 0.019957784961949256,
+      "router_user_us_per_datagram": 0.6214345194446861,
+      "run": 2,
+      "secs": 5.010576083
+    },
+    {
+      "avg_datagram_bytes": 1054.726370462827,
+      "client_rtt_us": 322287.59,
+      "congestion_events": 449,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.3755573607250755,
+      "goodput_mbyte_s": 30.99125774167609,
+      "lost_packets": 10041,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 29346.655914543055,
+      "router_cpu_cores": 0.6601656307700609,
+      "router_cpu_s_per_gb": 21.05942671824992,
+      "router_cpu_us_per_datagram": 22.211932706567616,
+      "router_rx_datagrams_s": 29721.215145535858,
+      "router_user_cores": 0.019944580990032046,
+      "router_user_us_per_datagram": 0.6710553687784778,
+      "run": 2,
+      "secs": 5.01389325
+    },
+    {
+      "avg_datagram_bytes": 1163.1156378428248,
+      "client_rtt_us": 129900.04,
+      "congestion_events": 401,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.21721831578947368,
+      "goodput_mbyte_s": 19.565922880051794,
+      "lost_packets": 5653,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.7205993770438746,
+      "router_cpu_s_per_gb": 21.692895149590626,
+      "router_cpu_us_per_datagram": 25.231345578573624,
+      "router_rx_datagrams_s": 28559.68877283363,
+      "router_user_cores": 0.08383704663668348,
+      "router_user_us_per_datagram": 2.9355028096955467,
+      "run": 2,
+      "secs": 5.009718458
+    },
+    {
+      "avg_datagram_bytes": 1248.4897561676532,
+      "client_rtt_us": 160764.01200000002,
+      "congestion_events": 247,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 60.500794440135586,
+      "lost_packets": 13732,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 50001.63942615073,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.010655708
+    },
+    {
+      "avg_datagram_bytes": 1088.6401871029734,
+      "client_rtt_us": 282104.501,
+      "congestion_events": 433,
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.3698101747572816,
+      "goodput_mbyte_s": 28.509313034414014,
+      "lost_packets": 14304,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 28755.371932925515,
+      "router_cpu_cores": 0.6167339890661602,
+      "router_cpu_s_per_gb": 18.939861422611727,
+      "router_cpu_us_per_datagram": 20.61869428281642,
+      "router_rx_datagrams_s": 29911.39887942105,
+      "router_user_cores": 0.01796312589513088,
+      "router_user_us_per_datagram": 0.6005444936742647,
+      "run": 2,
+      "secs": 5.010263833
+    },
+    {
+      "avg_datagram_bytes": 1030.201975940684,
+      "client_rtt_us": 225630.448,
+      "congestion_events": 1179,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.3707227014492753,
+      "goodput_mbyte_s": 31.912144515252226,
+      "lost_packets": 8987,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 31095.316099852796,
+      "router_cpu_cores": 0.6886472156249898,
+      "router_cpu_s_per_gb": 21.114053988636048,
+      "router_cpu_us_per_datagram": 21.75174013921114,
+      "router_rx_datagrams_s": 31659.407992999528,
+      "router_user_cores": 0.02195686774456489,
+      "router_user_us_per_datagram": 0.6935337435690507,
+      "run": 2,
+      "secs": 5.009822042
+    },
+    {
+      "avg_datagram_bytes": 1113.7432601423193,
+      "client_rtt_us": 124413.168,
+      "congestion_events": 788,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.2640817923273657,
+      "goodput_mbyte_s": 25.761103357854285,
+      "lost_packets": 9603,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.7803977133242068,
+      "router_cpu_s_per_gb": 22.285384155879548,
+      "router_cpu_us_per_datagram": 24.82019640329328,
+      "router_rx_datagrams_s": 31442.04423864508,
+      "router_user_cores": 0.09779920192554,
+      "router_user_us_per_datagram": 3.110459395809132,
+      "run": 2,
+      "secs": 5.010265834
+    },
+    {
+      "avg_datagram_bytes": 1304.5559661178097,
+      "client_rtt_us": 719538.322,
+      "congestion_events": 319,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 70.34252686761941,
+      "lost_packets": 6888,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 55423.48462075548,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.009934
+    },
+    {
+      "avg_datagram_bytes": 1054.9264820689998,
+      "client_rtt_us": 261076.193,
+      "congestion_events": 1271,
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": 0.35995766717557254,
+      "goodput_mbyte_s": 35.28454491213227,
+      "lost_packets": 16398,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34918.14829302044,
+      "router_cpu_cores": 0.784193212251749,
+      "router_cpu_s_per_gb": 20.62675773238495,
+      "router_cpu_us_per_datagram": 21.759712971114396,
+      "router_rx_datagrams_s": 36038.76637953591,
+      "router_user_cores": 0.02394483090845035,
+      "router_user_us_per_datagram": 0.6644187166752487,
+      "run": 2,
+      "secs": 5.011520042
+    },
+    {
+      "avg_datagram_bytes": 1054.2302105693257,
+      "client_rtt_us": 266151.983,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.3418610428915663,
+      "goodput_mbyte_s": 35.410215825298295,
+      "lost_packets": 0,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 34661.95543243232,
+      "router_cpu_cores": 0.8286458269895336,
+      "router_cpu_s_per_gb": 22.65402294151614,
+      "router_cpu_us_per_datagram": 23.882555375876887,
+      "router_rx_datagrams_s": 34696.6986550579,
+      "router_user_cores": 0.017970632392544105,
+      "router_user_us_per_datagram": 0.5179349358623905,
+      "run": 2,
+      "secs": 5.008171
+    },
+    {
+      "avg_datagram_bytes": 861.0971495433419,
+      "client_rtt_us": 46142.734,
+      "congestion_events": 345,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.26225699310344824,
+      "goodput_mbyte_s": 30.37421960914885,
+      "lost_packets": 931,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9265482456642863,
+      "router_cpu_s_per_gb": 29.189686257173623,
+      "router_cpu_us_per_datagram": 25.135155632116668,
+      "router_rx_datagrams_s": 36862.64207890486,
+      "router_user_cores": 0.10383730339341138,
+      "router_user_us_per_datagram": 2.816870889806178,
+      "run": 2,
+      "secs": 5.007834208
+    },
+    {
+      "avg_datagram_bytes": 823.8524276889523,
+      "client_rtt_us": 16238.883999999998,
+      "congestion_events": 575,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 46.15207844893287,
+      "lost_packets": 1255,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 58489.65117888439,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.001243709
+    },
+    {
+      "avg_datagram_bytes": 1063.4862297923135,
+      "client_rtt_us": 264974.997,
+      "congestion_events": 0,
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.34501940433734934,
+      "goodput_mbyte_s": 35.71888633391566,
+      "lost_packets": 0,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34827.64133823874,
+      "router_cpu_cores": 0.8282174482914785,
+      "router_cpu_s_per_gb": 22.394221112423384,
+      "router_cpu_us_per_datagram": 23.815945779986574,
+      "router_rx_datagrams_s": 34775.75301617711,
+      "router_user_cores": 0.01596563755742609,
+      "router_user_us_per_datagram": 0.45910256925275317,
+      "run": 2,
+      "secs": 5.010761375
+    },
+    {
+      "avg_datagram_bytes": 1006.5337236725354,
+      "client_rtt_us": 250803.012,
+      "congestion_events": 544,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.33497612610837435,
+      "goodput_mbyte_s": 33.93549189847715,
+      "lost_packets": 11876,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 33904.27451037377,
+      "router_cpu_cores": 0.8104575640712508,
+      "router_cpu_s_per_gb": 23.546708053350557,
+      "router_cpu_us_per_datagram": 23.70055573716901,
+      "router_rx_datagrams_s": 34195.71984129594,
+      "router_user_cores": 0.017965808070544965,
+      "router_user_us_per_datagram": 0.5253817774249288,
+      "run": 2,
+      "secs": 5.009515834
+    },
+    {
+      "avg_datagram_bytes": 961.9214397135073,
+      "client_rtt_us": 71552.065,
+      "congestion_events": 555,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.28807530712742974,
+      "goodput_mbyte_s": 33.25286269669696,
+      "lost_packets": 1131,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9234491641308943,
+      "router_cpu_s_per_gb": 26.43731260663252,
+      "router_cpu_us_per_datagram": 25.430617804728012,
+      "router_rx_datagrams_s": 36312.49430201449,
+      "router_user_cores": 0.1057080036694112,
+      "router_user_us_per_datagram": 2.9110642411459704,
+      "run": 2,
+      "secs": 5.013811458
+    },
+    {
+      "avg_datagram_bytes": 848.4516022487219,
+      "client_rtt_us": 14751.139,
+      "congestion_events": 2110,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 46.99251395813336,
+      "lost_packets": 3338,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 58118.549574517616,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.001053917
+    },
+    {
+      "avg_datagram_bytes": 1026.2350728022689,
+      "client_rtt_us": 456120.54600000003,
+      "congestion_events": 307,
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.334393443902439,
+      "goodput_mbyte_s": 34.16813600390726,
+      "lost_packets": 9840,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34542.035011008156,
+      "router_cpu_cores": 0.817435547902093,
+      "router_cpu_s_per_gb": 22.98369070580582,
+      "router_cpu_us_per_datagram": 23.58666950473747,
+      "router_rx_datagrams_s": 34656.675362238326,
+      "router_user_cores": 0.015949961910284742,
+      "router_user_us_per_datagram": 0.46022769765341404,
+      "run": 2,
+      "secs": 5.015685959
+    },
+    {
+      "avg_datagram_bytes": 1004.4203961933906,
+      "client_rtt_us": 428777.941,
+      "congestion_events": 1348,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.31795530322580645,
+      "goodput_mbyte_s": 31.977191978951765,
+      "lost_packets": 11477,
+      "mode": "passthrough",
+      "router_counted_rx_datagrams_s": 34059.8954295527,
+      "router_cpu_cores": 0.8045707470082262,
+      "router_cpu_s_per_gb": 23.253840819000505,
+      "router_cpu_us_per_datagram": 23.356632008438524,
+      "router_rx_datagrams_s": 34447.2074020579,
+      "router_user_cores": 0.019964534665216527,
+      "router_user_us_per_datagram": 0.5795690324674572,
+      "run": 2,
+      "secs": 5.008882084
+    },
+    {
+      "avg_datagram_bytes": 1006.8509394872704,
+      "client_rtt_us": 153897.21000000002,
+      "congestion_events": 677,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.30175178340611347,
+      "goodput_mbyte_s": 34.46004891602829,
+      "lost_packets": 1568,
+      "mode": "terminate",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": 0.9135998740965222,
+      "router_cpu_s_per_gb": 25.197958157734146,
+      "router_cpu_us_per_datagram": 25.370587844275555,
+      "router_rx_datagrams_s": 36010.19730816606,
+      "router_user_cores": 0.11370129437445801,
+      "router_user_us_per_datagram": 3.157474906383639,
+      "run": 2,
+      "secs": 5.013135542
+    },
+    {
+      "avg_datagram_bytes": 967.3621066789848,
+      "client_rtt_us": 17581.308,
+      "congestion_events": 17104,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": null,
+      "goodput_mbyte_s": 50.54371722416056,
+      "lost_packets": 22603,
+      "mode": "direct",
+      "router_counted_rx_datagrams_s": null,
+      "router_cpu_cores": null,
+      "router_cpu_s_per_gb": null,
+      "router_cpu_us_per_datagram": null,
+      "router_rx_datagrams_s": 58870.67526383762,
+      "router_user_cores": null,
+      "router_user_us_per_datagram": null,
+      "run": 2,
+      "secs": 5.00106375
+    },
+    {
+      "avg_datagram_bytes": 1012.2959078722322,
+      "client_rtt_us": 398321.008,
+      "congestion_events": 1389,
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": 0.3364072379052369,
+      "goodput_mbyte_s": 33.65412921211734,
+      "lost_packets": 11471,
+      "mode": "plain-relay",
+      "router_counted_rx_datagrams_s": 34113.13938093097,
+      "router_cpu_cores": 0.8003187903251338,
+      "router_cpu_s_per_gb": 22.88917576529003,
+      "router_cpu_us_per_datagram": 23.170618961771368,
+      "router_rx_datagrams_s": 34540.24217676532,
+      "router_user_cores": 0.019958074571699094,
+      "router_user_us_per_datagram": 0.5778209217399343,
+      "run": 2,
+      "secs": 5.010503375
+    }
+  ],
+  "summary": [
+    {
+      "avg_datagram_bytes": {
+        "max": 1348.2835208809838,
+        "median": 1343.9738527941008,
+        "min": 1299.9795647259436
+      },
+      "client_rtt_us": {
+        "max": 216272.85900000003,
+        "median": 196923.08,
+        "min": 193153.56
+      },
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 70.5351024151506,
+        "median": 68.16554728387771,
+        "min": 64.64194394038205
+      },
+      "lost_packets": {
+        "max": 2181.0,
+        "median": 48.0,
+        "min": 16.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 53968.73397894124,
+        "median": 52063.60224150128,
+        "min": 51282.453076023085
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1077.9442368377347,
+        "median": 1061.6793560533781,
+        "min": 1060.5921463105433
+      },
+      "client_rtt_us": {
+        "max": 418485.064,
+        "median": 356792.357,
+        "min": 300674.841
+      },
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.3686741960339944,
+        "median": 0.355871901369863,
+        "min": 0.35440615959595967
+      },
+      "goodput_mbyte_s": {
+        "max": 34.96155495616561,
+        "median": 32.45522251387748,
+        "min": 32.40476789702506
+      },
+      "lost_packets": {
+        "max": 3874.0,
+        "median": 3011.0,
+        "min": 0.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.7891861698120255,
+        "median": 0.7284591511111478,
+        "min": 0.7042580763831897
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.790752723198892,
+        "median": 21.386505678583074,
+        "min": 21.14847544804288
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.48921631432842,
+        "median": 22.68235995973104,
+        "min": 22.452899795188845
+      },
+      "router_rx_datagrams_s": {
+        "max": 33597.8075748156,
+        "median": 32115.6684050695,
+        "min": 31366.018768502076
+      },
+      "router_user_cores": {
+        "max": 0.019957784961949256,
+        "median": 0.01795558834971305,
+        "min": 0.01793604931390967
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.6214345194446861,
+        "median": 0.5724535358546731,
+        "min": 0.533845825325646
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1088.4740359266752,
+        "median": 1070.9702620788019,
+        "min": 1057.1283491461102
+      },
+      "client_rtt_us": {
+        "max": 427400.87100000004,
+        "median": 411825.60099999997,
+        "min": 390482.984
+      },
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.36779938051282046,
+        "median": 0.36053518963730563,
+        "min": 0.34771695916230366
+      },
+      "goodput_mbyte_s": {
+        "max": 35.78504051962515,
+        "median": 34.715778804894256,
+        "min": 33.06051592472629
+      },
+      "lost_packets": {
+        "max": 2469.0,
+        "median": 1497.0,
+        "min": 0.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.7783599954895037,
+        "median": 0.7703165694270884,
+        "min": 0.7606305083162688
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.539861739935464,
+        "median": 21.516156831379792,
+        "min": 21.419197636190667
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.419778063883268,
+        "median": 22.939323705948773,
+        "min": 22.770398481973434
+      },
+      "router_rx_datagrams_s": {
+        "max": 34182.9764685807,
+        "median": 33580.61376619071,
+        "min": 32478.12623336822
+      },
+      "router_user_cores": {
+        "max": 0.019957948602294964,
+        "median": 0.01796074902809273,
+        "min": 0.017920614070278583
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.5838563713326521,
+        "median": 0.5517748758506529,
+        "min": 0.5348546978070957
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 885.5445727391616,
+        "median": 882.2965725178665,
+        "min": 867.6559348417892
+      },
+      "client_rtt_us": {
+        "max": 111577.518,
+        "median": 78061.155,
+        "min": 50474.877
+      },
+      "conns": 8,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.27647266735751297,
+        "median": 0.26190474682080933,
+        "min": 0.26106390204081636
+      },
+      "goodput_mbyte_s": {
+        "max": 26.625785711605417,
+        "median": 22.592163926604456,
+        "min": 22.337659339609772
+      },
+      "lost_packets": {
+        "max": 4107.0,
+        "median": 3852.0,
+        "min": 2624.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.7704424734955814,
+        "median": 0.6900879560479788,
+        "min": 0.6845116207944326
+      },
+      "router_cpu_s_per_gb": {
+        "max": 29.52496517431367,
+        "median": 29.419727588797638,
+        "min": 28.64549955714132
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 26.049775577006326,
+        "median": 25.526201243848995,
+        "min": 25.36686666622855
+      },
+      "router_rx_datagrams_s": {
+        "max": 30371.999964871018,
+        "median": 27034.494849258786,
+        "min": 26277.064029627913
+      },
+      "router_user_cores": {
+        "max": 0.08782245811866732,
+        "median": 0.08381774948503258,
+        "min": 0.07977895445641375
+      },
+      "router_user_us_per_datagram": {
+        "max": 3.189768438000775,
+        "median": 2.951005924144393,
+        "min": 2.891559930865431
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1323.9518441598827,
+        "median": 1309.5906070215092,
+        "min": 1248.4897561676532
+      },
+      "client_rtt_us": {
+        "max": 851062.558,
+        "median": 652473.7000000001,
+        "min": 160764.01200000002
+      },
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 68.91305950411132,
+        "median": 68.52830710846493,
+        "min": 60.500794440135586
+      },
+      "lost_packets": {
+        "max": 13732.0,
+        "median": 3716.0,
+        "min": 564.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 54458.567347254895,
+        "median": 53981.47869872291,
+        "min": 50001.63942615073
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1088.6401871029734,
+        "median": 1059.1179431110186,
+        "min": 1046.6446728736212
+      },
+      "client_rtt_us": {
+        "max": 390992.603,
+        "median": 352100.897,
+        "min": 282104.501
+      },
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.37108132182741116,
+        "median": 0.3698101747572816,
+        "min": 0.35463506947368423
+      },
+      "goodput_mbyte_s": {
+        "max": 36.47277490354828,
+        "median": 33.61985010574207,
+        "min": 28.509313034414014
+      },
+      "lost_packets": {
+        "max": 14304.0,
+        "median": 9837.0,
+        "min": 9775.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.7863025759191762,
+        "median": 0.7584100502104874,
+        "min": 0.6167339890661602
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.581456603385362,
+        "median": 20.755692364699033,
+        "min": 18.939861422611727
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 22.588116586786526,
+        "median": 21.982726205145113,
+        "min": 20.61869428281642
+      },
+      "router_rx_datagrams_s": {
+        "max": 34810.453226505095,
+        "median": 34500.272765667236,
+        "min": 29911.39887942105
+      },
+      "router_user_cores": {
+        "max": 0.021953975137672006,
+        "median": 0.021952609987591215,
+        "min": 0.01796312589513088
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.6363420743594639,
+        "median": 0.6306326965854107,
+        "min": 0.6005444936742647
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1054.726370462827,
+        "median": 1052.9956756966394,
+        "min": 1044.9751750262117
+      },
+      "client_rtt_us": {
+        "max": 400576.564,
+        "median": 322287.59,
+        "min": 305324.321
+      },
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.37969011545189507,
+        "median": 0.3755573607250755,
+        "min": 0.35605806700507625
+      },
+      "goodput_mbyte_s": {
+        "max": 34.984842035645556,
+        "median": 32.482225184623196,
+        "min": 30.99125774167609
+      },
+      "lost_packets": {
+        "max": 11148.0,
+        "median": 10041.0,
+        "min": 9247.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.7860480135707031,
+        "median": 0.6843944335177414,
+        "min": 0.6601656307700609
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.2535625205314,
+        "median": 21.05942671824992,
+        "min": 21.05511257358409
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 22.211932706567616,
+        "median": 22.20944521482283,
+        "min": 22.17094249128999
+      },
+      "router_rx_datagrams_s": {
+        "max": 35392.51007702282,
+        "median": 30868.982398317556,
+        "min": 29721.215145535858
+      },
+      "router_user_cores": {
+        "max": 0.023940548636671166,
+        "median": 0.019953190481566806,
+        "min": 0.019944580990032046
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.6764298034971422,
+        "median": 0.6710553687784778,
+        "min": 0.6463831630113699
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1163.1156378428248,
+        "median": 1157.6568053553399,
+        "min": 960.5283984485312
+      },
+      "client_rtt_us": {
+        "max": 167443.079,
+        "median": 129900.04,
+        "min": 72949.652
+      },
+      "conns": 32,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.32566794476614697,
+        "median": 0.25207450850574714,
+        "min": 0.21721831578947368
+      },
+      "goodput_mbyte_s": {
+        "max": 36.452179223326034,
+        "median": 27.347445002978475,
+        "min": 19.565922880051794
+      },
+      "lost_packets": {
+        "max": 5653.0,
+        "median": 5061.0,
+        "min": 5006.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.8954440818423519,
+        "median": 0.8679162415934643,
+        "min": 0.7205993770438746
+      },
+      "router_cpu_s_per_gb": {
+        "max": 26.94040453711453,
+        "median": 21.930223674669616,
+        "min": 21.692895149590626
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 25.877023623590166,
+        "median": 25.38767267994607,
+        "min": 25.231345578573624
+      },
+      "router_rx_datagrams_s": {
+        "max": 34603.828279000445,
+        "median": 34186.52243295378,
+        "min": 28559.68877283363
+      },
+      "router_user_cores": {
+        "max": 0.1056982991929725,
+        "median": 0.1037509070410578,
+        "min": 0.08383704663668348
+      },
+      "router_user_us_per_datagram": {
+        "max": 3.0545261738313556,
+        "median": 3.0348482284073466,
+        "min": 2.9355028096955467
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1319.2261260729338,
+        "median": 1317.1113531474987,
+        "min": 1304.5559661178097
+      },
+      "client_rtt_us": {
+        "max": 788277.2660000001,
+        "median": 760149.672,
+        "min": 719538.322
+      },
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 70.34252686761941,
+        "median": 69.40431484733274,
+        "min": 69.2500622246571
+      },
+      "lost_packets": {
+        "max": 6888.0,
+        "median": 5584.0,
+        "min": 5389.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 55423.48462075548,
+        "median": 54054.69066758339,
+        "min": 54040.213413579695
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1093.613597203456,
+        "median": 1054.9264820689998,
+        "min": 1042.3090398963702
+      },
+      "client_rtt_us": {
+        "max": 267639.105,
+        "median": 261076.193,
+        "min": 252464.515
+      },
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.35995766717557254,
+        "median": 0.3585294234332425,
+        "min": 0.35608061068702296
+      },
+      "goodput_mbyte_s": {
+        "max": 35.28454491213227,
+        "median": 34.884518574062035,
+        "min": 32.8238228380146
+      },
+      "lost_packets": {
+        "max": 16398.0,
+        "median": 13120.0,
+        "min": 8456.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.784193212251749,
+        "median": 0.7837442989497405,
+        "min": 0.7324101330082625
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.328265896549475,
+        "median": 20.79958772610094,
+        "min": 20.62675773238495
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 22.746711953490102,
+        "median": 22.230644349286976,
+        "min": 21.759712971114396
+      },
+      "router_rx_datagrams_s": {
+        "max": 36038.76637953591,
+        "median": 35255.131908710435,
+        "min": 32198.505634828092
+      },
+      "router_user_cores": {
+        "max": 0.02394483090845035,
+        "median": 0.023931123632053148,
+        "min": 0.01995667937352214
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.6787983007415871,
+        "median": 0.6644187166752487,
+        "min": 0.6198014156264332
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1055.1097144279508,
+        "median": 1045.7469577274046,
+        "min": 1030.201975940684
+      },
+      "client_rtt_us": {
+        "max": 243694.008,
+        "median": 234566.478,
+        "min": 225630.448
+      },
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.3707227014492753,
+        "median": 0.359655181920904,
+        "min": 0.34217639999999994
+      },
+      "goodput_mbyte_s": {
+        "max": 32.93696107147545,
+        "median": 31.912144515252226,
+        "min": 31.733928507956477
+      },
+      "lost_packets": {
+        "max": 15253.0,
+        "median": 14222.0,
+        "min": 8987.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.770058041909973,
+        "median": 0.7058745176636539,
+        "min": 0.6886472156249898
+      },
+      "router_cpu_s_per_gb": {
+        "max": 21.83045908000081,
+        "median": 21.114053988636048,
+        "min": 20.695981849388005
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 22.829136168703442,
+        "median": 21.836531498913832,
+        "min": 21.75174013921114
+      },
+      "router_rx_datagrams_s": {
+        "max": 35264.668381435775,
+        "median": 31659.407992999528,
+        "min": 30919.89606822444
+      },
+      "router_user_cores": {
+        "max": 0.023939628245905894,
+        "median": 0.02195686774456489,
+        "min": 0.021933953938701116
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.7093799374455874,
+        "median": 0.6935337435690507,
+        "min": 0.6788559015206372
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1139.0036745406824,
+        "median": 1123.423346303502,
+        "min": 1113.7432601423193
+      },
+      "client_rtt_us": {
+        "max": 140667.49300000002,
+        "median": 124413.168,
+        "min": 120554.57
+      },
+      "conns": 128,
+      "direction": "down",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.2640817923273657,
+        "median": 0.2500175786407767,
+        "min": 0.24737567328918322
+      },
+      "goodput_mbyte_s": {
+        "max": 27.94736078457322,
+        "median": 25.761103357854285,
+        "min": 25.67746727094711
+      },
+      "lost_packets": {
+        "max": 9603.0,
+        "median": 8390.0,
+        "min": 7316.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.903803042974323,
+        "median": 0.8216211807359447,
+        "min": 0.7803977133242068
+      },
+      "router_cpu_s_per_gb": {
+        "max": 22.831825181369616,
+        "median": 22.692914116026536,
+        "min": 22.285384155879548
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 25.84731256419035,
+        "median": 25.64980544747082,
+        "min": 24.82019640329328
+      },
+      "router_rx_datagrams_s": {
+        "max": 34967.00249705957,
+        "median": 32032.257804784254,
+        "min": 31442.04423864508
+      },
+      "router_user_cores": {
+        "max": 0.11372356169875589,
+        "median": 0.10569398684224532,
+        "min": 0.09779920192554
+      },
+      "router_user_us_per_datagram": {
+        "max": 3.2996108949416345,
+        "median": 3.2523108524477924,
+        "min": 3.110459395809132
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1071.8914311199057,
+        "median": 826.377685375212,
+        "min": 823.8524276889523
+      },
+      "client_rtt_us": {
+        "max": 162648.837,
+        "median": 130994.254,
+        "min": 16238.883999999998
+      },
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 55.27708950492783,
+        "median": 46.15207844893287,
+        "min": 44.120762198858806
+      },
+      "lost_packets": {
+        "max": 3029.0,
+        "median": 1255.0,
+        "min": 0.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 58489.65117888439,
+        "median": 56020.804328183236,
+        "min": 53343.78869939171
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1065.214534940191,
+        "median": 1063.4862297923135,
+        "min": 1041.5248613127255
+      },
+      "client_rtt_us": {
+        "max": 317979.738,
+        "median": 275052.20800000004,
+        "min": 264974.997
+      },
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.34501940433734934,
+        "median": 0.33692741104294477,
+        "min": 0.33200570124069473
+      },
+      "goodput_mbyte_s": {
+        "max": 35.71888633391566,
+        "median": 33.37133308038798,
+        "min": 27.408801887317157
+      },
+      "lost_packets": {
+        "max": 0.0,
+        "median": 0.0,
+        "min": 0.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.8282174482914785,
+        "median": 0.8041146993724594,
+        "min": 0.650794230186837
+      },
+      "router_cpu_s_per_gb": {
+        "max": 23.30624886971199,
+        "median": 22.8657185637279,
+        "min": 22.394221112423384
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 24.356895765934713,
+        "median": 24.274037621746647,
+        "min": 23.815945779986574
+      },
+      "router_rx_datagrams_s": {
+        "max": 34775.75301617711,
+        "median": 33126.53263139332,
+        "min": 26719.095751808843
+      },
+      "router_user_cores": {
+        "max": 0.01596563755742609,
+        "median": 0.015962574677368918,
+        "min": 0.013974109237140675
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.5230008293298866,
+        "median": 0.48186675179645944,
+        "min": 0.45910256925275317
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1056.007910409707,
+        "median": 1054.2302105693257,
+        "min": 898.9012272061368
+      },
+      "client_rtt_us": {
+        "max": 294863.382,
+        "median": 291277.18600000005,
+        "min": 266151.983
+      },
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.3418610428915663,
+        "median": 0.34150344043715847,
+        "min": 0.27924385476923086
+      },
+      "goodput_mbyte_s": {
+        "max": 35.410215825298295,
+        "median": 31.186845048094618,
+        "min": 22.64208560069394
+      },
+      "lost_packets": {
+        "max": 5820.0,
+        "median": 0.0,
+        "min": 0.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.8286458269895336,
+        "median": 0.7305775896880534,
+        "min": 0.6486684727771151
+      },
+      "router_cpu_s_per_gb": {
+        "max": 26.616644627811922,
+        "median": 22.65831036434823,
+        "min": 22.65402294151614
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.927354981269982,
+        "median": 23.92573452004976,
+        "min": 23.882555375876887
+      },
+      "router_rx_datagrams_s": {
+        "max": 34696.6986550579,
+        "median": 30533.152964878063,
+        "min": 27111.74748819231
+      },
+      "router_user_cores": {
+        "max": 0.017970632392544105,
+        "median": 0.013972795431192276,
+        "min": 0.013971320952122482
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.5179349358623905,
+        "median": 0.5153235127395334,
+        "min": 0.45762700783849686
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1056.4697390555925,
+        "median": 1039.469541392945,
+        "min": 861.0971495433419
+      },
+      "client_rtt_us": {
+        "max": 180106.981,
+        "median": 177445.40899999999,
+        "min": 46142.734
+      },
+      "conns": 8,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.3144433461728395,
+        "median": 0.30587729170731703,
+        "min": 0.26225699310344824
+      },
+      "goodput_mbyte_s": {
+        "max": 31.737817744390522,
+        "median": 31.28620254929237,
+        "min": 30.37421960914885
+      },
+      "lost_packets": {
+        "max": 3771.0,
+        "median": 1363.0,
+        "min": 931.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.9265482456642863,
+        "median": 0.8182680675551164,
+        "min": 0.8074667346134972
+      },
+      "router_cpu_s_per_gb": {
+        "max": 29.189686257173623,
+        "median": 25.30449672386384,
+        "min": 24.26114175413123
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 26.733435050793524,
+        "median": 25.21871789283602,
+        "min": 25.135155632116668
+      },
+      "router_rx_datagrams_s": {
+        "max": 36862.64207890486,
+        "median": 32018.54820870483,
+        "min": 30608.41474357512
+      },
+      "router_user_cores": {
+        "max": 0.10383730339341138,
+        "median": 0.08382258253003633,
+        "min": 0.08373729099695526
+      },
+      "router_user_us_per_datagram": {
+        "max": 2.816870889806178,
+        "median": 2.7385470052032397,
+        "min": 2.6152744481459576
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 848.4516022487219,
+        "median": 827.6411117148108,
+        "min": 827.0160329742544
+      },
+      "client_rtt_us": {
+        "max": 177971.543,
+        "median": 15212.153,
+        "min": 14751.139
+      },
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 47.41240543761855,
+        "median": 46.99251395813336,
+        "min": 45.20923391372384
+      },
+      "lost_packets": {
+        "max": 10535.0,
+        "median": 8320.0,
+        "min": 3338.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 58118.623246821946,
+        "median": 58118.549574517616,
+        "min": 57778.24522367053
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1026.2350728022689,
+        "median": 1025.464764889493,
+        "min": 1023.02183507136
+      },
+      "client_rtt_us": {
+        "max": 456120.54600000003,
+        "median": 317181.024,
+        "min": 310192.714
+      },
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.34071946253229973,
+        "median": 0.334393443902439,
+        "min": 0.3246607262872629
+      },
+      "goodput_mbyte_s": {
+        "max": 34.16813600390726,
+        "median": 32.89596399193802,
+        "min": 29.88954870718416
+      },
+      "lost_packets": {
+        "max": 12548.0,
+        "median": 11768.0,
+        "min": 9840.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.817435547902093,
+        "median": 0.7723882574232348,
+        "min": 0.7365115959418536
+      },
+      "router_cpu_s_per_gb": {
+        "max": 22.98369070580582,
+        "median": 22.644920170918457,
+        "min": 22.43958702184045
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.58666950473747,
+        "median": 23.221567739012233,
+        "min": 22.956187493326688
+      },
+      "router_rx_datagrams_s": {
+        "max": 34656.675362238326,
+        "median": 33646.19049429555,
+        "min": 31716.704238900897
+      },
+      "router_user_cores": {
+        "max": 0.01596773107733016,
+        "median": 0.015966682323994518,
+        "min": 0.015949961910284742
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.5034486230680159,
+        "median": 0.47454651148995747,
+        "min": 0.46022769765341404
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1015.0354714822186,
+        "median": 1006.5337236725354,
+        "min": 993.7711746099066
+      },
+      "client_rtt_us": {
+        "max": 360425.005,
+        "median": 326412.227,
+        "min": 250803.012
+      },
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.33497612610837435,
+        "median": 0.33106574731457805,
+        "min": 0.32832019742930596
+      },
+      "goodput_mbyte_s": {
+        "max": 33.93549189847715,
+        "median": 32.29092979463967,
+        "min": 31.867323501243327
+      },
+      "lost_packets": {
+        "max": 11876.0,
+        "median": 11024.0,
+        "min": 9329.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.8104575640712508,
+        "median": 0.7802904421630038,
+        "min": 0.7764937704292167
+      },
+      "router_cpu_s_per_gb": {
+        "max": 23.546708053350557,
+        "median": 23.445275007469355,
+        "min": 23.057378654276658
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.79778577123693,
+        "median": 23.70055573716901,
+        "min": 22.913758268685903
+      },
+      "router_rx_datagrams_s": {
+        "max": 34195.71984129594,
+        "median": 33887.665276209984,
+        "min": 32788.36315545364
+      },
+      "router_user_cores": {
+        "max": 0.017965808070544965,
+        "median": 0.017965151500933037,
+        "min": 0.017960649563854313
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.547775120054047,
+        "median": 0.5301383661135556,
+        "min": 0.5253817774249288
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1081.633907301709,
+        "median": 961.9214397135073,
+        "min": 882.2268164904034
+      },
+      "client_rtt_us": {
+        "max": 151705.968,
+        "median": 92566.47,
+        "min": 71552.065
+      },
+      "conns": 32,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.31907659559471363,
+        "median": 0.28807530712742974,
+        "min": 0.2634073445783133
+      },
+      "goodput_mbyte_s": {
+        "max": 36.143355969259396,
+        "median": 33.25286269669696,
+        "min": 27.26312775130252
+      },
+      "lost_packets": {
+        "max": 3961.0,
+        "median": 2853.0,
+        "min": 1131.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.9234491641308943,
+        "median": 0.9061988617972633,
+        "min": 0.8280142011969436
+      },
+      "router_cpu_s_per_gb": {
+        "max": 28.789694293960288,
+        "median": 26.43731260663252,
+        "min": 22.36906445497124
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 25.430617804728012,
+        "median": 25.399040344692512,
+        "min": 24.195138589114322
+      },
+      "router_rx_datagrams_s": {
+        "max": 37453.75784724676,
+        "median": 36312.49430201449,
+        "min": 32600.21599083639
+      },
+      "router_user_cores": {
+        "max": 0.1057080036694112,
+        "median": 0.09377510230423217,
+        "min": 0.09181750582086808
+      },
+      "router_user_us_per_datagram": {
+        "max": 2.9110642411459704,
+        "median": 2.8765178221699963,
+        "min": 2.451489812993962
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 967.3621066789848,
+        "median": 917.9971648831972,
+        "min": 896.2603092783505
+      },
+      "client_rtt_us": {
+        "max": 113888.155,
+        "median": 102022.609,
+        "min": 17581.308
+      },
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "goodput_mbyte_s": {
+        "max": 52.66499839001747,
+        "median": 50.54371722416056,
+        "min": 49.454763417915814
+      },
+      "lost_packets": {
+        "max": 22603.0,
+        "median": 4357.0,
+        "min": 2996.0
+      },
+      "mode": "direct",
+      "router_cpu_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_s_per_gb": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_cpu_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_rx_datagrams_s": {
+        "max": 60018.16907083475,
+        "median": 58870.67526383762,
+        "min": 57565.453853169674
+      },
+      "router_user_cores": {
+        "max": null,
+        "median": null,
+        "min": null
+      },
+      "router_user_us_per_datagram": {
+        "max": null,
+        "median": null,
+        "min": null
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1021.9117264175505,
+        "median": 1012.2959078722322,
+        "min": 1009.6736819418313
+      },
+      "client_rtt_us": {
+        "max": 440953.37899999996,
+        "median": 424751.108,
+        "min": 398321.008
+      },
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.3364072379052369,
+        "median": 0.32896760906801004,
+        "min": 0.31094809283950614
+      },
+      "goodput_mbyte_s": {
+        "max": 33.65412921211734,
+        "median": 32.58767109192071,
+        "min": 31.410478650439178
+      },
+      "lost_packets": {
+        "max": 15785.0,
+        "median": 14758.0,
+        "min": 11471.0
+      },
+      "mode": "plain-relay",
+      "router_cpu_cores": {
+        "max": 0.8081214678271461,
+        "median": 0.8003187903251338,
+        "min": 0.792483398210396
+      },
+      "router_cpu_s_per_gb": {
+        "max": 23.365333840716843,
+        "median": 22.88917576529003,
+        "min": 21.988451687328425
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.591362648756647,
+        "median": 23.170618961771368,
+        "min": 22.470256625046698
+      },
+      "router_rx_datagrams_s": {
+        "max": 35268.10625416029,
+        "median": 34540.24217676532,
+        "min": 34254.972036120904
+      },
+      "router_user_cores": {
+        "max": 0.019958074571699094,
+        "median": 0.01796561859922812,
+        "min": 0.017958254840603247
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.5778209217399343,
+        "median": 0.5242525033057033,
+        "min": 0.5094012836912348
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1012.35465112905,
+        "median": 1005.0903851176124,
+        "min": 1004.4203961933906
+      },
+      "client_rtt_us": {
+        "max": 428777.941,
+        "median": 410427.39499999996,
+        "min": 373835.475
+      },
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.32904940895522394,
+        "median": 0.32448809119170985,
+        "min": 0.31795530322580645
+      },
+      "goodput_mbyte_s": {
+        "max": 33.00134037863387,
+        "median": 31.977191978951765,
+        "min": 31.24824402583303
+      },
+      "lost_packets": {
+        "max": 13112.0,
+        "median": 11516.0,
+        "min": 11477.0
+      },
+      "mode": "passthrough",
+      "router_cpu_cores": {
+        "max": 0.8045707470082262,
+        "median": 0.8023437084033685,
+        "min": 0.7704010069786221
+      },
+      "router_cpu_s_per_gb": {
+        "max": 23.324793820152678,
+        "median": 23.253840819000505,
+        "min": 23.044926479719457
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 23.443526003486163,
+        "median": 23.356632008438524,
+        "min": 23.329638506670996
+      },
+      "router_rx_datagrams_s": {
+        "max": 34447.2074020579,
+        "median": 34391.604832365585,
+        "min": 32861.99383420651
+      },
+      "router_user_cores": {
+        "max": 0.02195467858815188,
+        "median": 0.019964534665216527,
+        "min": 0.019958575310327
+      },
+      "router_user_us_per_datagram": {
+        "max": 0.6383731929686094,
+        "median": 0.6073452332509367,
+        "min": 0.5795690324674572
+      }
+    },
+    {
+      "avg_datagram_bytes": {
+        "max": 1065.4735722169753,
+        "median": 1022.1849353791879,
+        "min": 1006.8509394872704
+      },
+      "client_rtt_us": {
+        "max": 203490.821,
+        "median": 154195.897,
+        "min": 153897.21000000002
+      },
+      "conns": 128,
+      "direction": "up",
+      "goodput_gbit_s_per_router_core": {
+        "max": 0.30362612747252743,
+        "median": 0.30189770549450545,
+        "min": 0.30175178340611347
+      },
+      "goodput_mbyte_s": {
+        "max": 34.460850882626296,
+        "median": 34.46004891602829,
+        "min": 34.26825528300031
+      },
+      "lost_packets": {
+        "max": 6196.0,
+        "median": 1638.0,
+        "min": 1568.0
+      },
+      "mode": "terminate",
+      "router_cpu_cores": {
+        "max": 0.9135998740965222,
+        "median": 0.9080759385532724,
+        "min": 0.9079811719627289
+      },
+      "router_cpu_s_per_gb": {
+        "max": 25.197958157734146,
+        "median": 25.165647064344032,
+        "min": 24.296500696220235
+      },
+      "router_cpu_us_per_datagram": {
+        "max": 25.887279389174,
+        "median": 25.723945318241956,
+        "min": 25.370587844275555
+      },
+      "router_rx_datagrams_s": {
+        "max": 36010.19730816606,
+        "median": 35297.11950207111,
+        "min": 35078.07540923082
+      },
+      "router_user_cores": {
+        "max": 0.11374709187225394,
+        "median": 0.11370129437445801,
+        "min": 0.10378010726323111
+      },
+      "router_user_us_per_datagram": {
+        "max": 3.2225601827248163,
+        "median": 3.157474906383639,
+        "min": 2.9585462159055993
+      }
+    }
+  ],
+  "test": "throughput"
+}

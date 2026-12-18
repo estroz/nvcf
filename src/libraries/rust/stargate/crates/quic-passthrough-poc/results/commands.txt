@@ -1,0 +1,8 @@
+qpp-bench t1 --provider aws-lc-rs --runs 20
+qpp-bench t1 --provider ring --runs 20
+qpp-bench t1 --provider none --runs 20
+qpp-bench latency --runs 7 --requests 10000 --warmup 1000 --size 64
+qpp-bench throughput --runs 3 --conns 8,32,128 --secs 5 --warmup-secs 1 --direction down,up
+qpp-bench stall --runs 20 --interval-ms 2
+qpp-bench flood --runs 5 --secs 2 --rate 20000
+qpp-bench flood --runs 5 --secs 2 --rate 0 --senders 1

@@ -1,0 +1,1 @@
+T1 provider=AwsLcRs default_installed=true: ClientHello 1514 [1506..1519] bytes in 2 [2..2] Initial datagram(s); key shares ["X25519MLKEM768(1216 B)", "X25519(32 B)"]

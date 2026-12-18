@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Proof of concept for the regional QUIC passthrough ingress (design note
+# "One Endpoint per Region: a QUIC Passthrough Ingress"): a router that forwards QUIC to
+# Stargate-like backends without terminating TLS, routing first packets by the TLS server name
+# and later packets by a QUIC-LB plaintext server ID in the connection ID. Standalone: nothing
+# else in the workspace depends on it. See README section in src/lib.rs and RESULTS.md.
+
+[package]
+name = "quic-passthrough-poc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "POC: QUIC passthrough router (SNI, then QUIC-LB connection IDs), test backends, mini load balancer and benches"
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "qpp-router"
+path = "src/bin/qpp-router.rs"
+
+[[bin]]
+name = "qpp-bench"
+path = "src/bin/qpp-bench.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+# The pool proxies' tunnel client configuration (T1 and every client in the tests and benches).
+dynamo-pool-link = { workspace = true }
+quinn = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The terminating baseline: today's router relay (`forward_quic_connection_until_shutdown`).
+stargate-forwarding = { workspace = true }
+stargate-tls = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

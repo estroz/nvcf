@@ -1,0 +1,19 @@
+commit: 65f3d8565fa64d2c88051811fd546d24e63a492b
+date: 2026-12-16T23:57:37Z
+ProductName:		macOS
+ProductVersion:		26.7.1
+BuildVersion:		25G241
+      Model Name: MacBook Pro
+      Model Identifier: Mac16,7
+      Chip: Apple M4 Pro
+      Total Number of Cores: 14 (10 Performance and 4 Efficiency)
+      Memory: 48 GB
+rustc 1.97.0 (2d8144b78 2026-07-07)
+profile: release (workspace defaults: opt-level 3, no LTO)
+quinn: "0.11.11"
+quinn-proto: "0.11.15"
+quinn-udp: "0.5.14"
+rustls: "0.23.46"
+aws-lc-rs: "1.19.0"
+ring: "0.17.14"
+tokio: "1.52.3"

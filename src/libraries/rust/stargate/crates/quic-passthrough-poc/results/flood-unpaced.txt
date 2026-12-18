@@ -1,0 +1,6 @@
+flood run 0: in-process 318953 drops/s/core, short header routing 22 ns; sockets: offered 63838/s, router received 43529/s, dropped 43529/s on 0.96 cores = 45295 drops per CPU-s; forwarded 0, sink received 0
+flood run 1: in-process 318407 drops/s/core, short header routing 22 ns; sockets: offered 64267/s, router received 48498/s, dropped 48498/s on 0.98 cores = 49522 drops per CPU-s; forwarded 0, sink received 0
+flood run 2: in-process 320326 drops/s/core, short header routing 22 ns; sockets: offered 65904/s, router received 52118/s, dropped 52118/s on 0.98 cores = 52914 drops per CPU-s; forwarded 0, sink received 0
+flood run 3: in-process 320525 drops/s/core, short header routing 22 ns; sockets: offered 66790/s, router received 56495/s, dropped 56495/s on 0.98 cores = 57601 drops per CPU-s; forwarded 0, sink received 0
+flood run 4: in-process 316692 drops/s/core, short header routing 22 ns; sockets: offered 66442/s, router received 55322/s, dropped 55322/s on 0.98 cores = 56428 drops per CPU-s; forwarded 0, sink received 0
+flood: in-process 318953 [316692..320525] drops/s/core, short header routing 22 [22..22] ns/decision; sockets 52118 [43529..56495] drops/s on 0.98 [0.96..0.98] cores = 52914 [45295..57601] drops per CPU-s

@@ -1,0 +1,32 @@
+latency run 0 Direct: p50 108.1 us, p99 160.3 us
+latency run 0 PlainRelay: p50 193.5 us, p99 291.1 us
+latency run 0 Passthrough: p50 195.4 us, p99 274.5 us
+latency run 0 Terminate: p50 215.2 us, p99 300.3 us
+latency run 1 PlainRelay: p50 191.4 us, p99 254.9 us
+latency run 1 Passthrough: p50 191.7 us, p99 258.2 us
+latency run 1 Terminate: p50 213.2 us, p99 299.2 us
+latency run 1 Direct: p50 108.5 us, p99 162.5 us
+latency run 2 Passthrough: p50 192.1 us, p99 258.9 us
+latency run 2 Terminate: p50 211.8 us, p99 301.0 us
+latency run 2 Direct: p50 107.5 us, p99 173.2 us
+latency run 2 PlainRelay: p50 190.9 us, p99 261.3 us
+latency run 3 Terminate: p50 213.5 us, p99 305.1 us
+latency run 3 Direct: p50 108.7 us, p99 164.9 us
+latency run 3 PlainRelay: p50 192.2 us, p99 270.7 us
+latency run 3 Passthrough: p50 191.8 us, p99 256.0 us
+latency run 4 Direct: p50 108.3 us, p99 174.9 us
+latency run 4 PlainRelay: p50 191.9 us, p99 257.8 us
+latency run 4 Passthrough: p50 192.0 us, p99 257.8 us
+latency run 4 Terminate: p50 211.8 us, p99 294.5 us
+latency run 5 PlainRelay: p50 189.3 us, p99 269.1 us
+latency run 5 Passthrough: p50 191.1 us, p99 266.8 us
+latency run 5 Terminate: p50 211.8 us, p99 296.9 us
+latency run 5 Direct: p50 108.0 us, p99 157.5 us
+latency run 6 Passthrough: p50 193.1 us, p99 259.7 us
+latency run 6 Terminate: p50 207.6 us, p99 291.5 us
+latency run 6 Direct: p50 107.2 us, p99 163.2 us
+latency run 6 PlainRelay: p50 189.5 us, p99 273.9 us
+latency Direct: p50 108.1 [107.2..108.7] us, p99 163.2 [157.5..174.9] us; added vs direct: p50 0.0 [0.0..0.0] us, p99 0.0 [0.0..0.0] us
+latency PlainRelay: p50 191.4 [189.3..193.5] us, p99 269.1 [254.9..291.1] us; added vs direct: p50 83.4 [81.3..85.5] us, p99 105.8 [82.9..130.8] us
+latency Passthrough: p50 192.0 [191.1..195.4] us, p99 258.9 [256.0..274.5] us; added vs direct: p50 83.6 [83.1..87.3] us, p99 95.8 [83.0..114.3] us
+latency Terminate: p50 211.8 [207.6..215.2] us, p99 299.2 [291.5..305.1] us; added vs direct: p50 104.2 [100.4..107.2] us, p99 136.8 [119.7..140.2] us

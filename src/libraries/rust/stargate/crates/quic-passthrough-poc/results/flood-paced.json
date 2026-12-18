@@ -1,0 +1,202 @@
+{
+  "params": {
+    "packets": 4096,
+    "rate": 20000,
+    "router_threads": 0,
+    "runs": 5,
+    "secs": 2.0,
+    "senders": 1
+  },
+  "runs": [
+    {
+      "drops_by_reason": {
+        "bad_client_hello": 0,
+        "cid_mismatch": 0,
+        "client_hello_too_large": 0,
+        "malformed": 0,
+        "missing_server_name": 23090,
+        "not_client_hello": 0,
+        "pending_expired": 0,
+        "pending_limit": 0,
+        "server_only_packet": 0,
+        "unknown_server_id": 0,
+        "unknown_server_name": 23090,
+        "unsupported_version": 0
+      },
+      "forwarded_to_backend": 0,
+      "in_process_drops_per_s_per_core": 317928.0228223028,
+      "in_process_short_header_ns_per_decision": 22.11648498132308,
+      "run": 0,
+      "sink_received": 0,
+      "socket_drops_per_router_cpu_s": 48303.61445783132,
+      "socket_offered_per_s": 19964.474268538903,
+      "socket_router_cpu_cores": 0.4132297666555434,
+      "socket_router_cpu_us_per_drop": 20.70238451561409,
+      "socket_router_drops_per_s": 19960.49133102897,
+      "socket_router_received_per_s": 19959.99346384023,
+      "socket_router_user_cores": 0.0697014064238266
+    },
+    {
+      "drops_by_reason": {
+        "bad_client_hello": 0,
+        "cid_mismatch": 0,
+        "client_hello_too_large": 0,
+        "malformed": 0,
+        "missing_server_name": 23160,
+        "not_client_hello": 0,
+        "pending_expired": 0,
+        "pending_limit": 0,
+        "server_only_packet": 0,
+        "unknown_server_id": 0,
+        "unknown_server_name": 23160,
+        "unsupported_version": 0
+      },
+      "forwarded_to_backend": 0,
+      "in_process_drops_per_s_per_core": 319864.62983913155,
+      "in_process_short_header_ns_per_decision": 21.3322335861344,
+      "run": 1,
+      "sink_received": 0,
+      "socket_drops_per_router_cpu_s": 48409.638554216865,
+      "socket_offered_per_s": 19923.620334571657,
+      "socket_router_cpu_cores": 0.4119732156874558,
+      "socket_router_cpu_us_per_drop": 20.65704330512693,
+      "socket_router_drops_per_s": 19943.474465448162,
+      "socket_router_received_per_s": 19943.474465448162,
+      "socket_router_user_cores": 0.06948945806776363
+    },
+    {
+      "drops_by_reason": {
+        "bad_client_hello": 0,
+        "cid_mismatch": 0,
+        "client_hello_too_large": 0,
+        "malformed": 0,
+        "missing_server_name": 23090,
+        "not_client_hello": 0,
+        "pending_expired": 0,
+        "pending_limit": 0,
+        "server_only_packet": 0,
+        "unknown_server_id": 0,
+        "unknown_server_name": 23090,
+        "unsupported_version": 0
+      },
+      "forwarded_to_backend": 0,
+      "in_process_drops_per_s_per_core": 318587.4867303692,
+      "in_process_short_header_ns_per_decision": 21.409957603168536,
+      "run": 2,
+      "sink_received": 0,
+      "socket_drops_per_router_cpu_s": 47784.5238095238,
+      "socket_offered_per_s": 19958.1145073109,
+      "socket_router_cpu_cores": 0.418075216611999,
+      "socket_router_cpu_us_per_drop": 20.9272777099579,
+      "socket_router_drops_per_s": 19977.525142367886,
+      "socket_router_received_per_s": 19977.525142367886,
+      "socket_router_user_cores": 0.0696792027686665
+    },
+    {
+      "drops_by_reason": {
+        "bad_client_hello": 0,
+        "cid_mismatch": 0,
+        "client_hello_too_large": 0,
+        "malformed": 0,
+        "missing_server_name": 23047,
+        "not_client_hello": 0,
+        "pending_expired": 0,
+        "pending_limit": 0,
+        "server_only_packet": 0,
+        "unknown_server_id": 0,
+        "unknown_server_name": 23050,
+        "unsupported_version": 0
+      },
+      "forwarded_to_backend": 0,
+      "in_process_drops_per_s_per_core": 311923.5620479634,
+      "in_process_short_header_ns_per_decision": 21.920237690653355,
+      "run": 3,
+      "sink_received": 0,
+      "socket_drops_per_router_cpu_s": 47785.71428571428,
+      "socket_offered_per_s": 19935.554140243898,
+      "socket_router_cpu_cores": 0.41760263036919887,
+      "socket_router_cpu_us_per_drop": 20.926756352765324,
+      "socket_router_drops_per_s": 19955.439979785286,
+      "socket_router_received_per_s": 19955.439979785286,
+      "socket_router_user_cores": 0.06462897850951888
+    },
+    {
+      "drops_by_reason": {
+        "bad_client_hello": 0,
+        "cid_mismatch": 0,
+        "client_hello_too_large": 0,
+        "malformed": 0,
+        "missing_server_name": 23110,
+        "not_client_hello": 0,
+        "pending_expired": 0,
+        "pending_limit": 0,
+        "server_only_packet": 0,
+        "unknown_server_id": 0,
+        "unknown_server_name": 23110,
+        "unsupported_version": 0
+      },
+      "forwarded_to_backend": 0,
+      "in_process_drops_per_s_per_core": 316237.1122307297,
+      "in_process_short_header_ns_per_decision": 21.71516261514237,
+      "run": 4,
+      "sink_received": 0,
+      "socket_drops_per_router_cpu_s": 48289.15662650602,
+      "socket_offered_per_s": 19950.761173156996,
+      "socket_router_cpu_cores": 0.4129459295192097,
+      "socket_router_cpu_us_per_drop": 20.70858283433134,
+      "socket_router_drops_per_s": 19940.810668831233,
+      "socket_router_received_per_s": 19940.810668831233,
+      "socket_router_user_cores": 0.06965353028034862
+    }
+  ],
+  "summary": {
+    "forwarded_to_backend_total": 0,
+    "in_process_drops_per_s_per_core": {
+      "max": 319864.62983913155,
+      "median": 317928.0228223028,
+      "min": 311923.5620479634
+    },
+    "in_process_short_header_ns_per_decision": {
+      "max": 22.11648498132308,
+      "median": 21.71516261514237,
+      "min": 21.3322335861344
+    },
+    "sink_received_total": 0,
+    "socket_drops_per_router_cpu_s": {
+      "max": 48409.638554216865,
+      "median": 48289.15662650602,
+      "min": 47784.5238095238
+    },
+    "socket_offered_per_s": {
+      "max": 19964.474268538903,
+      "median": 19950.761173156996,
+      "min": 19923.620334571657
+    },
+    "socket_router_cpu_cores": {
+      "max": 0.418075216611999,
+      "median": 0.4132297666555434,
+      "min": 0.4119732156874558
+    },
+    "socket_router_cpu_us_per_drop": {
+      "max": 20.9272777099579,
+      "median": 20.70858283433134,
+      "min": 20.65704330512693
+    },
+    "socket_router_drops_per_s": {
+      "max": 19977.525142367886,
+      "median": 19955.439979785286,
+      "min": 19940.810668831233
+    },
+    "socket_router_received_per_s": {
+      "max": 19977.525142367886,
+      "median": 19955.439979785286,
+      "min": 19940.810668831233
+    },
+    "socket_router_user_cores": {
+      "max": 0.0697014064238266,
+      "median": 0.06965353028034862,
+      "min": 0.06462897850951888
+    }
+  },
+  "test": "flood"
+}

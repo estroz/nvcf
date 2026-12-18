@@ -1,0 +1,4 @@
+qpp-bench flood --runs 3 --secs 2 --rate 20000 --shape unknown-name,half-hello,valid-name,undecryptable,short-header --connects 5
+qpp-bench flood --runs 3 --secs 2 --rate 0 --senders 1 --shape unknown-name,half-hello,valid-name,undecryptable,short-header --connects 5
+qpp-bench latency --runs 3 --requests 5000 --warmup 500 --size 64
+qpp-bench throughput --runs 2 --conns 8,128 --secs 3 --warmup-secs 1 --direction down,up --modes plain-relay,passthrough,terminate

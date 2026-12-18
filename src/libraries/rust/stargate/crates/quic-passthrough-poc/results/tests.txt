@@ -1,0 +1,35 @@
+commit: ecff41d09a6b4a8180ba14e99399b8a972b95d24
+command: cargo test --locked -p quic-passthrough-poc -- --nocapture --test-threads=1
+test cid::tests::decode_rejects_other_config_and_length ... ok
+test cid::tests::encode_decode_round_trip ... ok
+test cid::tests::server_id_must_fit ... ok
+test crypto::tests::reassembles_out_of_order_fragments ... ok
+test crypto::tests::seal_and_open_round_trip_v1_and_v2 ... ok
+test crypto::tests::wrong_dcid_does_not_open ... ok
+test packet::tests::long_type_bits_differ_between_versions ... ok
+test packet::tests::varint_round_trip ... ok
+test router::tests::drops_unknown_and_missing_names_with_held_datagrams ... ok
+test router::tests::expired_pending_hello_counts_as_dropped ... ok
+test router::tests::reassembles_client_hello_across_initials_in_any_order ... ok
+test router::tests::short_header_routes_by_server_id ... ok
+test tls::tests::missing_server_name_and_truncation ... ok
+test tls::tests::parses_synthetic_client_hello ... ok
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test t3_misrouted_name_fails_the_client_certificate_check ... ok
+test t3_routes_by_name_and_client_verifies_each_backend_certificate ... ok
+test t4_after_the_handshake_every_packet_is_routed_by_server_id ... T4 counters: {"datagrams_in":799,"bytes_in":579635,"datagrams_to_backends":799,"bytes_to_backends":579635,"datagrams_to_clients":834,"bytes_to_clients":579573,"send_errors":0,"flows_opened":1,"client_hellos_routed":1,"held":1,"routed":{"cid_long":1,"cid_short":796,"original_dcid":0,"server_name":2},"drops":{"bad_client_hello":0,"cid_mismatch":0,"client_hello_too_large":0,"malformed":0,"missing_server_name":0,"not_client_hello":0,"pending_expired":0,"pending_limit":0,"server_only_packet":0,"unknown_server_id":0,"unknown_server_name":0,"unsupported_version":0},"per_backend":[0,799]}
+test t5_client_rebind_mid_stream_continues ... T5 rebind: {"sent":401,"echoed":401,"continued":true,"max_gap_before_ms":3.6276669999999998,"max_gap_after_ms":3.9355409999999997,"max_gap_after_offset_ms":306.61475,"first_echo_after_event_ms":3.0778749999999997,"first_rtt_after_event_ms":1.058584,"median_rtt_before_ms":0.6497919999999999}
+test t6_lb_moves_flow_to_another_router_mid_stream ... T6 move (router A stopped: false): {"sent":401,"echoed":401,"continued":true,"max_gap_before_ms":3.995958,"max_gap_after_ms":5.268208,"max_gap_after_offset_ms":-2.045458,"first_echo_after_event_ms":3.224125,"first_rtt_after_event_ms":2.078875,"median_rtt_before_ms":0.9900829999999999}
+test t6_router_stops_and_lb_moves_flow_mid_stream ... T6 move (router A stopped: true): {"sent":402,"echoed":402,"continued":true,"max_gap_before_ms":3.727334,"max_gap_after_ms":4.203167,"max_gap_after_offset_ms":-1.721917,"first_echo_after_event_ms":2.482458,"first_rtt_after_event_ms":1.433792,"median_rtt_before_ms":0.997958}
+test t7_backend_close_code_reaches_the_client ... ok
+test t8_initial_flood_never_reaches_a_backend ... T8 counters: {"datagrams_in":2014,"bytes_in":2409545,"datagrams_to_backends":14,"bytes_to_backends":9545,"datagrams_to_clients":13,"bytes_to_clients":8606,"send_errors":0,"flows_opened":1,"client_hellos_routed":1,"held":1,"routed":{"cid_long":1,"cid_short":11,"original_dcid":0,"server_name":2},"drops":{"bad_client_hello":0,"cid_mismatch":0,"client_hello_too_large":0,"malformed":0,"missing_server_name":1000,"not_client_hello":0,"pending_expired":0,"pending_limit":0,"server_only_packet":0,"unknown_server_id":0,"unknown_server_name":1000,"unsupported_version":0},"per_backend":[14,0]}
+test t9_unknown_or_missing_server_name_is_dropped_and_times_out ... ok
+test terminating_baseline_relays_with_its_own_certificate ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.96s
+test t1_aws_lc_rs_client_hello_spans_two_initials_and_routes ... T1 aws-lc-rs: {"client_hello":{"len":1514,"server_name":"replica-0.l2.test","supported_groups":[4588,29,23,24],"key_shares":[{"group":4588,"group_name":"X25519MLKEM768","len":1216},{"group":29,"group_name":"X25519","len":32}]},"initial_datagrams":2,"datagram_sizes":[1200,1200]}
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test t1_ring_client_hello_fits_one_initial_and_routes ... T1 ring: {"client_hello":{"len":285,"server_name":"replica-1.l2.test","supported_groups":[29,23,24],"key_shares":[{"group":29,"group_name":"X25519","len":32}]},"initial_datagrams":1,"datagram_sizes":[1200]}
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

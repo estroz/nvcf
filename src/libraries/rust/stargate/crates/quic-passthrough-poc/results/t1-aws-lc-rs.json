@@ -1,0 +1,39 @@
+{
+  "captures": 20,
+  "client_hello_bytes": {
+    "max": 1519.0,
+    "median": 1513.5,
+    "min": 1506.0
+  },
+  "datagram_sizes_first_capture": [
+    1200,
+    1200
+  ],
+  "default_provider_installed": true,
+  "initial_datagrams": {
+    "max": 2.0,
+    "median": 2.0,
+    "min": 2.0
+  },
+  "key_shares": [
+    {
+      "group": 4588,
+      "group_name": "X25519MLKEM768",
+      "len": 1216
+    },
+    {
+      "group": 29,
+      "group_name": "X25519",
+      "len": 32
+    }
+  ],
+  "preferred_key_share": "X25519MLKEM768",
+  "provider": "AwsLcRs",
+  "supported_groups": [
+    "X25519MLKEM768",
+    "X25519",
+    "secp256r1",
+    "secp384r1"
+  ],
+  "test": "t1"
+}

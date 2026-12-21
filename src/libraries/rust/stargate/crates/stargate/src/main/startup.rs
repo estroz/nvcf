@@ -602,10 +602,22 @@ pub(super) fn proxy_retry_config_from_args(args: &Args) -> Result<ProxyRetryConf
                 .with_context(|| format!("invalid proxy retry budget header: {header}"))
         })
         .transpose()?;
+    // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): a budget below the replay limit would refuse a
+    // Responses body that fits the limit with a retryable 503 forever.
+    if args.proxy_prefetch_body_budget_bytes == 0
+        || args.proxy_prefetch_body_budget_bytes < args.proxy_max_replay_body_bytes
+    {
+        bail!(
+            "--proxy-prefetch-body-budget-bytes ({}) must be at least --proxy-max-replay-body-bytes ({}) and above 0",
+            args.proxy_prefetch_body_budget_bytes,
+            args.proxy_max_replay_body_bytes
+        );
+    }
     Ok(ProxyRetryConfig {
         max_connect_retries: args.proxy_max_connect_retries,
         max_request_retries: args.proxy_max_request_retries,
         max_replay_body_bytes: args.proxy_max_replay_body_bytes,
+        prefetch_body_budget_bytes: args.proxy_prefetch_body_budget_bytes,
         require_pylon_retry_signal: args.proxy_require_pylon_retry_signal,
         request_retry_budget_ms_header,
         refusal_penalty: Duration::from_millis(args.proxy_refusal_penalty_ms),

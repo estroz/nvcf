@@ -22,7 +22,9 @@
 //!
 //! Requests that Stargate inspects before placement (the conversation key,
 //! SDD 3.4 D-SG-11, and stateful detection, SDD 3.2 D-SG-06) first read the
-//! start of the body with [`ReplayableRequestBody::prefetch`]. Those bytes
+//! start of the body with [`ReplayableRequestBody::prefetch`]; for Responses
+//! requests the "start" is the whole body, up to one chunk past the replay
+//! limit (D-SG-06 scans every top-level member). Those bytes
 //! become the head of the replay buffer and the start of the first attempt's
 //! body: they are read from the caller once and held once, as one `Bytes`
 //! that the first attempt and the replay buffer share. Joining the chunks of
@@ -36,8 +38,9 @@
 //! replay" when placement runs. In Stargate the replay buffer is filled while
 //! the first attempt streams, after placement, so the prefetch is what makes
 //! the first bytes available before placement. It reads only until the parse
-//! window is covered (or the body ends) and only for requests that are
-//! inspected; every other request streams exactly as before.
+//! window is covered (or the body ends), or for Responses the whole body, and
+//! only for requests that are inspected; every other request streams exactly
+//! as before.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -47,9 +50,17 @@ use axum::http::{HeaderMap, StatusCode};
 use futures::StreamExt;
 use parking_lot::Mutex;
 
+use crate::http_proxy::prefetch_budget::{BudgetCharge, PrefetchBudget};
+
 pub(in crate::http_proxy) struct ReplayableRequestBody {
     first_body: Option<FirstBody>,
     buffer: Arc<ReplayBuffer>,
+    /// The declared `content-length`, when within the limit: sizes the prefetched head.
+    declared_len: Option<usize>,
+    /// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the bytes this request holds against the
+    /// process-wide prefetch budget; released when the first attempt takes the body (the
+    /// request is placed) or when the request ends.
+    budget_charge: BudgetCharge,
 }
 
 /// The body the first attempt sends.
@@ -91,6 +102,9 @@ pub(in crate::http_proxy) enum PrefetchOutcome {
     /// Reading the body failed (the client aborted, or the body is
     /// malformed). The request cannot succeed and must not be placed.
     Failed,
+    /// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the next chunk did not fit the process-wide
+    /// prefetch budget. Nothing is held for the request any more; it must not be placed.
+    OverBudget,
 }
 
 struct ReplayBuffer {
@@ -137,16 +151,17 @@ impl ReplayableRequestBody {
         body: Body,
         max_bytes: usize,
     ) -> Result<Self, StatusCode> {
-        if let Some(content_length) = headers
+        let declared_len = headers
             .get(axum::http::header::CONTENT_LENGTH)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok())
-            && content_length > max_bytes
-        {
+            .and_then(|value| value.parse::<usize>().ok());
+        if declared_len.is_some_and(|content_length| content_length > max_bytes) {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
 
         Ok(Self {
+            declared_len,
+            budget_charge: BudgetCharge::default(),
             first_body: Some(FirstBody::Unread(body)),
             buffer: Arc::new(ReplayBuffer {
                 state: Mutex::new(ReplayBufferState::Buffering {
@@ -182,10 +197,24 @@ impl ReplayableRequestBody {
     /// Reads nothing when the first attempt already took the body
     /// ([`PrefetchOutcome::Incomplete`]), and repeats the first outcome when
     /// the body was already prefetched.
+    #[cfg(test)]
     pub(in crate::http_proxy) async fn prefetch(
         &mut self,
         min_bytes: usize,
         deadline: Instant,
+    ) -> PrefetchOutcome {
+        self.prefetch_charged(min_bytes, deadline, None).await
+    }
+
+    // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the whole-body read is charged to the budget.
+    /// [`Self::prefetch`], charging every chunk read to `budget` when given. A chunk that does
+    /// not fit ends the prefetch with [`PrefetchOutcome::OverBudget`]: the charge is released
+    /// at once and the body is left failed, since the request is refused.
+    pub(in crate::http_proxy) async fn prefetch_charged(
+        &mut self,
+        min_bytes: usize,
+        deadline: Instant,
+        budget: Option<&PrefetchBudget>,
     ) -> PrefetchOutcome {
         let body = match self.first_body.take() {
             Some(FirstBody::Unread(body)) => body,
@@ -199,23 +228,64 @@ impl ReplayableRequestBody {
             }
         };
         let mut stream = body.into_data_stream();
-        let mut head = HeadBuilder::default();
+        let mut head = HeadBuilder {
+            // A declared length within the limit sizes the joined head once.
+            capacity_hint: self
+                .declared_len
+                .map_or(0, |declared| declared.min(min_bytes)),
+            ..HeadBuilder::default()
+        };
         let deadline = tokio::time::Instant::from_std(deadline);
-        let (rest, outcome) = loop {
-            if head.len() >= min_bytes {
-                break (PrefetchRest::Stream(stream), PrefetchOutcome::Complete);
+        // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): a declared length is charged in full before
+        // anything is read, so a body that cannot fit is refused before its upload; chunks past
+        // what is charged (a chunked body, or one longer than declared) are charged as read.
+        let mut charged = 0usize;
+        let upfront = match (budget, self.declared_len) {
+            (Some(budget), Some(declared)) => {
+                let declared = declared.min(min_bytes);
+                let fits = budget.try_charge(&mut self.budget_charge, declared);
+                charged = if fits { declared } else { 0 };
+                fits
             }
-            match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(Ok(chunk))) => head.push(chunk),
-                Ok(Some(Err(error))) => {
-                    break (
-                        PrefetchRest::Failed(error.to_string()),
-                        PrefetchOutcome::Failed,
-                    );
+            _ => true,
+        };
+        let over_budget = |charge: &mut BudgetCharge| {
+            *charge = BudgetCharge::default();
+            (
+                PrefetchRest::Failed("prefetch budget exhausted".to_owned()),
+                PrefetchOutcome::OverBudget,
+            )
+        };
+        let (rest, outcome) = if !upfront {
+            over_budget(&mut self.budget_charge)
+        } else {
+            loop {
+                if head.len() >= min_bytes {
+                    break (PrefetchRest::Stream(stream), PrefetchOutcome::Complete);
                 }
-                Ok(None) => break (PrefetchRest::Ended, PrefetchOutcome::Complete),
-                Err(_elapsed) => {
-                    break (PrefetchRest::Stream(stream), PrefetchOutcome::Incomplete);
+                match tokio::time::timeout_at(deadline, stream.next()).await {
+                    Ok(Some(Ok(chunk))) => {
+                        let needed = (head.len() + chunk.len()).saturating_sub(charged);
+                        if let Some(budget) = budget
+                            && needed > 0
+                        {
+                            if !budget.try_charge(&mut self.budget_charge, needed) {
+                                break over_budget(&mut self.budget_charge);
+                            }
+                            charged += needed;
+                        }
+                        head.push(chunk);
+                    }
+                    Ok(Some(Err(error))) => {
+                        break (
+                            PrefetchRest::Failed(error.to_string()),
+                            PrefetchOutcome::Failed,
+                        );
+                    }
+                    Ok(None) => break (PrefetchRest::Ended, PrefetchOutcome::Complete),
+                    Err(_elapsed) => {
+                        break (PrefetchRest::Stream(stream), PrefetchOutcome::Incomplete);
+                    }
                 }
             }
         };
@@ -239,6 +309,50 @@ impl ReplayableRequestBody {
         }
     }
 
+    // D-SG-06 (SRD ING-12): the stateful scan must see the whole body.
+    /// Whether the prefetch read the whole body: the body ended within it. `false` without a
+    /// prefetch, when the prefetch stopped at its `min_bytes` before the end, or when it ended
+    /// early (deadline or read error).
+    pub(in crate::http_proxy) fn prefetch_reached_end(&self) -> bool {
+        matches!(
+            &self.first_body,
+            Some(FirstBody::Prefetched {
+                rest: PrefetchRest::Ended,
+                ..
+            })
+        )
+    }
+
+    /// [`Self::prefetched`] as shared bytes, to move the scan off the async workers.
+    pub(in crate::http_proxy) fn prefetched_bytes(&self) -> Option<Bytes> {
+        match &self.first_body {
+            Some(FirstBody::Prefetched {
+                head,
+                outcome: PrefetchOutcome::Complete,
+                ..
+            }) => Some(head.clone()),
+            _ => None,
+        }
+    }
+
+    // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the charge travels with the off-worker scan.
+    /// Takes this request's prefetch charge, to hand it to the off-worker scan, which keeps the
+    /// bytes charged while it holds them even if the request ends first.
+    pub(in crate::http_proxy) fn take_budget_charge(&mut self) -> BudgetCharge {
+        std::mem::take(&mut self.budget_charge)
+    }
+
+    /// Gives back a charge taken with [`Self::take_budget_charge`].
+    pub(in crate::http_proxy) fn restore_budget_charge(&mut self, charge: BudgetCharge) {
+        self.budget_charge = charge;
+    }
+
+    /// Bytes this request holds against the prefetch budget.
+    #[cfg(test)]
+    pub(in crate::http_proxy) fn budget_charged(&self) -> usize {
+        self.budget_charge.bytes()
+    }
+
     /// The prefetched start of the body, for inspection before placement.
     ///
     /// `Some` only after a [`PrefetchOutcome::Complete`] prefetch. When the
@@ -258,6 +372,8 @@ impl ReplayableRequestBody {
     }
 
     pub(in crate::http_proxy) fn body_for_attempt(&mut self) -> Result<Body, StatusCode> {
+        // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): placed, so the prefetch charge is released.
+        self.budget_charge = BudgetCharge::default();
         match self.first_body.take() {
             Some(FirstBody::Unread(body)) => {
                 Ok(self.buffering_body(Bytes::new(), body.into_data_stream()))
@@ -329,6 +445,9 @@ impl ReplayableRequestBody {
 struct HeadBuilder {
     single: Option<Bytes>,
     joined: Vec<u8>,
+    /// Bytes to reserve when chunks are first joined (the declared length, capped at the
+    /// prefetch's `min_bytes`), so a large head is not grown by doubling.
+    capacity_hint: usize,
 }
 
 impl HeadBuilder {
@@ -345,7 +464,8 @@ impl HeadBuilder {
             return;
         }
         if let Some(single) = self.single.take() {
-            self.joined.reserve(single.len() + chunk.len());
+            self.joined
+                .reserve((single.len() + chunk.len()).max(self.capacity_hint));
             self.joined.extend_from_slice(&single);
         }
         self.joined.extend_from_slice(&chunk);
@@ -633,6 +753,8 @@ mod tests {
         );
 
         assert_eq!(replay_body.prefetched(), Some(&br#"{"messages":[]}"#[..]));
+        // D-SG-06 (SRD ING-12): the whole body was read.
+        assert!(replay_body.prefetch_reached_end());
         assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
         assert_eq!(replay_body.buffered_len(), 15);
         let first = read_all(replay_body.body_for_attempt().unwrap()).await;
@@ -657,6 +779,7 @@ mod tests {
 
         // Whole chunks: two chunks reach five bytes.
         assert_eq!(replay_body.prefetched(), Some(&b"abcdef"[..]));
+        assert!(!replay_body.prefetch_reached_end());
         assert_eq!(replay_body.buffered_len(), 6);
         let first = read_all(replay_body.body_for_attempt().unwrap()).await;
         assert_eq!(first, "abcdefghijkl");
@@ -664,6 +787,81 @@ mod tests {
         assert_eq!(replay_body.replay_readiness(), ReplayReadiness::Ready);
         let replayed = read_all(replay_body.body_for_attempt().unwrap()).await;
         assert_eq!(replayed, "abcdefghijkl");
+    }
+
+    // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): every chunk read is charged to the budget; the
+    // charge is released when the first attempt takes the body; a chunk that does not fit ends
+    // the prefetch with nothing held.
+    #[tokio::test]
+    async fn prefetch_charges_the_budget_until_the_first_attempt() {
+        use crate::http_proxy::prefetch_budget::PrefetchBudget;
+
+        let budget = PrefetchBudget::new(100);
+        let body = chunked_body(&[b"abc", b"def", b"ghi", b"jkl"]);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+        assert_eq!(
+            replay_body
+                .prefetch_charged(1000, far(), Some(&budget))
+                .await,
+            PrefetchOutcome::Complete
+        );
+        assert_eq!(replay_body.budget_charged(), 12);
+        assert_eq!(budget.available(), 88);
+        let first = read_all(replay_body.body_for_attempt().unwrap()).await;
+        assert_eq!(first, "abcdefghijkl");
+        assert_eq!(budget.available(), 100, "released once placed");
+
+        let small = PrefetchBudget::new(10);
+        let body = chunked_body(&[b"abc", b"def", b"ghi", b"jkl"]);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+        assert_eq!(
+            replay_body
+                .prefetch_charged(1000, far(), Some(&small))
+                .await,
+            PrefetchOutcome::OverBudget
+        );
+        assert_eq!(replay_body.budget_charged(), 0);
+        assert_eq!(small.available(), 10, "nothing held after the refusal");
+        assert_eq!(replay_body.prefetched(), None);
+
+        // A declared length is charged in full before anything is read: over the budget, the
+        // request is refused at once; within it, the chunks add nothing more.
+        let mut declared = HeaderMap::new();
+        declared.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("12"),
+        );
+        let stalled =
+            Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+        let mut replay_body = ReplayableRequestBody::new(&declared, stalled, 1024).unwrap();
+        assert_eq!(
+            replay_body
+                .prefetch_charged(1000, far(), Some(&small))
+                .await,
+            PrefetchOutcome::OverBudget,
+            "refused before reading the stalled body"
+        );
+        let body = chunked_body(&[b"abc", b"def", b"ghi", b"jkl"]);
+        let mut replay_body = ReplayableRequestBody::new(&declared, body, 1024).unwrap();
+        assert_eq!(
+            replay_body
+                .prefetch_charged(1000, far(), Some(&budget))
+                .await,
+            PrefetchOutcome::Complete
+        );
+        assert_eq!(replay_body.budget_charged(), 12);
+        drop(replay_body);
+        assert_eq!(budget.available(), 100);
+
+        // Dropping a request before placement releases its charge too.
+        let body = chunked_body(&[b"abc"]);
+        let mut replay_body = ReplayableRequestBody::new(&HeaderMap::new(), body, 1024).unwrap();
+        replay_body
+            .prefetch_charged(1000, far(), Some(&budget))
+            .await;
+        assert_eq!(budget.available(), 97);
+        drop(replay_body);
+        assert_eq!(budget.available(), 100);
     }
 
     #[tokio::test]

@@ -195,48 +195,25 @@ impl fmt::Display for LoadBalancerSeedError {
 
 impl std::error::Error for LoadBalancerSeedError {}
 
-// D-SG-06 (SRD ING-12): the per-model switch for stateful Responses requests.
-/// What Stargate does with a Responses request that needs stored state
-/// (`previous_response_id` or `conversation`, SDD 3.2 D-SG-06), per model.
+// D-SG-06 (SRD ING-12): the removed per-model switch, still parsed so released configuration
+// files keep loading.
+/// The value of the removed `"stateful_requests"` model setting (`pass` or `refuse`).
 ///
-/// Set with `"stateful_requests"` on a model's configuration in `models`;
-/// models without one, and `request_algorithms` entries, use [`Self::Pass`].
-/// It is a model setting: `x-routing-method` overrides and routing
-/// expressions do not change it.
-///
-/// Design note (D-SG-06), a deviation for compatibility: the SDD refuses
-/// stateful requests for every model. The default here is `pass` so
-/// deployments that are not L2 keep today's behaviour exactly (no read of the
-/// body before placement, no scan, no refusal), in the spirit of SRD PRC-03
-/// and D-PXY-13 (L2 additions are off outside L2). L2 model configurations
-/// set `refuse`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+/// Phase 2 refuses every stateful request for every model (SDD 3.2, D-SG-06), so the setting
+/// has no effect. Compatibility (the nvcf contract keeps released configuration accepted): a
+/// configuration that still sets it, on a model or in a `request_algorithms` entry, loads with a
+/// warning; a value other than `pass` or `refuse` is still rejected, as before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum StatefulRequests {
-    /// Forward stateful requests as any other request. Stargate does not read
-    /// the body for them, except under `first-turn-rendezvous`, which reads it
-    /// anyway and then places a stateful request without its key. The default.
-    #[default]
+enum StatefulRequests {
     Pass,
-    /// Refuse stateful requests with `400 stateful_request_unsupported` before
-    /// placement, unless the model's pools declare `stateful_responses`.
     Refuse,
-}
-
-impl StatefulRequests {
-    /// The configuration value.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pass => "pass",
-            Self::Refuse => "refuse",
-        }
-    }
 }
 
 // D-SG-03 (SRD ING-09): the model's defaults for a request that sends no deadline or budget.
 /// A model's defaults for the time limits a request may set itself (SDD 3.2, D-SG-03), set on
 /// the model's configuration in `models` as `default_max_wait_ms` and
-/// `default_request_timeout_ms`. Like `stateful_requests`, they are model settings:
+/// `default_request_timeout_ms`. They are model settings:
 /// `x-routing-method` overrides and routing expressions do not change them, and a
 /// `request_algorithms` entry may not set them.
 ///
@@ -471,10 +448,6 @@ pub struct LoadBalancerAlgorithmConfig {
     pub request_algorithms: HashMap<LoadBalancerAlgorithm, LoadBalancerModelConfig>,
     pub settings: LoadBalancerAlgorithmSettings,
     pub(crate) rendezvous_weight: PulsarRendezvousWeight,
-    /// D-SG-06 (SRD ING-12): the model's stateful request setting.
-    /// Read only from the model's configured algorithm, never from a
-    /// per-request override (`LoadBalancerRouter::stateful_requests`).
-    pub stateful_requests: StatefulRequests,
     /// D-SG-03 (SRD ING-09): the model's wait-budget and first-byte defaults, read only from the
     /// model's configured algorithm (`LoadBalancerRouter::request_time_defaults`).
     pub request_time_defaults: RequestTimeDefaults,
@@ -658,6 +631,15 @@ impl RawCommonAlgorithmConfig {
         rendezvous_weight: PulsarRendezvousWeight,
     ) -> Result<LoadBalancerAlgorithmConfig, String> {
         let algorithm = settings.algorithm();
+        // D-SG-06 (SRD ING-12): accepted for compatibility, without effect.
+        if let Some(value) = self.stateful_requests {
+            tracing::warn!(
+                algorithm = %algorithm,
+                value = ?value,
+                "load balancer config sets stateful_requests, which no longer has an effect: \
+                 every stateful Responses request is refused; remove the key"
+            );
+        }
         if !self.unsupported_fields.is_empty() {
             return Err(format!(
                 "{} config does not support field(s): {}",
@@ -679,7 +661,6 @@ impl RawCommonAlgorithmConfig {
             request_algorithms: self.request_algorithms,
             settings,
             rendezvous_weight,
-            stateful_requests: self.stateful_requests.unwrap_or_default(),
             request_time_defaults: RequestTimeDefaults {
                 max_wait_ms: self.default_max_wait_ms,
                 request_timeout_ms: self.default_request_timeout_ms,

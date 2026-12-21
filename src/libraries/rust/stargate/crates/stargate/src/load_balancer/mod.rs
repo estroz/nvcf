@@ -57,7 +57,7 @@ pub use config::{
     LoadBalancerAlgorithmOverride, LoadBalancerAlgorithmSettings, LoadBalancerConfig,
     LoadBalancerModelConfig, LoadBalancerRequestPolicy, LoadBalancerRoutingAlgorithmError,
     LoadBalancerSeedError, MAX_FIRST_TURN_LOAD_BOUND_FACTOR, MAX_FIRST_TURN_TOP_D,
-    MAX_POWER_OF_N_SAMPLE_COUNT, PowerOfNAlgorithmConfig, RequestTimeDefaults, StatefulRequests,
+    MAX_POWER_OF_N_SAMPLE_COUNT, PowerOfNAlgorithmConfig, RequestTimeDefaults,
     WaitAndWidenAlgorithmConfig,
 };
 pub(crate) use factory::create_load_balancer;

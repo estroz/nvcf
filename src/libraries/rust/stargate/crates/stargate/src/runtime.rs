@@ -592,8 +592,10 @@ impl StargateRuntime {
             quic_proxy,
             lb_router,
             metrics: metrics.clone(),
-            pool_features: Default::default(),
             prefetch_timeout: crate::http_proxy::DEFAULT_PREFETCH_TIMEOUT,
+            prefetch_budget: Arc::new(crate::http_proxy::PrefetchBudget::new(
+                self.config.proxy_transport.retry.prefetch_body_budget_bytes,
+            )),
             routing_reservation_ttl_min: self.config.routing_reservation_ttl_min,
             routing_reservation_ttl_max: self.config.routing_reservation_ttl_max,
             retry: self.config.proxy_transport.retry.clone(),

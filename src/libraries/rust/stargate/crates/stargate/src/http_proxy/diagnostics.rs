@@ -15,13 +15,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::http::{StatusCode, Uri};
 use serde::Serialize;
-use stargate_proto::pb::{ListModelsRequest, ListModelsResponse};
 use stargate_protocol::BackendConnectivity;
-use url::form_urlencoded;
-
-use crate::control_plane::list_models_for_state;
 
 use super::ProxyAppState;
 
@@ -56,19 +51,6 @@ pub(crate) struct DebugStateResponse {
     penalised_replicas: Vec<super::penalty::PenalisedReplica>,
 }
 
-pub(super) async fn http_list_models(
-    State(app): State<ProxyAppState>,
-    uri: Uri,
-) -> Result<Json<ListModelsResponse>, StatusCode> {
-    list_models_for_state(
-        app.state.as_ref(),
-        list_models_request_from_query(uri.query()),
-    )
-    .await
-    .map(Json)
-    .map_err(|_| StatusCode::BAD_REQUEST)
-}
-
 // D-API-06 (SRD OBS-05): the replica's view for operators; only the restricted listener routes
 // here (`operator_api::make_debug_router`).
 pub(crate) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugStateResponse> {
@@ -83,28 +65,4 @@ pub(crate) async fn debug_state(State(app): State<ProxyAppState>) -> Json<DebugS
         drains: crate::drains::debug::drains_debug(app.state.as_ref()),
         penalised_replicas: app.replica_penalties.snapshot(),
     })
-}
-
-fn list_models_request_from_query(query: Option<&str>) -> ListModelsRequest {
-    ListModelsRequest {
-        model_ids: query
-            .into_iter()
-            .flat_map(|query| form_urlencoded::parse(query.as_bytes()))
-            .filter_map(|(key, value)| (key == "model_ids").then(|| value.into_owned()))
-            .collect(),
-        ..Default::default()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn http_model_query_preserves_repeated_model_filters_for_list_models() {
-        let request =
-            list_models_request_from_query(Some("model_ids=%20model-a%20&model_ids=model-b"));
-
-        assert_eq!(request.model_ids, vec![" model-a ", "model-b"]);
-    }
 }

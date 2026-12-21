@@ -887,9 +887,9 @@ class L2PathTest(unittest.TestCase):
                                  "/spec/template/spec/containers/0/volumeMounts/0",
                                  "/spec/template/spec/volumes/2", "/spec/template/spec/volumes/0"])
 
-    def test_lb_config_refuses_stateful_requests_with_first_turn_placement(self):
+    def test_lb_config_uses_first_turn_placement_without_the_removed_stateful_setting(self):
         model = l2.LB_MODEL_CONFIG["models"][l2.MODEL]
-        self.assertEqual(model, {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"})
+        self.assertEqual(model, {"algorithm": "first-turn-rendezvous"})
 
     def test_region_a_seeds_name_the_router_and_the_replica_sni(self):
         # a relay dials ONE replica or the list, so the coverage scenario fixes it to the first region-a replica

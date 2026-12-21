@@ -189,7 +189,8 @@ What the L2 path changes:
   replicas are `--stargate-id <region>/<pod>`; `discovery.remoteRegions` makes
   `l2-a` and `l2-b` follow each other's router (the v2 environment list). The
   load-balancer config is `{"models": {"l2-model": {"algorithm":
-  "first-turn-rendezvous", "stateful_requests": "refuse"}}}`.
+  "first-turn-rendezvous"}}}`; Stargate refuses stateful Responses requests
+  for every model.
 - Federation under the issuer registry: WatchStargates v2 needs a pool token, so each
   Stargate presents its own projected service-account token (audience `stargate`)
   on its outbound watches (patched in with the registry:

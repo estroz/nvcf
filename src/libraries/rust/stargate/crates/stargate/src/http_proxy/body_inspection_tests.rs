@@ -38,7 +38,6 @@ use dynamo_pool_link::headers::{
     HEADER_CALLER_ACCOUNT, HEADER_CLAUDE_CODE_SESSION_ID, HEADER_DYNAMO_SESSION_ID,
     HEADER_SESSION_ID, HEADER_STARGATE_CONVERSATION_KEY,
 };
-use dynamo_pool_link::names::Feature;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use stargate_proto::pb::{
@@ -53,7 +52,7 @@ use stargate_protocol::{RecvStream, SendStream, TunnelTransportProtocol};
 
 use super::body_inspection::{PREFETCH_BYTES, inspect_request_body, placement_key};
 use super::retry::{PrefetchOutcome, ReplayableRequestBody};
-use super::stateful::{PoolFeatures, StatefulScan, scan_stateful_members};
+use super::stateful::{StatefulScan, scan_stateful_members};
 use super::test_support::test_proxy_app_state_with_state;
 use super::{OpenAiProxyEndpoint, ProxyAppState, make_router, proxy_openai_request};
 use crate::auth::OpenAuthenticator;
@@ -62,22 +61,28 @@ use crate::routing_state::{RegistrationIdentity, RunningRegistration};
 use crate::tunnel::{QuicHttpProxy, QuicTunnelConfig};
 
 /// An L2 model: `first-turn-rendezvous`, with a load bound wide enough that
-/// pending reservations of earlier requests never move a new conversation,
-/// and `stateful_requests: refuse`.
+/// pending reservations of earlier requests never move a new conversation.
 const KEYED: &str = "model-keyed";
-/// `first-turn-rendezvous` with the default `stateful_requests: pass`.
-const KEYED_PASS: &str = "model-keyed-pass";
-/// `power-of-n` with the default `stateful_requests: pass`: a deployment
-/// that is not L2.
+/// `first-turn-rendezvous` with the removed `stateful_requests: pass` (D-SG-06), which no
+/// longer has an effect.
+const LEGACY_PASS: &str = "model-keyed-pass";
+/// `power-of-n`: a deployment that is not L2.
 const PLAIN: &str = "model-plain";
-/// `power-of-n` with `stateful_requests: refuse`.
-const REFUSING: &str = "model-refusing";
+/// `power-of-n` with the removed `stateful_requests: refuse`.
+const LEGACY_REFUSE: &str = "model-refusing";
 /// The golden vectors' model, configured like `KEYED`.
 const VECTOR_MODEL: &str = "llama-3.1-70b";
 /// `wait-and-widen`: refuses locally when no pool has capacity within the wait budget
 /// (`selection_tests`).
 const WAITING: &str = "model-waiting";
-const MODELS: [&str; 6] = [KEYED, KEYED_PASS, PLAIN, REFUSING, VECTOR_MODEL, WAITING];
+const MODELS: [&str; 6] = [
+    KEYED,
+    LEGACY_PASS,
+    PLAIN,
+    LEGACY_REFUSE,
+    VECTOR_MODEL,
+    WAITING,
+];
 const ALGORITHM: &str = "first-turn-rendezvous";
 
 const CHAT: OpenAiProxyEndpoint = OpenAiProxyEndpoint::CHAT_COMPLETIONS;
@@ -88,20 +93,16 @@ fn lb_config() -> LoadBalancerConfig {
         r#"{{
             "default": "power-of-n",
             "models": {{
-                "{KEYED}": {{
+                "{KEYED}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
+                "{LEGACY_PASS}": {{
                     "algorithm": "{ALGORITHM}",
                     "load_bound_factor": 100.0,
-                    "stateful_requests": "refuse"
+                    "stateful_requests": "pass"
                 }},
-                "{KEYED_PASS}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
-                "{VECTOR_MODEL}": {{
-                    "algorithm": "{ALGORITHM}",
-                    "load_bound_factor": 100.0,
-                    "stateful_requests": "refuse"
-                }},
+                "{VECTOR_MODEL}": {{"algorithm": "{ALGORITHM}", "load_bound_factor": 100.0}},
                 "{PLAIN}": "power-of-n",
                 "{WAITING}": "wait-and-widen",
-                "{REFUSING}": {{"algorithm": "power-of-n", "stateful_requests": "refuse"}}
+                "{LEGACY_REFUSE}": {{"algorithm": "power-of-n", "stateful_requests": "refuse"}}
             }}
         }}"#
     ))
@@ -142,6 +143,17 @@ struct MockPool {
     /// While `true`, the pool records a request but does not answer it
     /// (`selection_tests`: accepted work that is still running).
     hold: tokio::sync::watch::Sender<bool>,
+    /// When set, the pool reads the body and answers with this instead (D-API-03 tests).
+    answer: Arc<Mutex<Option<Answer>>>,
+}
+
+/// A response a mock pool sends instead of its default: status, headers and body chunks, each
+/// chunk a separate tunnel body frame.
+#[derive(Clone, Debug)]
+struct Answer {
+    status: u16,
+    headers: Vec<(&'static str, String)>,
+    chunks: Vec<Bytes>,
 }
 
 impl MockPool {
@@ -156,6 +168,8 @@ impl MockPool {
             .expect("mock pool endpoint should bind");
         let received = Arc::new(Mutex::new(Vec::new()));
         let refuse = Arc::new(AtomicBool::new(false));
+        let answer: Arc<Mutex<Option<Answer>>> = Arc::new(Mutex::new(None));
+        let accept_answer = Arc::clone(&answer);
         let (hold, _) = tokio::sync::watch::channel(false);
         let accept_hold = hold.clone();
         let accept_endpoint = endpoint.clone();
@@ -165,6 +179,7 @@ impl MockPool {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let received = Arc::clone(&accept_received);
                 let refuse = Arc::clone(&accept_refuse);
+                let answer = Arc::clone(&accept_answer);
                 let hold = accept_hold.clone();
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
@@ -172,11 +187,13 @@ impl MockPool {
                     };
                     while let Ok((send, recv)) = connection.accept_bi().await {
                         let refuse = refuse.load(Ordering::SeqCst);
+                        let answer = answer.lock().clone();
                         tokio::spawn(serve_stream(
                             send,
                             recv,
                             reply,
                             refuse,
+                            answer,
                             Arc::clone(&received),
                             hold.subscribe(),
                         ));
@@ -189,6 +206,7 @@ impl MockPool {
             received,
             refuse,
             hold,
+            answer,
         }
     }
 
@@ -212,6 +230,7 @@ async fn serve_stream(
     quinn_recv: quinn::RecvStream,
     reply: Reply,
     refuse: bool,
+    answer: Option<Answer>,
     received: Arc<Mutex<Vec<Received>>>,
     mut hold: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -220,7 +239,7 @@ async fn serve_stream(
         return;
     };
     let mut body = Vec::new();
-    if reply == Reply::AfterBody || refuse {
+    if reply == Reply::AfterBody || refuse || answer.is_some() {
         while let Ok(frame) = recv.recv_body().await {
             match frame.into_body() {
                 Some(chunk) => body.extend_from_slice(&chunk),
@@ -234,6 +253,29 @@ async fn serve_stream(
     });
     // Accepted, not yet answered: stays in flight until the hold is released.
     let _ = hold.wait_for(|held| !*held).await;
+    if let Some(answer) = answer {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-status"),
+            HeaderValue::from(answer.status),
+        );
+        for (name, value) in &answer.headers {
+            headers.append(
+                HeaderName::from_static(name),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        let mut send = SendStream::new(quinn_send);
+        if send.send_header(headers).await.is_ok() {
+            for chunk in answer.chunks {
+                if send.send_body(chunk).await.is_err() {
+                    return;
+                }
+            }
+            let _ = send.finish();
+        }
+        return;
+    }
     let mut response_headers = HeaderMap::new();
     response_headers.insert(
         HeaderName::from_static("x-status"),
@@ -799,6 +841,19 @@ async fn golden_vectors_through_the_proxy() {
             )
             .await;
 
+        // D-SG-06 (SRD ING-12): an undetermined Responses body fails closed with 400.
+        if endpoint.path == RESPONSES.path
+            && matches!(scan_stateful_members(&bytes), StatefulScan::Undetermined(_))
+        {
+            assert_eq!(sent.status, StatusCode::BAD_REQUEST, "{}", vector.name);
+            assert_eq!(
+                sent.headers["x-stargate-error-code"], "invalid_request",
+                "{}",
+                vector.name
+            );
+            assert_eq!(fleet.total_received(), received_before, "{}", vector.name);
+            continue;
+        }
         if endpoint.path == RESPONSES.path
             && matches!(scan_stateful_members(&bytes), StatefulScan::Stateful(_))
         {
@@ -1089,36 +1144,64 @@ async fn caller_control_headers_never_reach_a_pool_and_session_keys_do() {
 // ---------------------------------------------------------------------------
 // Stateful requests
 
-// D-SG-06 (SRD ING-12): for models set to `stateful_requests: refuse`, stateful Responses
-// requests are refused before placement on every algorithm while no pool declares
-// stateful_responses; `store: true` alone is not stateful.
+/// A Responses body whose stateful member follows about 300 KiB of other input, past the
+/// 256 KiB conversation-key window. Written by hand: `serde_json` would sort the members.
+fn late_member_body(member: &str) -> String {
+    let tool = serde_json::json!({
+        "type": "function",
+        "name": "read_file",
+        "description": "x".repeat(1000),
+        "parameters": {"type": "object"}
+    });
+    let value = if member == "conversation" {
+        r#"{"id":"conv_1"}"#
+    } else {
+        r#""resp_1""#
+    };
+    let body = format!(
+        r#"{{"input":"Hi","tools":{},"{member}":{value},"stream":true}}"#,
+        serde_json::to_string(&vec![tool; 300]).unwrap()
+    );
+    assert!(body.len() > 300 * 1024);
+    body
+}
+
+// D-SG-06 (SRD ING-12): every stateful Responses request is refused before placement, for every
+// model and load policy (the removed `stateful_requests` setting changes nothing), including a
+// member after 300 KiB of input; `store: true` alone is not stateful.
 #[tokio::test]
 async fn stateful_responses_are_refused_before_placement() {
     let fleet = Fleet::start(2, Reply::AfterBody).await;
-    for model in [REFUSING, KEYED] {
+    let late_previous = late_member_body("previous_response_id");
+    let late_conversation = late_member_body("conversation");
+    for model in [PLAIN, KEYED, LEGACY_PASS, LEGACY_REFUSE] {
         for (member, body) in [
             (
                 "previous_response_id",
                 r#"{"previous_response_id":"resp_1","input":"And then?","stream":true}"#,
             ),
+            ("previous_response_id", late_previous.as_str()),
             (
                 "conversation",
                 r#"{"conversation":{"id":"conv_1"},"input":"Hi","stream":true}"#,
             ),
+            ("conversation", late_conversation.as_str()),
         ] {
-            let sent = fleet.send(RESPONSES, model, &[], body).await;
+            let sent = fleet.send(RESPONSES, model, &[], body.to_owned()).await;
             assert_eq!(sent.status, StatusCode::BAD_REQUEST, "{model} {member}");
             assert_eq!(
                 sent.headers["x-stargate-error-code"],
                 "stateful_request_unsupported"
             );
+        }
+        for member in ["previous_response_id", "conversation"] {
             assert_eq!(
                 fleet
                     .app
                     .metrics
                     .stateful_requests_total(None, model, member, "refused")
                     .get(),
-                1,
+                2,
                 "{model} {member}"
             );
         }
@@ -1134,169 +1217,282 @@ async fn stateful_responses_are_refused_before_placement() {
         "refused requests are never keyed"
     );
 
-    // Not stateful: these reach a pool.
-    for body in [
-        r#"{"input":"Hi","store":true,"stream":true}"#,
-        r#"{"input":"Hi","store":false,"stream":true}"#,
-        r#"{"previous_response_id":null,"input":"Hi","stream":true}"#,
-    ] {
-        assert_eq!(
-            fleet.send(RESPONSES, REFUSING, &[], body).await.status,
-            StatusCode::OK,
-            "{body}"
-        );
+    // Not stateful: these reach a pool, on every model.
+    for model in [PLAIN, KEYED, LEGACY_PASS] {
+        for body in [
+            r#"{"input":"Hi","store":true,"stream":true}"#,
+            r#"{"input":"Hi","store":false,"stream":true}"#,
+            r#"{"previous_response_id":null,"input":"Hi","stream":true}"#,
+            r#"{"metadata":{"previous_response_id":"resp_1"},"input":"Hi","stream":true}"#,
+        ] {
+            assert_eq!(
+                fleet.send(RESPONSES, model, &[], body).await.status,
+                StatusCode::OK,
+                "{model} {body}"
+            );
+        }
     }
     // Only Responses is checked.
     let chat = r#"{"messages":[{"role":"user","content":"Hi"}],"previous_response_id":"resp_1","stream":true}"#;
     assert_eq!(
-        fleet.send(CHAT, REFUSING, &[], chat).await.status,
+        fleet.send(CHAT, PLAIN, &[], chat).await.status,
         StatusCode::OK
     );
     fleet.shutdown().await;
 }
 
-// D-SG-06 (SRD ING-12): with the default `stateful_requests: pass` and an
-// algorithm other than first-turn-rendezvous, nothing changes: a stateful request is
-// placed before its body is read, reaches the pool byte for byte, and nothing is
-// scanned or recorded.
+// D-SG-06, D-PERF-01 (SRD ING-12, PER-01): a Responses body is read whole before placement on
+// every algorithm, then forwarded byte for byte; a stateless one is placed once it has
+// arrived.
 #[tokio::test]
-async fn default_config_passes_stateful_requests_untouched_without_prefetch() {
-    let body = r#"{"previous_response_id":"resp_1","input":"And then?","stream":true}"#;
-
-    // Placed before the body ends: no read before placement.
-    let early = Fleet::start(1, Reply::AfterHeaders).await;
-    let request = early.request(
+async fn responses_bodies_are_read_whole_before_placement() {
+    let fleet = Fleet::start(1, Reply::AfterHeaders).await;
+    let request = fleet.request(
         RESPONSES,
         PLAIN,
         &[],
-        never_ending_body(Bytes::from_static(body.as_bytes())),
+        never_ending_body(Bytes::from_static(br#"{"input":"Hi","#)),
     );
-    let response = tokio::time::timeout(
-        Duration::from_secs(5),
-        proxy_openai_request(early.app.clone(), request, RESPONSES),
-    )
-    .await
-    .expect("the default config must place the request before its body ends");
-    assert_eq!(response.status(), StatusCode::OK);
-    drop(response);
-    early.shutdown().await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            proxy_openai_request(fleet.app.clone(), request, RESPONSES)
+        )
+        .await
+        .is_err(),
+        "a Responses request is not placed before its body ends"
+    );
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
 
-    // Forwarded unchanged, with nothing scanned or recorded.
     let fleet = Fleet::start(1, Reply::AfterBody).await;
-    let sent = fleet.send(RESPONSES, PLAIN, &[], body).await;
+    let body = format!(
+        r#"{{"input":"{}","store":false,"stream":true}}"#,
+        "x".repeat(300 * 1024)
+    );
+    let sent = fleet
+        .send(RESPONSES, PLAIN, &[], chunked(body.as_bytes()))
+        .await;
     assert_eq!(sent.status, StatusCode::OK);
-    let received = fleet.last_received(&sent.pool());
-    assert_eq!(received.body, body.as_bytes());
-    assert!(received.conversation_keys().is_empty());
+    assert_eq!(fleet.last_received(&sent.pool()).body, body.as_bytes());
     assert_eq!(fleet.series("stargate_stateful_requests_total", PLAIN), 0);
-    assert_eq!(fleet.key_series(PLAIN), 0);
     assert_eq!(
         fleet
             .app
             .metrics
             .request_body_scan_seconds(PLAIN)
             .get_sample_count(),
-        0
-    );
-    fleet.shutdown().await;
-}
-
-// D-SG-06, D-SG-24 (SRD ING-12, BKD-05): when the model's pools declare
-// stateful_responses, a stateful request passes through unchanged and is never keyed.
-#[tokio::test]
-async fn stateful_responses_pass_through_unkeyed_when_pools_keep_state() {
-    let mut fleet = Fleet::start(2, Reply::AfterBody).await;
-    fleet.app.pool_features =
-        PoolFeatures::from_fn(|_, _, feature| feature == Feature::StatefulResponses);
-    let body = r#"{"previous_response_id":"resp_1","input":"And then?","stream":true}"#;
-
-    let sent = fleet
-        .send(RESPONSES, KEYED, &[(HEADER_SESSION_ID, "session-a")], body)
-        .await;
-
-    assert_eq!(sent.status, StatusCode::OK);
-    let received = fleet.last_received(&sent.pool());
-    assert_eq!(received.body, body.as_bytes());
-    assert!(received.conversation_keys().is_empty());
-    assert_eq!(
-        fleet
-            .app
-            .metrics
-            .stateful_requests_total(None, KEYED, "previous_response_id", "passed_through")
-            .get(),
         1
     );
-    assert_eq!(fleet.keys(KEYED, "none", "stateful", "continuing"), 1);
-    assert_eq!(fleet.selections(KEYED, "fallback"), 1);
     fleet.shutdown().await;
 }
 
-// D-SG-06, D-SG-11 (SRD ING-12, SEL-15): first-turn-rendezvous with the default `pass`
-// still scans Responses bodies, so it passes a stateful request through without a key
-// instead of keying its new turn.
+// D-SG-06, D-SG-17 (SRD ING-12, PER-10): a chunked Responses body over the replay limit cannot be
+// scanned whole: 413 before placement.
 #[tokio::test]
-async fn first_turn_rendezvous_with_pass_never_keys_stateful_requests() {
+async fn responses_body_over_the_replay_limit_is_refused() {
+    let mut fleet = Fleet::start(1, Reply::AfterBody).await;
+    fleet.app.retry.max_replay_body_bytes = 1024;
+    let body = format!(r#"{{"input":"{}","stream":true}}"#, "x".repeat(4096));
+    let sent = fleet
+        .send(RESPONSES, PLAIN, &[], chunked(body.as_bytes()))
+        .await;
+    assert_eq!(sent.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(sent.headers["x-stargate-error-code"], "request_too_large");
+    assert_eq!(fleet.total_received(), 0);
+    // A body within the limit is placed.
+    let small = r#"{"input":"Hi","stream":true}"#;
+    let sent = fleet
+        .send(RESPONSES, PLAIN, &[], chunked(small.as_bytes()))
+        .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    fleet.shutdown().await;
+}
+
+// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): a Responses body that does not fit the process-wide
+// prefetch budget gets 503 stargate_overloaded with Retry-After, counted, before any pool; a body
+// that fits is placed and its charge released.
+#[tokio::test]
+async fn responses_body_over_the_prefetch_budget_is_refused() {
+    let mut fleet = Fleet::start(1, Reply::AfterBody).await;
+    fleet.app.prefetch_budget = Arc::new(super::PrefetchBudget::new(1024));
+    let body = format!(r#"{{"input":"{}","stream":true}}"#, "x".repeat(4096));
+    let request = fleet.request(RESPONSES, PLAIN, &[], chunked(body.as_bytes()));
+    let response = proxy_openai_request(fleet.app.clone(), request, RESPONSES).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()["x-stargate-error-code"],
+        "stargate_overloaded"
+    );
+    assert_eq!(response.headers()["retry-after"], "1");
+    let json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(json["error"]["code"], "stargate_overloaded");
+    assert_eq!(json["error"]["origin"], "l2");
+    assert_eq!(fleet.app.metrics.prefetch_budget_refusals_total().get(), 1);
+    assert_eq!(fleet.total_received(), 0);
+    assert_eq!(fleet.app.prefetch_budget.available(), 1024);
+
+    let small = r#"{"input":"Hi","stream":true}"#;
+    let sent = fleet
+        .send(RESPONSES, PLAIN, &[], chunked(small.as_bytes()))
+        .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    assert_eq!(fleet.app.prefetch_budget.available(), 1024, "released");
+    // Chat bodies are not charged.
+    let (_, _) = fleet.chat(KEYED, &[], &first_turn(1)).await;
+    fleet.shutdown().await;
+}
+
+// D-SG-06, D-PERF-01 (SRD ING-12, PER-01): a Responses body past the inline threshold is scanned
+// on the blocking pool with the same result as inline.
+#[tokio::test]
+async fn long_responses_bodies_are_scanned_off_the_workers() {
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let long = "x".repeat(super::body_inspection::INLINE_SCAN_MAX_BYTES);
+    let stateful = format!(r#"{{"input":"{long}","previous_response_id":"r"}}"#);
+    let sent = fleet.send(RESPONSES, PLAIN, &[], stateful).await;
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        sent.headers["x-stargate-error-code"],
+        "stateful_request_unsupported"
+    );
+    let stateless = format!(r#"{{"input":"{long}","stream":true}}"#);
+    let sent = fleet.send(RESPONSES, PLAIN, &[], stateless).await;
+    assert_eq!(sent.status, StatusCode::OK);
+    fleet.shutdown().await;
+}
+
+// D-SG-06, D-SG-11 (SRD ING-12, SEL-15): the removed `stateful_requests: pass` has no effect:
+// first-turn-rendezvous refuses a stateful request and keys a stateless one.
+#[tokio::test]
+async fn removed_pass_setting_has_no_effect() {
     let fleet = Fleet::start(2, Reply::AfterBody).await;
     let body = r#"{"conversation":"conv_1","input":"And then?","stream":true}"#;
 
-    let sent = fleet.send(RESPONSES, KEYED_PASS, &[], body).await;
+    let sent = fleet.send(RESPONSES, LEGACY_PASS, &[], body).await;
 
-    assert_eq!(sent.status, StatusCode::OK);
-    let received = fleet.last_received(&sent.pool());
-    assert_eq!(received.body, body.as_bytes());
-    assert!(received.conversation_keys().is_empty());
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(fleet.total_received(), 0);
     assert_eq!(
         fleet
             .app
             .metrics
-            .stateful_requests_total(None, KEYED_PASS, "conversation", "passed_through")
+            .stateful_requests_total(None, LEGACY_PASS, "conversation", "refused")
             .get(),
         1
     );
-    assert_eq!(fleet.keys(KEYED_PASS, "none", "stateful", "continuing"), 1);
 
     // A stateless Responses request on the same model is keyed.
-    let (_, keyed) = {
-        let sent = fleet
-            .send(
-                RESPONSES,
-                KEYED_PASS,
-                &[],
-                r#"{"input":"Hi","stream":true}"#,
-            )
-            .await;
-        assert_eq!(sent.status, StatusCode::OK);
-        let pool = sent.pool();
-        (pool.clone(), fleet.last_received(&pool))
-    };
+    let sent = fleet
+        .send(
+            RESPONSES,
+            LEGACY_PASS,
+            &[],
+            r#"{"input":"Hi","stream":true}"#,
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    let keyed = fleet.last_received(&sent.pool());
     assert_eq!(keyed.conversation_keys().len(), 1);
     fleet.shutdown().await;
 }
 
-// D-SG-06 (SRD ING-12): Stargate routes no read of stored responses, so none reaches a pool.
+// D-SG-06, D-API-01 (SRD ING-12, ING-01): GET, DELETE and POST of a stored response (including
+// `POST /v1/responses/{id}/cancel`) are routed only to be refused with 400
+// stateful_request_unsupported; nothing reaches a pool.
 #[tokio::test]
-async fn stored_response_reads_are_not_routed() {
+async fn stored_response_routes_are_refused() {
     use tower::ServiceExt;
 
-    for (path, status) in [
-        ("/v1/responses/resp_1", StatusCode::NOT_FOUND),
-        ("/v1/responses/resp_1/input_items", StatusCode::NOT_FOUND),
-        ("/v1/responses", StatusCode::METHOD_NOT_ALLOWED),
-    ] {
-        let router = make_router(super::test_support::test_proxy_app_state());
-        let response = router
-            .oneshot(
-                Request::builder()
-                    .method(Method::GET)
-                    .uri(path)
-                    .header(HEADER_MODEL, KEYED)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status, "GET {path}");
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    for method in [Method::GET, Method::DELETE, Method::POST] {
+        for path in [
+            "/v1/responses/resp_1",
+            "/v1/responses/resp_1/input_items",
+            "/v1/responses/resp_1/cancel",
+            "/v1/responses/team%2Fresp/x",
+        ] {
+            let response = make_router(fleet.app.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(path)
+                        .header(HEADER_MODEL, KEYED)
+                        .header(HEADER_REQUEST_ID, "stored-1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{method} {path}"
+            );
+            assert_eq!(
+                response.headers()["x-stargate-error-code"],
+                "stateful_request_unsupported"
+            );
+            assert_eq!(response.headers()[HEADER_REQUEST_ID], "stored-1");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], "stateful_request_unsupported");
+            assert_eq!(body["error"]["origin"], "l2");
+            assert_eq!(body["error"]["model"], KEYED);
+        }
     }
+    // Without a request ID or model: a new ID is created and echoed, the model left out.
+    let response = make_router(fleet.app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/responses/resp_2")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let request_id = response.headers()[HEADER_REQUEST_ID]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(request_id.len(), 36, "a UUIDv7: {request_id}");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["request_id"], request_id);
+    assert!(body["error"].get("model").is_none(), "{body}");
+    assert_eq!(
+        fleet
+            .app
+            .metrics
+            .stateful_requests_total(None, "", "stored_response", "refused")
+            .get(),
+        13
+    );
+    // The collection itself has no GET.
+    let response = make_router(fleet.app.clone())
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/v1/responses")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1311,9 +1507,8 @@ fn never_ending_body(first_chunk: Bytes) -> Body {
 }
 
 // D-PERF-01 (SRD PER-01, PER-03): an algorithm that does not need the conversation key
-// pays nothing: Stargate places the request without waiting for its body, scans nothing
-// and sends no key. Responses requests on it get the stateful scan only when the model
-// refuses stateful requests.
+// pays nothing for chat: Stargate places the request without waiting for its body, scans
+// nothing and sends no key. Responses requests on it get the stateful scan only (D-SG-06).
 #[tokio::test]
 async fn other_algorithms_do_not_read_or_scan_the_body() {
     let fleet = Fleet::start(1, Reply::AfterHeaders).await;
@@ -1353,9 +1548,9 @@ async fn other_algorithms_do_not_read_or_scan_the_body() {
         "first-turn-rendezvous reads the body before placement"
     );
 
-    // Responses on power-of-n: no scan with the default setting; the stateful scan
-    // only, no key, when the model refuses stateful requests.
-    for (model, scans) in [(PLAIN, 0), (REFUSING, 1)] {
+    // Responses on power-of-n: the stateful scan only, no key, whatever the removed
+    // setting says.
+    for (model, scans) in [(PLAIN, 1), (LEGACY_REFUSE, 1)] {
         let sent = fleet
             .send(RESPONSES, model, &[], r#"{"input":"Hi","stream":true}"#)
             .await;
@@ -1404,29 +1599,20 @@ fn vector_models_and_test_models_are_configured_for_their_algorithms() {
     let router = crate::load_balancer::LoadBalancerRouter::from_config(&config).unwrap();
     let algorithms: HashMap<_, _> = MODELS
         .into_iter()
-        .map(|model| {
-            (
-                model,
-                (
-                    router.algorithm_name(model),
-                    router.stateful_requests(model).as_str(),
-                ),
-            )
-        })
+        .map(|model| (model, router.algorithm_name(model)))
         .collect();
-    assert_eq!(algorithms[KEYED], (ALGORITHM.to_owned(), "refuse"));
-    assert_eq!(algorithms[KEYED_PASS], (ALGORITHM.to_owned(), "pass"));
-    assert_eq!(algorithms[VECTOR_MODEL], (ALGORITHM.to_owned(), "refuse"));
-    assert_eq!(algorithms[PLAIN], ("power-of-n".to_owned(), "pass"));
-    assert_eq!(algorithms[REFUSING], ("power-of-n".to_owned(), "refuse"));
-    assert_eq!(router.stateful_requests("unlisted-model").as_str(), "pass");
+    assert_eq!(algorithms[KEYED], ALGORITHM);
+    assert_eq!(algorithms[LEGACY_PASS], ALGORITHM);
+    assert_eq!(algorithms[VECTOR_MODEL], ALGORITHM);
+    assert_eq!(algorithms[PLAIN], "power-of-n");
+    assert_eq!(algorithms[LEGACY_REFUSE], "power-of-n");
 }
 
-// D-SG-06 (SRD ING-12): `stateful_requests` is a model setting with the values
-// `pass` and `refuse`; a request_algorithms entry cannot set it, so a per-request
-// algorithm override never drops a model's refusal.
+// D-SG-06 (SRD ING-12): the removed `stateful_requests` key still parses (released
+// configuration files keep loading, with a warning), anywhere it was accepted or rejected
+// before, and has no effect; values other than `pass` and `refuse` are still rejected.
 #[test]
-fn stateful_requests_is_a_validated_model_setting() {
+fn removed_stateful_requests_setting_is_accepted_without_effect() {
     for (config, error) in [
         (
             r#"{"models":{"m":{"algorithm":"pulsar","stateful_requests":"deny"}}}"#,
@@ -1447,27 +1633,14 @@ fn stateful_requests_is_a_validated_model_setting() {
         );
     }
     for config in [
+        r#"{"models":{"m":{"algorithm":"power-of-n","stateful_requests":"pass"}}}"#,
         r#"{"request_algorithms":{"pulsar":{"algorithm":"pulsar","stateful_requests":"refuse"}}}"#,
         r#"{"models":{"m":{"algorithm":"power-of-n","stateful_requests":"refuse","request_algorithms":{"pulsar":{"algorithm":"pulsar","stateful_requests":"refuse"}}}}}"#,
     ] {
         let config: LoadBalancerConfig = serde_json::from_str(config).unwrap();
-        let error = crate::load_balancer::LoadBalancerRouter::from_config(&config)
-            .err()
-            .expect("request_algorithms cannot set stateful_requests");
-        assert!(error.to_string().contains("model setting"), "{error}");
+        crate::load_balancer::LoadBalancerRouter::from_config(&config)
+            .expect("the removed key loads");
     }
-    let config: LoadBalancerConfig = serde_json::from_str(
-        r#"{"models":{"m":{"algorithm":"power-of-n","stateful_requests":"refuse","request_algorithms":{"pulsar":"pulsar"}}}}"#,
-    )
-    .unwrap();
-    let router = crate::load_balancer::LoadBalancerRouter::from_config(&config).unwrap();
-    let override_algorithm =
-        crate::load_balancer::LoadBalancerAlgorithmOverride::parse("pulsar").unwrap();
-    let resolved = router
-        .resolve_algorithm_override("m", Some(&override_algorithm))
-        .unwrap();
-    assert_eq!(resolved.config().algorithm().to_string(), "pulsar");
-    assert_eq!(router.stateful_requests("m").as_str(), "refuse");
 }
 
 // ---------------------------------------------------------------------------
@@ -1488,7 +1661,7 @@ fn failing_body(first_chunk: &'static [u8]) -> Body {
 async fn body_read_failure_during_the_prefetch_is_never_placed() {
     let fleet = Fleet::start(1, Reply::AfterBody).await;
     let head = br#"{"messages":[{"role":"user","content":"Hi"}"#;
-    for (endpoint, model) in [(CHAT, PLAIN), (CHAT, KEYED), (RESPONSES, REFUSING)] {
+    for (endpoint, model) in [(CHAT, PLAIN), (CHAT, KEYED), (RESPONSES, LEGACY_REFUSE)] {
         let request = fleet.request(endpoint, model, &[], failing_body(head));
         let response = proxy_openai_request(fleet.app.clone(), request, endpoint).await;
 
@@ -1503,7 +1676,7 @@ async fn body_read_failure_during_the_prefetch_is_never_placed() {
     // Today's path places the request and the attempt fails; the prefetch
     // path answers first.
     assert!(fleet.series("stargate_proxy_attempts_total", PLAIN) > 0);
-    for model in [KEYED, REFUSING] {
+    for model in [KEYED, LEGACY_REFUSE] {
         assert_eq!(
             fleet.series("stargate_proxy_attempts_total", model),
             0,
@@ -1614,42 +1787,95 @@ async fn routing_wait_budget_starts_after_the_prefetch() {
     fleet.shutdown().await;
 }
 
-// D-SG-06, D-SG-11 (SRD ING-12, SEL-15): an undetermined stateful scan is treated as
-// stateless for keying. Here `previous_response_id` follows 300 KiB of tools, past the
-// window: the request is not refused and stays keyed by ck1 under first-turn-rendezvous
-// (module docs, "Undetermined stateful scans").
+// D-SG-06 (SRD ING-12): an undetermined stateful scan fails closed: a body that is not a JSON
+// object or is invalid JSON (here before the member) gets 400 invalid_request, never reaches a
+// pool, and is counted as undetermined and refused.
 #[tokio::test]
-async fn undetermined_stateful_scan_keeps_the_ck1_key() {
+async fn undetermined_stateful_scan_is_refused_and_counted() {
     let fleet = Fleet::start(1, Reply::AfterBody).await;
-    let tool = serde_json::json!({
-        "type": "function",
-        "name": "read_file",
-        "description": "x".repeat(1000),
-        "parameters": {"type": "object"}
-    });
-    // Written by hand: `serde_json` would sort the members.
-    let body = format!(
-        r#"{{"input":"Hi","tools":{},"previous_response_id":"resp_1","stream":true}}"#,
-        serde_json::to_string(&vec![tool; 300]).unwrap()
+    for body in [
+        r#"{"input":"\ud800","previous_response_id":"resp_1","stream":true}"#,
+        r#"{"input":"Hi","#,
+        r#"["input"]"#,
+        "",
+    ] {
+        let response = proxy_openai_request(
+            fleet.app.clone(),
+            fleet.request(RESPONSES, KEYED, &[], Body::from(body)),
+            RESPONSES,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body:?}");
+        assert_eq!(
+            response.headers()["x-stargate-error-code"],
+            "invalid_request"
+        );
+        let json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json["error"]["code"], "invalid_request");
+        assert_eq!(json["error"]["origin"], "l2");
+        assert_eq!(json["error"]["model"], KEYED);
+    }
+    assert_eq!(
+        fleet.total_received(),
+        0,
+        "nothing unscanned reaches a pool"
     );
-    assert!(body.len() > 300 * 1024);
-
-    let sent = fleet.send(RESPONSES, KEYED, &[], body.clone()).await;
-
-    assert_eq!(sent.status, StatusCode::OK);
-    let received = fleet.last_received(&sent.pool());
-    assert_eq!(received.body, body.as_bytes());
-    let key = ck1(Endpoint::Responses, body.as_bytes(), "", KEYED).unwrap();
-    assert_eq!(received.conversation_keys(), [&key.to_header_value()]);
     assert_eq!(
         fleet
             .app
             .metrics
-            .stateful_requests_total(None, KEYED, "undetermined", "passed_through")
+            .stateful_requests_total(None, KEYED, "undetermined", "refused")
             .get(),
-        1
+        4
     );
-    assert_eq!(fleet.keys(KEYED, "ck1", "keyed", "first"), 1);
+    assert_eq!(fleet.series("stargate_proxy_attempts_total", KEYED), 0);
+    fleet.shutdown().await;
+}
+
+// D-SG-06 (SRD ING-12): a Responses body still arriving at the prefetch deadline is refused with
+// 408 request_body_timeout, never placed unscanned (a chat body is placed unkeyed instead,
+// `prefetch_waits_at_most_its_own_deadline_then_places_unkeyed`).
+#[tokio::test]
+async fn responses_body_past_the_prefetch_deadline_gets_408() {
+    let mut fleet = Fleet::start(1, Reply::AfterHeaders).await;
+    fleet.app.prefetch_timeout = Duration::from_millis(100);
+    for model in [PLAIN, KEYED] {
+        let request = fleet.request(
+            RESPONSES,
+            model,
+            &[],
+            never_ending_body(Bytes::from_static(br#"{"input":"Hi","#)),
+        );
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy_openai_request(fleet.app.clone(), request, RESPONSES),
+        )
+        .await
+        .expect("the prefetch deadline ends the read");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{model}");
+        assert_eq!(
+            response.headers()["x-stargate-error-code"],
+            "request_body_timeout"
+        );
+        assert_eq!(response.headers()["connection"], "close");
+        assert_eq!(
+            fleet
+                .app
+                .metrics
+                .stateful_requests_total(None, model, "undetermined", "refused")
+                .get(),
+            1,
+            "{model}"
+        );
+    }
+    assert_eq!(fleet.total_received(), 0);
     fleet.shutdown().await;
 }
 
@@ -1744,15 +1970,9 @@ async fn measure_time_to_first_byte(reply: Reply) {
             ("chat, power-of-n (no read)", CHAT, PLAIN, &chat),
             ("chat, first-turn-rendezvous", CHAT, KEYED, &chat),
             (
-                "responses, power-of-n pass (no read)",
+                "responses, power-of-n (whole body read)",
                 RESPONSES,
                 PLAIN,
-                &responses,
-            ),
-            (
-                "responses, power-of-n refuse",
-                RESPONSES,
-                REFUSING,
                 &responses,
             ),
         ];
@@ -1961,5 +2181,6 @@ async fn requests_wait_for_the_drain_set_to_be_enforced() {
     fleet.shutdown().await;
 }
 
+mod listing_tests;
 mod request_contract_tests;
 mod selection_tests;

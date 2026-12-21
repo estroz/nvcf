@@ -154,7 +154,7 @@ async fn stargate_generated_responses_carry_the_request_id() {
             "stateful refusal",
             fleet.request(
                 RESPONSES,
-                REFUSING,
+                PLAIN,
                 &[],
                 r#"{"input":"hi","previous_response_id":"resp-1"}"#.into(),
             ),
@@ -584,5 +584,207 @@ async fn one_wait_budget_with_a_model_default_and_the_legacy_header_folded_in() 
         );
     }
     assert_eq!(fleet.total_received(), 0);
+    fleet.shutdown().await;
+}
+
+// D-API-03 (SRD ING-06): on `/v1/messages`, the errors Stargate generates carry the Anthropic
+// error body (with code, origin and the request ID); the same errors on an OpenAI endpoint keep
+// their OpenAI-form body.
+#[tokio::test]
+async fn anthropic_endpoint_errors_use_the_anthropic_body() {
+    const MESSAGES: OpenAiProxyEndpoint = OpenAiProxyEndpoint::MESSAGES;
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let body = r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#;
+    let read = |response: axum::response::Response| async move {
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, headers, bytes)
+    };
+
+    for (why, request, status, code, error_type) in [
+        (
+            "unknown model",
+            with_id(
+                fleet.request(MESSAGES, "no-such-model", &[], body.into()),
+                "anthropic-1",
+            ),
+            StatusCode::NOT_FOUND,
+            "no_eligible_candidates",
+            "not_found_error",
+        ),
+        (
+            "missing model",
+            with_id(
+                without(
+                    fleet.request(MESSAGES, PLAIN, &[], body.into()),
+                    &[HEADER_MODEL],
+                ),
+                "anthropic-1",
+            ),
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "invalid_request_error",
+        ),
+    ] {
+        let response = proxy_openai_request(fleet.app.clone(), request, MESSAGES).await;
+        let (sent_status, headers, bytes) = read(response).await;
+        assert_eq!(sent_status, status, "{why}");
+        assert_eq!(headers["x-stargate-error-code"], code, "{why}");
+        assert_eq!(headers[HEADER_REQUEST_ID], "anthropic-1", "{why}");
+        assert_eq!(headers["content-type"], "application/json", "{why}");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["type"], "error", "{why}: {json}");
+        assert_eq!(json["request_id"], "anthropic-1", "{why}");
+        assert_eq!(json["error"]["type"], error_type, "{why}");
+        assert_eq!(json["error"]["code"], code, "{why}");
+        assert_eq!(json["error"]["origin"], "l2", "{why}");
+        assert!(json["error"]["message"].is_string(), "{why}");
+    }
+
+    // The same refusal on chat completions keeps the OpenAI-side body.
+    let request = fleet.request(CHAT, "no-such-model", &[], first_turn(1).into());
+    let response = proxy_openai_request(fleet.app.clone(), request, CHAT).await;
+    let (status, _, bytes) = read(response).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(json.get("type").is_none(), "{json}");
+    assert_eq!(json["code"], "no_eligible_candidates");
+
+    // A successful Messages response is untouched.
+    let request = fleet.request(MESSAGES, PLAIN, &[], body.into());
+    let response = proxy_openai_request(fleet.app.clone(), request, MESSAGES).await;
+    let (status, _, bytes) = read(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&bytes[..], b"{}");
+    fleet.shutdown().await;
+}
+
+/// A pool-link L2 error body (`OpenAiError`), as a pool proxy sends it.
+fn pool_link_body(code: &str, message: &str, model: &str) -> Vec<u8> {
+    dynamo_pool_link::refusal::OpenAiError {
+        message,
+        error_type: "overloaded_error",
+        param: "",
+        code,
+        origin: dynamo_pool_link::refusal::ErrorOrigin::L2,
+        request_id: Some("pool-side"),
+        model: Some(model),
+    }
+    .to_body()
+}
+
+// D-API-03 (SRD ING-06): a pool's refusal relayed through a real tunnel stream (a body of
+// unknown length, in several frames) on `/v1/messages`: a pool-link L2 body is converted to the
+// Anthropic form, an engine body and a body past the cap are relayed byte for byte, and a
+// retryable refusal with no pool left gets Stargate's own error in the Anthropic form.
+#[tokio::test]
+async fn relayed_pool_refusals_on_messages_through_the_tunnel() {
+    const MESSAGES: OpenAiProxyEndpoint = OpenAiProxyEndpoint::MESSAGES;
+    let fleet = Fleet::start(1, Reply::AfterBody).await;
+    let body = r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"Hi"}]}"#;
+    let set_answer = |answer: Option<Answer>| *fleet.pools[0].1.answer.lock() = answer;
+    let refusal = |retryable: &str, code: &str, chunks: Vec<Bytes>| Answer {
+        status: 503,
+        headers: vec![
+            ("content-type", "application/json".to_owned()),
+            ("x-stargate-retryable", retryable.to_owned()),
+            ("x-stargate-retry-reason", code.to_owned()),
+            ("x-stargate-error-code", code.to_owned()),
+        ],
+        chunks,
+    };
+    let split = |bytes: Vec<u8>| {
+        let middle = bytes.len() / 2;
+        vec![
+            Bytes::copy_from_slice(&bytes[..middle]),
+            Bytes::copy_from_slice(&bytes[middle..]),
+        ]
+    };
+    let fleet_ref = &fleet;
+    let send = |endpoint: OpenAiProxyEndpoint| {
+        let request = with_id(
+            fleet_ref.request(endpoint, PLAIN, &[], body.into()),
+            "relay-1",
+        );
+        let app = fleet_ref.app.clone();
+        async move {
+            let response = proxy_openai_request(app, request, endpoint).await;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, headers, bytes)
+        }
+    };
+
+    // The review's case: a non-retryable 503 upstream_overloaded with the pool-link body.
+    let l2_body = pool_link_body("upstream_overloaded", "pool busy", PLAIN);
+    set_answer(Some(refusal(
+        "false",
+        "upstream_overloaded",
+        split(l2_body.clone()),
+    )));
+    let (status, headers, bytes) = send(MESSAGES).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["x-stargate-error-code"], "upstream_overloaded");
+    assert!(
+        headers.contains_key("x-inference-server-id"),
+        "relayed from the pool"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "message": "pool busy",
+                "code": "upstream_overloaded",
+                "origin": "l2",
+                "model": PLAIN
+            },
+            "request_id": "relay-1"
+        })
+    );
+    // The same refusal on chat completions keeps the pool-link body.
+    let (_, _, bytes) = send(CHAT).await;
+    assert_eq!(&bytes[..], &l2_body[..]);
+
+    // An engine's own body (no `origin`) is relayed unchanged.
+    let engine = br#"{"type":"error","error":{"type":"overloaded_error","message":"engine busy"}}"#;
+    set_answer(Some(refusal(
+        "false",
+        "upstream_unavailable",
+        split(engine.to_vec()),
+    )));
+    let (status, _, bytes) = send(MESSAGES).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(&bytes[..], &engine[..]);
+
+    // A body past the 64 KiB cap is relayed byte for byte, the bytes read first.
+    let long = pool_link_body("upstream_overloaded", &"x".repeat(80 * 1024), PLAIN);
+    let chunks = long.chunks(16 * 1024).map(Bytes::copy_from_slice).collect();
+    set_answer(Some(refusal("false", "upstream_overloaded", chunks)));
+    let (_, _, bytes) = send(MESSAGES).await;
+    assert_eq!(&bytes[..], &long[..]);
+
+    // Retryable, with no other pool left: Stargate's own refusal, in the Anthropic form.
+    set_answer(Some(refusal(
+        "true",
+        "upstream_overloaded",
+        split(pool_link_body("upstream_overloaded", "pool busy", PLAIN)),
+    )));
+    let (status, headers, bytes) = send(MESSAGES).await;
+    assert!(status.is_server_error(), "{status}");
+    assert!(headers.contains_key("x-stargate-error-code"));
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["type"], "error", "{json}");
+    assert_eq!(json["error"]["origin"], "l2");
+    assert_eq!(json["request_id"], "relay-1");
+    set_answer(None);
     fleet.shutdown().await;
 }

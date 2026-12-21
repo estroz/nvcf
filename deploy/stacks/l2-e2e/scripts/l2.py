@@ -115,7 +115,8 @@ STARGATE_SA = "llm-request-router"
 STARGATE_DEBUG_PORT = 8001
 MODEL = "l2-model"
 ROUTING_KEY = "l2-e2e"
-LB_MODEL_CONFIG = {"models": {MODEL: {"algorithm": "first-turn-rendezvous", "stateful_requests": "refuse"}}}
+# Stateful Responses requests are refused for every model (D-SG-06); no setting is needed.
+LB_MODEL_CONFIG = {"models": {MODEL: {"algorithm": "first-turn-rendezvous"}}}
 IMAGE_TAG = "l2e2e"
 DOMAIN = "l2-e2e.test"
 

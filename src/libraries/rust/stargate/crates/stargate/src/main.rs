@@ -271,7 +271,9 @@ struct Args {
         value_name = "MS"
     )]
     proxy_refusal_penalty_max_ms: u64,
-    /// Maximum request body bytes buffered for proxy retry replay
+    /// Maximum request body bytes buffered for proxy retry replay. Also the largest
+    /// /v1/responses body: those are read whole before placement for the stateful check, and a
+    /// longer one is refused with 413 request_too_large
     #[arg(
         long,
         default_value_t = DEFAULT_PROXY_MAX_REPLAY_BODY_BYTES,
@@ -279,6 +281,16 @@ struct Args {
         value_name = "BYTES"
     )]
     proxy_max_replay_body_bytes: usize,
+    /// Bytes all requests together may hold in /v1/responses bodies read whole before placement
+    /// (until their first attempt); a request that does not fit gets 503 stargate_overloaded with
+    /// Retry-After. Must be above 0 and at least --proxy-max-replay-body-bytes
+    #[arg(
+        long,
+        default_value_t = stargate::proxy::DEFAULT_PREFETCH_BODY_BUDGET_BYTES,
+        env = "STARGATE_PROXY_PREFETCH_BODY_BUDGET_BYTES",
+        value_name = "BYTES"
+    )]
+    proxy_prefetch_body_budget_bytes: usize,
     /// Require pylon's explicit retry signal before retrying upstream status responses
     #[arg(
         long,
@@ -2126,6 +2138,34 @@ clusters:
             retry_values(&retry),
             (7, 9, 12345, false, Some("x-test-budget-ms"))
         );
+    }
+
+    // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the prefetch budget is set, and refused below the
+    // replay limit or at 0.
+    #[test]
+    fn prefetch_body_budget_is_validated_against_the_replay_limit() {
+        let args = parse_args("--proxy-prefetch-body-budget-bytes 134217728");
+        let retry = proxy_retry_config_from_args(&args).expect("retry config should parse");
+        assert_eq!(retry.prefetch_body_budget_bytes, 128 * 1024 * 1024);
+        assert_eq!(
+            proxy_retry_config_from_args(&parse_args(""))
+                .unwrap()
+                .prefetch_body_budget_bytes,
+            stargate::proxy::DEFAULT_PREFETCH_BODY_BUDGET_BYTES
+        );
+        for extra in [
+            "--proxy-prefetch-body-budget-bytes 0 --proxy-max-replay-body-bytes 0",
+            "--proxy-prefetch-body-budget-bytes 1000 --proxy-max-replay-body-bytes 1001",
+        ] {
+            let error = proxy_retry_config_from_args(&parse_args(extra))
+                .expect_err("the budget must hold the replay limit");
+            assert!(
+                error
+                    .to_string()
+                    .contains("--proxy-prefetch-body-budget-bytes"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

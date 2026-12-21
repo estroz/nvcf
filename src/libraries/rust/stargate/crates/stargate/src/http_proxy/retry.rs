@@ -88,6 +88,9 @@ pub struct ProxyRetryConfig {
     pub refusal_penalty: Duration,
     /// Longest penalty, whatever the refusal's `x-stargate-retry-after-ms` says.
     pub refusal_penalty_max: Duration,
+    /// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): bytes all requests together may hold in bodies
+    /// read whole before placement (`prefetch_budget`); default 1 GiB.
+    pub prefetch_body_budget_bytes: usize,
 }
 
 impl Default for ProxyRetryConfig {
@@ -106,6 +109,7 @@ impl Default for ProxyRetryConfig {
             )),
             refusal_penalty: super::penalty::DEFAULT_REFUSAL_PENALTY,
             refusal_penalty_max: super::penalty::DEFAULT_REFUSAL_PENALTY_MAX,
+            prefetch_body_budget_bytes: super::prefetch_budget::DEFAULT_PREFETCH_BODY_BUDGET_BYTES,
         }
     }
 }

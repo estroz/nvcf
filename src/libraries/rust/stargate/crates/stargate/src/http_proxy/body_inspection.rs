@@ -33,10 +33,11 @@
 //! - SDD 3.4, D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17, UC-1): affinity
 //!   precedence between the hint, `ck1` and the caller's session key (below).
 //! - SDD 3.2, D-SG-06 (SRD ING-12): stateful Responses requests are detected
-//!   first, refused or passed through without a key (see `stateful`), for
-//!   models set to `stateful_requests: refuse` and for `first-turn-rendezvous`.
+//!   first, over the whole body, and refused (see `stateful`), for every model
+//!   and every load policy.
 //! - SDD 4.3, D-PERF-01 (SRD PER-01): the body is read and scanned only when
-//!   the result is used, within the 256 KiB window, and never buffered twice.
+//!   the result is used (the conversation key within the 256 KiB window, the
+//!   stateful scan over the whole Responses body), and never buffered twice.
 //! - SDD 4.6, D-OBS-01 (SRD OBS-01, UC-6) and D-OBS-02 (SRD OBS-02): the
 //!   outcome is recorded on the request span and counted with bounded labels
 //!   (never a key, a session ID or a caller account).
@@ -57,27 +58,31 @@
 //!
 //! # When the body is read (D-PERF-01)
 //!
-//! | Algorithm, model setting and endpoint | Read before placement | Scans |
+//! | Algorithm and endpoint | Read before placement | Scans |
 //! |---|---|---|
-//! | `first-turn-rendezvous`; chat completions, Responses, completions | up to 256 KiB + 1 byte | `ck1` (and stateful for Responses) |
+//! | any algorithm; Responses | the whole body, up to the replay limit (64 MiB by default) | stateful; and `ck1` under `first-turn-rendezvous` |
+//! | `first-turn-rendezvous`; chat completions, completions | up to 256 KiB + 1 byte | `ck1` |
 //! | `first-turn-rendezvous`; other endpoints | nothing | none; the session key comes from headers |
-//! | another algorithm, `stateful_requests: refuse`; Responses | up to 256 KiB + 1 byte | stateful only |
-//! | another algorithm, no `x-input-tokens` and no `content-length`; any endpoint | up to 256 KiB + 1 byte | none; the length is the input-token estimate |
-//! | another algorithm, `stateful_requests: pass` (the default); any endpoint | nothing | none |
+//! | another algorithm, no `x-input-tokens` and no `content-length`; other endpoints | up to 256 KiB + 1 byte | none; the length is the input-token estimate |
+//! | another algorithm; other endpoints | nothing | none |
 //!
 //! The algorithm is the resolved one: the model's configuration, an
-//! `x-routing-method` override or a routing expression. The stateful setting
-//! is the model's own (`LoadBalancerRouter::stateful_requests`); overrides do
-//! not change it. In the last row [`inspect_request_body`] returns before it
-//! touches the request: the body stays the unread `Body`, the first attempt
-//! streams it as it arrives, and nothing is scanned, recorded or added, so
-//! those requests are handled exactly as before this slice.
+//! `x-routing-method` override or a routing expression. In the last row
+//! [`inspect_request_body`] returns before it touches the request: the body
+//! stays the unread `Body`, the first attempt streams it as it arrives, and
+//! nothing is scanned, recorded or added, so those requests are handled
+//! exactly as before this slice.
 //!
 //! The bytes come from the replay buffer: `ReplayableRequestBody::prefetch`
-//! reads the start of the body once, and the same bytes are scanned, sent to
-//! the first pool and kept for retries. The scans read only the first
-//! `PARSE_WINDOW_BYTES` (256 KiB); the one extra byte tells a body that ends
-//! at the window from one that goes on (`NoKey::WindowExceeded`). The body is
+//! reads the start of the body (for Responses, the whole body) once, and the
+//! same bytes are scanned, sent to the first pool and kept for retries. The
+//! `ck1` scan reads only the first `PARSE_WINDOW_BYTES` (256 KiB); the one
+//! extra byte tells a body that ends at the window from one that goes on
+//! (`NoKey::WindowExceeded`). The stateful scan reads the whole Responses
+//! body; one that goes on past the replay limit
+//! (`ProxyRetryConfig::max_replay_body_bytes`) is refused with
+//! `413 request_too_large` before placement, as a declared length over it
+//! already is (D-SG-17), since it can be neither scanned whole nor replayed. The body is
 //! never rewritten (D-API-01). The request is placed once that much of the
 //! body, or all of it, has arrived; for typical requests the body arrives
 //! with the headers. The scan time, without the wait for the bytes, is the
@@ -88,9 +93,12 @@
 //!
 //! - The prefetch waits at most `ProxyAppState::prefetch_timeout`
 //!   ([`DEFAULT_PREFETCH_TIMEOUT`], Proposed 10 s) from the request's arrival.
-//!   Then the request is placed without inspection (`body_unavailable`,
-//!   unkeyed; the stateful scan is undetermined) and the rest of the body
-//!   streams in the first attempt as without a prefetch.
+//!   Then a chat or completions request is placed without inspection
+//!   (`body_unavailable`, unkeyed) and the rest of the body streams in the
+//!   first attempt as without a prefetch. A Responses request is refused
+//!   instead with `408 request_body_timeout` (D-SG-06 fails closed; SDD
+//!   D-SG-06 gives the stateful scan's read this deadline, Proposed 10 s,
+//!   capped at the first-byte deadline).
 //! - It never waits past the request's first-byte deadline (SDD D-SG-03,
 //!   `deadline`: arrival plus `x-request-timeout-ms`, the model default or
 //!   `--quic-request-timeout-ms`), which also ends an upload that stalls
@@ -118,7 +126,7 @@
 //! (`body_inspection_tests`; release build, loopback, one warm HTTP/1
 //! connection from the client and one warm QUIC tunnel to a mock pool,
 //! medians of 500 requests, December 2026). "Added" is against the same body
-//! on `power-of-n` with `stateful_requests: pass`, which reads nothing:
+//! on `power-of-n` for chat, which reads nothing:
 //!
 //! | Body | Pool reads the whole body first | Pool answers on the request head |
 //! |---|---|---|
@@ -127,7 +135,8 @@
 //! | 205 KB | within noise (of 3.1 ms) | +2.6 ms (of 1.0 ms) |
 //!
 //! The first column is the real case and the same for `first-turn-rendezvous`
-//! chat requests and for Responses with `refuse`: Pylon buffers the whole
+//! chat requests and for Responses (measured before D-SG-06 read every
+//! Responses body whole; for bodies under 256 KiB the read is the same): Pylon buffers the whole
 //! body before it calls the engine, and an LLM engine reads the whole prompt
 //! before its first token, so the body has to reach the pool before the
 //! first byte anyway; the prefetch only stops overlapping the upload to
@@ -213,57 +222,35 @@
 //!
 //! # Compatibility
 //!
-//! Deviation (D-SG-06), for compatibility: the SDD refuses stateful requests
-//! for every model. Stargate also serves deployments that are not L2, whose
-//! callers may send `previous_response_id` or `conversation` to an engine
-//! that keeps state. So the refusal is a per-model setting,
-//! `stateful_requests` (`load_balancer::StatefulRequests`), whose default
-//! `pass` is today's behaviour with no scan; L2 model configurations set
-//! `refuse`. This follows SRD PRC-03 (features outside a deployment's scope
-//! are optional and off) and the spirit of D-PXY-13 (L2 additions are inert
-//! outside L2). Requests on algorithms other than `first-turn-rendezvous`
-//! with the default setting are unchanged.
+//! Every Responses request is now read whole and scanned before placement,
+//! for every model (D-SG-06): the earlier per-model `stateful_requests`
+//! setting (default `pass`, no scan) is gone, and a configuration that still
+//! sets it loads with a warning (`load_balancer::config`). A stateful request
+//! is never passed through, so it is never keyed or placed. Requests on other
+//! endpoints are unchanged.
 //!
-//! Under `first-turn-rendezvous` with `pass`, Responses bodies are still
-//! scanned: a stateful request carries only its new turn, so keying it would
-//! place it by the wrong key (D-SG-11). It passes through without a key, not
-//! even the session key (its first turn was placed by `ck1`, so a session
-//! placement would point elsewhere), and as a continuing turn, so a last-pool
-//! hint may name a draining pool, the one that may hold its state, until the
-//! drain deadline (D-SG-23). Until pools declare features (seam
-//! `stateful::PoolFeatures`), every stateful request of a `refuse` model is
-//! refused.
+//! # Undetermined stateful scans (D-SG-06)
 //!
-//! # Undetermined stateful scans (D-SG-06, D-SG-11)
-//!
-//! When the stateful scan cannot decide (`stateful::StatefulScan::Undetermined`:
-//! a stateful member past the 256 KiB window, invalid JSON or nesting deeper
-//! than 127 levels before it, or a body the prefetch could not cover), the
-//! request is treated as stateless: it is not refused, and under
-//! `first-turn-rendezvous` it stays keyed by `ck1`. D-SG-06 says stateful
-//! requests never use the key, so a stateful request whose
-//! `previous_response_id` follows 256 KiB of other members (for example
-//! `{"input":"Hi","tools":[...300 KiB...],"previous_response_id":"r"}`) is
-//! placed by the key of its new turn and sent with that key.
-//!
-//! Design note (D-SG-06, D-SG-11): the alternative, not keying undetermined
-//! requests, is worse. Every stateless Responses history longer than the
-//! window scans as undetermined (its top-level object ends past the
-//! window), so it would lose its key, and its home pool, once the
-//! conversation grows past 256 KiB: exactly the long agent sessions the key
-//! exists for. A mis-keyed stateful request only lands on one pool instead of
-//! another, and the pool rejects state it does not hold. The case is
-//! visible: `request.stateful.member="undetermined"` and
-//! `request.stateful.undetermined=<reason>` on the span next to
-//! `routing.conversation_key.result="keyed"`, and
-//! `stargate_stateful_requests_total{member="undetermined"}`, which also
-//! counts every long stateless history of a `refuse` model.
+//! When the stateful scan cannot decide (`stateful::StatefulScan::Undetermined`),
+//! the request fails closed and is never placed (SRD ING-12 is a P0
+//! compliance row): a body that is not a JSON object, is invalid JSON or
+//! nests past `serde_json`'s recursion limit before a stateful member gets
+//! `400 invalid_request`; a body that did not arrive whole within the
+//! prefetch deadline gets `408 request_body_timeout` (`stateful::undetermined_refusal`).
+//! The case is visible: `request.stateful.member="undetermined"` and
+//! `request.stateful.undetermined=<reason>` on the span, and
+//! `stargate_stateful_requests_total{member="undetermined",action="refused"}`.
+//! Unlike before the whole-body scan, a long stateless history is never
+//! undetermined: it is scanned to its end.
 //!
 //! Design note (D-API-01): Stargate had no `/v1/completions` route. This
 //! slice adds it (`OpenAiProxyEndpoint::COMPLETIONS`) so completions are
 //! keyed as the `ck1` spec covers them.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+use tokio::sync::Semaphore;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, StatusCode};
@@ -274,18 +261,19 @@ use dynamo_pool_link::conversation_key::{
 use dynamo_pool_link::headers::{
     HEADER_CALLER_ACCOUNT, HEADER_STARGATE_CONVERSATION_KEY, caller_session_key,
 };
-use dynamo_pool_link::names::Feature;
+use dynamo_pool_link::refusal::{ErrorCode, l2_error_response};
 use tracing::{Span, debug};
 use xxhash_rust::xxh3::Xxh3;
 
 use super::inputs::{
     CallerAccountSalt, InputTokensSource, estimate_input_tokens, forward_estimated_input_tokens,
 };
+use super::prefetch_budget::{BUDGET_EXHAUSTED_RETRY_AFTER_MS, BudgetCharge};
 use super::retry::PrefetchOutcome;
 use super::run::PreparedProxyRequest;
 use super::stateful::{self, StatefulScan, Undetermined};
 use super::{OpenAiProxyEndpoint, ProxyAppState, ProxyRequestError};
-use crate::load_balancer::{LoadBalancerAlgorithm, StatefulRequests};
+use crate::load_balancer::LoadBalancerAlgorithm;
 use crate::routing_state::RoutingTargetKey;
 
 /// Bytes read before placement: the parse window and one more byte, so a
@@ -343,14 +331,12 @@ pub(super) enum KeyResult {
     BodyUnavailable,
     /// `x-caller-account` is not UTF-8.
     InvalidCallerAccount,
-    /// A stateful Responses request that passes through (D-SG-06): never keyed.
-    Stateful,
 }
 
 impl KeyResult {
     /// Every value, for label tests.
     #[cfg(test)]
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Keyed,
         Self::NoKey(NoKey::NotAnObject),
         Self::NoKey(NoKey::InvalidJson),
@@ -363,7 +349,6 @@ impl KeyResult {
         Self::UnsupportedEndpoint,
         Self::BodyUnavailable,
         Self::InvalidCallerAccount,
-        Self::Stateful,
     ];
 
     /// The `result` metric label and `routing.conversation_key.result` span
@@ -375,7 +360,6 @@ impl KeyResult {
             Self::UnsupportedEndpoint => "unsupported_endpoint",
             Self::BodyUnavailable => "body_unavailable",
             Self::InvalidCallerAccount => "invalid_caller_account",
-            Self::Stateful => "stateful",
         }
     }
 }
@@ -403,20 +387,6 @@ impl PlacementKey {
             turn: Turn::Unknown,
             value: None,
             ck1: None,
-        }
-    }
-
-    // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request continues a conversation.
-    /// A passed-through stateful request: no key (D-SG-06), not even the
-    /// session key, and a continuing turn, so a last-pool hint may name a
-    /// draining pool until its deadline (D-SG-23), the pool that may hold
-    /// its state. The session key is not used: the conversation's first turn
-    /// was placed by its `ck1` key, so a session placement would point
-    /// elsewhere.
-    fn stateful() -> Self {
-        Self {
-            turn: Turn::Continuing,
-            ..Self::none(KeyResult::Stateful)
         }
     }
 
@@ -532,28 +502,27 @@ pub(super) fn session_placement_key(caller_account: &[u8], model: &str, session_
 // request inspection before placement.
 /// Inspects the request before placement and fills what placement reads.
 ///
-/// Returns at once, without touching the request, unless the resolved
-/// algorithm is `first-turn-rendezvous` or the endpoint is Responses and the
-/// model's setting is `stateful_requests: refuse`. Otherwise, in order:
+/// Returns at once, without touching the request, unless the endpoint is Responses, the
+/// resolved algorithm is `first-turn-rendezvous`, or the input tokens must be estimated from the
+/// body. Otherwise, in order:
 ///
-/// 1. Reads the start of the body when a scan needs it (module table), until
-///    [`prefetch_deadline`]. A body that fails to read is answered with
-///    `502 upstream_unreachable`, as Stargate answers a body read failure
-///    during an attempt, and is never placed. When the request's first-byte
-///    deadline passes first, the answer is `504 upstream_timeout`, as for an
-///    upload that stalls during an attempt. When only the prefetch's own
-///    deadline passes, nothing is inspected and the request goes on unkeyed.
-///    The routing wait budget (`x-max-wait-ms`) starts after the read.
+/// 1. Reads the body when a scan needs it (module table), until [`prefetch_deadline`]: the
+///    whole body, up to the replay limit, for Responses; the first 256 KiB and one byte
+///    otherwise. A body that fails to read is answered with `502 upstream_unreachable`, as
+///    Stargate answers a body read failure during an attempt, and is never placed. When the
+///    request's first-byte deadline passes first, the answer is `504 upstream_timeout`, as for
+///    an upload that stalls during an attempt. A Responses body over the replay limit is
+///    answered with `413 request_too_large`. When only the prefetch's own deadline passes,
+///    nothing is inspected and the request goes on unkeyed. The routing wait budget
+///    (`x-max-wait-ms`) starts after the read.
 /// 2. For Responses, detects stateful requests (D-SG-06) and returns the
-///    `400 stateful_request_unsupported` response to send when the model
-///    refuses them.
-/// 3. For `first-turn-rendezvous`, decides the placement key
-///    ([`placement_key`]), fills `conversation_key` and `continuing_turn` on
-///    the request inputs, and adds `x-stargate-conversation-key` for a `ck1`
-///    key.
+///    `400 stateful_request_unsupported` response to send.
+/// 3. For `first-turn-rendezvous`, decides the placement key ([`placement_key`]), fills
+///    `conversation_key` and `continuing_turn` on the request inputs, and adds
+///    `x-stargate-conversation-key` for a `ck1` key.
 ///
-/// Records the outcome on the current (request) span and in the metrics. An
-/// unscannable body only means no key.
+/// Records the outcome on the current (request) span and in the metrics. An unscannable body
+/// only means no key.
 pub(super) async fn inspect_request_body(
     app: &ProxyAppState,
     request: &mut PreparedProxyRequest,
@@ -561,15 +530,8 @@ pub(super) async fn inspect_request_body(
 ) -> Result<(), Response<Body>> {
     let keyed_algorithm =
         request.lb_resolution.config().algorithm() == LoadBalancerAlgorithm::FirstTurnRendezvous;
-    // D-SG-06 (SRD ING-12): the model's setting, never a per-request override.
-    let refuse_stateful = app
-        .lb_router
-        .stateful_requests(&request.request_inputs.target.model_id)
-        == StatefulRequests::Refuse;
-    // D-SG-06 (SRD ING-12): first-turn-rendezvous also scans, so that it never keys a
-    // stateful request.
-    let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path
-        && (refuse_stateful || keyed_algorithm);
+    // D-SG-06 (SRD ING-12): every Responses request, for every model and load policy.
+    let stateful_check = endpoint.path == OpenAiProxyEndpoint::RESPONSES.path;
     // D-API-02 (SRD ING-11): no `x-input-tokens` and no declared length: the input-token
     // estimate needs the body.
     let estimates_input_tokens =
@@ -584,21 +546,48 @@ pub(super) async fn inspect_request_body(
         .flatten();
     let scans_body = stateful_check || ck1_endpoint.is_some();
     let reads_body = scans_body || estimates_input_tokens;
+    let replay_limit = app.retry.max_replay_body_bytes;
     let span = Span::current();
     if reads_body {
         let (deadline, request_deadline) =
             prefetch_deadline(app, request.request_start, request.first_byte_deadline.at);
-        let outcome = request.replay_body.prefetch(PREFETCH_BYTES, deadline).await;
+        // D-SG-06 (SRD ING-12): the stateful scan needs the whole body; one byte past the
+        // replay limit tells a body over it.
+        let min_bytes = if stateful_check {
+            PREFETCH_BYTES.max(replay_limit.saturating_add(1))
+        } else {
+            PREFETCH_BYTES
+        };
+        // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): a whole Responses body is charged to the
+        // process-wide prefetch budget until the request is placed or ends.
+        let budget = stateful_check.then(|| app.prefetch_budget.as_ref());
+        let outcome = request
+            .replay_body
+            .prefetch_charged(min_bytes, deadline, budget)
+            .await;
         // D-PERF-01 (SRD PER-01): the upload is not charged to the wait for capacity.
         request.wait_budget_start = Instant::now();
+        if outcome == PrefetchOutcome::OverBudget {
+            span.record("request.body_prefetch", prefetch_label(outcome, None));
+            return Err(prefetch_budget_refusal(app, request));
+        }
         let status = match outcome {
+            // D-SG-06, D-SG-17 (SRD ING-12, PER-10): a Responses body over the replay limit
+            // cannot be scanned whole or replayed.
+            PrefetchOutcome::Complete
+                if stateful_check
+                    && (!request.replay_body.prefetch_reached_end()
+                        || request.replay_body.prefetched_len() > replay_limit) =>
+            {
+                Some(StatusCode::PAYLOAD_TOO_LARGE)
+            }
             PrefetchOutcome::Complete => None,
             // D-SG-06 (SRD ING-12): a body that cannot be read is never placed.
             PrefetchOutcome::Failed => Some(StatusCode::BAD_GATEWAY),
             PrefetchOutcome::Incomplete if deadline >= request_deadline => {
                 Some(StatusCode::GATEWAY_TIMEOUT)
             }
-            PrefetchOutcome::Incomplete => None,
+            PrefetchOutcome::Incomplete | PrefetchOutcome::OverBudget => None,
         };
         span.record("request.body_prefetch", prefetch_label(outcome, status));
         if let Some(status) = status {
@@ -626,12 +615,16 @@ pub(super) async fn inspect_request_body(
     }
     let scan_started = Instant::now();
 
-    let mut passed_through = false;
     if stateful_check {
-        let scan = request.replay_body.prefetched().map_or(
-            StatefulScan::Undetermined(Undetermined::BodyUnavailable),
-            stateful::scan_stateful_members,
-        );
+        let scan = match request.replay_body.prefetched_bytes() {
+            None => StatefulScan::Undetermined(Undetermined::BodyUnavailable),
+            Some(body) => {
+                let charge = request.replay_body.take_budget_charge();
+                let (scan, charge) = scan_off_the_workers(body, charge).await;
+                request.replay_body.restore_budget_charge(charge);
+                scan
+            }
+        };
         span.record("request.stateful.member", scan.as_str());
         if let StatefulScan::Undetermined(reason) = scan {
             span.record("request.stateful.undetermined", reason.as_str());
@@ -639,25 +632,35 @@ pub(super) async fn inspect_request_body(
         let target = &request.request_inputs.target;
         match scan {
             StatefulScan::Stateless => {}
-            // D-SG-06, D-SG-11 (SRD ING-12, SEL-15): undetermined is treated as stateless
-            // for keying (module docs, "Undetermined stateful scans").
-            StatefulScan::Undetermined(_) => {
-                record_stateful(app, target, scan.as_str(), "passed_through");
+            // D-SG-06 (SRD ING-12): fails closed: 400 for a body that is not a JSON object,
+            // 408 for one that did not arrive in time (module docs, "Undetermined stateful
+            // scans").
+            StatefulScan::Undetermined(reason) => {
+                record_stateful(app, target, scan.as_str(), "refused");
+                observe_scan_time(app, target, scan_started, &span);
+                let response = stateful::undetermined_refusal(
+                    &request.request_inputs.request_id,
+                    &target.model_id,
+                    reason,
+                );
+                app.metrics
+                    .requests_total(
+                        target.routing_key.as_deref(),
+                        &target.model_id,
+                        "",
+                        response.status().as_str(),
+                    )
+                    .inc();
+                debug!(
+                    request_id = %request.request_inputs.request_id,
+                    routing_key = ?target.routing_key,
+                    model_id = %target.model_id,
+                    reason = reason.as_str(),
+                    "refusing a Responses request whose body could not be checked for stored state"
+                );
+                return Err(response);
             }
-            // D-SG-06 (SRD ING-12): pass through when the model's setting is `pass`
-            // or its pools keep state.
-            StatefulScan::Stateful(member)
-                if !refuse_stateful
-                    || app.pool_features.declares(
-                        &app.state,
-                        target,
-                        Feature::StatefulResponses,
-                    ) =>
-            {
-                record_stateful(app, target, member.as_str(), "passed_through");
-                passed_through = true;
-            }
-            // D-SG-06 (SRD ING-12): refuse before placement.
+            // D-SG-06 (SRD ING-12): always refused before placement; no setting passes it.
             StatefulScan::Stateful(member) => {
                 record_stateful(app, target, member.as_str(), "refused");
                 observe_scan_time(app, target, scan_started, &span);
@@ -671,11 +674,11 @@ pub(super) async fn inspect_request_body(
                     routing_key = ?target.routing_key,
                     model_id = %target.model_id,
                     member = member.as_str(),
-                    "refusing stateful request: no pool keeps state for this model"
+                    "refusing stateful request: this router keeps no conversation state"
                 );
                 return Err(stateful::stateful_request_unsupported(
                     &request.request_inputs.request_id,
-                    &target.model_id,
+                    Some(&target.model_id),
                     member,
                 ));
             }
@@ -683,30 +686,22 @@ pub(super) async fn inspect_request_body(
     }
 
     if keyed_algorithm {
-        let key = if passed_through {
-            // D-SG-06, D-SG-23 (SRD ING-12, MDL-07): a stateful request is never placed
-            // by a key, and it always continues a conversation.
-            PlacementKey::stateful()
-        } else {
-            let upstream_identity = request
-                .upstream_caller
-                .as_ref()
-                .map(crate::auth::upstream::UpstreamCaller::identity);
-            let salt =
-                caller_account_salt(&request.forwarded_headers, upstream_identity.as_deref());
-            let key = placement_key(
-                ck1_endpoint,
-                request.replay_body.prefetched(),
-                &request.forwarded_headers,
-                &request.request_inputs.target.model_id,
-                &salt,
-            );
-            // D-API-02 (SRD ING-11): a key made with a defaulted salt is counted.
-            if key.value.is_some() {
-                app.input_metrics.record_caller_account(&salt);
-            }
-            key
-        };
+        let upstream_identity = request
+            .upstream_caller
+            .as_ref()
+            .map(crate::auth::upstream::UpstreamCaller::identity);
+        let salt = caller_account_salt(&request.forwarded_headers, upstream_identity.as_deref());
+        let key = placement_key(
+            ck1_endpoint,
+            request.replay_body.prefetched(),
+            &request.forwarded_headers,
+            &request.request_inputs.target.model_id,
+            &salt,
+        );
+        // D-API-02 (SRD ING-11): a key made with a defaulted salt is counted.
+        if key.value.is_some() {
+            app.input_metrics.record_caller_account(&salt);
+        }
         apply_placement_key(request, &key);
         record_placement_key(app, &request.request_inputs.target, &key, &span);
     }
@@ -718,8 +713,9 @@ pub(super) async fn inspect_request_body(
 
 // D-API-02 (SRD ING-11): the input-token estimate from the body read before placement.
 /// Replaces a `Pending` input-token count with the estimate from the bytes the prefetch read:
-/// `Body` when they are the whole body, else `BodyPrefix` (the body goes on past the window,
-/// or the rest did not arrive before the prefetch deadline), a lower bound. Forwarded as
+/// `Body` when they are the whole body (always for a Responses body that was read whole for the
+/// stateful scan), else `BodyPrefix` (the body goes on past the window, or the rest did not
+/// arrive before the prefetch deadline), a lower bound. Forwarded as
 /// `x-input-tokens`, counted and recorded on the request span.
 fn estimate_input_tokens_from_body(
     app: &ProxyAppState,
@@ -729,7 +725,9 @@ fn estimate_input_tokens_from_body(
     // The head read so far: kept even when the replay buffer dropped it (a replay limit under
     // the window), so the estimate is never 0 for a body that sent bytes.
     let (bytes, source) = match request.replay_body.prefetched() {
-        Some(head) if head.len() < PREFETCH_BYTES => (head.len(), InputTokensSource::Body),
+        Some(head) if request.replay_body.prefetch_reached_end() => {
+            (head.len(), InputTokensSource::Body)
+        }
         _ => (
             request.replay_body.prefetched_len(),
             InputTokensSource::BodyPrefix,
@@ -771,7 +769,98 @@ fn prefetch_label(outcome: PrefetchOutcome, status: Option<StatusCode>) -> &'sta
         (PrefetchOutcome::Failed, _) => "failed",
         (PrefetchOutcome::Incomplete, Some(_)) => "request_deadline",
         (PrefetchOutcome::Incomplete, None) => "prefetch_deadline",
+        (PrefetchOutcome::OverBudget, _) => "over_budget",
     }
+}
+
+/// Largest body the stateful scan reads on the async worker; a longer one is scanned on the
+/// blocking pool (D-PERF-01). At the measured worst case (about 2.3 ms per MiB, `stateful`)
+/// 256 KiB is about 0.6 ms.
+pub(super) const INLINE_SCAN_MAX_BYTES: usize = 256 * 1024;
+
+/// Off-worker scans that may run at once: the available parallelism (at least 1), so whole-body
+/// scans never take more cores than the host has, nor crowd the blocking pool that other
+/// `spawn_blocking` users (such as the issuer registry's key reload) share. Waiting for a slot
+/// is short (at worst about 2.3 ms per MiB per scan ahead), and the bytes waiting are already
+/// bounded by the prefetch budget.
+fn off_worker_scan_slots() -> Arc<Semaphore> {
+    static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(SLOTS.get_or_init(|| {
+        let slots = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        Arc::new(Semaphore::new(slots))
+    }))
+}
+
+// D-SG-06, D-PERF-01 (SRD ING-12, PER-01): a long body is scanned off the async workers, so
+// other requests' streams on the same worker do not stall behind it.
+// D-SG-17 (SRD OVL-06): the request's budget charge moves with the body into the blocking task,
+// so the bytes stay charged until the scan ends, even when the request is reset meanwhile.
+/// [`stateful::scan_stateful_members`] of `body`: inline up to [`INLINE_SCAN_MAX_BYTES`],
+/// else on tokio's blocking pool, at most [`off_worker_scan_slots`] at once. Returns the scan
+/// and `charge`, which the blocking task holds while it holds the body. A panic in the scan is
+/// resumed here, as inline; a task cancelled by runtime shutdown fails closed
+/// (`body_unavailable`).
+async fn scan_off_the_workers(
+    body: axum::body::Bytes,
+    charge: BudgetCharge,
+) -> (StatefulScan, BudgetCharge) {
+    if body.len() <= INLINE_SCAN_MAX_BYTES {
+        return (stateful::scan_stateful_members(&body), charge);
+    }
+    let Ok(slot) = off_worker_scan_slots().acquire_owned().await else {
+        return (
+            StatefulScan::Undetermined(Undetermined::BodyUnavailable),
+            charge,
+        );
+    };
+    let scan = tokio::task::spawn_blocking(move || {
+        let scan = stateful::scan_stateful_members(&body);
+        drop(body);
+        drop(slot);
+        (scan, charge)
+    })
+    .await;
+    match scan {
+        Ok(result) => result,
+        Err(error) => match error.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            // Cancelled (runtime shutdown): the charge went with the task; fail closed.
+            Err(_) => (
+                StatefulScan::Undetermined(Undetermined::BodyUnavailable),
+                BudgetCharge::default(),
+            ),
+        },
+    }
+}
+
+// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): Stargate's own limit: 503 stargate_overloaded.
+/// The refusal of a request whose body did not fit the process-wide prefetch budget
+/// (`prefetch_budget`): `503 stargate_overloaded` with `Retry-After`, counted in
+/// `stargate_prefetch_budget_refusals_total` and in the request counter.
+fn prefetch_budget_refusal(app: &ProxyAppState, request: &PreparedProxyRequest) -> Response<Body> {
+    let target = &request.request_inputs.target;
+    app.metrics.prefetch_budget_refusals_total().inc();
+    app.metrics
+        .requests_total(target.routing_key.as_deref(), &target.model_id, "", "503")
+        .inc();
+    tracing::warn!(
+        request_id = %request.request_inputs.request_id,
+        model_id = %target.model_id,
+        budget_bytes = app.prefetch_budget.bytes(),
+        available_bytes = app.prefetch_budget.available(),
+        "refusing a request: the budget for bodies held before placement is exhausted"
+    );
+    let error = l2_error_response(
+        ErrorCode::StargateOverloaded,
+        Some(&request.request_inputs.request_id),
+        Some(&target.model_id),
+        Some("The router holds too many request bodies; retry later."),
+        Some(BUDGET_EXHAUSTED_RETRY_AFTER_MS),
+    );
+    let mut response = Response::new(Body::from(error.body));
+    *response.status_mut() = error.status;
+    *response.headers_mut() = error.headers;
+    response
 }
 
 /// Fills the load balancer inputs and the pool header from `key`.

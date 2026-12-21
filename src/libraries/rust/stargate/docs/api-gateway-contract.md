@@ -69,28 +69,50 @@ services. Those are not gateway APIs.
 
 ## Model Discovery
 
-Call `StargateModelDiscovery/ListModels`, or use the HTTP mirror on the
-`stargate-proxy` Service:
+Call `StargateModelDiscovery/ListModels`, or use the HTTP listing on the
+`stargate-proxy` Service (Single Provider Gateway SDD, D-API-07):
 
 ```text
 GET /v1/models
+GET /v1/models/{id}
 ```
 
-The HTTP mirror accepts an optional repeatable `model_ids` filter:
+The HTTP listing names the routable models: models with at least one pool
+that has a ready backend, is in the caller's routing scope (`x-routing-scope`,
+trusted only from the authenticated gateway, when Stargate runs with
+`--enforce-routing-scope`), and is not past its drain deadline. The routing
+key is the request's `x-routing-key`; without one, models served without a
+routing key are listed. IDs are in ascending order.
+
+The default is the OpenAI format. It also carries `model_ids`, the same IDs,
+for callers of the earlier HTTP mirror:
+
+```json
+{"object":"list","data":[{"id":"model-a","object":"model","created":0,"owned_by":"nvidia"}],"model_ids":["model-a"]}
+```
+
+With an `anthropic-version` header the answer is the Anthropic format, paged
+with `limit` (1 to 1000, default 20), `after_id` and `before_id` (not both):
+
+```json
+{"data":[{"type":"model","id":"model-a","display_name":"model-a","created_at":"1970-01-01T00:00:00Z"}],"has_more":false,"first_id":"model-a","last_id":"model-a"}
+```
+
+`GET /v1/models/{id}` returns one model object in the same format, or `404`
+with `x-stargate-error-code: model_not_routable` when the model is not
+routable in the caller's key and scope. Stargate does not know when a model
+was published, so `created` and `created_at` are the Unix epoch.
+
+The HTTP listing also accepts the earlier optional repeatable `model_ids`
+filter:
 
 | Query parameter | Meaning |
 | --- | --- |
 | `model_ids` | Optional repeatable model filter, for example `?model_ids=a&model_ids=b`. |
 
-The HTTP response is JSON with the same shape as the gRPC response:
+An empty `model_ids` value returns HTTP `400`.
 
-```json
-{"model_ids":["model-a","model-b"]}
-```
-
-An empty `model_ids` value returns HTTP `400`. The HTTP path uses the same
-model-id normalization and local routing-state lookup as gRPC, with an
-unscoped model lookup.
+The gRPC `ListModels` call is unchanged:
 
 Request:
 
@@ -230,23 +252,47 @@ Internal headers:
 
 Body rules:
 
-- Stargate never rewrites a body. It reads the first 256 KiB of a body before
-  placement only for models routed by `first-turn-rendezvous` (chat
-  completions, completions and Responses, to compute the conversation key) and
-  for `/v1/responses` on models set to `"stateful_requests": "refuse"`. Every
-  other body is opaque bytes, streamed as it arrives. Stargate waits at most
-  10 s from the request's arrival for that read; a body that has not covered
-  the 256 KiB (or ended) by then is placed without inspection and streams as
-  it arrives.
-- Stargate keeps no conversation state. For a model set to
-  `"stateful_requests": "refuse"` (L2 models), a `/v1/responses` body with a
-  top-level `previous_response_id` or `conversation` (other than `null` or
-  `""`) is refused with `400 stateful_request_unsupported` before any pool
-  sees it, unless the model's pools declare the `stateful_responses` feature.
-  `"store": true` alone is not stateful. Only the first 256 KiB are read: a
-  stateful member after them is not detected. With the default `pass`, such
-  requests are forwarded as before. Stargate routes no read of a stored
-  response (`GET /v1/responses/{id}` gets `404`).
+- Stargate never rewrites a body. It reads every `/v1/responses` body whole
+  before placement (up to the 64 MiB replay limit), and the first 256 KiB of
+  chat completions and completions bodies for models routed by
+  `first-turn-rendezvous` (to compute the conversation key). Every other body
+  is opaque bytes, streamed as it arrives. Stargate waits at most 10 s from
+  the request's arrival for that read. A chat or completions body that has
+  not covered the 256 KiB (or ended) by then is placed without inspection and
+  streams as it arrives; a `/v1/responses` body that has not ended gets
+  `408 request_body_timeout` and is never placed.
+- Stargate keeps no conversation state. For every model, a `/v1/responses`
+  body with a top-level `previous_response_id` or `conversation` (other than
+  `null` or `""`) is refused with `400 stateful_request_unsupported` before
+  any pool sees it, wherever the member is in the body. `"store": true` alone
+  is not stateful. A `/v1/responses` body over the replay limit
+  (`--proxy-max-replay-body-bytes`, default 64 MiB) gets
+  `413 request_too_large`. A body that cannot be checked fails closed: it
+  gets `400 invalid_request` when it is not exactly one JSON object
+  (see the list below), and `408 request_body_timeout` when it is still
+  arriving at the 10 s prefetch deadline.
+- A `/v1/responses` body is refused with `400 invalid_request` when Stargate's
+  strict JSON reader (serde_json) rejects it, even if an engine would accept
+  it: not a JSON object (an array, a string, an empty body); a UTF-8 byte
+  order mark or a non-UTF-8 body (UTF-16, compressed); invalid JSON or a
+  truncated body; anything but whitespace after the top-level object (for
+  example a second object); a lone surrogate escape (`"\ud800"`); `NaN`,
+  `Infinity` or a number outside the 64-bit float range (`1e400`); nesting
+  deeper than 128 levels. Only the part before the first stateful member is
+  read, so such a defect after it gets `400 stateful_request_unsupported`.
+- `/v1/responses` bodies held before placement share a process-wide budget
+  (`--proxy-prefetch-body-budget-bytes`, env
+  `STARGATE_PROXY_PREFETCH_BODY_BUDGET_BYTES`, default 1 GiB, at least
+  `--proxy-max-replay-body-bytes`). A body is charged from its declared
+  `content-length` before it is read (chunked bodies as they arrive) until the
+  request is placed or ends. A request whose body does not fit gets
+  `503 stargate_overloaded` with `Retry-After: 1`. The budget does not cover
+  the replay buffer that keeps a body for retries after the first attempt;
+  that is bounded per request by the replay limit. `GET`, `DELETE` and
+  `POST /v1/responses/{id}` (and paths below it, such as `/cancel`) are
+  refused with `400 stateful_request_unsupported` and never reach a pool. The
+  earlier `"stateful_requests"` model setting has no effect; configurations
+  that still set it load with a warning.
 - Pylon validates tunneled bodies.
 - Use `content-type: application/json` for JSON bodies.
 - `/v1/chat/completions` and `/v1/responses` must be valid JSON with
@@ -270,21 +316,39 @@ Every error that Stargate or Pylon generates carries
 server and is relayed unchanged, including after Stargate exhausts its
 retries.
 
+On `/v1/messages`, an error Stargate generates (and a pool refusal that
+carries the L2 error object) has the Anthropic error body instead of the
+OpenAI one, with the same fields inside the error object:
+
+```json
+{"type":"error","error":{"type":"overloaded_error","message":"...","code":"overloaded_error","origin":"l2","model":"model-a"},"request_id":"..."}
+```
+
+`code` is the `x-stargate-error-code` value, `origin` is `l2` or `engine`,
+and `model` is present on capacity refusals. `type` is the Anthropic error
+type for the status (`invalid_request_error`, `not_found_error`,
+`request_too_large`, `overloaded_error`, `timeout_error`, `api_error`).
+Status and headers are unchanged. An engine's own error body is relayed
+unchanged. Upstream authentication refusals keep their empty body.
+
 Common errors:
 
 | Status | `x-stargate-error-code` | Meaning | Gateway behavior |
 | --- | --- | --- | --- |
-| `400` | `invalid_request` | Missing/invalid contract input, or a body Pylon rejects. | Do not retry unchanged. |
+| `400` | `invalid_request` | Missing/invalid contract input, a body Pylon rejects, or a `/v1/responses` body that is not a JSON object or is invalid JSON. | Do not retry unchanged. |
 | `400` | routing expression class | Invalid `x-routing-method`. | Do not retry unchanged. |
-| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id` or `conversation`) for a model set to `"stateful_requests": "refuse"` whose pools keep none. The body is an OpenAI error object with `origin`, `request_id` and `model`. | Do not retry unchanged. |
+| `400` | `stateful_request_unsupported` | A Responses request that needs stored state (`previous_response_id` or `conversation`), or `GET`, `DELETE` or `POST /v1/responses/{id}` (and paths below it). The body is an OpenAI error object with `origin`, `request_id` and, when known, `model`. | Do not retry unchanged. |
+| `404` | `model_not_routable` | `GET /v1/models/{id}` for a model that is not routable in the caller's routing key and scope. | Do not retry unchanged. |
 | `404` | `no_eligible_candidates` | Unknown or unregistered local target. | Retry only when a recent discovery response may have raced a local route change. |
-| `413` | `request_too_large` | Replay body too large. | Do not retry unchanged. |
+| `408` | `request_body_timeout` | A `/v1/responses` body did not arrive whole within 10 s of the request, so it could not be checked for stored state; never placed. | Retry once the upload can complete faster. |
+| `413` | `request_too_large` | Replay body too large: a declared length over the replay limit, or a `/v1/responses` body that goes past it. | Do not retry unchanged. |
 | `500` | `internal_error` | Stargate could not build the response. | Treat as serving failure. |
 | `502` | `upstream_unreachable` | Tunnel or transport failure, or the request body failed to read (for example the client aborted the upload). A body that fails while Stargate reads it before placement is answered without reaching a backend. | Treat as serving failure. |
 | `503` | `no_available_backend` | No backend could take the request. | Treat as serving failure. |
 | `503` | `no_ready_backends` | Known target with no ready backend: inactive, recently deregistered, or every backend failed this request. Carries `Retry-After`. | Retryable. Relay `Retry-After`. |
 | `503` | `drains_not_synced` | Top-down drains are on and this replica has not yet read the drain ConfigMaps and applied them to its pools (it is also not ready), so it places no request. Carries `Retry-After: 5`. | Retryable, on another replica or later. Relay `Retry-After`. |
 | `503` | `overloaded_error` | Capacity or admission rejection. | Treat as serving failure. |
+| `503` | `stargate_overloaded` | Stargate's own limit: the budget for `/v1/responses` bodies held before placement (`--proxy-prefetch-body-budget-bytes`) is exhausted. Carries `Retry-After`. | Retryable after `Retry-After`, on this or another replica. |
 | `503` | `local_connect_failure` | Pylon could not connect to its model server. | Treat as serving failure. |
 | `503` | `model_generation_unavailable` | Pylon has not admitted the model generation. | Treat as serving failure. |
 | `504` | `upstream_timeout` | The request was sent, but Pylon sent no response headers before `--quic-request-timeout-ms`. A timeout while opening the tunnel stream returns `502`. A body that Stargate reads before placement and that does not arrive within `--quic-request-timeout-ms` of the request gets the same `504` without reaching a backend. | Treat as serving failure. |

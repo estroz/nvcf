@@ -32,6 +32,7 @@ use crate::metrics::StargateMetrics;
 use crate::routing_state::StargateState;
 use crate::tunnel::{QuicHttpProxy, QuicTunnelConfig};
 
+mod anthropic_error;
 mod attempt;
 mod body_inspection;
 #[cfg(test)]
@@ -39,7 +40,9 @@ mod body_inspection_tests;
 mod deadline;
 mod diagnostics;
 mod inputs;
+mod models;
 mod penalty;
+mod prefetch_budget;
 mod request;
 #[cfg(test)]
 mod reservation_tests;
@@ -56,11 +59,12 @@ mod upstream;
 pub(crate) use body_inspection::DEFAULT_PREFETCH_TIMEOUT;
 use body_inspection::inspect_request_body;
 pub(crate) use diagnostics::DebugConfig;
-use diagnostics::http_list_models;
 // D-API-06 (SRD OBS-05, SEC-L2-09): served by `operator_api` on the restricted listener only.
 pub(crate) use diagnostics::debug_state;
 pub(crate) use inputs::{RequestInputMetrics, request_id_for_refusal};
 pub(crate) use penalty::ReplicaPenalties;
+pub use prefetch_budget::DEFAULT_PREFETCH_BODY_BUDGET_BYTES;
+pub(crate) use prefetch_budget::PrefetchBudget;
 use request::{
     parse_proxy_request_inputs, reject_invalid_routing_algorithm,
     validate_load_balancer_request_requirements,
@@ -120,6 +124,11 @@ fn bare_status_error_code(status: StatusCode) -> &'static str {
         _ => "internal_error",
     }
 }
+
+/// `GET`, `DELETE` and `POST /v1/responses/{id}`, and the routes below a stored response (for
+/// example `/v1/responses/{id}/input_items` and `/v1/responses/{id}/cancel`); `{*id}` also
+/// matches IDs with slashes.
+const STORED_RESPONSE_PATH: &str = "/v1/responses/{*id}";
 
 #[derive(Clone, Copy)]
 struct OpenAiProxyEndpoint {
@@ -222,14 +231,13 @@ pub struct ProxyAppState {
     pub lb_router: Arc<LoadBalancerRouter>,
     pub(crate) dynamic_config: Arc<DynamicConfigCache>,
     pub metrics: Arc<StargateMetrics>,
-    // D-SG-24 (SRD BKD-05, BKD-07): the feature seam, see `stateful::PoolFeatures`.
-    /// Optimization features the model's pools declare. Default
-    /// (production): none, until pools announce features.
-    pub(crate) pool_features: stateful::PoolFeatures,
     /// D-PERF-01 (SRD PER-01): longest wait for the start of a body that is
     /// read before placement (`body_inspection`); then the request is placed
     /// without inspecting it. Default `body_inspection::DEFAULT_PREFETCH_TIMEOUT`.
     pub(crate) prefetch_timeout: std::time::Duration,
+    /// D-SG-06, D-SG-17 (SRD ING-12, OVL-06): the process-wide budget for bodies read whole
+    /// before placement (`prefetch_budget`), sized by `ProxyRetryConfig::prefetch_body_budget_bytes`.
+    pub(crate) prefetch_budget: Arc<PrefetchBudget>,
     pub routing_reservation_ttl_min: std::time::Duration,
     pub routing_reservation_ttl_max: std::time::Duration,
     pub retry: ProxyRetryConfig,
@@ -254,7 +262,9 @@ pub fn make_router(app: ProxyAppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/v1/models", get(http_list_models))
+        // D-API-07 (SRD ING-14, ING-15): the routable models, OpenAI or Anthropic format.
+        .route("/v1/models", get(models::list_models))
+        .route("/v1/models/{*id}", get(models::get_model))
         .route(
             OpenAiProxyEndpoint::CHAT_COMPLETIONS.path,
             post(|State(app), req| {
@@ -264,6 +274,14 @@ pub fn make_router(app: ProxyAppState) -> Router {
         .route(
             OpenAiProxyEndpoint::RESPONSES.path,
             post(|State(app), req| proxy_openai_request(app, req, OpenAiProxyEndpoint::RESPONSES)),
+        )
+        // D-API-01, D-SG-06 (SRD ING-01, ING-12): stored responses (read, delete, cancel), routed
+        // only to refuse them with 400 stateful_request_unsupported instead of an empty 404.
+        .route(
+            STORED_RESPONSE_PATH,
+            get(stateful::refuse_stored_response)
+                .delete(stateful::refuse_stored_response)
+                .post(stateful::refuse_stored_response),
         )
         // D-API-01 (SRD ING-01): POST /v1/completions.
         .route(
@@ -301,6 +319,10 @@ async fn proxy_openai_request(
     // D-SG-02 (SRD ING-04): the caller's request ID, or a UUIDv7, before anything logs or
     // forwards the request; echoed on whatever response this request gets.
     let request_id = inputs::ensure_request_id(&mut parts.headers, &app.input_metrics);
+    // D-API-03 (SRD ING-07): the model named in an Anthropic capacity refusal.
+    let anthropic_model = (endpoint.path == OpenAiProxyEndpoint::MESSAGES.path)
+        .then(|| request_model(&parts.headers))
+        .flatten();
     let (body, unread_body) = track_unread_body(body);
     let span = proxy_openai_request_span(&parts.headers);
     span.record("request.id", request_id.to_str().unwrap_or_default());
@@ -336,8 +358,27 @@ async fn proxy_openai_request(
     }
     .instrument(span)
     .await;
+    // D-API-03 (SRD ING-06): L2-generated errors on the Anthropic endpoint get the Anthropic body.
+    if endpoint.path == OpenAiProxyEndpoint::MESSAGES.path {
+        response = anthropic_error::to_anthropic_error(
+            response,
+            request_id.to_str().unwrap_or_default(),
+            anthropic_model.as_deref(),
+        )
+        .await;
+    }
     inputs::echo_request_id(&mut response, &request_id);
     response
+}
+
+/// The request's `x-model` value, trimmed, when it is a usable string.
+fn request_model(headers: &axum::http::HeaderMap) -> Option<String> {
+    headers
+        .get(stargate_protocol::tunnel_contract::HEADER_MODEL)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned)
 }
 
 /// Whether drains are on and the drain set is not enforced yet: not read, or read but not yet
@@ -582,8 +623,10 @@ pub(crate) mod test_support {
                 LoadBalancerRouter::from_config(&lb_config)
                     .expect("load balancer should initialize"),
             ),
-            pool_features: Default::default(),
             prefetch_timeout: super::body_inspection::DEFAULT_PREFETCH_TIMEOUT,
+            prefetch_budget: Arc::new(super::PrefetchBudget::new(
+                super::DEFAULT_PREFETCH_BODY_BUDGET_BYTES,
+            )),
             routing_reservation_ttl_min: std::time::Duration::from_millis(1),
             routing_reservation_ttl_max: std::time::Duration::from_millis(1000),
             retry: ProxyRetryConfig::default(),

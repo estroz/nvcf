@@ -22,7 +22,7 @@ use super::{
     LoadBalancerAlgorithm, LoadBalancerAlgorithmConfig, LoadBalancerAlgorithmOverride,
     LoadBalancerCandidateChoice, LoadBalancerConfig, LoadBalancerContext, LoadBalancerDecision,
     LoadBalancerModelConfig, LoadBalancerRequest, LoadBalancerRoutingAlgorithmError,
-    LoadBalancerTargetState, RequestTimeDefaults, StatefulRequests,
+    LoadBalancerTargetState, RequestTimeDefaults,
 };
 
 #[cfg(test)]
@@ -126,12 +126,6 @@ impl LoadBalancerRouter {
                 anyhow::bail!(
                     "request_algorithms key {algorithm} does not match configured algorithm {}",
                     algorithm_config.algorithm()
-                );
-            }
-            // D-SG-06 (SRD ING-12): a model setting, so an override cannot drop it.
-            if algorithm_config.stateful_requests != StatefulRequests::Pass {
-                anyhow::bail!(
-                    "request_algorithms entry {algorithm} sets stateful_requests; it is a model setting, set it on the model's configuration"
                 );
             }
             // D-SG-03 (SRD ING-09): model settings too.
@@ -251,14 +245,6 @@ impl LoadBalancerRouter {
 
     pub fn algorithm_config(&self, model_id: &str) -> &LoadBalancerAlgorithmConfig {
         self.algorithm_config_set(model_id).configured.config()
-    }
-
-    // D-SG-06 (SRD ING-12): the model's setting, whatever the request's algorithm.
-    /// The model's stateful request setting, from its configured algorithm
-    /// (`pass` for models without a configuration). Per-request algorithm
-    /// overrides and routing expressions do not change it.
-    pub fn stateful_requests(&self, model_id: &str) -> StatefulRequests {
-        self.algorithm_config(model_id).stateful_requests
     }
 
     // D-SG-03 (SRD ING-09): the model's defaults, whatever the request's algorithm.

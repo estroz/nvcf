@@ -139,8 +139,8 @@ define_stargate_metrics! {
         pool_withdraw_refusals_total("pool_withdraw_refusals_total", "Pool announcements and registrations refused by a withdrawal tombstone, by reason", ["reason"]);
         // D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): bounded labels only, see body_inspection.
         conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source, ck1 result and turn", ["routing_key", "model", "source", "result", "turn"]);
-        // D-SG-06 (SRD ING-12): stateful Responses requests by member and action.
-        stateful_requests_total("stateful_requests_total", "Responses requests with a stateful top-level member, or whose stateful scan was undetermined, by member and action", ["routing_key", "model", "member", "action"]);
+        // D-SG-06 (SRD ING-12): stateful requests by member and action.
+        stateful_requests_total("stateful_requests_total", "Requests that need stored state (a stateful top-level member of a Responses body, or a stored-response route), or whose stateful scan was undetermined, by member and action", ["routing_key", "model", "member", "action"]);
         // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): WatchStargates admission, bounded labels.
         watch_stargates_streams_total("watch_stargates_streams_total", "WatchStargates streams accepted, by list view and how the caller authenticated", ["view", "auth"]);
         watch_stargates_refusals_total("watch_stargates_refusals_total", "WatchStargates requests refused, by reason", ["reason"]);
@@ -149,6 +149,9 @@ define_stargate_metrics! {
         // D-SG-15 (SRD SEL-11): the first step of outlier ejection, see `http_proxy::penalty`.
         proxy_replica_penalties_total("proxy_replica_penalties_total", "Proxy replicas penalised for a window after a replica-level refusal, by model and retry reason", ["model", "reason"]);
         // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
+        // D-SG-06, D-SG-17 (SRD ING-12, OVL-06): requests refused because the bodies held whole
+        // before placement reached the process-wide budget.
+        prefetch_budget_refusals_total("prefetch_budget_refusals_total", "Requests answered 503 stargate_overloaded because the process-wide budget for bodies read whole before placement was exhausted", []);
         l2_drain_gate_refusals_total("l2_drain_gate_refusals_total", "Inference requests answered 503 drains_not_synced because the drain set was not yet read and applied to every pool", []);
         // D-SEC-06 (SRD PSA-04, PSA-12): audit events by sink and result; drops are counted here.
         l2_audit_events_total("l2_audit_events_total", "Audit events (CloudEvents) by sink (log, http) and result (emitted, delivered, dropped_queue_full, dropped_sink_error)", ["sink", "result"]);
@@ -158,8 +161,10 @@ define_stargate_metrics! {
         proxy_duration_seconds("proxy_duration_seconds", "Time to first byte from upstream", ["routing_key", "model", "inference_server_id"], [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0]);
         routing_duration_seconds("routing_duration_seconds", "Time spent selecting an inference server", ["routing_key", "model"], [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0]);
         routing_reservation_ttl_seconds("routing_reservation_ttl_seconds", "Soft TTL assigned to each routing reservation at dispatch; once that long has passed after the request is sent, a registration update from its backend ends it", ["routing_key", "model"], [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0]);
-        // D-PERF-01 (SRD PER-01): the first-turn parse budget is 0.1 ms at p99.
-        request_body_scan_seconds("request_body_scan_seconds", "Time spent scanning a request body before placement (stateful detection and conversation key), excluding the wait for the body bytes", ["model"], [0.000_005, 0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01]);
+        // D-PERF-01 (SRD PER-01): the first-turn parse budget is 0.1 ms at p99. D-SG-06 (SRD ING-12):
+        // whole Responses bodies scan at up to about 2.3 ms per MiB, hence the buckets up to
+        // 0.25 s.
+        request_body_scan_seconds("request_body_scan_seconds", "Time spent scanning a request body before placement (stateful detection and conversation key), excluding the wait for the body bytes", ["model"], [0.000_005, 0.000_01, 0.000_025, 0.000_05, 0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25]);
     }
     gauges {
         active_inference_servers("active_inference_servers", "Active inference servers available for a routing target", ["routing_key", "model"]);
@@ -266,6 +271,7 @@ impl StargateMetrics {
         metrics.set_l2_pools_draining(0);
         metrics.set_l2_models_without_capacity(0);
         metrics.l2_drain_gate_refusals_total().inc_by(0);
+        metrics.prefetch_budget_refusals_total().inc_by(0);
         metrics.set_proxy_penalised_replicas(0);
         for algorithm in crate::load_balancer::LoadBalancerAlgorithm::ALL {
             for cache in crate::load_balancer::dynamic_config::Outcome::ALL {
@@ -338,6 +344,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, proxy_replica_penalties_total(model: &str, reason: &str) => [model, reason];
         GenericCounter<AtomicU64>, l2_drain_gate_refusals_total() => [];
         GenericCounter<AtomicU64>, l2_audit_events_total(sink: &str, result: &str) => [sink, result];
+        GenericCounter<AtomicU64>, prefetch_budget_refusals_total() => [];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];

@@ -83,7 +83,9 @@ pub mod telemetry {
 }
 
 pub mod proxy {
-    pub use crate::http_proxy::{ProxyRetryConfig, ProxyTransportConfig};
+    pub use crate::http_proxy::{
+        DEFAULT_PREFETCH_BODY_BUDGET_BYTES, ProxyRetryConfig, ProxyTransportConfig,
+    };
     pub use crate::tunnel::{PoolControlConfig, QuicTunnelConfig, ReverseTunnelLiveness};
 }
 

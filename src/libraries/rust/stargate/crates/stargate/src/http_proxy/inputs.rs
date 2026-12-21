@@ -250,7 +250,7 @@ impl InputTokensSource {
 /// The salt of a request's conversation key (SDD D-SG-11 `k1`, D-API-02).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CallerAccountSalt<'a> {
-    /// The caller's `x-caller-account`, as the `ck1` spec defines it.
+    /// The caller's `x-caller-account`, as the `ck2` spec defines it (and `sk1`, as raw bytes).
     Header,
     /// No `x-caller-account`: the authenticated upstream identity,
     /// `<cluster>/<namespace>/<service account>` (`auth::upstream::UpstreamCaller::identity`).

@@ -32,17 +32,18 @@ pub struct LoadBalancerRequest<'a> {
     /// `first-turn-rendezvous` reads it as the last-pool hint (D-SG-12 step 1).
     pub last_cluster: Option<&'a LastClusterHint>,
     /// D-SG-12 (SRD SEL-15): the conversation key that placement ranks on
-    /// (`ck1` of D-SG-11, an XXH3-64 of the first turn), when the request has
-    /// one; without one, the caller's session key as a 64-bit placement key
-    /// (D-SG-32). `None` means no key:
+    /// (`ck2` of D-SG-11, an XXH3-64 of the leading run), when the request has
+    /// one; without one, the caller's session key as the 64-bit `sk1`
+    /// placement key (D-SG-31, D-SG-32). `None` means no key:
     /// `first-turn-rendezvous` then uses its fallback algorithm. Other
     /// algorithms ignore it. The key is computed outside the load balancer
     /// (`http_proxy::body_inspection`); this field only carries it.
     pub conversation_key: Option<u64>,
     /// D-SG-12, D-SG-23 (SRD SEL-05): true when the request continues a
-    /// conversation: the `ck1` turn flag (pool-link `conversation_key::Turn`)
-    /// is `Continuing`, because the element after the first user message is
-    /// an assistant or tool message or a non-message Responses item. A
+    /// conversation: the `ck2` turn flag (pool-link `conversation_key::Turn`)
+    /// is `Continuing`, because the element after the leading run of system,
+    /// developer and user messages is an assistant, tool or function message
+    /// or a non-message Responses item. A
     /// continuing turn stays on the first pool of its key's order that is
     /// not hard-full; a new
     /// conversation also needs open admission and load within the bound.

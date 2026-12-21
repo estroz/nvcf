@@ -138,7 +138,7 @@ define_stargate_metrics! {
         // D-PRL-02 (SRD PRL-02, DSC-07): announcements and registrations the withdrawal fence refused.
         pool_withdraw_refusals_total("pool_withdraw_refusals_total", "Pool announcements and registrations refused by a withdrawal tombstone, by reason", ["reason"]);
         // D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): bounded labels only, see body_inspection.
-        conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source, ck1 result and turn", ["routing_key", "model", "source", "result", "turn"]);
+        conversation_keys_total("conversation_keys_total", "Placement keys decided for first-turn-rendezvous requests by key source (ck2, sk1 or none), ck2 result and turn", ["routing_key", "model", "source", "result", "turn"]);
         // D-SG-06 (SRD ING-12): stateful requests by member and action.
         stateful_requests_total("stateful_requests_total", "Requests that need stored state (a stateful top-level member of a Responses body, or a stored-response route), or whose stateful scan was undetermined, by member and action", ["routing_key", "model", "member", "action"]);
         // D-DSC-01 (SRD DSC-10), D-SG-17 (SRD OVL-06): WatchStargates admission, bounded labels.

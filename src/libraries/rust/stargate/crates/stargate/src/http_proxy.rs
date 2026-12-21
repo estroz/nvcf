@@ -145,7 +145,7 @@ impl OpenAiProxyEndpoint {
         path: "/v1/responses",
         name: "responses",
     };
-    // D-API-01 (SRD ING-01): the completions route, keyed by ck1 like chat and Responses.
+    // D-API-01 (SRD ING-01): the completions route, keyed by ck2 like chat, Responses and Messages.
     const COMPLETIONS: Self = Self {
         path: "/v1/completions",
         name: "completions",

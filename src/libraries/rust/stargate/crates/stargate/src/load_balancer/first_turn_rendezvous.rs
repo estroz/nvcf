@@ -34,7 +34,8 @@
 //!    rendezvous hashing on `LoadBalancerRequest::conversation_key`, with the
 //!    same scorer and hash layout as `pulsar`. The proxy fills the key and
 //!    `continuing_turn` before placement (`http_proxy::body_inspection`):
-//!    the request's `ck1` key, else its caller session key (D-SG-32).
+//!    the request's `ck2` key, else `sk1` of its caller session key
+//!    (D-SG-31, D-SG-32).
 //!    - A continuing turn takes the first pool in that order that is not
 //!      hard-full and not past its drain deadline. Draining pools stay
 //!      eligible until the deadline (D-SG-23).
@@ -139,7 +140,7 @@
 //! continuing-turn and hint rules.
 //!
 //! Design note: only this algorithm reads the turn (`continuing_turn` comes from
-//! the `ck1` scan, which runs for `first-turn-rendezvous` only). With another
+//! the `ck2` scan, which runs for `first-turn-rendezvous` only). With another
 //! algorithm, and for requests whose turn is unknown (no key, or a session key
 //! only), a request counts as a new conversation, so a draining pool gets none
 //! of them, continuing turns included: they move to another pool at once and

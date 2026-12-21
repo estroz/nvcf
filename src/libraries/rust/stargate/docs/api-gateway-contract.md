@@ -229,7 +229,7 @@ Internal headers:
 - `x-stargate-expected-queue-ms`: Stargate-to-pylon only. Stargate strips
   caller values; pylon strips it before upstream forwarding.
 - `x-stargate-conversation-key`: Stargate-to-pool only. The conversation key,
-  `ck1:` and 16 hex digits, sent when the model uses `first-turn-rendezvous`
+  `ck2:` and 16 hex digits, sent when the model uses `first-turn-rendezvous`
   and the request has a key. Stargate strips caller values; the pool proxy
   strips it before the engine.
 - `x-dynamo-request-priority` and `x-dynamo-request-strict-priority`:

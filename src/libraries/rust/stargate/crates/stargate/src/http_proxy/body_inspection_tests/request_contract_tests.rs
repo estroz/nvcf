@@ -327,8 +327,8 @@ async fn a_malformed_input_tokens_value_is_refused_before_routing() {
     fleet.shutdown().await;
 }
 
-/// The `ck1` header value pool-link's spec gives `body` with `salt`.
-fn expected_ck1(body: &str, salt: &str, model: &str) -> HeaderValue {
+/// The `ck2` header value pool-link's spec gives `body` with `salt`.
+fn expected_ck2(body: &str, salt: &str, model: &str) -> HeaderValue {
     dynamo_pool_link::conversation_key::scan(
         Endpoint::ChatCompletions,
         body.as_bytes(),
@@ -382,7 +382,7 @@ async fn the_conversation_key_salt_defaults_to_the_upstream_identity() {
         let received = fleet.last_received(&sent.pool());
         assert_eq!(
             received.conversation_keys(),
-            [&expected_ck1(&body, expected_salt, KEYED)],
+            [&expected_ck2(&body, expected_salt, KEYED)],
             "{salt}"
         );
         assert_eq!(
@@ -407,8 +407,8 @@ async fn the_conversation_key_salt_defaults_to_the_upstream_identity() {
         1
     );
     assert_ne!(
-        expected_ck1(&body, &identity, KEYED),
-        expected_ck1(&body, "", KEYED),
+        expected_ck2(&body, &identity, KEYED),
+        expected_ck2(&body, "", KEYED),
         "the identity changes the key"
     );
     fleet.shutdown().await;

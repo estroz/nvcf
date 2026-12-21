@@ -243,7 +243,7 @@ header-based session router (vLLM production-stack's session router, Dynamo's
    session headers Dynamo recognises (`x-claude-code-session-id`, refined by
    `x-claude-code-agent-id`; `thread-id`; `x-session-id`);
 3. else the conversation key Stargate derived (`x-stargate-conversation-key`,
-   `ck1:<hex>`, sent only under the cache-affine policy);
+   `ck2:<hex>`, sent only under the cache-affine policy);
 4. else nothing.
 
 Startup refuses a name that is hop-by-hop, internal (`x-stargate-*`), a

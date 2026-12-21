@@ -70,7 +70,7 @@ stargate-proto = { workspace = true }
 stargate-protocol = { workspace = true }
 # D-PRL-08 (SRD PRL-03, SEL-04): the pool state type and backend-kind and feature names the
 # control stream maps from; the wire frames come through `stargate-protocol`.
-# D-SG-31 (SRD SEL-06, SVC-04): the ck1 conversation key, header policy, feature names and the
+# D-SG-31 (SRD SEL-06, SVC-04): the ck2 conversation key, header policy, feature names and the
 # error catalog, shared with the pool proxies (D-DEP-07).
 dynamo-pool-link = { workspace = true }
 stargate-runtime = { workspace = true }

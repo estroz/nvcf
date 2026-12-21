@@ -1866,7 +1866,7 @@ async fn send_conversation_turn(
 // its conversation key ranks first, without a last-pool hint, and conversations spread.
 #[tokio::test]
 async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
-    let model = "first-turn-ck1";
+    let model = "first-turn-ck2";
     let config = format!(
         r#"{{
             "default": "power-of-n",
@@ -1875,7 +1875,7 @@ async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
             }}
         }}"#
     );
-    let stargate = RunningStargate::start("test-sg-first-turn-ck1", Some(&config)).await;
+    let stargate = RunningStargate::start("test-sg-first-turn-ck2", Some(&config)).await;
     let cluster_ids: Vec<String> = (0..3).map(|pool| format!("{model}-pool-{pool}")).collect();
     let mut backends = Vec::new();
     for cluster_id in &cluster_ids {
@@ -1902,7 +1902,7 @@ async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
             &client,
             stargate.http_addr,
             model,
-            &format!("ck1-first-{conversation}"),
+            &format!("ck2-first-{conversation}"),
             &messages,
         )
         .await;
@@ -1912,7 +1912,7 @@ async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
             &client,
             stargate.http_addr,
             model,
-            &format!("ck1-next-{conversation}"),
+            &format!("ck2-next-{conversation}"),
             &messages,
         )
         .await;
@@ -1924,7 +1924,7 @@ async fn first_turn_rendezvous_keeps_each_conversation_on_one_pool() {
     let metrics = stargate.handle.metrics();
     let keys = |turn: &str| {
         metrics
-            .conversation_keys_total(None, model, "ck1", "keyed", turn)
+            .conversation_keys_total(None, model, "ck2", "keyed", turn)
             .get()
     };
     // The routing probe also sends first turns.
@@ -2035,7 +2035,7 @@ async fn first_turn_rendezvous_places_a_conversation_alike_on_two_replicas() {
         );
         assert_eq!(
             metrics
-                .conversation_keys_total(None, model, "ck1", "keyed", "continuing")
+                .conversation_keys_total(None, model, "ck2", "keyed", "continuing")
                 .get(),
             8
         );

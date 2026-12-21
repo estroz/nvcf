@@ -28,7 +28,7 @@
 //!    routes whose allowlist would drop it (`/v1/messages`);
 //! 2. else the caller's session key (pool-link's `headers::caller_session_key`: the session
 //!    headers Dynamo recognises, in Dynamo's precedence);
-//! 3. else the conversation key Stargate derived (`x-stargate-conversation-key`, `ck1:<hex>`,
+//! 3. else the conversation key Stargate derived (`x-stargate-conversation-key`, `ck2:<hex>`,
 //!    which Stargate sends only under the cache-affine policy, D-SG-12);
 //! 4. else nothing: the backend's router works from the body.
 //!
@@ -207,11 +207,11 @@ mod tests {
     #[test]
     fn the_session_key_comes_from_the_caller_first_then_stargate() {
         let header = SessionHeader::parse("x-user-session").unwrap();
-        let conversation = ("x-stargate-conversation-key", "ck1:0123456789abcdef");
+        let conversation = ("x-stargate-conversation-key", "ck2:0123456789abcdef");
         assert_eq!(header.value(&headers(&[])), None);
         assert_eq!(
             header.value(&headers(&[conversation])).unwrap(),
-            "ck1:0123456789abcdef"
+            "ck2:0123456789abcdef"
         );
         assert_eq!(
             header
@@ -234,7 +234,7 @@ mod tests {
             header
                 .value(&headers(&[conversation, ("x-user-session", "  ")]))
                 .unwrap(),
-            "ck1:0123456789abcdef"
+            "ck2:0123456789abcdef"
         );
         assert_eq!(
             header.value(&headers(&[("x-stargate-conversation-key", "")])),
@@ -243,7 +243,7 @@ mod tests {
 
         let mut engine = headers(&[("x-user-session", "stale")]);
         assert!(header.apply(&headers(&[conversation]), &mut engine));
-        assert_eq!(engine["x-user-session"], "ck1:0123456789abcdef");
+        assert_eq!(engine["x-user-session"], "ck2:0123456789abcdef");
         assert!(!header.apply(&headers(&[]), &mut HeaderMap::new()));
     }
 }

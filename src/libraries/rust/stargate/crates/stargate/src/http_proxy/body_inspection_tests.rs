@@ -21,7 +21,7 @@
 //! each recording the header block and the body bytes Stargate sends. The
 //! pool a request reached is the `x-stargate-cluster-id` response header.
 //!
-//! The `ck1` golden vectors are read from the sibling `dynamo-pool-link`
+//! The `ck2` golden vectors are read from the sibling `dynamo-pool-link`
 //! checkout at the same path as the workspace's path dependency on it
 //! (`Cargo.toml`, D-DEP-01); move both together.
 
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use dynamo_pool_link::conversation_key::{ConversationKey, Endpoint, PARSE_WINDOW_BYTES, ck1};
+use dynamo_pool_link::conversation_key::{ConversationKey, Endpoint, PARSE_WINDOW_BYTES, ck2};
 use dynamo_pool_link::headers::{
     HEADER_CALLER_ACCOUNT, HEADER_CLAUDE_CODE_SESSION_ID, HEADER_DYNAMO_SESSION_ID,
     HEADER_SESSION_ID, HEADER_STARGATE_CONVERSATION_KEY,
@@ -635,7 +635,7 @@ fn continuing_turn(conversation: usize) -> String {
     )
 }
 
-/// A chat body without a ck1 key: a tool result comes before the first user message.
+/// A chat body without a ck2 key: a tool result comes before the first user message.
 fn keyless(variant: usize) -> String {
     serde_json::json!({
         "messages": [
@@ -647,8 +647,21 @@ fn keyless(variant: usize) -> String {
     .to_string()
 }
 
+/// A Messages body without a ck2 key: an assistant message comes before the first user message.
+fn keyless_messages(variant: usize) -> String {
+    serde_json::json!({
+        "max_tokens": 64,
+        "messages": [
+            {"role": "assistant", "content": format!("example {variant}")},
+            {"role": "user", "content": "Continue."}
+        ],
+        "stream": true
+    })
+    .to_string()
+}
+
 fn expected_key(body: &str) -> ConversationKey {
-    ck1(Endpoint::ChatCompletions, body.as_bytes(), "", KEYED).expect("body should have a ck1 key")
+    ck2(Endpoint::ChatCompletions, body.as_bytes(), "", KEYED).expect("body should have a ck2 key")
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +691,9 @@ impl Vector {
             "chat_completions" => (Endpoint::ChatCompletions, CHAT),
             "responses" => (Endpoint::Responses, RESPONSES),
             "completions" => (Endpoint::Completions, OpenAiProxyEndpoint::COMPLETIONS),
-            other => panic!("unknown endpoint {other:?} in ck1.json"),
+            // D-SG-11 (SRD SEL-15): Messages are keyed since ck2.
+            "messages" => (Endpoint::Messages, OpenAiProxyEndpoint::MESSAGES),
+            other => panic!("unknown endpoint {other:?} in ck2.json"),
         }
     }
 
@@ -712,7 +727,7 @@ impl Vector {
 
     fn source_label(&self) -> &str {
         if self.expected.is_some() {
-            "ck1"
+            "ck2"
         } else {
             "none"
         }
@@ -722,10 +737,10 @@ impl Vector {
 fn vectors() -> Vec<Vector> {
     let file: VectorFile = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link/tests/vectors/ck1.json"
+        "/../../../../../../../../ai-dynamo/dynamo-l2/lib/global/pool-link/tests/vectors/ck2.json"
     )))
-    .expect("ck1.json should parse");
-    assert_eq!(file.spec, "ck1");
+    .expect("ck2.json should parse");
+    assert_eq!(file.spec, "ck2");
     assert!(
         file.vectors.len() >= 20,
         "the vector set must cover the spec"
@@ -789,7 +804,7 @@ async fn golden_vectors_reach_the_scan_as_the_exact_request_body() {
             &salt,
         );
         assert_eq!(
-            key.ck1.map(|key| key.to_string()),
+            key.ck2.map(|key| key.to_string()),
             vector.expected,
             "{}: key",
             vector.name
@@ -921,8 +936,8 @@ async fn turns_of_one_conversation_land_on_the_same_pool() {
         homes.len() > 1,
         "eight conversations all homed on {homes:?}"
     );
-    assert_eq!(fleet.keys(KEYED, "ck1", "keyed", "first"), 8);
-    assert_eq!(fleet.keys(KEYED, "ck1", "keyed", "continuing"), 8);
+    assert_eq!(fleet.keys(KEYED, "ck2", "keyed", "first"), 8);
+    assert_eq!(fleet.keys(KEYED, "ck2", "keyed", "continuing"), 8);
     assert_eq!(fleet.selections(KEYED, "home"), 16);
     fleet.shutdown().await;
 }
@@ -953,10 +968,10 @@ async fn continuing_turn_without_a_hint_stays_on_a_new_full_home() {
 }
 
 // D-SG-32 (SRD SEL-05, SEL-06, PXY-14, ING-17), D-API-02 (SRD ING-17): with a session key and a
-// ck1, ck1 places the pool; the session header reaches the pool unchanged next to the conversation key,
+// ck2, ck2 places the pool; the session header reaches the pool unchanged next to the conversation key,
 // and conversations that share one session ID still spread over pools.
 #[tokio::test]
-async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
+async fn ck2_places_the_pool_when_the_caller_also_sends_a_session_key() {
     let fleet = Fleet::start(4, Reply::AfterBody).await;
     let mut pools = HashSet::new();
     for conversation in 0..8 {
@@ -978,14 +993,15 @@ async fn ck1_places_the_pool_when_the_caller_also_sends_a_session_key() {
         pools.len() > 1,
         "one session ID piled every conversation on {pools:?}"
     );
-    assert_eq!(fleet.keys(KEYED, "session", "keyed", "first"), 0);
+    assert_eq!(fleet.keys(KEYED, "sk1", "keyed", "first"), 0);
     fleet.shutdown().await;
 }
 
-// D-SG-11, D-SG-32 (SRD UC-1, SEL-06, ING-17), D-API-02 (SRD ING-17): without a ck1 the caller's
-// session key places the request, on every endpoint, and no conversation key is sent.
+// D-SG-11, D-SG-31, D-SG-32 (SRD UC-1, SEL-06, ING-17), D-API-02 (SRD ING-17): without a ck2 the
+// caller's session key places the request as sk1, on every endpoint, and no conversation key is
+// sent.
 #[tokio::test]
-async fn session_key_places_requests_without_ck1() {
+async fn session_key_places_requests_without_ck2() {
     let fleet = Fleet::start(4, Reply::AfterBody).await;
     let mut session_pool = None;
     for variant in 0..6 {
@@ -1005,7 +1021,7 @@ async fn session_key_places_requests_without_ck1() {
         assert_eq!(received.headers[HEADER_SESSION_ID], "session-a");
     }
     assert_eq!(
-        fleet.keys(KEYED, "session", "tool_call_before_user", "unknown"),
+        fleet.keys(KEYED, "sk1", "tool_call_before_user", "unknown"),
         6
     );
     // Ranked by the session key: rank 1 of its order, not the fallback algorithm.
@@ -1021,7 +1037,8 @@ async fn session_key_places_requests_without_ck1() {
     }
     assert!(pools.len() > 1, "eight sessions all placed on {pools:?}");
 
-    // `/v1/messages` has no ck1; its agent session header still places it.
+    // A `/v1/messages` body without a ck2 (an assistant message first): its agent session
+    // header places it.
     let messages = OpenAiProxyEndpoint::MESSAGES;
     let mut messages_pools = HashSet::new();
     for variant in 0..3 {
@@ -1030,17 +1047,20 @@ async fn session_key_places_requests_without_ck1() {
                 messages,
                 KEYED,
                 &[(HEADER_CLAUDE_CODE_SESSION_ID, "claude-session")],
-                keyless(variant),
+                keyless_messages(variant),
             )
             .await;
         assert_eq!(sent.status, StatusCode::OK);
+        assert!(
+            fleet
+                .last_received(&sent.pool())
+                .conversation_keys()
+                .is_empty()
+        );
         messages_pools.insert(sent.pool());
     }
     assert_eq!(messages_pools.len(), 1);
-    assert_eq!(
-        fleet.keys(KEYED, "session", "unsupported_endpoint", "unknown"),
-        3
-    );
+    assert_eq!(fleet.keys(KEYED, "sk1", "no_user_message", "unknown"), 3);
 
     // Neither: the fallback algorithm places it.
     let fallback_before = fleet.selections(KEYED, "fallback");
@@ -1062,7 +1082,7 @@ async fn session_key_places_requests_without_ck1() {
 #[tokio::test]
 async fn caller_conversation_key_is_stripped_and_replaced() {
     let fleet = Fleet::start(1, Reply::AfterBody).await;
-    let forged = [(HEADER_STARGATE_CONVERSATION_KEY, "ck1:0000000000000000")];
+    let forged = [(HEADER_STARGATE_CONVERSATION_KEY, "ck2:0000000000000000")];
     let body = first_turn(3);
 
     let (_, keyed) = fleet.chat(KEYED, &forged, &body).await;
@@ -2053,6 +2073,118 @@ async fn a_draining_pool_takes_only_continuing_turns_from_any_path() {
         pool, "pool-0",
         "continuing turns keep their pool until the deadline"
     );
+    fleet.shutdown().await;
+}
+
+/// An Anthropic Messages first turn of `conversation`: a top-level `system` and one user message.
+fn messages_first_turn(conversation: usize) -> String {
+    serde_json::json!({
+        "model": "ignored",
+        "max_tokens": 64,
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [{"role": "user", "content": format!("Fix bug {conversation}.")}],
+        "stream": true
+    })
+    .to_string()
+}
+
+/// The second turn of [`messages_first_turn`]: the assistant's tool use, then the tool result.
+fn messages_continuing_turn(conversation: usize) -> String {
+    serde_json::json!({
+        "model": "ignored",
+        "max_tokens": 64,
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "messages": [
+            {"role": "user", "content": format!("Fix bug {conversation}.")},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "run_tests", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+        ],
+        "stream": true
+    })
+    .to_string()
+}
+
+// D-SG-11, D-SG-12, D-SG-31, D-SG-32 (SRD SEL-05, SEL-06, SEL-15, PXY-14, UC-1): `/v1/messages`
+// is placed by ck2 like chat: both turns of a conversation land on the same pool with the same
+// `x-stargate-conversation-key: ck2:<hex>` (the pool proxy's replica affinity), next to the
+// caller's Claude Code session header, which reaches the pool unchanged; conversations spread.
+// A draining pool takes a Messages continuing turn homed on it and no new Messages conversation
+// (drain admission reads the ck2 turn flag).
+#[tokio::test]
+async fn messages_turns_are_placed_by_ck2() {
+    let fleet = Fleet::start(4, Reply::AfterBody).await;
+    let messages = OpenAiProxyEndpoint::MESSAGES;
+    let session = [(HEADER_CLAUDE_CODE_SESSION_ID, "claude-session")];
+    let mut homes = HashMap::new();
+    for conversation in 0..8 {
+        let first = messages_first_turn(conversation);
+        let expected = ck2(Endpoint::Messages, first.as_bytes(), "", KEYED)
+            .expect("a Messages first turn has a ck2 key")
+            .to_header_value();
+        assert!(expected.to_str().unwrap().starts_with("ck2:"));
+        let sent = fleet.send(messages, KEYED, &session, first).await;
+        assert_eq!(sent.status, StatusCode::OK);
+        let home = sent.pool();
+        let received = fleet.last_received(&home);
+        assert_eq!(received.conversation_keys(), [&expected]);
+        assert_eq!(
+            received.headers[HEADER_CLAUDE_CODE_SESSION_ID],
+            "claude-session"
+        );
+
+        let sent = fleet
+            .send(
+                messages,
+                KEYED,
+                &session,
+                messages_continuing_turn(conversation),
+            )
+            .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        assert_eq!(sent.pool(), home, "conversation {conversation}");
+        assert_eq!(fleet.last_received(&home).conversation_keys(), [&expected]);
+        homes.insert(conversation, home);
+    }
+    assert!(
+        homes.values().collect::<HashSet<_>>().len() > 1,
+        "one session header piled every conversation on {homes:?}"
+    );
+    assert_eq!(fleet.keys(KEYED, "ck2", "keyed", "first"), 8);
+    assert_eq!(fleet.keys(KEYED, "ck2", "keyed", "continuing"), 8);
+    assert_eq!(fleet.keys(KEYED, "sk1", "keyed", "first"), 0);
+
+    // D-SG-23 (SRD MDL-07, UC-3): drain admission on Messages.
+    let (&conversation, draining) = homes.iter().next().unwrap();
+    let draining = draining.clone();
+    fleet.set_drain(
+        &draining,
+        Some(std::time::Instant::now() + Duration::from_secs(60)),
+    );
+    let sent = fleet
+        .send(
+            messages,
+            KEYED,
+            &session,
+            messages_continuing_turn(conversation),
+        )
+        .await;
+    assert_eq!(sent.status, StatusCode::OK);
+    assert_eq!(
+        sent.pool(),
+        draining,
+        "a continuing turn keeps its draining home"
+    );
+    for other in 100..116 {
+        let sent = fleet
+            .send(messages, KEYED, &session, messages_first_turn(other))
+            .await;
+        assert_eq!(sent.status, StatusCode::OK);
+        assert_ne!(
+            sent.pool(),
+            draining,
+            "a new conversation avoids the draining pool"
+        );
+    }
     fleet.shutdown().await;
 }
 

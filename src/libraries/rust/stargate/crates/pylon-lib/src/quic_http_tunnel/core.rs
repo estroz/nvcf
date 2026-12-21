@@ -3948,24 +3948,26 @@ mod tests {
     #[tokio::test]
     async fn conversation_key_becomes_the_engine_session_only_on_the_pool_path() {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<HeaderMap>::new()));
-        let upstream = TestHttpServer::spawn(Router::new().route(
-            "/v1/decisions",
-            post({
-                let seen = seen.clone();
-                move |headers: HeaderMap| {
-                    seen.lock().push(headers);
-                    async { "{}" }
-                }
-            }),
-        ))
+        let record = {
+            let seen = seen.clone();
+            move |headers: HeaderMap| {
+                seen.lock().push(headers);
+                async { "{}" }
+            }
+        };
+        let upstream = TestHttpServer::spawn(
+            Router::new()
+                .route("/v1/decisions", post(record.clone()))
+                .route("/v1/messages", post(record)),
+        )
         .await;
         let (app, _observations) = observed_app(upstream.as_str());
         let body = br#"{"questions":[]}"#.as_slice();
-        let with_key = |session: Option<&'static str>| {
-            let mut request = observed_request("/v1/decisions");
+        let with_key_on = |path: &str, session: Option<&'static str>| {
+            let mut request = observed_request(path);
             request.headers.insert(
                 "x-stargate-conversation-key",
-                HeaderValue::from_static("ck1:0123456789abcdef"),
+                HeaderValue::from_static("ck2:0123456789abcdef"),
             );
             if let Some(session) = session {
                 request
@@ -3974,25 +3976,36 @@ mod tests {
             }
             request
         };
+        let with_key = |session| with_key_on("/v1/decisions", session);
         answer(app.clone(), TunnelPath::Legacy, with_key(None), body).await;
         answer(app.clone(), TunnelPath::PoolLink, with_key(None), body).await;
         answer(
-            app,
+            app.clone(),
             TunnelPath::PoolLink,
             with_key(Some("caller-session")),
             body,
         )
         .await;
+        // D-SG-11 (SRD SEL-15): Messages are keyed by ck2 since the ck2 release; the key reaches
+        // the engine as its session on the Messages allowlist route too.
+        answer(
+            app,
+            TunnelPath::PoolLink,
+            with_key_on("/v1/messages", None),
+            body,
+        )
+        .await;
         {
             let seen = seen.lock();
-            assert_eq!(seen.len(), 3);
+            assert_eq!(seen.len(), 4);
             for headers in seen.iter() {
                 assert!(!headers.contains_key("x-stargate-conversation-key"));
             }
             assert!(!seen[0].contains_key("x-dynamo-session-id"), "legacy path");
-            assert_eq!(seen[1]["x-dynamo-session-id"], "ck1:0123456789abcdef");
+            assert_eq!(seen[1]["x-dynamo-session-id"], "ck2:0123456789abcdef");
             assert!(!seen[2].contains_key("x-dynamo-session-id"));
             assert_eq!(seen[2]["x-session-id"], "caller-session");
+            assert_eq!(seen[3]["x-dynamo-session-id"], "ck2:0123456789abcdef");
         }
         upstream.shutdown().await;
     }
@@ -4031,7 +4044,7 @@ mod tests {
             let mut request = observed_request(path);
             request.headers.insert(
                 "x-stargate-conversation-key",
-                HeaderValue::from_static("ck1:0123456789abcdef"),
+                HeaderValue::from_static("ck2:0123456789abcdef"),
             );
             if let Some(session) = session {
                 request
@@ -4075,7 +4088,7 @@ mod tests {
             let seen = seen.lock();
             assert_eq!(seen.len(), 5, "{seen:?}");
             assert!(!seen[0].1.contains_key("x-user-session"), "legacy path");
-            assert_eq!(seen[1].1["x-user-session"], "ck1:0123456789abcdef");
+            assert_eq!(seen[1].1["x-user-session"], "ck2:0123456789abcdef");
             assert_eq!(seen[2].0, "/v1/messages");
             assert_eq!(seen[2].1["x-user-session"], "caller-session");
             assert_eq!(seen[3].0, "/health");

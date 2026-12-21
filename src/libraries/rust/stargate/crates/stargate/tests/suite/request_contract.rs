@@ -428,7 +428,7 @@ async fn the_engine_gets_request_id_trace_and_session_key_and_no_control_headers
         .header("x-dynamo-session-id", "session-from-caller")
         .header("x-stargate-deadline-ms", "1")
         .header("x-stargate-expected-queue-ms", "999999")
-        .header("x-stargate-conversation-key", "ck1:0000000000000000")
+        .header("x-stargate-conversation-key", "ck2:0000000000000000")
         .header("x-stargate-retryable", "true")
         .header("x-stargate-auth-token", "caller-supplied")
         .header("x-stargate-future-control", "anything")

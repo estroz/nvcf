@@ -483,7 +483,8 @@ section 3.4, D-SG-11, D-SG-12, D-SG-32).
 
 Before placement, Stargate reads the start of the request body (at most the
 first 256 KiB, plus one byte to tell where the body ends) and computes the
-conversation key `ck1`, a hash of the conversation's first turn, with the
+conversation key `ck2`, a hash of the conversation's leading run of system,
+developer and user messages, with the
 shared reference implementation (`dynamo-pool-link`,
 `conversation_key::scan`). Only models whose resolved algorithm is
 `first-turn-rendezvous` pay for this; every other algorithm streams the body
@@ -491,27 +492,30 @@ as before.
 
 | Input | Source |
 | --- | --- |
-| Endpoint | `/v1/chat/completions`, `/v1/responses` or `/v1/completions`; other routes have no `ck1` key |
+| Endpoint | `/v1/chat/completions`, `/v1/responses`, `/v1/completions` or `/v1/messages` (Anthropic; its top-level `system` is part of the run); other routes have no `ck2` key |
 | Salt | `x-caller-account`, empty when absent |
 | Model | `x-model` (the body's `model` is not read) |
 | Body | The request bytes, exactly as received; never rewritten |
 
 The same scan tells a first turn from a continuing one: a request is a
-continuing turn when the element after the first user message is an
-assistant or tool message, or a Responses item that is not a message.
+continuing turn when the element after the leading run is an assistant, tool
+or function message, or a Responses item that is not a message.
 
 The key placement ranks on is, in order (D-SG-32):
 
-1. `ck1`, when the request has one. A caller session key does not change
+1. `ck2`, when the request has one. A caller session key does not change
    the pool, only the replica the pool proxy picks.
-2. Otherwise, the caller's session key: `x-dynamo-session-id`, else
-   `x-claude-code-session-id` (refined by `x-claude-code-agent-id`), else
-   `thread-id`, else `x-session-id`, as Dynamo reads them. The session is
-   placed like a new conversation.
+2. Otherwise, `sk1`, the session placement key of the caller's session key:
+   `x-dynamo-session-id`, else `x-claude-code-session-id` (replaced by
+   `x-claude-code-agent-id` when both are present, so sub-agents spread), else
+   `thread-id`, else `x-session-id`, as Dynamo reads them. `sk1` is XXH3-64,
+   seed `0x73657373696f6e31`, over the caller account, the model and the
+   session key, each followed by a zero byte. The session is placed like a
+   new conversation, so a draining pool gets none of them.
 3. Otherwise, no key: the hint, else the `fallback` algorithm.
 
-Stargate sends a `ck1` key to the pool as
-`x-stargate-conversation-key: ck1:<16 hex digits>` and forwards the session
+Stargate sends a `ck2` key to the pool as
+`x-stargate-conversation-key: ck2:<16 hex digits>` and forwards the session
 headers unchanged. It removes any `x-stargate-conversation-key` a caller sends.
 Stateful Responses requests are detected before any key is computed and
 refused; see [Stateful requests](#stateful-requests).
@@ -595,7 +599,7 @@ decision is recorded in the `routing.conversation_key.source`, `.result` and
 `.turn` span fields and counted in `stargate_conversation_keys_total`.
 
 The span field `routing.conversation_key.value` holds the key itself
-(`ck1:<16 hex digits>`), as the pool receives it, so a trace can follow one
+(`ck2:<16 hex digits>`), as the pool receives it, so a trace can follow one
 conversation across turns and replicas. It is a fingerprint of the first turn,
 not its content, and safe to log as a correlation ID. It is not a secret:
 the salt `x-caller-account` is not secret, so anyone who can read traces can

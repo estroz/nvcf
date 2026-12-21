@@ -57,11 +57,11 @@ pub(super) struct ProxyRequestInputs {
     /// Consumed here; `x-stargate-*` headers are never forwarded upstream.
     pub(super) last_cluster: LastClusterHint,
     /// D-SG-11, D-SG-32 (SRD SEL-15, SEL-06): the key placement ranks on:
-    /// the request's `ck1` key, else its caller session key, else `None`.
+    /// the request's `ck2` key, else `sk1` of its caller session key, else `None`.
     /// `None` when parsed here; `body_inspection` fills it before placement,
     /// for `first-turn-rendezvous` only.
     pub(super) conversation_key: Option<u64>,
-    /// D-SG-12 (SRD SEL-15): the `ck1` turn flag is `Continuing`. `false`
+    /// D-SG-12 (SRD SEL-15): the `ck2` turn flag is `Continuing`. `false`
     /// when parsed here; `body_inspection` fills it with `conversation_key`.
     pub(super) continuing_turn: bool,
 }

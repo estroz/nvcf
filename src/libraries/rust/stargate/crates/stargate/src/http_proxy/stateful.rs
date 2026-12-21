@@ -503,7 +503,7 @@ impl<'de> Visitor<'de> for MemberValue {
 /// Skips any JSON value while `serde_json` validates it (strings, escapes,
 /// numbers, nesting), without building a tree. `IgnoredAny` is not used: it
 /// skips strings without validating UTF-8 or surrogate escapes, and the
-/// `ck1` validation rules require both (pool-link `conversation_key`).
+/// `ck2` validation rules require both (pool-link `conversation_key`).
 #[derive(Clone, Copy)]
 struct Skip;
 
@@ -666,7 +666,7 @@ mod tests {
 
     // D-SG-06, D-SG-31 (SRD ING-12, SVC-04): the conversation key's validation rules.
     #[test]
-    fn undetermined_bodies_follow_the_ck1_validation_rules() {
+    fn undetermined_bodies_follow_the_ck2_validation_rules() {
         let undetermined = StatefulScan::Undetermined;
         for (body, expected) in [
             ("", undetermined(Undetermined::NotAnObject)),

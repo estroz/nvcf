@@ -75,6 +75,10 @@ struct Args {
     /// Flow table bound and new-flow rate limits (total, and per client IP address).
     #[arg(long, default_value_t = FlowLimits::default().max_flows)]
     max_flows: usize,
+    /// Capacity reserved for unverified flows (they evict only each other); verified flows get
+    /// the rest of --max-flows.
+    #[arg(long, default_value_t = FlowLimits::default().max_unverified_flows)]
+    max_unverified_flows: usize,
     #[arg(long, default_value_t = FlowLimits::default().new_flows_per_s)]
     new_flows_per_s: f64,
     #[arg(long, default_value_t = FlowLimits::default().new_flows_burst)]
@@ -133,6 +137,7 @@ fn main() -> anyhow::Result<()> {
                 config.plain_relay = matches!(args.mode, Mode::PlainRelay);
                 config.flows = FlowLimits {
                     max_flows: args.max_flows,
+                    max_unverified_flows: args.max_unverified_flows,
                     new_flows_per_s: args.new_flows_per_s,
                     new_flows_burst: args.new_flows_burst,
                     new_flows_per_s_per_source: args.new_flows_per_s_per_source,

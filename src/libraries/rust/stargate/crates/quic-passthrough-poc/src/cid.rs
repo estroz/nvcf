@@ -27,6 +27,12 @@
 //! The config ID comes first so that an encrypted layout can be introduced later under a new
 //! config ID without breaking routing. Config ID 0b111 is reserved by the draft for connection
 //! IDs that follow no configuration.
+//!
+//! The server ID of the default layout is 16 bits with a structure ([`ServerId`], SDD 1.3,
+//! D-DEP-18): the top 2 bits are a deployment color (blue, green, canary) and the low 14 bits the
+//! Stargate StatefulSet ordinal, so two deployments of a region (a blue/green rollout or a canary)
+//! never issue the same server ID. The router itself stays agnostic: it maps whatever server ID
+//! a backend is configured with, and [`ServerId`] is how that value is built and read.
 
 use std::time::Duration;
 
@@ -131,6 +137,134 @@ impl CidLayout {
     }
 }
 
+/// Largest StatefulSet ordinal a 16-bit [`ServerId`] carries (14 bits).
+pub const MAX_ORDINAL: u16 = (1 << 14) - 1;
+
+/// The deployment color in the top 2 bits of a [`ServerId`].
+///
+/// Design note: the SDD names three colors for the four values of 2 bits; the fourth (`0b11`) is
+/// reserved here and refused by [`ServerId::decode`], so a later color can be added without
+/// reinterpreting deployed IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeploymentColor {
+    /// `0b00`. Also the color of every plain numeric server ID below 16,384, so configurations
+    /// written before colors existed keep their meaning.
+    Blue = 0,
+    /// `0b01`.
+    Green = 1,
+    /// `0b10`.
+    Canary = 2,
+}
+
+impl DeploymentColor {
+    /// Lower-case name, as [`ServerId`]'s text form uses it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Green => "green",
+            Self::Canary => "canary",
+        }
+    }
+}
+
+impl std::str::FromStr for DeploymentColor {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> anyhow::Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "blue" => Ok(Self::Blue),
+            "green" => Ok(Self::Green),
+            "canary" => Ok(Self::Canary),
+            _ => anyhow::bail!("unknown deployment color {name:?} (blue, green or canary)"),
+        }
+    }
+}
+
+// D-DEP-18 (SRD DSC-01, DSC-03): the 16-bit server ID, deployment color over replica ordinal.
+/// A Stargate replica's 16-bit server ID in the default 2-octet layout: the top 2 bits a
+/// [`DeploymentColor`], the low 14 bits the replica's StatefulSet ordinal (0 to [`MAX_ORDINAL`]).
+///
+/// The ordinal is unique per region and stable across restarts, and quinn allows one connection
+/// ID generator per endpoint, which fits one server ID per replica. Text form: `color:ordinal`,
+/// for example `green:3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ServerId {
+    color: DeploymentColor,
+    ordinal: u16,
+}
+
+impl ServerId {
+    /// Fails for an ordinal above [`MAX_ORDINAL`] (16,383): it would spill into the color bits.
+    pub fn new(color: DeploymentColor, ordinal: u16) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            ordinal <= MAX_ORDINAL,
+            "replica ordinal {ordinal} does not fit 14 bits (at most {MAX_ORDINAL})"
+        );
+        Ok(Self { color, ordinal })
+    }
+
+    pub fn color(self) -> DeploymentColor {
+        self.color
+    }
+
+    pub fn ordinal(self) -> u16 {
+        self.ordinal
+    }
+
+    /// The 16-bit value carried in the connection ID.
+    pub fn encode(self) -> u16 {
+        ((self.color as u16) << 14) | self.ordinal
+    }
+
+    /// Reads a 16-bit value; fails for the reserved color `0b11`.
+    pub fn decode(raw: u16) -> anyhow::Result<Self> {
+        let color = match raw >> 14 {
+            0 => DeploymentColor::Blue,
+            1 => DeploymentColor::Green,
+            2 => DeploymentColor::Canary,
+            _ => anyhow::bail!("server ID {raw:#06x} uses the reserved color bits 0b11"),
+        };
+        Ok(Self {
+            color,
+            ordinal: raw & MAX_ORDINAL,
+        })
+    }
+
+    /// The value for [`CidLayout::encode`] and [`PlaintextCidGenerator::new`].
+    pub fn raw(self) -> u64 {
+        u64::from(self.encode())
+    }
+}
+
+impl TryFrom<u64> for ServerId {
+    type Error = anyhow::Error;
+
+    /// The server ID [`CidLayout::decode`] returned for a 2-octet layout.
+    fn try_from(raw: u64) -> anyhow::Result<Self> {
+        let raw =
+            u16::try_from(raw).map_err(|_| anyhow::anyhow!("server ID {raw} exceeds 16 bits"))?;
+        Self::decode(raw)
+    }
+}
+
+impl std::str::FromStr for ServerId {
+    type Err = anyhow::Error;
+
+    /// `color:ordinal`, for example `canary:0`.
+    fn from_str(text: &str) -> anyhow::Result<Self> {
+        let (color, ordinal) = text
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("server ID {text:?} is not color:ordinal"))?;
+        Self::new(color.parse()?, ordinal.parse()?)
+    }
+}
+
+impl std::fmt::Display for ServerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.color.name(), self.ordinal)
+    }
+}
+
 /// A quinn connection ID generator that issues QUIC-LB plaintext connection IDs for one
 /// server ID. Every connection ID the endpoint issues (the handshake's source connection ID and
 /// every NEW_CONNECTION_ID) comes from here.
@@ -213,6 +347,54 @@ mod tests {
             layout.decode(&cid, true),
             Err(CidDecodeError::ConfigMismatch)
         );
+    }
+
+    // D-DEP-18 (SRD DSC-01, DSC-03): color bits and ordinal round trip through the 16-bit value
+    // and a connection ID.
+    #[test]
+    fn server_id_color_bits_round_trip() {
+        let layout = CidLayout::default();
+        for color in [
+            DeploymentColor::Blue,
+            DeploymentColor::Green,
+            DeploymentColor::Canary,
+        ] {
+            for ordinal in [0, 1, 7, 8191, MAX_ORDINAL] {
+                let id = ServerId::new(color, ordinal).unwrap();
+                assert_eq!(id.encode() >> 14, color as u16);
+                assert_eq!(id.encode() & MAX_ORDINAL, ordinal);
+                assert_eq!(ServerId::decode(id.encode()).unwrap(), id);
+                assert_eq!(id.to_string().parse::<ServerId>().unwrap(), id);
+                let mut cid = [0u8; 8];
+                layout.encode(id.raw(), &mut rand::rng(), &mut cid);
+                let decoded = layout.decode(&cid, true).unwrap();
+                assert_eq!(ServerId::try_from(decoded).unwrap(), id);
+            }
+        }
+        assert_eq!(
+            ServerId::new(DeploymentColor::Green, 3).unwrap().encode(),
+            0x4003
+        );
+        assert_eq!(
+            ServerId::new(DeploymentColor::Canary, 0).unwrap().encode(),
+            0x8000
+        );
+        // Plain numeric IDs from before colors existed read as blue ordinals.
+        assert_eq!(
+            ServerId::decode(2).unwrap(),
+            ServerId::new(DeploymentColor::Blue, 2).unwrap()
+        );
+    }
+
+    #[test]
+    fn server_id_rejects_large_ordinal_and_reserved_color() {
+        assert!(ServerId::new(DeploymentColor::Blue, MAX_ORDINAL).is_ok());
+        assert!(ServerId::new(DeploymentColor::Blue, 16_384).is_err());
+        assert!("green:16384".parse::<ServerId>().is_err());
+        assert!("purple:1".parse::<ServerId>().is_err());
+        assert!("7".parse::<ServerId>().is_err());
+        assert!(ServerId::decode(0xc000).is_err());
+        assert!(ServerId::try_from(0x1_0000u64).is_err());
     }
 
     #[test]

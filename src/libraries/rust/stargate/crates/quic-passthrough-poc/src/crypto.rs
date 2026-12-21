@@ -274,6 +274,22 @@ impl CryptoReassembler {
         Ok(())
     }
 
+    /// Whether every byte of `len` bytes at `offset` was already received. An empty range is
+    /// held. Used to recognise a retransmitted Initial (D-DEP-18).
+    pub fn holds(&self, offset: u64, len: usize) -> bool {
+        let Ok(start) = usize::try_from(offset) else {
+            return false;
+        };
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        len == 0
+            || self
+                .ranges
+                .iter()
+                .any(|&(held_start, held_end)| held_start <= start && end <= held_end)
+    }
+
     /// Bytes received contiguously from offset 0.
     pub fn contiguous_len(&self) -> usize {
         match self.ranges.first() {
@@ -380,6 +396,21 @@ mod tests {
             reassembler.insert(MAX_CLIENT_HELLO as u64, b"x"),
             Err(ReassemblyError::TooLarge)
         );
+    }
+
+    #[test]
+    fn holds_reports_received_ranges() {
+        let mut reassembler = CryptoReassembler::default();
+        assert!(reassembler.holds(0, 0));
+        assert!(!reassembler.holds(0, 1));
+        reassembler.insert(10, &[1; 10]).unwrap();
+        reassembler.insert(0, &[1; 5]).unwrap();
+        assert!(reassembler.holds(10, 10));
+        assert!(reassembler.holds(12, 3));
+        assert!(reassembler.holds(0, 5));
+        assert!(!reassembler.holds(4, 7));
+        assert!(!reassembler.holds(15, 6));
+        assert!(!reassembler.holds(u64::MAX, 1));
     }
 
     #[test]

@@ -36,6 +36,26 @@
 //! `qpp-bench` binary produces the numbers in `RESULTS.md`.
 //!
 //! This is a POC: readable over fast, IPv4 loopback in the measurements, no metrics export.
+//!
+//! Design: SDD 1.3, D-DEP-18 (regional ingress; SRD DSC-01, DSC-03, RES-01, RES-08, PSA-01,
+//! SEC-L2-02, SEC-L2-11, PER-05). Bounds that follow the SDD at revision 0.74:
+//!
+//! - Flow table of 65,536 flows per router pod, in two reserved sets that never evict each other
+//!   ([`server`]): every new flow is unverified (16,384, evicted least recently active first
+//!   within the set); a flow is verified (49,152, left only by idle timeout) once the client
+//!   echoes a connection ID the backend sent it (return routability). One socket per flow needs a
+//!   widened ephemeral port range and file descriptor limit at that size.
+//! - A retransmitted Initial whose CRYPTO bytes are already held is dropped, so it neither takes
+//!   one of the 2 held datagrams (3,000 bytes) nor rejects the pending ClientHello ([`router`]).
+//! - 16-bit server IDs: a 2-bit deployment color over a 14-bit StatefulSet ordinal
+//!   ([`cid::ServerId`]).
+//!
+//! Design note: the SDD calls flows opened by a routed ClientHello verified; a ClientHello proves
+//! nothing about its source address, so verification here is return routability (see
+//! [`server`]).
+//!
+//! Not built here: the configurable QUIC-to-TCP fallback timer (a pool-side setting) and the
+//! TCP carrier listener.
 
 pub mod backend;
 pub mod bounded;

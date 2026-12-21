@@ -331,7 +331,8 @@ A review found that the router's handshake and flow state could be exhausted. Fi
   three-Initial ClientHello still routes; the reviewer suggested one MTU).
 - An Initial that does not open is forwarded by its server ID only for a client address that
   sent a first flight to that backend within the Initial TTL (10 s), or that has a flow to it.
-- Flows: at most 16384, least recently active evicted (CLOCK); new flows rate limited at 5000/s
+- Flows: at most 16384, least recently active evicted (CLOCK; superseded, see "Ingress
+  hardening" below); new flows rate limited at 5000/s
   (burst 10000) in total and 200/s (burst 1000) per source IP, with separate budgets for flows
   opened by a ClientHello and by a connection ID, so spoofed short headers cannot starve new
   connections. Reply buffers are 2 KiB.
@@ -397,6 +398,42 @@ Reading:
   (candidates: the sender's socket churn on macOS, the kernel cost of thousands of connected
   flow sockets).
 
+### Ingress hardening (2026-12-21, SDD 0.74, D-DEP-18)
+
+Code changes after the measurements above; the bench figures were not re-run, and these paths
+are covered by unit and flood tests (`cargo test`, below):
+
+- Flow table: 65,536 flows per router pod (was 16,384), in two sets with reserved capacities
+  that never evict each other. Every new flow, opened by a routed ClientHello or by a connection
+  ID, is unverified: at most 16,384 (`--max-unverified-flows`), least recently active evicted
+  within the set (CLOCK). A flow is verified by return routability: the router records the
+  source connection IDs of the first 2 long-header packets the backend sends on the flow, and a
+  later client packet from the same address and port whose destination connection ID is one of
+  them verifies it. Verified flows, at most 49,152 (the rest of `--max-flows`), are never
+  evicted and leave only by idle timeout (60 s). A forged ClientHello or a spoofed short header
+  never sees the backend's connection IDs, so it makes only unverified state. When the verified
+  set is full a promotion is skipped and counted (`promotions_skipped`), and the flow stays
+  unverified. No packet of an existing flow is refused. Counters: `flows_verified`, gauges
+  `verified_flow_entries` and `unverified_flow_entries`. New-flow budgets are still separate for
+  ClientHellos and connection IDs.
+- Flows moved here by a router pod failover see only short headers from the backend, so they
+  stay unverified on the new pod; the unverified set must cover one pod's share of flows, or it
+  evicts active tunnels (each a path change at the replica).
+- Sizing: each flow is one connected UDP socket, so one ephemeral port and one file descriptor.
+  Linux's default `net.ipv4.ip_local_port_range` (32768 to 60999, about 28k ports) and common
+  `RLIMIT_NOFILE` values are below 65,536: widen the port range (for example `1024 65535`) and
+  raise the fd limit above the flow count, or move to a design that shares sockets across
+  flows. Past either limit a new flow fails to open and its datagrams count as send errors.
+- Initial retransmissions: an Initial for a pending ClientHello whose CRYPTO bytes are all already
+  held is dropped (`duplicate_initial`); one with no CRYPTO data, such as a PING probe, is
+  dropped as `initial_without_crypto`. Neither takes one of the 2 held datagrams (3,000 bytes)
+  before the completing datagram, so a retransmitted first Initial followed by the second still
+  routes, where a third copy used to reject the handshake (`pending_limit`).
+- Server ID: 16 bits, the top 2 bits a deployment color (blue 0, green 1, canary 2; 3 reserved)
+  and the low 14 bits the StatefulSet ordinal (at most 16,383). `cid::ServerId` encodes and
+  parses it, and `--backend name=green:3@addr` accepts the text form. A plain number is a blue
+  ordinal and is refused above 16,383.
+
 ## Findings that affect the design
 
 1. Two Initial datagrams are the normal case for Pylon. With aws-lc-rs (Pylon, pylon-relay) the
@@ -458,7 +495,11 @@ Reading:
 10. Every table of unauthenticated state needs a bound that evicts rather than refuses. The
     first version refused new entries when full, so about 2k datagrams/s of half ClientHellos
     locked out every new handshake, and about 6.5k/s of valid-name Initials filled the original
-    DCID table (review findings, fixed and tested in `tests/floods.rs`).
+    DCID table (review findings, fixed and tested in `tests/floods.rs`). Verified flows are the
+    one exception: they leave only by idle timeout, so they must be state no flood can create.
+    A routed ClientHello proves nothing about its source (Initial keys are public, names are
+    not secret), so flows are verified by return routability instead, and every flow before
+    that is unverified state that evicts within its own reserved set (see "Ingress hardening").
 
 ## Approximations and limits
 

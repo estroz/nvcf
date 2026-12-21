@@ -20,7 +20,8 @@
 //! - Initial packets are opened with the Initial keys of their DCID. When that works the packet
 //!   is part of a client's first flight: its CRYPTO frames are reassembled (across datagrams,
 //!   which are held until the ClientHello is complete), the server name is read and mapped to a
-//!   backend, and the original DCID is remembered. When it does not open, the client already
+//!   backend, and the original DCID is remembered. A retransmitted Initial whose CRYPTO bytes are
+//!   all already held is dropped (SDD 1.3, D-DEP-18). When it does not open, the client already
 //!   uses the backend's connection IDs (an Initial acknowledgement), and the DCID is decoded.
 //! - Handshake, 0-RTT and short header packets are routed by the server ID in their DCID.
 //!
@@ -43,7 +44,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::bounded::BoundedTable;
-use crate::cid::CidLayout;
+use crate::cid::{CidLayout, MAX_ORDINAL, ServerId};
 use crate::crypto::{
     ClientHelloStatus, CryptoReassembler, InitialProtection, ReassemblyError, for_each_crypto_frame,
 };
@@ -61,7 +62,11 @@ pub struct BackendSpec {
 impl std::str::FromStr for BackendSpec {
     type Err = anyhow::Error;
 
-    /// `name=server_id@addr`, for example `replica-0.l2.test=1@127.0.0.1:4433`.
+    /// `name=server_id@addr`, for example `replica-0.l2.test=1@127.0.0.1:4433`. The server ID is
+    /// `color:ordinal` for the 16-bit [`ServerId`] layout, for example
+    /// `replica-3.l2.test=green:3@127.0.0.1:4433`, or a plain number, which is a blue ordinal and
+    /// must be at most [`MAX_ORDINAL`] (16,383): a larger plain number would silently land in the
+    /// color bits.
     fn from_str(spec: &str) -> anyhow::Result<Self> {
         let (name, rest) = spec
             .split_once('=')
@@ -71,7 +76,18 @@ impl std::str::FromStr for BackendSpec {
             .ok_or_else(|| anyhow::anyhow!("backend {spec:?} is not name=server_id@addr"))?;
         Ok(Self {
             name: name.to_ascii_lowercase(),
-            server_id: server_id.parse()?,
+            server_id: if server_id.contains(':') {
+                server_id.parse::<ServerId>()?.raw()
+            } else {
+                let ordinal: u64 = server_id.parse()?;
+                // D-DEP-18 (SRD DSC-01, DSC-03): a plain number is an ordinal; colors are named.
+                anyhow::ensure!(
+                    ordinal <= u64::from(MAX_ORDINAL),
+                    "server ID {ordinal} of backend {name:?} exceeds the ordinal range; \
+                     write it as color:ordinal"
+                );
+                ordinal
+            },
             addr: addr.parse()?,
         })
     }
@@ -183,10 +199,16 @@ pub enum DropReason {
     FlowRateLimited = 15,
     /// The socket's send buffer was full (I/O layer; the datagram was routed but not sent).
     SendBufferFull = 16,
+    /// A retransmitted Initial whose CRYPTO ranges are all already held for its pending
+    /// ClientHello: it adds nothing, so it is neither held nor counted against the pending one.
+    DuplicateInitial = 17,
+    /// An Initial with no CRYPTO data (for example a PING probe) for a pending ClientHello: the
+    /// backend needs nothing from it before the ClientHello, so it is not held either.
+    InitialWithoutCrypto = 18,
 }
 
 impl DropReason {
-    pub const ALL: [DropReason; 17] = [
+    pub const ALL: [DropReason; 19] = [
         DropReason::Malformed,
         DropReason::UnsupportedVersion,
         DropReason::ServerOnlyPacket,
@@ -204,6 +226,8 @@ impl DropReason {
         DropReason::UnverifiedInitial,
         DropReason::FlowRateLimited,
         DropReason::SendBufferFull,
+        DropReason::DuplicateInitial,
+        DropReason::InitialWithoutCrypto,
     ];
 
     pub fn name(self) -> &'static str {
@@ -225,6 +249,8 @@ impl DropReason {
             Self::UnverifiedInitial => "unverified_initial",
             Self::FlowRateLimited => "flow_rate_limited",
             Self::SendBufferFull => "send_buffer_full",
+            Self::DuplicateInitial => "duplicate_initial",
+            Self::InitialWithoutCrypto => "initial_without_crypto",
         }
     }
 }
@@ -264,8 +290,11 @@ pub struct Limits {
     /// Incomplete ClientHellos held at once, in total and per source address.
     pub max_pending: usize,
     pub max_pending_per_source: usize,
-    /// Datagrams and bytes held per incomplete ClientHello. Two MTU-sized datagrams: a
-    /// three-datagram ClientHello still routes; a 1.5 KB post-quantum one holds one datagram.
+    /// Incomplete datagrams and their bytes held per pending ClientHello before the completing
+    /// datagram arrives: at most 2 (3,000 bytes), so a three-datagram ClientHello still routes
+    /// and a 1.5 KB post-quantum one holds one datagram. Retransmitted Initials that add no new
+    /// CRYPTO bytes are dropped, not held ([`DropReason::DuplicateInitial`],
+    /// [`DropReason::InitialWithoutCrypto`]).
     pub max_held_datagrams: usize,
     pub max_held_bytes: usize,
     /// Original DCIDs (and recent first flights) remembered at once, in total and per source.
@@ -307,8 +336,16 @@ pub struct Counters {
     pub pending_entries: AtomicU64,
     pub initial_flow_entries: AtomicU64,
     pub flow_entries: AtomicU64,
+    /// Of `flow_entries`, the verified flows (return routability shown, evicted never) and the
+    /// unverified ones (evicted within their own set).
+    pub verified_flow_entries: AtomicU64,
+    pub unverified_flow_entries: AtomicU64,
+    /// Flows promoted to verified, and promotions skipped because the verified set was full
+    /// (once per flow).
+    pub flows_verified: AtomicU64,
+    pub promotions_skipped: AtomicU64,
     routed: [AtomicU64; 4],
-    drops: [AtomicU64; 17],
+    drops: [AtomicU64; DropReason::ALL.len()],
     per_backend: Vec<AtomicU64>,
 }
 
@@ -330,6 +367,10 @@ impl Counters {
             pending_entries: AtomicU64::new(0),
             initial_flow_entries: AtomicU64::new(0),
             flow_entries: AtomicU64::new(0),
+            verified_flow_entries: AtomicU64::new(0),
+            unverified_flow_entries: AtomicU64::new(0),
+            flows_verified: AtomicU64::new(0),
+            promotions_skipped: AtomicU64::new(0),
             routed: Default::default(),
             drops: Default::default(),
             per_backend: (0..backends).map(|_| AtomicU64::new(0)).collect(),
@@ -367,6 +408,10 @@ impl Counters {
             pending_entries: self.pending_entries.load(Relaxed),
             initial_flow_entries: self.initial_flow_entries.load(Relaxed),
             flow_entries: self.flow_entries.load(Relaxed),
+            verified_flow_entries: self.verified_flow_entries.load(Relaxed),
+            unverified_flow_entries: self.unverified_flow_entries.load(Relaxed),
+            flows_verified: self.flows_verified.load(Relaxed),
+            promotions_skipped: self.promotions_skipped.load(Relaxed),
             routed: Route::ALL
                 .iter()
                 .map(|route| {
@@ -409,6 +454,10 @@ pub struct CountersSnapshot {
     pub pending_entries: u64,
     pub initial_flow_entries: u64,
     pub flow_entries: u64,
+    pub verified_flow_entries: u64,
+    pub unverified_flow_entries: u64,
+    pub flows_verified: u64,
+    pub promotions_skipped: u64,
     pub routed: BTreeMap<String, u64>,
     pub drops: BTreeMap<String, u64>,
     pub per_backend: Vec<u64>,
@@ -652,6 +701,23 @@ impl RouterCore {
         frames: &[u8],
         now: Instant,
     ) -> Decision {
+        // D-DEP-18 (SRD SEC-L2-11): a retransmitted Initial whose CRYPTO ranges are already all
+        // held is dropped before it touches the pending ClientHello, so retransmissions neither
+        // use up the held-datagram bound nor reject the handshake they repeat.
+        if let Some(pending) = self.pending.get(header.dcid) {
+            let mut carries_data = false;
+            let mut adds_bytes = false;
+            let parsed = for_each_crypto_frame(frames, |offset, data| {
+                carries_data |= !data.is_empty();
+                adds_bytes |= !pending.reassembler.holds(offset, data.len());
+            });
+            if parsed.is_ok() && !carries_data {
+                return Decision::Drop(DropReason::InitialWithoutCrypto);
+            }
+            if parsed.is_ok() && !adds_bytes {
+                return Decision::Drop(DropReason::DuplicateInitial);
+            }
+        }
         let mut pending = self.pending.remove(header.dcid).unwrap_or_else(|| Pending {
             reassembler: CryptoReassembler::default(),
             held: Vec::new(),
@@ -1073,6 +1139,116 @@ mod tests {
             tight.route(src(), &parts[1], now),
             Decision::Drop(DropReason::PendingLimit)
         );
+    }
+
+    // D-DEP-18 (SRD SEC-L2-11): a retransmitted first Initial adds nothing and is dropped; it
+    // neither takes a held slot nor rejects the pending ClientHello, which the second Initial
+    // still completes.
+    #[test]
+    fn duplicate_initial_is_dropped_and_handshake_still_routes() {
+        for reverse in [false, true] {
+            let mut core = core();
+            let mut datagrams = two_datagram_hello("b.test", QUIC_V1);
+            if reverse {
+                datagrams.reverse();
+            }
+            let now = Instant::now();
+            assert_eq!(core.route(src(), &datagrams[0], now), Decision::Held);
+            // More retransmissions than the held-datagram bound (2) would allow.
+            for _ in 0..3 {
+                assert_eq!(
+                    core.route(src(), &datagrams[0], now),
+                    Decision::Drop(DropReason::DuplicateInitial)
+                );
+            }
+            assert_eq!(core.pending(), 1);
+            assert_eq!(
+                core.route(src(), &datagrams[1], now),
+                Decision::ForwardWithHeld {
+                    backend: 1,
+                    held: vec![datagrams[0].clone()]
+                }
+            );
+            let snapshot = core.counters.snapshot();
+            assert_eq!(snapshot.dropped(DropReason::DuplicateInitial), 3);
+            assert_eq!(snapshot.dropped(DropReason::PendingLimit), 0);
+            assert_eq!(snapshot.held, 1);
+        }
+    }
+
+    // D-DEP-18: a retransmission that repeats held bytes but also carries new ones is not a
+    // duplicate; it is held and completes or extends the ClientHello as before.
+    #[test]
+    fn initial_with_new_crypto_bytes_is_not_a_duplicate() {
+        let protection = InitialProtection::new().unwrap();
+        let hello = synthetic_client_hello(Some("a.test"), 1500);
+        let seal = |pn: u32, frames: &[u8]| {
+            protection
+                .seal_client_initial(QUIC_V1, &[3; 16], &[4; 8], pn, frames, 1200)
+                .unwrap()
+        };
+        let first = seal(0, &crypto_frame(0, &hello[..700]));
+        // Overlaps the held bytes and adds 200 more.
+        let overlap = seal(1, &crypto_frame(500, &hello[500..900]));
+        let last = seal(2, &crypto_frame(900, &hello[900..]));
+        let mut core = core();
+        let now = Instant::now();
+        assert_eq!(core.route(src(), &first, now), Decision::Held);
+        assert_eq!(core.route(src(), &overlap, now), Decision::Held);
+        assert_eq!(
+            core.route(src(), &last, now),
+            Decision::ForwardWithHeld {
+                backend: 0,
+                held: vec![first, overlap]
+            }
+        );
+    }
+
+    #[test]
+    fn backend_spec_accepts_color_and_ordinal() {
+        let spec: BackendSpec = "R.test=green:3@127.0.0.1:1".parse().unwrap();
+        assert_eq!(spec.name, "r.test");
+        assert_eq!(spec.server_id, 0x4003);
+        let plain: BackendSpec = "r.test=7@127.0.0.1:1".parse().unwrap();
+        assert_eq!(plain.server_id, 7);
+        // D-DEP-18 (SRD DSC-01, DSC-03): a plain number above the ordinal range is refused, so
+        // it cannot silently pick a color; the same value is accepted in color:ordinal form.
+        assert!("r.test=16383@127.0.0.1:1".parse::<BackendSpec>().is_ok());
+        assert!("r.test=16384@127.0.0.1:1".parse::<BackendSpec>().is_err());
+        assert!("r.test=49152@127.0.0.1:1".parse::<BackendSpec>().is_err());
+        let green: BackendSpec = "r.test=green:0@127.0.0.1:1".parse().unwrap();
+        assert_eq!(green.server_id, 16_384);
+        assert!(
+            "r.test=blue:16384@127.0.0.1:1"
+                .parse::<BackendSpec>()
+                .is_err()
+        );
+    }
+
+    // D-DEP-18: an Initial with no CRYPTO data during a pending ClientHello is dropped under its
+    // own reason, not counted as a retransmission.
+    #[test]
+    fn initial_without_crypto_during_pending_hello_has_its_own_reason() {
+        let protection = InitialProtection::new().unwrap();
+        let datagrams = two_datagram_hello("a.test", QUIC_V1);
+        // A PING frame (0x01) only, same DCID as the pending ClientHello.
+        let ping = protection
+            .seal_client_initial(QUIC_V1, &[3u8; 20], &[4u8; 8], 7, &[0x01], 1200)
+            .unwrap();
+        let mut core = core();
+        let now = Instant::now();
+        assert_eq!(core.route(src(), &datagrams[0], now), Decision::Held);
+        assert_eq!(
+            core.route(src(), &ping, now),
+            Decision::Drop(DropReason::InitialWithoutCrypto)
+        );
+        assert!(matches!(
+            core.route(src(), &datagrams[1], now),
+            Decision::ForwardWithHeld { backend: 0, ref held } if held.len() == 1
+        ));
+        let snapshot = core.counters.snapshot();
+        assert_eq!(snapshot.dropped(DropReason::InitialWithoutCrypto), 1);
+        assert_eq!(snapshot.dropped(DropReason::DuplicateInitial), 0);
     }
 
     // B4: many tiny CRYPTO frames are refused instead of reassembled.

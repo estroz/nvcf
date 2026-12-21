@@ -117,6 +117,12 @@ async fn t4_after_the_handshake_every_packet_is_routed_by_server_id() {
     // Let the last handshake packets (the client's Finished and acknowledgements) pass.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let before = router.counters().snapshot();
+    // D-DEP-18 (SRD SEC-L2-11): the real handshake verified its flow by return routability.
+    assert_eq!(before.flows_verified, 1);
+    assert_eq!(
+        (before.verified_flow_entries, before.unverified_flow_entries),
+        (1, 0)
+    );
     for _ in 0..200 {
         assert_eq!(echo(&connection, &[7u8; 100]).await, vec![7u8; 100]);
     }

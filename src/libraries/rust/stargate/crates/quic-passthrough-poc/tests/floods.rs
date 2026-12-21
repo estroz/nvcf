@@ -196,6 +196,10 @@ async fn valid_name_flood_keeps_serving_and_stays_bounded() {
     assert!(setup.sink.received() <= sent);
     assert!(counters.per_backend[0] <= sent);
     assert!(counters.flows_opened <= 1 + 3 + 1);
+    // D-DEP-18 (SRD SEC-L2-11): the forged ClientHellos' flow never echoed a backend connection
+    // ID, so only the three real handshakes were verified.
+    assert_eq!(counters.flows_verified, 3);
+    assert_eq!(counters.verified_flow_entries, 3);
 }
 
 // Initials that do not open but carry a well-formed server ID: without a flow or a recent first
@@ -222,12 +226,16 @@ async fn undecryptable_initials_with_a_server_id_are_dropped() {
 }
 
 // Short headers with a well-formed server ID from ever new source addresses: each would create a
-// flow (socket, task, buffer). New flows are rate limited, the table is bounded and evicts the
-// least recently active flow, and an active client's flow survives.
+// flow (socket, task, buffer). New flows are rate limited, the table is bounded, and new flows
+// live in an unverified set that evicts only its own members, so an active client's flow,
+// verified by return routability, survives.
+// D-DEP-18 (SRD SEC-L2-11, RES-01): the unverified set stays within its bound, spoofed short
+// headers verify nothing, and they cannot evict a verified flow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spoofed_short_headers_create_bounded_flow_state() {
     let flows = FlowLimits {
         max_flows: 64,
+        max_unverified_flows: 32,
         new_flows_per_s_per_source: 500.0,
         new_flows_burst_per_source: 200.0,
         ..FlowLimits::default()
@@ -276,6 +284,9 @@ async fn spoofed_short_headers_create_bounded_flow_state() {
         counters.flows_opened
     );
     assert!(counters.flow_entries <= flows.max_flows as u64);
+    assert!(counters.unverified_flow_entries <= flows.max_unverified_flows as u64);
+    // Only the probe and the two real clients completed handshakes.
+    assert!(counters.verified_flow_entries >= 1 && counters.flows_verified <= 3);
     assert!(counters.flows_evicted > 0);
     assert!(counters.dropped(DropReason::FlowRateLimited) > 0);
     // Every spoofed datagram was refused or carried by an admitted flow (each source sends two;

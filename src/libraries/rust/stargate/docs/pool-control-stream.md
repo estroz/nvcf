@@ -207,20 +207,38 @@ A proxy's serving tunnel (D-PRL-09, decided 2026-12-10):
   soon as a relay announces the pool;
 - renews the pool's lease while attached;
 - is routed by the relays' reports for its replica ID (see Pool View);
-- supersedes an older tunnel of the same replica ID with a higher incarnation,
-  or with the same incarnation from an earlier handshake (the older one closes
-  once idle); a lower incarnation is refused. Of two tunnels of the same
-  process that both waited for the announcement, the later handshake wins
-  whichever attaches first;
+- supersedes an older tunnel of the same replica ID with a higher incarnation
+  (the older one closes once idle, within one lease); a lower incarnation is
+  refused. Of two tunnels of the same process that both waited for the
+  announcement, the later handshake wins whichever attaches first;
+- rotates make-before-break (SDD D-SEC-03): a tunnel of the same replica ID
+  and incarnation from a later handshake (the proxy dialed again with a
+  rotated token) is accepted, never refused as a duplicate. When it attaches,
+  the older tunnel drains: the replica's backend moves to the new tunnel at
+  once (no gap in routing, the in-flight accounting kept), the older tunnel
+  takes no new request, and its streams finish. Stargate closes it with code 0
+  (not GoAway, so the proxy's newer tunnel serves on) when its last stream
+  ends, or at the expiry of the token it presented plus
+  `--pool-rotation-max-drain-ms` (default 30 minutes) at the latest, and never
+  more than 0.6 of that token's lifetime (`exp` minus `iat`) past its expiry:
+  the kubelet rotates at 0.8 of the lifetime, so the newer tunnel's token
+  rotates about 0.6 of a lifetime after the older one expired, and the proxy
+  dials that rotation only once the older tunnel closed. At most
+  two serving tunnels per replica ID and incarnation: a third ends the drain of
+  the oldest, which closes once idle or within one lease; a higher incarnation
+  ends it too;
 - refuses any control stream: the first frame on it is answered with an `ack`
   whose `rejectedReason` is `identity lacks the publish right for this pool:
   ...` (pool-link's permanent `not_authorized` refusal), and the stream ends
   (`pool_control_frames_total{frame="control_stream",result="rejected"}`); the
   tunnel keeps serving;
-- is revalidated every `--pool-revalidation-interval-ms`: an expired credential
-  takes no new requests and closes once idle within
-  `--pool-expiry-close-grace-ms`, a revoked one within 5 minutes, with code 0
-  so the proxy redials with its current token.
+- is revalidated every `--pool-revalidation-interval-ms`, also while it
+  drains: an expired credential takes no new requests and closes once idle
+  within `--pool-expiry-close-grace-ms` (a draining tunnel: within
+  `--pool-rotation-max-drain-ms` past the expiry); an identity or issuer that
+  left trust closes the tunnel at once (its streams end with an error);
+  narrowed rights close it once idle within 5 minutes; always with code 0 so
+  the proxy redials with its current token.
 
 ## Pool View
 
@@ -449,11 +467,16 @@ Stargate verifies the new token for a tunnel (`AuthPurpose::Tunnel`):
   revalidated at once, so a trust change on the identity (a withdrawn
   `publish` right or mapping) still ends the member.
 
-A proxy has no control stream, so it sends no `tokenRefresh`: when its token
-expires (plus the leeway) its tunnel takes no new requests and closes once idle
-within `--pool-expiry-close-grace-ms`, and the proxy redials with its current
-token file. When revalidation fails for revoked trust, the tunnel closes once
-idle within 5 minutes. Token contents are never logged.
+A proxy has no control stream, so it sends no `tokenRefresh`. It rotates its
+tunnels make-before-break instead (SDD D-SEC-03, see Serving Tunnels): pool-link
+reads the token file every 10 s (Pylon `--l2-token-rotation-check-ms`) and, on
+a new token, dials a second tunnel; Stargate drains the older one. A tunnel
+whose token expires without a newer one (rotation off, or an older proxy)
+takes no new requests and closes once idle within
+`--pool-expiry-close-grace-ms`, and the proxy redials with its current token
+file. When revalidation finds the identity or issuer left trust, the tunnel
+closes at once; narrowed rights close it once idle within 5 minutes. Token
+contents are never logged.
 
 ## Graceful Shutdown (D-SG-21)
 
@@ -499,6 +522,7 @@ redials ([tunnel transports](tunnel-transports.md#kubernetes);
 | `--pool-heartbeat-ms` | `STARGATE_POOL_HEARTBEAT_MS` | `1000` | Relay state heartbeat interval announced as `heartbeatMs`; `1` to `4294967295` |
 | `--pool-go-away-drain-ms` | `STARGATE_POOL_GO_AWAY_DRAIN_MS` | five sixths of `--shutdown-drain-timeout-ms`, capped at that budget less 250 ms | Drain announced in `goAway` and the longest time a serving tunnel keeps in-flight requests on shutdown; must be at least 250 ms (the listener's slack) below `--shutdown-drain-timeout-ms` |
 | `--pool-withdraw-tombstone-ms` | `STARGATE_POOL_WITHDRAW_TOMBSTONE_MS` | `600000` | How long a withdrawal tombstone fences the withdrawn declaration |
+| `--pool-rotation-max-drain-ms` | `STARGATE_POOL_ROTATION_MAX_DRAIN_MS` | `1800000` | Maximum drain time of a proxy's older serving tunnel after a token rotation, past the expiry of the token it presented (SDD D-SEC-03); used up to 0.6 of that token's lifetime (a warning is logged once when it is cut) |
 | `--drain-configmaps` | `STARGATE_DRAIN_CONFIGMAPS` | unset (drains off) | The managed and break-glass drain ConfigMaps, comma-separated |
 | `--drains-namespace` | `STARGATE_DRAINS_NAMESPACE` | `--pod-namespace` | Namespace of the drain ConfigMaps |
 | `--drain-breakglass-max-ms` | `STARGATE_DRAIN_BREAKGLASS_MAX_MS` | `14400000` | Longest a break-glass entry may last after this replica first saw it |
@@ -594,6 +618,10 @@ A pool proxy replica (Pylon, the Dynamo frontend; pool-link `client` and
 4. Treat a close with `StreamStopCode::GoAway` as Stargate's go-away (do not
    redial until the replica list shows the replica again).
 5. After a restart, use the new incarnation; a lower one is refused.
+6. When the token file rotates, dial a second tunnel with the new token and
+   the same replica ID and incarnation, and keep serving the older one until
+   Stargate closes it (with code 0); never hold more than two per Stargate
+   replica (pool-link `client::ReplicaTunnel::run`, SDD D-SEC-03).
 
 ## Design Notes and Deviations
 
@@ -646,8 +674,16 @@ A pool proxy replica (Pylon, the Dynamo frontend; pool-link `client` and
 - A pool's incarnation memory (relay and proxy replicas) outlives the pool by
   one lease, so a zombie process of a restarted pod cannot rejoin right after a
   withdraw or a lease expiry.
-- Proxies cannot refresh their token in band (no control stream): a proxy's
-  tunnel closes at token expiry and the proxy redials (D-SEC-03).
+- Proxies cannot refresh their token in band (no control stream): they rotate
+  make-before-break, and Stargate drains the older tunnel (D-SEC-03). The SDD's
+  maximum drain time past the old token's expiry applies to that older tunnel
+  (here at most 0.6 of the token's lifetime); a tunnel that expires without a
+  newer one keeps the POC-state expiry close grace, so a proxy that does not
+  rotate redials promptly.
+- When the newer tunnel of a rotation ends first (for example a network
+  loss), the replica's registration ends with it and the older tunnel drains
+  unrouted; the replica is routable on this Stargate replica again when the
+  proxy dials its next tunnel, which attaches anew without ending the drain.
 - Compatibility: protocols 2 and 3 are refused (no mixed-version support is
   needed for L2 tunnels; RELAY.md, SDD 0.69). The legacy v1 registration path
   (PSA-13) is unchanged.

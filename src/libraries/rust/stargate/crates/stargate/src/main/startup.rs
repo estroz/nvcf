@@ -501,6 +501,8 @@ pub(super) fn pool_control_config_from_args(args: &Args) -> Result<PoolControlCo
         heartbeat: Duration::from_millis(args.pool_heartbeat_ms),
         go_away_drain,
         withdraw_tombstone: Duration::from_millis(args.pool_withdraw_tombstone_ms),
+        // D-SEC-03 (SRD PSA-06): the bound on a rotated tunnel's drain.
+        rotation_max_drain: Duration::from_millis(args.pool_rotation_max_drain_ms),
         ..PoolControlConfig::default()
     };
     config.validate().map_err(|error| {

@@ -137,6 +137,23 @@ impl RegistrationConnections {
         })
     }
 
+    // D-SEC-03 (SRD PSA-02, PSA-06): a rotation moves the replica's registration to its newer
+    // tunnel without a gap in routing.
+    /// Installs `connection` in place of the installed one (or none): requests choose it from
+    /// now on, while those already on the previous connection finish there. Refused while the
+    /// registration is retired or an install is in progress.
+    fn replace_reverse(&self, connection: TunnelConnection) -> bool {
+        self.state.send_if_modified(move |state| match state {
+            ConnectionState::Connected(_) | ConnectionState::Disconnected => {
+                *state = ConnectionState::Connected(TunnelConnectionSet::single(connection));
+                true
+            }
+            ConnectionState::ReverseInstalling
+            | ConnectionState::ReverseReplacing(_)
+            | ConnectionState::Retired => false,
+        })
+    }
+
     fn begin_reverse_install(&self) -> bool {
         self.state.send_if_modified(|state| {
             let next = match state {
@@ -268,6 +285,15 @@ impl RegistrationGeneration {
             .then(|| ReverseConnectionInstall {
                 registration: Arc::clone(self),
             })
+    }
+}
+
+impl RegistrationGeneration {
+    // D-SEC-03 (SRD PSA-02, PSA-06): see `RegistrationConnections::replace_reverse`.
+    /// Makes `connection` this registration's tunnel in place of the current one; `false` when
+    /// the registration is retired or an install is in progress.
+    pub(super) fn replace_reverse_connection(&self, connection: TunnelConnection) -> bool {
+        self.tunnel_connections().replace_reverse(connection)
     }
 }
 

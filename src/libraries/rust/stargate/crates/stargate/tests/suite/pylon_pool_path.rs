@@ -55,6 +55,9 @@
 //! - D-DSC-02, D-DSC-03, D-DSC-04 (DSC-02, PRL-05, RES-07, DSC-09, RES-03): with one environment
 //!   seed, Pylon and its relay both follow real Stargate's WatchStargates v2 list, dial a
 //!   replica the list adds and drain one that turns draining.
+//! - D-SEC-03 (PSA-02, PSA-06): a rotated Pylon token file starts a second tunnel; Stargate drains
+//!   the older one, whose long stream finishes there, while new requests use the new tunnel; the
+//!   older tunnel closes after its last stream.
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
 //! - D-PXY-03, D-SG-04, D-PRL-09, D-PXY-06 (PXY-04, OVL-03, ING-08, SEL-08, PRL-04, PXY-09),
@@ -1287,6 +1290,114 @@ async fn two_pylon_replicas_are_aggregated_through_the_relay() {
         served.contains_key("replica-a") && served.contains_key("replica-b"),
         "both replicas serve: {served:?}"
     );
+    relay.stop().await;
+    fixture.shutdown().await;
+}
+
+// D-SEC-03 (SRD PSA-02, PSA-06), D-PXY-01 (SRD PXY-01, RES-07): make-before-break rotation end to
+// end. The kubelet rotates a Pylon's projected token file while a long stream runs: Pylon dials a
+// second tunnel with the new token (same replica ID and incarnation), Stargate accepts it and
+// drains the older one. The long stream finishes on the old tunnel, a request sent after the
+// rotation goes to the new tunnel, the replica stays offered throughout, and the old tunnel
+// closes after its last stream (while the newer request still runs, so it was not on it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rotated_pylon_token_drains_the_old_tunnel_after_its_last_stream() {
+    let fixture = Fixture::start("sg-pool-rotation").await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let replica = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            // Four tokens 600 ms apart: a stream of about 2.4 s.
+            token_delay: Duration::from_millis(600),
+            configure: Box::new(|config| {
+                config.client.token_rotation_check = Some(Duration::from_millis(100));
+            }),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    replica.wait_ready().await;
+    let mut relay = PoolRelay::start(
+        &fixture,
+        "relay-a",
+        POOL_A_SA,
+        &declaration,
+        &replica.engine.url(),
+        at(&fixture),
+        &[&replica],
+    );
+    relay.wait_members(1).await;
+    fixture
+        .wait_offered("replica-a offered", &["replica-a"])
+        .await;
+    let pool_model = [("pool_id", POOL_A), ("model", MODEL)];
+    let tunnels = || fixture.metric("l2_pool_tunnels", &pool_model);
+    assert_eq!(tunnels(), 1.0);
+
+    // A long stream on the current tunnel.
+    let long = tokio::spawn({
+        let (client, http_addr) = (fixture.client.clone(), fixture.http_addr);
+        async move { chat_with(&client, http_addr, "before-rotation").await }
+    });
+    let in_flight = |count: usize| {
+        let replica = &replica;
+        move || async move {
+            let now = replica.engine.in_flight();
+            if now == count {
+                Ok(())
+            } else {
+                Err(format!("{now} in flight"))
+            }
+        }
+    };
+    eventually("the long stream reaches the engine", in_flight(1)).await;
+
+    // The kubelet rotates the projected token.
+    fixture.token_file("replica-a.token", POOL_A_SA);
+    eventually("a second tunnel with the rotated token", || async {
+        match tunnels() {
+            2.0 => Ok(()),
+            other => Err(format!("{other} tunnels")),
+        }
+    })
+    .await;
+    assert_eq!(
+        fixture.offered_ids().await,
+        ["replica-a"],
+        "the replica stays offered, as one backend"
+    );
+    assert!(replica.connected());
+
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(tunnels(), 2.0, "the old tunnel waits for its stream");
+    let next = tokio::spawn({
+        let (client, http_addr) = (fixture.client.clone(), fixture.http_addr);
+        async move { chat_with(&client, http_addr, "after-rotation").await }
+    });
+    eventually("the new request reaches the engine", in_flight(2)).await;
+
+    let long = long.await.unwrap();
+    long.assert_complete();
+    assert_eq!(long.served_by.as_deref(), Some("replica-a"));
+    eventually("the old tunnel closes after its last stream", || async {
+        match tunnels() {
+            1.0 => Ok(()),
+            other => Err(format!("{other} tunnels")),
+        }
+    })
+    .await;
+    assert_eq!(
+        replica.engine.in_flight(),
+        1,
+        "the newer request still runs: it is on the new tunnel"
+    );
+    let next = next.await.unwrap();
+    next.assert_complete();
+    assert_eq!(next.served_by.as_deref(), Some("replica-a"));
+    assert!(replica.connected());
+    fixture.chat("after-the-old-tunnel").await.assert_complete();
     relay.stop().await;
     fixture.shutdown().await;
 }

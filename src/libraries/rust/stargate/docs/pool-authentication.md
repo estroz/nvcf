@@ -336,8 +336,20 @@ latest:
 - for routine token expiry, after `--pool-expiry-close-grace-ms` (default
   30 s). Pylon redials as soon as its tunnel closes, with its refreshed token
   file, so the replica is unroutable only briefly;
-- for revoked trust (issuer, identity or rights removed, routing key
-  changed), after 5 minutes (the proposed D-SG-21 drain period).
+- for an issuer or identity that left the registry, at once: the connection
+  closes within the revalidation interval (at most 30 s) of the revocation,
+  and the requests on it end with an error (SDD D-SEC-03, D-SEC-06);
+- for narrowed rights (a right removed, routing key changed), after 5 minutes
+  (the proposed D-SG-21 drain period).
+
+Revalidation checks the issuer, the identity, the rights and the routing key
+before the expiry, so a revocation is reported, and acted on, also for a
+connection whose token already expired.
+
+A pool proxy's serving tunnel (protocol 4) rotates make-before-break instead
+(SDD D-SEC-03): when the kubelet rotates its token file, the proxy dials a
+second tunnel with the new token, and Stargate drains the older one; see
+[pool control stream](pool-control-stream.md#serving-tunnels).
 
 Requests are counted per connection, without a shared lock. After removal,
 Stargate waits one 50 ms poll before the first idle check, so a request that

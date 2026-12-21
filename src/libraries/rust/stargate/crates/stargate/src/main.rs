@@ -493,6 +493,20 @@ struct Args {
         value_name = "MS"
     )]
     pool_withdraw_tombstone_ms: u64,
+    /// Maximum drain time of a pool proxy's older serving tunnel after it rotated its token
+    /// (SDD D-SEC-03): when the proxy's newer tunnel with the same replica ID and incarnation
+    /// authenticates, the older one takes no new requests and closes when its last stream ends,
+    /// or at its token's expiry plus this time at the latest. Used up to 0.6 of the token's
+    /// lifetime (`exp` minus `iat`): a longer drain would hold the proxy's newer tunnel past its
+    /// own rotation, since a proxy keeps at most two tunnels per replica.
+    #[arg(
+        long,
+        default_value_t = PoolControlConfig::DEFAULT_ROTATION_MAX_DRAIN.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_POOL_ROTATION_MAX_DRAIN_MS",
+        value_name = "MS"
+    )]
+    pool_rotation_max_drain_ms: u64,
     /// Development only: accept pool connections without a credential when no
     /// pool authenticator is configured. Without it such pools are refused.
     /// Rejected by `--production-config-check`.

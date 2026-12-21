@@ -184,6 +184,13 @@ pub struct PoolControlConfig {
     /// How long a `withdraw` tombstone fences the withdrawn declaration (D-PRL-02): longer than
     /// the slowest delivery of a declaration's deletion to the pool's replicas.
     pub withdraw_tombstone: Duration,
+    // D-SEC-03 (SRD PSA-02, PSA-06): rotation drains, bounded.
+    /// The maximum drain time of a proxy's older serving tunnel after a token rotation, counted
+    /// from the expiry of the token it presented: the tunnel closes when its last stream ends,
+    /// or at that expiry plus this time at the latest (D-SEC-03). Each tunnel uses at most 0.6
+    /// of its token's lifetime (`tunnel::reverse::serve`), so the drain ends before the newer
+    /// tunnel's token rotates.
+    pub rotation_max_drain: Duration,
 }
 
 impl PoolControlConfig {
@@ -199,6 +206,8 @@ impl PoolControlConfig {
     pub const DEFAULT_WITHDRAW_TOMBSTONE: Duration = Duration::from_secs(10 * 60);
     /// Default goAway drain: 25 s, under Stargate's default 30 s `--shutdown-drain-timeout-ms`.
     pub const DEFAULT_GO_AWAY_DRAIN: Duration = Duration::from_secs(25);
+    /// SDD D-SEC-03: maximum drain time past the old token's expiry (Proposed 30 min).
+    pub const DEFAULT_ROTATION_MAX_DRAIN: Duration = Duration::from_secs(30 * 60);
 
     /// Extra time the reverse listener gives control sessions, beyond the goAway drain, before
     /// it closes every remaining tunnel on shutdown: enough for a session's last idle poll and
@@ -249,6 +258,7 @@ impl PoolControlConfig {
             ("pool default drain deadline", self.default_drain_deadline),
             ("pool goAway drain", self.go_away_drain),
             ("pool withdraw tombstone", self.withdraw_tombstone),
+            ("pool rotation maximum drain", self.rotation_max_drain),
         ] {
             if value.is_zero() {
                 return Err(format!("{name} must be greater than zero"));
@@ -286,6 +296,7 @@ impl Default for PoolControlConfig {
             default_drain_deadline: Self::DEFAULT_DRAIN_DEADLINE,
             go_away_drain: Self::DEFAULT_GO_AWAY_DRAIN,
             withdraw_tombstone: Self::DEFAULT_WITHDRAW_TOMBSTONE,
+            rotation_max_drain: Self::DEFAULT_ROTATION_MAX_DRAIN,
         }
     }
 }
@@ -639,7 +650,8 @@ impl ControlSession {
         // D-SG-23 (SRD MDL-07): a later membership sends its drain again.
         self.drain_sent = None;
         match membership.member.end_reason() {
-            Some(MemberEnd::Superseded) => {
+            // A relay member is only ever superseded; `Rotated` is for proxy tunnels.
+            Some(MemberEnd::Superseded | MemberEnd::Rotated) => {
                 info!(
                     pool_id = %self.pool_id(),
                     replica_id = %self.replica_id,

@@ -32,7 +32,8 @@
 //!   renews the pool's lease, so a relay outage alone does not remove a pool with live tunnels;
 //!   a higher incarnation of the replica supersedes its older tunnel, and a lower one is
 //!   refused; of two tunnels of the same incarnation (the same process) the later handshake
-//!   wins, also when both waited for the announcement and the older one attaches first.
+//!   is the replica's current one, also when both waited for the announcement and the older one
+//!   attaches first (the older one then drains, below).
 //! - SDD 3.6, D-PRL-04 (SRD PRL-04), SDD 3.3, D-SG-07 (SRD SEL-04, PRL-04, RES-09): the backend's
 //!   state is the newest fresh relay entry for the replica, joined with this live tunnel
 //!   (`routing_state::relay_state`): a replica without a tunnel here is never chosen, and one
@@ -50,17 +51,38 @@
 //!   is refused: its first frame is answered with an `ack` carrying a permanent refusal
 //!   (`identity lacks the publish right ...`, refusal code `not_authorized`), and the stream
 //!   ends; the tunnel keeps serving.
+//! - SDD 4.7, D-SEC-03 (SRD PSA-02, PSA-06), make-before-break rotation: when a newer serving
+//!   tunnel of the same replica ID and incarnation authenticates and attaches (the proxy rotated
+//!   its projected token, pool-link `client::ReplicaTunnel::run`), the older tunnel is marked
+//!   draining (`MemberEnd::Rotated`). Its session hands the replica's registration to the newer
+//!   tunnel, which installs its connection in place of the older one, so the replica stays
+//!   routable without a gap and keeps its in-flight accounting; the older tunnel takes no new
+//!   request and its streams finish. Its session closes it with code 0 (never GoAway, so the
+//!   proxy's other tunnel serves on) when its last stream ends, or at the expiry of the token
+//!   it presented plus the maximum drain time (`PoolControlConfig::rotation_max_drain`,
+//!   Proposed 30 min) at the latest. At most two serving tunnels per replica ID and
+//!   incarnation: a third ends the drain of the oldest, which then closes once idle or within
+//!   one lease. A second tunnel of the same incarnation is never refused as a duplicate; a lower
+//!   incarnation stays refused (`handshake`).
 //! - SDD 4.7, D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): the tunnel's principal is
-//!   revalidated every revalidation interval; an expired one takes no new requests and closes
-//!   once idle within the expiry close grace, a revoked one within the revoked drain.
+//!   revalidated every revalidation interval (at most 30 s), also while it drains
+//!   (`super::CredentialEnd`). An expired one takes no new requests and closes once idle
+//!   within the expiry close grace (draining after a rotation: within the maximum drain time
+//!   past the expiry). One whose identity or issuer left trust closes at once, so within 30 s
+//!   of the revocation, and its streams end with an error (the caller's stream breaks; see
+//!   `http_proxy::upstream` for the SSE error event). One whose rights narrowed keeps its
+//!   streams until they finish, within the revoked drain.
 //!
-//! Design note (D-SEC-03): a protocol 4 proxy has no control stream, so it cannot send
-//! `tokenRefresh`: its tunnel closes when its token expires (once idle, within the expiry close
-//! grace) and the proxy redials with its current token file. The SDD's in-band refresh applies
-//! to the relays' control streams only.
+//! D-SEC-03's bound of the maximum drain time past the old token's expiry applies to the older
+//! tunnel of a rotation, whose replica is routed through the newer one; it is used up to 0.6 of
+//! the token's lifetime (`rotation_max_drain_for`). A tunnel that expires without a newer one
+//! (a proxy that does not rotate: rotation off, or an older pool-link) keeps the POC-state
+//! expiry close grace, so the proxy, which redials only after Stargate closed the tunnel, is
+//! routable again promptly; a stream longer than that grace is cut, as before this slice.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime};
 
 use quinn::{Connection, VarInt};
 use tokio::sync::watch;
@@ -69,10 +91,10 @@ use tracing::{debug, info, warn};
 use stargate_protocol::StreamStopCode;
 use stargate_protocol::control::{Ack, ControlFrame, read_control_frame, write_control_frame};
 
-use crate::auth::{AuthRefusal, AuthRefusalReason, PoolPrincipal};
+use crate::auth::{AuthRefusal, PoolPrincipal};
 use crate::routing_state::{
-    AdmitRefusal, BackendIdentity, MemberEnd, PoolDrain, PoolProxy, ProxyAdmission, ProxySlot,
-    RegistrationIdentity, ReplicaRole,
+    AdmitRefusal, AttachedProxy, BackendIdentity, MemberEnd, PoolDrain, PoolProxy, ProxyAdmission,
+    ProxySlot, RegistrationIdentity, ReplicaRole,
 };
 
 use super::super::connection::TunnelConnection;
@@ -81,7 +103,7 @@ use super::control::{
     ControlRuntime, NOT_A_RELAY, cancelled_or_pending, revalidation_ticker, sleep_until_or_pending,
     tick_or_pending,
 };
-use super::{REVOKED_TUNNEL_DRAIN, close_connection_when_idle};
+use super::{CLOSE_IDLE_POLL, CredentialEnd, REVOKED_TUNNEL_DRAIN, close_connection_when_idle};
 
 /// How long a tunnel waits before attaching again after its registration could not be created.
 const ATTACH_RETRY: Duration = Duration::from_secs(1);
@@ -104,6 +126,10 @@ enum Exit {
     ConnectionClosed,
     /// A newer tunnel of the same replica took over.
     Superseded,
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break.
+    /// A newer tunnel of the same replica and incarnation attached (a token rotation): this one
+    /// drains; its registration went to the newer tunnel.
+    Rotated(Arc<PoolProxy>),
     /// The view has seen a higher incarnation of this replica (D-SG-08).
     StaleIncarnation,
     /// Revalidation refused the tunnel's credential.
@@ -372,17 +398,55 @@ impl ServeSession {
                 return Ok(());
             }
         };
-        if let Some(previous) = &attached.superseded {
-            info!(
-                pool_id = %self.pool_id(),
-                replica_id = %self.replica_id,
-                previous_incarnation = previous.incarnation,
-                incarnation = self.incarnation,
-                "replacing the proxy replica's previous serving tunnel"
-            );
-            if let Some(generation) = state.end_pool_proxy(previous, MemberEnd::Superseded).await {
-                generation.tunnel_connections().retire();
+        let mut handed_over = None;
+        match &attached.superseded {
+            // D-SEC-03 (SRD PSA-02, PSA-06): the same process dialed again with a rotated token:
+            // the older tunnel drains, and its registration moves to this one.
+            Some(previous) if attached.rotated => {
+                info!(
+                    pool_id = %self.pool_id(),
+                    replica_id = %self.replica_id,
+                    incarnation = self.incarnation,
+                    "a newer serving tunnel of this proxy replica authenticated; the older one \
+                     drains"
+                );
+                handed_over = state
+                    .take_pool_proxy_registration(previous, MemberEnd::Rotated)
+                    .await;
             }
+            Some(previous) => {
+                info!(
+                    pool_id = %self.pool_id(),
+                    replica_id = %self.replica_id,
+                    previous_incarnation = previous.incarnation,
+                    incarnation = self.incarnation,
+                    "replacing the proxy replica's previous serving tunnel"
+                );
+                if let Some(generation) =
+                    state.end_pool_proxy(previous, MemberEnd::Superseded).await
+                {
+                    generation.tunnel_connections().retire();
+                }
+            }
+            None => {}
+        }
+        // D-SEC-03 (SRD PSA-06): no gap in routing; requests choose this tunnel from now on.
+        if let Some(running) = handed_over {
+            let generation = running.generation();
+            if generation.replace_reverse_connection(self.tunnel.clone()) {
+                let mut slot = attached.proxy.slot().await;
+                if matches!(*slot, ProxySlot::Pending) {
+                    *slot = ProxySlot::Active(running);
+                    drop(slot);
+                    self.attached_to(attached).await;
+                    return Ok(());
+                }
+                *slot = ProxySlot::Ended;
+            }
+            // The registration was retired, or this attachment ended meanwhile: end the
+            // handed-over registration and register anew below.
+            state.end_registration(running).await;
+            generation.tunnel_connections().retire();
         }
         let identity = RegistrationIdentity {
             inference_server_id: self.replica_id.clone(),
@@ -425,10 +489,17 @@ impl ServeSession {
         }
         *slot = ProxySlot::Active(running);
         drop(slot);
+        self.attached_to(attached).await;
+        Ok(())
+    }
+
+    /// Records the attachment whose registration is now active and applies the backend state.
+    async fn attached_to(&mut self, attached: AttachedProxy) {
         info!(
             pool_id = %self.pool_id(),
             replica_id = %self.replica_id,
             incarnation = self.incarnation,
+            rotated = attached.rotated,
             "proxy replica's serving tunnel attached to its announced pool"
         );
         self.waiting_logged = false;
@@ -440,13 +511,24 @@ impl ServeSession {
             changes_open: true,
         });
         self.reapply().await;
-        Ok(())
     }
 
     fn on_proxy_ended(&mut self) -> Option<Exit> {
         let attachment = self.attached.take()?;
         self.next_change = None;
         match attachment.proxy.end_reason() {
+            // D-SEC-03 (SRD PSA-06): a newer tunnel of this replica and incarnation attached.
+            Some(MemberEnd::Rotated) => {
+                info!(
+                    pool_id = %self.pool_id(),
+                    replica_id = %self.replica_id,
+                    incarnation = self.incarnation,
+                    in_flight = self.tunnel.in_flight().load(Ordering::Acquire),
+                    "serving tunnel draining: a newer one from the same proxy replica took over \
+                     its requests"
+                );
+                Some(Exit::Rotated(attachment.proxy))
+            }
             Some(MemberEnd::Superseded) => {
                 info!(
                     pool_id = %self.pool_id(),
@@ -561,8 +643,11 @@ impl ServeSession {
         Ok(())
     }
 
-    /// Detaches `proxy` from its pool; starts the lease when nothing else holds the pool.
+    /// Detaches `proxy` from its pool; starts the lease when nothing else holds the pool. Also
+    /// forgets it as its replica's draining tunnel, should a rotation have recorded it while it
+    /// was ending (D-SEC-03), so no end path leaves an entry behind.
     fn release(&self, proxy: &PoolProxy) {
+        self.runtime.state.pools().release_draining(proxy);
         let released = self
             .runtime
             .state
@@ -589,10 +674,167 @@ impl ServeSession {
         self.release(&attachment.proxy);
     }
 
+    // D-SEC-03 (SRD PSA-02, PSA-06): rotation drains, bounded; revocation closes.
+    /// Drains this tunnel after a newer one of the same replica and incarnation took its
+    /// registration (it takes no new request), then closes it with code 0:
+    ///
+    /// - when its last stream ends (polled every [`CLOSE_IDLE_POLL`]);
+    /// - at the expiry of the token it presented plus `rotation_max_drain` at the latest; the
+    ///   expiry is the principal's `exp`, and also the moment revalidation first reports it
+    ///   expired (an authenticator's own clock), whichever deadline is earlier;
+    /// - at once when revalidation finds its identity or issuer left trust (its streams end
+    ///   with an error); within the revoked drain when its rights narrowed;
+    /// - within one lease when a third tunnel of the replica and incarnation, or a newer
+    ///   process, attached ([`PoolProxy::draining_stopped`]).
+    ///
+    /// On Stargate's shutdown it closes with the GoAway code after the goAway drain, as every
+    /// tunnel does (D-SG-21). Returns once the connection is closed.
+    async fn drain_rotated(&mut self, proxy: &PoolProxy) {
+        let pool_control = self.runtime.proxy.pool_control.clone();
+        let max_drain = rotation_max_drain_for(
+            pool_control.rotation_max_drain,
+            self.principal.expires_at,
+            self.principal.issued_at,
+        );
+        if max_drain < pool_control.rotation_max_drain
+            && !ROTATION_DRAIN_CLAMP_WARNED.swap(true, Ordering::Relaxed)
+        {
+            warn!(
+                pool_id = %self.principal.pool_id,
+                configured_ms = pool_control.rotation_max_drain.as_millis() as u64,
+                used_ms = max_drain.as_millis() as u64,
+                "--pool-rotation-max-drain-ms is above 0.6 of this pool's token lifetime; \
+                 rotated tunnels drain for at most 0.6 of the lifetime (logged once)"
+            );
+        }
+        let mut deadline = rotation_drain_deadline(
+            self.principal.expires_at,
+            SystemTime::now(),
+            Instant::now(),
+            max_drain,
+        );
+        let in_flight = self.tunnel.in_flight().clone();
+        let connection = self.connection.clone();
+        let shutdown = self.runtime.shutdown.clone();
+        let stop = proxy.draining_stopped().clone();
+        let mut revalidation = revalidation_ticker(&self.runtime);
+        let mut expiry_seen = false;
+        let mut stopped = false;
+        // One timer across iterations: a sleep made anew in each iteration would never fire
+        // while revalidation ticks more often than it.
+        let mut idle_poll = tokio::time::interval_at(
+            tokio::time::Instant::now() + CLOSE_IDLE_POLL,
+            CLOSE_IDLE_POLL,
+        );
+        idle_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (end, reason): (&str, &'static [u8]) = loop {
+            tokio::select! {
+                biased;
+                _ = connection.closed() => {
+                    debug!(
+                        pool_id = %self.principal.pool_id,
+                        replica_id = %self.replica_id,
+                        "draining serving tunnel closed by the proxy"
+                    );
+                    return;
+                }
+                // D-SG-21 (SRD RES-08, SVC-03): Stargate leaves; GoAway as for every tunnel.
+                _ = shutdown.cancelled() => {
+                    close_connection_when_idle(
+                        &connection,
+                        &in_flight,
+                        pool_control.go_away_drain,
+                        StreamStopCode::GoAway.into(),
+                        b"stargate shutting down",
+                    )
+                    .await;
+                    return;
+                }
+                // D-SEC-03 (SRD PSA-06): a third tunnel, or a newer process, attached.
+                _ = stop.cancelled(), if !stopped => {
+                    stopped = true;
+                    deadline = deadline.min(Instant::now() + pool_control.lease);
+                    info!(
+                        pool_id = %self.principal.pool_id,
+                        replica_id = %self.replica_id,
+                        incarnation = self.incarnation,
+                        "another serving tunnel of this proxy replica attached; the oldest stops \
+                         draining and closes once idle or within one lease"
+                    );
+                }
+                _ = tick_or_pending(revalidation.as_mut()) => match self.revalidate() {
+                    Ok(()) => {}
+                    Err(refusal) => match CredentialEnd::of(refusal.reason) {
+                        CredentialEnd::Expired => {
+                            if !std::mem::replace(&mut expiry_seen, true) {
+                                deadline = deadline.min(instant_after(Instant::now(), max_drain));
+                            }
+                        }
+                        CredentialEnd::RightsRevoked => {
+                            deadline = deadline.min(Instant::now() + REVOKED_TUNNEL_DRAIN);
+                        }
+                        // D-SEC-03 (SRD PSA-06): closed within the revalidation interval.
+                        CredentialEnd::TrustRevoked => {
+                            warn!(
+                                pool_id = %self.principal.pool_id,
+                                replica_id = %self.replica_id,
+                                reason = refusal.reason.as_str(),
+                                in_flight = in_flight.load(Ordering::Acquire),
+                                "pool credential revoked; closing the draining serving tunnel now"
+                            );
+                            break ("revoked", CredentialEnd::TrustRevoked.close_reason());
+                        }
+                    },
+                },
+                _ = idle_poll.tick() => {
+                    if in_flight.load(Ordering::Acquire) == 0 {
+                        break ("drained", b"rotated: drained");
+                    }
+                    if Instant::now() >= deadline {
+                        warn!(
+                            pool_id = %self.principal.pool_id,
+                            replica_id = %self.replica_id,
+                            in_flight = in_flight.load(Ordering::Acquire),
+                            "rotated serving tunnel reached its maximum drain time; closing it"
+                        );
+                        break ("deadline", b"rotated: maximum drain time");
+                    }
+                }
+            }
+        };
+        connection.close(VarInt::from_u32(0), reason);
+        info!(
+            pool_id = %self.principal.pool_id,
+            replica_id = %self.replica_id,
+            incarnation = self.incarnation,
+            end,
+            "rotated serving tunnel closed"
+        );
+    }
+
     async fn finish(mut self, exit: Exit) {
+        // D-SEC-03 (SRD PSA-06): whatever ends the session, its tunnel is not left recorded as
+        // a draining one.
+        if let Some(attachment) = &self.attached {
+            self.runtime
+                .state
+                .pools()
+                .release_draining(&attachment.proxy);
+        }
         // No new request from here on: the registration ends first (D-SG-21: stop opening
         // streams on a tunnel Stargate is leaving).
         self.detach().await;
+        // D-SEC-03 (SRD PSA-02, PSA-06): the older tunnel of a rotation drains, bounded.
+        if let Exit::Rotated(proxy) = &exit {
+            self.drain_rotated(proxy).await;
+            self.runtime.state.pools().release_draining(proxy);
+            debug!(
+                pool_id = %self.principal.pool_id,
+                replica_id = %self.replica_id,
+                "serving tunnel session ended"
+            );
+            return;
+        }
         let pool_control = self.runtime.proxy.pool_control.clone();
         let (grace, code, reason): (Option<Duration>, VarInt, &'static [u8]) = match &exit {
             // D-SG-21 (SRD RES-08, DSC-03, SVC-03): finish the in-flight requests within the
@@ -609,23 +851,31 @@ impl ServeSession {
                 VarInt::from_u32(0),
                 b"stale incarnation",
             ),
-            Exit::CredentialRefused(refusal) if refusal.reason == AuthRefusalReason::Expired => (
-                Some(self.runtime.proxy.authenticator().expiry_close_grace()),
-                VarInt::from_u32(0),
-                b"pool credential expired",
-            ),
-            Exit::CredentialRefused(_) => (
-                Some(REVOKED_TUNNEL_DRAIN),
-                VarInt::from_u32(0),
-                b"pool credential revoked",
-            ),
+            // D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): expired: once idle within the
+            // expiry close grace; identity or issuer left trust: at once; rights narrowed: once
+            // idle within the revoked drain.
+            Exit::CredentialRefused(refusal) => {
+                let end = CredentialEnd::of(refusal.reason);
+                (
+                    Some(end.close_grace(
+                        self.runtime.proxy.authenticator().expiry_close_grace(),
+                        self.principal.expires_at <= SystemTime::now(),
+                    )),
+                    VarInt::from_u32(0),
+                    end.close_reason(),
+                )
+            }
+            Exit::Rotated(_) => unreachable!("drained above"),
         };
         if let Exit::CredentialRefused(refusal) = &exit {
+            let end = CredentialEnd::of(refusal.reason);
             warn!(
                 pool_id = %self.principal.pool_id,
                 replica_id = %self.replica_id,
                 reason = refusal.reason.as_str(),
-                "pool credential no longer valid; closing the serving tunnel once idle"
+                in_flight = self.tunnel.in_flight().load(Ordering::Acquire),
+                closes = if end == CredentialEnd::TrustRevoked { "now" } else { "once idle" },
+                "pool credential no longer valid; closing the serving tunnel"
             );
         }
         if let Some(grace) = grace {
@@ -636,6 +886,142 @@ impl ServeSession {
             pool_id = %self.principal.pool_id,
             replica_id = %self.replica_id,
             "serving tunnel session ended"
+        );
+    }
+}
+
+/// Whether the clamp of [`rotation_max_drain_for`] was logged in this process.
+static ROTATION_DRAIN_CLAMP_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+// D-SEC-03 (SRD PSA-02, PSA-06): the drain must end before the newer tunnel's token rotates.
+/// The maximum drain past expiry for a rotated tunnel whose token runs from `issued_at` to
+/// `expires_at`: `configured`, at most 0.6 of the token's lifetime.
+///
+/// Why 0.6: the kubelet rotates a token at 0.8 of its lifetime L, so the newer tunnel's token
+/// was issued about 0.2 L before the older one's expiry, and rotates again 0.8 L after that,
+/// that is 0.6 L past the older one's expiry. pool-link dials a rotation only while one tunnel
+/// serves (at most two per replica), so a drain longer than 0.6 L would delay that rotation, and
+/// one longer than 0.8 L would let the newer token expire while it is the only routed tunnel.
+/// Without `iat` (or an `iat` not before `exp`) the lifetime is unknown and `configured` is used.
+fn rotation_max_drain_for(
+    configured: Duration,
+    expires_at: SystemTime,
+    issued_at: Option<SystemTime>,
+) -> Duration {
+    match issued_at.and_then(|issued| expires_at.duration_since(issued).ok()) {
+        Some(lifetime) if !lifetime.is_zero() => configured.min((lifetime / 5).saturating_mul(3)),
+        _ => configured,
+    }
+}
+
+// D-SEC-03 (SRD PSA-02, PSA-06): the bound on a rotated tunnel's drain.
+/// When a rotated tunnel closes at the latest: the expiry of the token it presented
+/// (`expires_at`, read against the wall clock `now_system`) plus `max_drain`, as an instant
+/// relative to `now`. A token already expired counts from `now`.
+fn rotation_drain_deadline(
+    expires_at: SystemTime,
+    now_system: SystemTime,
+    now: Instant,
+    max_drain: Duration,
+) -> Instant {
+    let until_expiry = expires_at
+        .duration_since(now_system)
+        .unwrap_or(Duration::ZERO);
+    instant_after(now, until_expiry.saturating_add(max_drain))
+}
+
+/// `now + after`, or a far-future instant when that does not fit (an absurd expiry or drain).
+fn instant_after(now: Instant, after: Duration) -> Instant {
+    const FAR: Duration = Duration::from_secs(10 * 365 * 24 * 3600);
+    now.checked_add(after.min(FAR))
+        .or_else(|| now.checked_add(Duration::from_secs(24 * 3600)))
+        .unwrap_or(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): what each refusal does to a tunnel.
+    #[test]
+    fn credential_ends_by_refusal_reason() {
+        use crate::auth::AuthRefusalReason as Reason;
+        let grace = Duration::from_secs(30);
+        for (reason, end) in [
+            (Reason::Expired, CredentialEnd::Expired),
+            (Reason::UnknownIssuer, CredentialEnd::TrustRevoked),
+            (Reason::UnknownIdentity, CredentialEnd::TrustRevoked),
+            (Reason::BadSignature, CredentialEnd::TrustRevoked),
+            (Reason::MissingRight, CredentialEnd::RightsRevoked),
+            (Reason::RoutingKeyRevoked, CredentialEnd::RightsRevoked),
+        ] {
+            assert_eq!(CredentialEnd::of(reason), end, "{reason:?}");
+        }
+        assert_eq!(CredentialEnd::Expired.close_grace(grace, true), grace);
+        assert_eq!(
+            CredentialEnd::TrustRevoked.close_grace(grace, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            CredentialEnd::RightsRevoked.close_grace(grace, false),
+            REVOKED_TUNNEL_DRAIN
+        );
+        assert_eq!(
+            CredentialEnd::RightsRevoked.close_grace(grace, true),
+            grace,
+            "expired too: the shorter expiry grace"
+        );
+        assert_eq!(
+            CredentialEnd::Expired.close_reason(),
+            b"pool credential expired"
+        );
+        assert_eq!(
+            CredentialEnd::TrustRevoked.close_reason(),
+            b"pool credential revoked"
+        );
+    }
+
+    // D-SEC-03 (SRD PSA-06): the maximum drain is at most 0.6 of the token's lifetime.
+    #[test]
+    fn rotation_max_drain_is_at_most_0_6_of_the_token_lifetime() {
+        let issued = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let configured = Duration::from_secs(30 * 60);
+        // A 1 h token: 0.6 h is 36 min, so the configured 30 min stand.
+        assert_eq!(
+            rotation_max_drain_for(configured, issued + Duration::from_secs(3600), Some(issued)),
+            configured
+        );
+        // A 10 min token (the kubelet's minimum): 6 min.
+        assert_eq!(
+            rotation_max_drain_for(configured, issued + Duration::from_secs(600), Some(issued)),
+            Duration::from_secs(360)
+        );
+        // Unknown lifetime: no iat, or an iat not before exp.
+        assert_eq!(
+            rotation_max_drain_for(configured, issued + Duration::from_secs(600), None),
+            configured
+        );
+        assert_eq!(
+            rotation_max_drain_for(configured, issued, Some(issued)),
+            configured
+        );
+    }
+
+    // D-SEC-03 (SRD PSA-06): the drain ends at the old token's expiry plus the maximum drain
+    // time; a token already expired counts from now.
+    #[test]
+    fn rotation_drain_deadline_is_expiry_plus_max_drain() {
+        let now = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let max = Duration::from_secs(30 * 60);
+        assert_eq!(
+            rotation_drain_deadline(wall + Duration::from_secs(600), wall, now, max),
+            now + Duration::from_secs(600) + max
+        );
+        assert_eq!(
+            rotation_drain_deadline(wall - Duration::from_secs(600), wall, now, max),
+            now + max
         );
     }
 }

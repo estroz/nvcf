@@ -200,6 +200,7 @@ impl PoolTokens {
             )),
             routing_key: routing_key.map(ToOwned::to_owned),
             expires_at: self.start + lifetime,
+            issued_at: Some(self.start),
             pod_name: None,
             registry_revision: 1,
             publishes_for: None,
@@ -356,6 +357,7 @@ fn test_config() -> PoolControlConfig {
         default_drain_deadline: Duration::from_secs(60),
         go_away_drain: Duration::from_millis(500),
         withdraw_tombstone: Duration::from_secs(600),
+        rotation_max_drain: Duration::from_secs(60),
     }
 }
 
@@ -3979,5 +3981,557 @@ async fn the_withdraw_tombstone_expires() {
     assert!(withdrawn_at.elapsed() >= Duration::from_millis(250));
     assert!(!server.state.pools().is_tombstoned(POOL_A));
     assert_eq!(a.hello(&[MODEL]).await.rejected_reason, None);
+    server.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// Make-before-break rotation of a proxy's serving tunnels (D-SEC-03)
+
+/// Serves Stargate's request streams with `200` and the body `tunnel:<label>`. A request to
+/// `/hold` first sends `started;` and finishes only once `release` is cancelled: a long stream.
+fn serve_labelled(connection: Connection, label: &'static str, release: CancellationToken) {
+    tokio::spawn(async move {
+        while let Ok((send, recv)) = connection.accept_bi().await {
+            let release = release.clone();
+            tokio::spawn(async move {
+                let mut recv = RecvStream::new(recv);
+                let Ok(request) = recv.recv_header().await else {
+                    return;
+                };
+                let mut send = SendStream::new(send);
+                let mut headers = HeaderMap::new();
+                headers.insert("x-status", HeaderValue::from_static("200"));
+                let _ = send.send_header(headers).await;
+                if request
+                    .get("x-path")
+                    .is_some_and(|path| path.as_bytes() == b"/hold")
+                {
+                    let _ = send.send_body(Bytes::from_static(b"started;")).await;
+                    release.cancelled().await;
+                }
+                let _ = send.send_body(Bytes::from(format!("tunnel:{label}"))).await;
+                let _ = send.finish();
+            });
+        }
+    });
+}
+
+/// A proxy replica's serving tunnel with `token`, answering as [`serve_labelled`].
+async fn labelled_proxy(
+    addr: SocketAddr,
+    token: &str,
+    replica_id: &str,
+    incarnation: u64,
+    label: &'static str,
+    release: &CancellationToken,
+) -> Result<Proxy, String> {
+    let (endpoint, connection, ack) =
+        handshake(addr, &v2_request(token, replica_id, incarnation)).await;
+    if !ack.accepted {
+        return Err(ack.reason);
+    }
+    serve_labelled(connection.clone(), label, release.clone());
+    Ok(Proxy {
+        _endpoint: endpoint,
+        connection,
+        ack,
+    })
+}
+
+/// The replica's only routed backend.
+async fn only_backend(server: &Server) -> crate::routing_state::RoutedInferenceServerSnapshot {
+    let routed = backends(server, MODEL).await;
+    assert_eq!(routed.len(), 1, "one backend per replica: {routed:?}");
+    routed.into_iter().next().unwrap()
+}
+
+/// Opens a `/hold` stream through `backend` and waits for its first bytes; returns its body.
+async fn hold_through(
+    server: &Server,
+    backend: &crate::routing_state::RoutedInferenceServerSnapshot,
+) -> crate::tunnel::StreamingBody {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", HeaderValue::from_static("req-hold"));
+    headers.insert("x-model", HeaderValue::from_static(MODEL));
+    headers.insert("x-input-tokens", HeaderValue::from_static("1"));
+    let response = server
+        .proxy
+        .proxy_request_streaming(
+            &backend.registration,
+            Method::POST,
+            "/hold",
+            headers,
+            Body::empty(),
+        )
+        .await
+        .expect("a held request through the pool tunnel");
+    let mut body = response.body_stream;
+    let first = tokio::time::timeout(WAIT, body.recv_body())
+        .await
+        .expect("the held stream starts")
+        .expect("the held stream reads")
+        .expect("a first chunk");
+    assert_eq!(&first[..], b"started;");
+    body
+}
+
+/// The rest of a held stream, or the error that ended it.
+async fn rest_of(mut body: crate::tunnel::StreamingBody) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(WAIT, body.recv_body()).await {
+            Err(_) => return Err("the held stream neither ended nor failed".to_string()),
+            Ok(Err(error)) => return Err(error.to_string()),
+            Ok(Ok(None)) => return Ok(String::from_utf8(bytes).unwrap()),
+            Ok(Ok(Some(chunk))) => bytes.extend_from_slice(&chunk),
+        }
+    }
+}
+
+fn assert_code_zero_close(error: &quinn::ConnectionError) {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            assert_eq!(close.error_code, quinn::VarInt::from_u32(0), "{close:?}");
+        }
+        other => panic!("expected an application close, got {other:?}"),
+    }
+}
+
+/// A pool announced by `relay-a` with proxy replica `p1` (incarnation 100) attached on a
+/// labelled tunnel `old`, reported and routable.
+async fn rotating_pool(
+    server: &Server,
+    token: &str,
+    release: &CancellationToken,
+) -> (Relay, Proxy) {
+    let mut relay = Relay::join(server.addr, POOL_A, "relay-a", 100).await;
+    let old = labelled_proxy(server.addr, token, "p1", 100, "old", release)
+        .await
+        .expect("serving tunnel accepted");
+    server.wait_attached(POOL_A, 1).await;
+    relay
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
+    server
+        .wait_for_pool(MODEL, POOL_A, "p1 routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 1)
+        })
+        .await;
+    (relay, old)
+}
+
+// D-SEC-03 (SRD PSA-02, PSA-06), D-SG-08 (SRD DSC-07): a second serving tunnel of the same
+// replica ID and incarnation (a rotated token) is accepted, never refused as a duplicate. The
+// older tunnel drains: a long stream on it finishes, the replica stays routable with one backend
+// whose new requests go to the new tunnel, and the older tunnel closes with code 0 (not GoAway)
+// once its last stream ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_tunnel_drains_while_the_new_one_serves() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let (_relay, old) = rotating_pool(&server, &format!("pool:{POOL_A}"), &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+
+    let new = labelled_proxy(
+        server.addr,
+        &format!("pool:{POOL_A}"),
+        "p1",
+        100,
+        "new",
+        &release,
+    )
+    .await
+    .expect("the rotated tunnel is accepted, not a duplicate");
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+    assert_eq!(server.state.pools().proxy_count(POOL_A), Some(1));
+    assert_eq!(server.state.pools().tunnels().count(POOL_A), 2);
+    // No gap: the replica stayed routable, and its new requests use the new tunnel.
+    let backend = only_backend(&server).await;
+    for _ in 0..3 {
+        assert_eq!(request_through(&server, &backend).await, "tunnel:new");
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        old.connection.close_reason().is_none(),
+        "the older tunnel stays open while its stream runs"
+    );
+
+    release.cancel();
+    assert_eq!(rest_of(held).await.unwrap(), "tunnel:old");
+    let error = tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the older tunnel closes after its last stream");
+    assert_code_zero_close(&error);
+    wait_until("the drain forgotten", || {
+        server.state.pools().draining_count(POOL_A) == 0
+    })
+    .await;
+    assert!(
+        new.connection.close_reason().is_none(),
+        "the new tunnel serves on"
+    );
+    assert_eq!(
+        request_through(&server, &only_backend(&server).await).await,
+        "tunnel:new"
+    );
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): at most two serving tunnels per replica ID and incarnation: a third
+// ends the drain of the oldest (it closes within one lease although its stream still runs), the
+// second becomes the draining one (idle, it closes at once), and the third serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_third_tunnel_ends_the_oldest_drain() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, first) = rotating_pool(&server, &token, &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+    let second = labelled_proxy(server.addr, &token, "p1", 100, "second", &release)
+        .await
+        .unwrap();
+    wait_until("the first tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+    let third = labelled_proxy(server.addr, &token, "p1", 100, "third", &release)
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let error = tokio::time::timeout(WAIT, first.connection.closed())
+        .await
+        .expect("the oldest tunnel closes although its stream runs");
+    assert_code_zero_close(&error);
+    assert!(
+        started.elapsed() < test_config().lease + Duration::from_millis(500),
+        "within one lease"
+    );
+    assert!(rest_of(held).await.is_err(), "its stream was cut");
+    tokio::time::timeout(WAIT, second.connection.closed())
+        .await
+        .expect("the idle second tunnel drained and closed");
+    assert!(third.connection.close_reason().is_none());
+    assert_eq!(
+        request_through(&server, &only_backend(&server).await).await,
+        "tunnel:third"
+    );
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): a draining tunnel closes at its token's expiry plus the maximum drain
+// time at the latest, although its stream still runs; the newer tunnel, whose token is valid,
+// serves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotated_tunnel_closes_at_the_maximum_drain_past_its_expiry() {
+    let max_drain = Duration::from_millis(300);
+    let server = Server::start_with(PoolControlConfig {
+        rotation_max_drain: max_drain,
+        ..test_config()
+    })
+    .await;
+    let release = CancellationToken::new();
+    let (_relay, old) = rotating_pool(&server, &format!("pool:{POOL_A}@60"), &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+    let new = labelled_proxy(
+        server.addr,
+        &format!("pool:{POOL_A}@7200"),
+        "p1",
+        100,
+        "new",
+        &release,
+    )
+    .await
+    .unwrap();
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        old.connection.close_reason().is_none(),
+        "before its token expires the stream may run on"
+    );
+
+    server.tokens.advance(Duration::from_secs(120));
+    let expired_at = Instant::now();
+    let error = tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the draining tunnel closes at the maximum drain time past its expiry");
+    assert_code_zero_close(&error);
+    let waited = expired_at.elapsed();
+    assert!(
+        waited >= max_drain,
+        "not before the maximum drain: {waited:?}"
+    );
+    assert!(
+        rest_of(held).await.is_err(),
+        "the stream that outlived it was cut"
+    );
+    assert!(new.connection.close_reason().is_none());
+    assert_eq!(
+        request_through(&server, &only_backend(&server).await).await,
+        "tunnel:new"
+    );
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): when the identity or issuer leaves trust, every
+// serving tunnel of it closes at once (within the revalidation interval, far below 30 s), the
+// draining one too, and the streams on them end with an error; routes go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_tunnels_close_at_once_and_their_streams_fail() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, old) = rotating_pool(&server, &token, &release).await;
+    let held_old = hold_through(&server, &only_backend(&server).await).await;
+    let new = labelled_proxy(server.addr, &token, "p1", 100, "new", &release)
+        .await
+        .unwrap();
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+    let held_new = hold_through(&server, &only_backend(&server).await).await;
+
+    server.tokens.revoked.store(true, Ordering::SeqCst);
+    let revoked_at = Instant::now();
+    for (name, proxy) in [("draining", &old), ("current", &new)] {
+        let error = tokio::time::timeout(WAIT, proxy.connection.closed())
+            .await
+            .unwrap_or_else(|_| panic!("the {name} tunnel closes at once"));
+        assert_code_zero_close(&error);
+    }
+    assert!(
+        revoked_at.elapsed() < Duration::from_secs(2),
+        "closed within the revalidation interval, not after a drain"
+    );
+    assert!(rest_of(held_old).await.is_err());
+    assert!(rest_of(held_new).await.is_err());
+    server
+        .wait_for(MODEL, "no route on revoked tunnels", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06), D-SG-08 (SRD DSC-07): a newer process (higher incarnation) still
+// supersedes, and ends a drain of the older process's tunnels; a lower incarnation stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_process_ends_the_drain_and_a_lower_incarnation_is_refused() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, old) = rotating_pool(&server, &token, &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+    let rotated = labelled_proxy(server.addr, &token, "p1", 100, "rotated", &release)
+        .await
+        .unwrap();
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+    let restarted = labelled_proxy(server.addr, &token, "p1", 101, "restarted", &release)
+        .await
+        .unwrap();
+    tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the older process's draining tunnel closes");
+    tokio::time::timeout(WAIT, rotated.connection.closed())
+        .await
+        .expect("the older process's current tunnel is superseded");
+    assert!(rest_of(held).await.is_err());
+    assert_eq!(server.state.pools().draining_count(POOL_A), 0);
+    assert!(restarted.connection.close_reason().is_none());
+    let refused = labelled_proxy(server.addr, &token, "p1", 100, "stale", &release).await;
+    assert!(
+        refused.is_err_and(|reason| reason.contains("incarnation")),
+        "a lower incarnation is refused"
+    );
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): narrowed rights while a tunnel drains do not cut
+// it: the current tunnel (idle) closes, the draining one keeps its running stream until it ends,
+// then closes with code 0; no route is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrowed_rights_while_draining_keep_the_running_stream() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, old) = rotating_pool(&server, &token, &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+    let new = labelled_proxy(server.addr, &token, "p1", 100, "new", &release)
+        .await
+        .unwrap();
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+
+    server.tokens.set_rights(&[]);
+    tokio::time::timeout(WAIT, new.connection.closed())
+        .await
+        .expect("the idle current tunnel closes once its rights narrowed");
+    server
+        .wait_for(MODEL, "no route with narrowed rights", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        old.connection.close_reason().is_none(),
+        "the draining tunnel keeps its running stream"
+    );
+    release.cancel();
+    assert_eq!(rest_of(held).await.unwrap(), "tunnel:old");
+    let error = tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the draining tunnel closes after its last stream");
+    assert_code_zero_close(&error);
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): the handover fallback. When the older tunnel's registration cannot take
+// the newer connection (here it was retired), the newer tunnel ends it and registers anew; the
+// replica is routed through the newer tunnel and the older one drains and closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registration_that_cannot_be_handed_over_is_replaced() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, old) = rotating_pool(&server, &token, &release).await;
+    let registration = only_backend(&server).await.registration;
+    assert!(registration.tunnel_connections().retire());
+
+    let new = labelled_proxy(server.addr, &token, "p1", 100, "new", &release)
+        .await
+        .unwrap();
+    server
+        .wait_for_pool(
+            MODEL,
+            POOL_A,
+            "routed through a new registration",
+            |cluster| cluster.is_some_and(|cluster| cluster.active_backend_count == 1),
+        )
+        .await;
+    let backend = only_backend(&server).await;
+    assert!(
+        !Arc::ptr_eq(&backend.registration, &registration),
+        "a new registration"
+    );
+    assert_eq!(request_through(&server, &backend).await, "tunnel:new");
+    tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the idle older tunnel closes");
+    assert!(new.connection.close_reason().is_none());
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06): the newer tunnel ends first. Its registration ends with it, so the
+// replica has no route while the older tunnel drains unrouted with its stream. A later tunnel of
+// the same incarnation attaches anew (it is not a rotation of a live tunnel, so the drain goes
+// on) and serves; the older tunnel closes after its stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_newer_tunnel_ending_first_leaves_the_drain_and_a_later_tunnel_serves() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let token = format!("pool:{POOL_A}");
+    let (_relay, old) = rotating_pool(&server, &token, &release).await;
+    let held = hold_through(&server, &only_backend(&server).await).await;
+    let newer = labelled_proxy(server.addr, &token, "p1", 100, "newer", &release)
+        .await
+        .unwrap();
+    wait_until("the older tunnel draining", || {
+        server.state.pools().draining_count(POOL_A) == 1
+    })
+    .await;
+
+    newer.close();
+    server
+        .wait_for(MODEL, "no route once the newer tunnel ended", |cluster| {
+            cluster.is_none()
+        })
+        .await;
+    assert_eq!(server.state.pools().draining_count(POOL_A), 1);
+    assert!(old.connection.close_reason().is_none());
+
+    let later = labelled_proxy(server.addr, &token, "p1", 100, "later", &release)
+        .await
+        .unwrap();
+    server
+        .wait_for_pool(MODEL, POOL_A, "the later tunnel routed", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 1)
+        })
+        .await;
+    assert_eq!(
+        request_through(&server, &only_backend(&server).await).await,
+        "tunnel:later"
+    );
+    assert_eq!(
+        server.state.pools().draining_count(POOL_A),
+        1,
+        "still draining"
+    );
+    assert!(old.connection.close_reason().is_none());
+
+    release.cancel();
+    assert_eq!(rest_of(held).await.unwrap(), "tunnel:old");
+    tokio::time::timeout(WAIT, old.connection.closed())
+        .await
+        .expect("the older tunnel closes after its last stream");
+    wait_until("the drain forgotten", || {
+        server.state.pools().draining_count(POOL_A) == 0
+    })
+    .await;
+    assert!(later.connection.close_reason().is_none());
+    server.shutdown();
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-05 (SRD PSA-09, PSA-10): a tunnel of another pool with the same
+// replica ID and incarnation is not a rotation: proxies are kept per authenticated pool, so both
+// tunnels serve their own pool and nothing drains.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_replica_id_in_another_pool_is_not_a_rotation() {
+    let server = Server::start().await;
+    let release = CancellationToken::new();
+    let (_relay_a, in_a) = rotating_pool(&server, &format!("pool:{POOL_A}"), &release).await;
+    let mut relay_b = Relay::join(server.addr, POOL_B, "relay-b", 100).await;
+    let in_b = labelled_proxy(
+        server.addr,
+        &format!("pool:{POOL_B}"),
+        "p1",
+        100,
+        "b",
+        &release,
+    )
+    .await
+    .unwrap();
+    server.wait_attached(POOL_B, 1).await;
+    relay_b
+        .report("p1", 100, vec![share(MODEL, 1, 1, 100.0)])
+        .await;
+    server
+        .wait_for_pool(MODEL, POOL_B, "pool B routable", |cluster| {
+            cluster.is_some_and(|cluster| cluster.active_backend_count == 1)
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for pool in [POOL_A, POOL_B] {
+        assert_eq!(server.state.pools().proxy_count(pool), Some(1), "{pool}");
+        assert_eq!(server.state.pools().draining_count(pool), 0, "{pool}");
+    }
+    assert!(in_a.connection.close_reason().is_none());
+    assert!(in_b.connection.close_reason().is_none());
+    let mut bodies = Vec::new();
+    for backend in backends(&server, MODEL).await {
+        bodies.push(request_through(&server, &backend).await);
+    }
+    bodies.sort();
+    assert_eq!(bodies, ["tunnel:b", "tunnel:old"]);
     server.shutdown();
 }

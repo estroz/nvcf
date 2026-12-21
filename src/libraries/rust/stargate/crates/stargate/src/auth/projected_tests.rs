@@ -955,6 +955,44 @@ async fn revalidate_detects_expiry_and_revoked_rights() {
     );
 }
 
+// D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): trust is checked before expiry, so a principal
+// that both expired and lost its identity reports the revocation (its tunnel, possibly draining
+// past its expiry after a rotation, closes at once), and one that only expired reports `Expired`
+// (it keeps its drain).
+#[tokio::test]
+async fn revalidate_reports_a_revocation_over_an_expiry() {
+    let extra = "          - service_account: temp\n            rights: [serve]\n";
+    let h = Harness::with_registry(&registry_yaml(ec_key_b(), extra)).await;
+    let mut principals = Vec::new();
+    for sa in ["temp", "pool"] {
+        principals.push(
+            h.pool(&h.pool_token(sa), AuthPurpose::Serve)
+                .await
+                .unwrap()
+                .pool
+                .unwrap(),
+        );
+    }
+    let (revoked, expired_only) = (&principals[0], &principals[1]);
+    h.advance(Duration::from_secs(3600) + DEFAULT_TOKEN_LEEWAY + Duration::from_secs(1));
+    assert_eq!(
+        h.projected.revalidate(revoked).unwrap_err().reason,
+        AuthRefusalReason::Expired,
+        "trusted, expired"
+    );
+    std::fs::write(&h.path, registry_yaml(ec_key_b(), "")).unwrap();
+    h.registry.reload();
+    assert_eq!(
+        h.projected.revalidate(revoked).unwrap_err().reason,
+        AuthRefusalReason::UnknownIdentity,
+        "expired and revoked: the revocation wins"
+    );
+    assert_eq!(
+        h.projected.revalidate(expired_only).unwrap_err().reason,
+        AuthRefusalReason::Expired
+    );
+}
+
 struct FakeLegacy;
 
 #[async_trait::async_trait]

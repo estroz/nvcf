@@ -176,6 +176,9 @@ pub struct PoolPrincipal {
     /// Token expiry; revalidation closes the connection after this plus the
     /// leeway (D-SEC-03, PSA-06).
     pub expires_at: SystemTime,
+    /// The token's `iat`, when it has one: with [`Self::expires_at`] it gives
+    /// the token's lifetime, which bounds a rotated tunnel's drain (D-SEC-03).
+    pub issued_at: Option<SystemTime>,
     /// Pod name from the token, for audit only.
     pub pod_name: Option<String>,
     /// Registry revision the principal was last authorized against.
@@ -245,6 +248,8 @@ pub struct VerifiedToken {
     pub pod_name: Option<String>,
     /// `exp` as a time.
     pub expires_at: SystemTime,
+    /// `iat` as a time, when present.
+    pub issued_at: Option<SystemTime>,
     /// Registry revision used.
     pub registry_revision: u64,
     /// What the peer presented, for audit logs on later refusals.
@@ -499,6 +504,10 @@ impl TokenVerifier {
                 .and_then(|k8s| k8s.pod.as_ref())
                 .and_then(|pod| pod.name.clone()),
             expires_at,
+            issued_at: claims
+                .iat
+                .and_then(|iat| u64::try_from(iat).ok())
+                .map(|iat| UNIX_EPOCH + Duration::from_secs(iat)),
             registry_revision: snapshot.revision,
             presented,
         })
@@ -690,6 +699,7 @@ impl ProjectedTokenAuthenticator {
             allowed_routing_keys: policy.routing_keys.clone(),
             routing_key: routing_key.clone(),
             expires_at: verified.expires_at,
+            issued_at: verified.issued_at,
             pod_name: verified.pod_name.clone(),
             registry_revision: verified.registry_revision,
             publishes_for: entry.publishes_for.clone(),
@@ -702,10 +712,11 @@ impl ProjectedTokenAuthenticator {
 
     /// Re-checks an established principal against the current clock and
     /// registry and returns it with the current declared models and routing
-    /// keys. Fails when the token expired (plus leeway), the issuer or
-    /// identity left the registry, any right granted at authentication was
-    /// withdrawn, or the routing key the connection is bound to changed. No
-    /// I/O; does not count or log.
+    /// keys. Fails when the issuer or identity left the registry, any right
+    /// granted at authentication was withdrawn, the routing key the
+    /// connection is bound to changed, or the token expired (plus leeway), in
+    /// that order: a revocation is reported over an expiry. No I/O; does not
+    /// count or log.
     // D-SEC-03 (SRD PSA-06): close connections whose credential expired or whose trust lapsed.
     // D-SEC-07 (SRD PSA-11): narrowed model lists apply to live streams.
     pub fn revalidate(&self, principal: &PoolPrincipal) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
@@ -729,9 +740,6 @@ impl ProjectedTokenAuthenticator {
         check_binding: bool,
     ) -> Result<Arc<PoolPrincipal>, AuthRefusal> {
         let refuse = |reason| AuthRefusal::with_presented(reason, principal.presented());
-        if (self.verifier.clock)() > principal.expires_at + self.verifier.leeway {
-            return Err(refuse(AuthRefusalReason::Expired));
-        }
         let snapshot = self.verifier.registry.snapshot();
         let cluster = snapshot
             .cluster_for_issuer(&principal.issuer)
@@ -762,6 +770,12 @@ impl ProjectedTokenAuthenticator {
         }
         if check_binding && bind_routing_key(policy).ok() != Some(principal.routing_key.clone()) {
             return Err(refuse(AuthRefusalReason::RoutingKeyRevoked));
+        }
+        // D-SEC-03 (SRD PSA-06): expiry is checked last, so a connection that drains past its
+        // token's expiry (the older tunnel of a rotation) still learns of a revocation, which
+        // closes it at once.
+        if (self.verifier.clock)() > principal.expires_at + self.verifier.leeway {
+            return Err(refuse(AuthRefusalReason::Expired));
         }
         Ok(Arc::new(PoolPrincipal {
             allowed_models: self.allowed_models(policy),
@@ -1017,6 +1031,7 @@ pub(crate) fn test_principal(pool_id: &str) -> PoolPrincipal {
         allowed_routing_keys: Arc::new(AllowList::Only([String::new()].into_iter().collect())),
         routing_key: None,
         expires_at: SystemTime::now() + Duration::from_secs(3600),
+        issued_at: Some(SystemTime::now()),
         pod_name: None,
         registry_revision: 1,
         publishes_for: None,

@@ -209,6 +209,7 @@ fn principal(pool_id: &str) -> PoolPrincipal {
         allowed_routing_keys: Arc::new(AllowList::All),
         routing_key: None,
         expires_at: SystemTime::now() + Duration::from_secs(3600),
+        issued_at: None,
         pod_name: None,
         registry_revision: 1,
         publishes_for: None,

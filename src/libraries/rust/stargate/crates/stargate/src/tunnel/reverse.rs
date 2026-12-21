@@ -95,15 +95,67 @@ pub(super) fn spawn_reverse_connection_cleanup(
     );
 }
 
-/// How long a tunnel whose pool trust was revoked (issuer, identity or
-/// rights removed, or routing key changed) keeps serving requests already on
-/// it before Stargate closes it. Matches the proposed drain period of SDD 3.3
-/// D-SG-21. Routine token expiry uses the much shorter
-/// [`WorkerAuthenticator::expiry_close_grace`] instead.
+/// How long a tunnel whose pool rights were narrowed (a right removed, or the
+/// routing key changed) keeps serving requests already on it before Stargate
+/// closes it. Matches the proposed drain period of SDD 3.3 D-SG-21. A tunnel
+/// whose identity or issuer left trust closes at once instead
+/// ([`CredentialEnd::TrustRevoked`]); routine token expiry uses the much
+/// shorter [`WorkerAuthenticator::expiry_close_grace`].
 pub(crate) const REVOKED_TUNNEL_DRAIN: Duration = Duration::from_secs(5 * 60);
 
 /// How often a closing tunnel checks whether it is idle.
-const CLOSE_IDLE_POLL: Duration = Duration::from_millis(50);
+pub(super) const CLOSE_IDLE_POLL: Duration = Duration::from_millis(50);
+
+// D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12): what a refused revalidation does to a tunnel.
+/// How a pool tunnel whose credential no longer validates ends (SDD D-SEC-03, D-SEC-06).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CredentialEnd {
+    /// The token expired: no new requests; the tunnel closes once idle, within the expiry
+    /// close grace, or (an older tunnel draining after a rotation) within the maximum drain
+    /// time past the expiry.
+    Expired,
+    /// The identity or issuer left trust (or the token no longer verifies): the tunnel closes
+    /// at once, so it is closed within the revalidation interval (at most 30 s,
+    /// `auth::projected::MAX_REVALIDATION_INTERVAL`), and the requests on it end with an error.
+    TrustRevoked,
+    /// A right or the routing key was withdrawn (D-SEC-07): no new requests; the requests on it
+    /// finish, within [`REVOKED_TUNNEL_DRAIN`].
+    RightsRevoked,
+}
+
+impl CredentialEnd {
+    pub(super) fn of(reason: AuthRefusalReason) -> Self {
+        match reason {
+            AuthRefusalReason::Expired => Self::Expired,
+            AuthRefusalReason::MissingRight | AuthRefusalReason::RoutingKeyRevoked => {
+                Self::RightsRevoked
+            }
+            _ => Self::TrustRevoked,
+        }
+    }
+
+    /// The longest time requests already on the tunnel keep running before it closes, for a
+    /// tunnel that is not draining after a rotation. `past_expiry` says the token has expired
+    /// too: narrowed rights are reported over an expiry (trust is checked first), and such a
+    /// tunnel closes within the expiry close grace, as an expired one would, so its proxy
+    /// redials promptly.
+    pub(super) fn close_grace(self, expiry_close_grace: Duration, past_expiry: bool) -> Duration {
+        match self {
+            Self::Expired => expiry_close_grace,
+            Self::TrustRevoked => Duration::ZERO,
+            Self::RightsRevoked if past_expiry => REVOKED_TUNNEL_DRAIN.min(expiry_close_grace),
+            Self::RightsRevoked => REVOKED_TUNNEL_DRAIN,
+        }
+    }
+
+    /// The connection close reason.
+    pub(super) fn close_reason(self) -> &'static [u8] {
+        match self {
+            Self::Expired => b"pool credential expired",
+            Self::TrustRevoked | Self::RightsRevoked => b"pool credential revoked",
+        }
+    }
+}
 
 /// Closes `connection` as soon as no request is in flight on it, or once `grace` has passed,
 /// with application error `code` and `reason`. Returns early if the peer closes first.
@@ -135,14 +187,18 @@ pub(super) async fn close_connection_when_idle(
 ///
 /// When the principal stops validating, the connection is removed from the
 /// registration at once, so no new request is sent on it. It is then closed
-/// as soon as no request is in flight on it, or at the latest:
+/// as soon as no request is in flight on it, or at the latest
+/// ([`CredentialEnd`]):
 /// - after [`WorkerAuthenticator::expiry_close_grace`] (default 30 s) when the
 ///   token merely expired, so the pool redials promptly with its refreshed
 ///   token;
-/// - after [`REVOKED_TUNNEL_DRAIN`] when trust was revoked.
+/// - at once when the identity or issuer left trust;
+/// - after [`REVOKED_TUNNEL_DRAIN`] when a right or the routing key was
+///   withdrawn.
 ///
 /// Legacy and open connections are not revalidated.
-// D-SEC-03 (SRD PSA-06): expired tunnels close promptly; revoked ones drain within a bound.
+// D-SEC-03 (SRD PSA-06): expired tunnels close promptly; revoked ones close at once or drain
+// within a bound.
 pub(super) fn spawn_reverse_connection_revalidation(
     task_tracker: &TaskTracker,
     authenticator: Arc<dyn WorkerAuthenticator>,
@@ -169,12 +225,11 @@ pub(super) fn spawn_reverse_connection_revalidation(
                 Err(refusal) => break refusal,
             }
         };
-        let expired = refusal.reason == AuthRefusalReason::Expired;
-        let grace = if expired {
-            authenticator.expiry_close_grace()
-        } else {
-            REVOKED_TUNNEL_DRAIN
-        };
+        let end = CredentialEnd::of(refusal.reason);
+        let grace = end.close_grace(
+            authenticator.expiry_close_grace(),
+            principal.expires_at <= std::time::SystemTime::now(),
+        );
         warn!(
             inference_server_id = %registration.inference_server_id(),
             pool_id = %principal.pool_id,
@@ -186,12 +241,14 @@ pub(super) fn spawn_reverse_connection_revalidation(
         registration
             .tunnel_connections()
             .remove_connection(stable_id);
-        let reason: &[u8] = if expired {
-            b"pool credential expired"
-        } else {
-            b"pool credential revoked"
-        };
-        close_connection_when_idle(&connection, &in_flight, grace, 0u32.into(), reason).await;
+        close_connection_when_idle(
+            &connection,
+            &in_flight,
+            grace,
+            0u32.into(),
+            end.close_reason(),
+        )
+        .await;
     });
 }
 

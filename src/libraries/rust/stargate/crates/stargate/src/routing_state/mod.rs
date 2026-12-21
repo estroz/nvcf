@@ -44,7 +44,7 @@ pub(crate) use snapshots::{RoutingTargetSnapshot, SelectedRoutedCluster};
 pub(crate) use keys::{RegistrationIdentity, RegistrationKey};
 pub(crate) use pool_drains::{PoolDrain, PoolReport};
 pub(crate) use pool_view::{
-    AdmitRefusal, AdmittedMember, CoverageReportInput, LeaseTicket, MemberAdmission,
+    AdmitRefusal, AdmittedMember, AttachedProxy, CoverageReportInput, LeaseTicket, MemberAdmission,
     MemberAnnouncement, MemberEnd, PoolMember, PoolProxy, PoolView, ProxyAdmission, ProxySlot,
     RegistrationBlock, ReplicaRole, TombstoneTicket, WITHDRAWN_REFUSAL_PREFIX, WithdrawFence,
 };
@@ -201,6 +201,17 @@ impl StargateState {
     ) -> Result<RunningRegistration, Status> {
         self.registrations
             .begin_registration(identity, registration::RegistrationSource::ControlStream)
+    }
+
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break hands the registration over.
+    /// Ends `proxy`'s attachment for `reason` and returns its registration, still running, for
+    /// a newer tunnel of the same replica to take over (a rotation); `None` when it had none.
+    pub(crate) async fn take_pool_proxy_registration(
+        &self,
+        proxy: &PoolProxy,
+        reason: MemberEnd,
+    ) -> Option<RunningRegistration> {
+        proxy.take(reason).await
     }
 
     /// Ends `proxy`'s attachment for `reason` and removes its routes. Returns its registration

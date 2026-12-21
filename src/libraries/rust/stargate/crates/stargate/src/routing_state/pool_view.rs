@@ -115,6 +115,18 @@
 //! pool's announcement): of two tunnels of the same process, the later handshake wins, whichever
 //! attaches first ([`ProxyAdmission::accepted`]).
 //!
+//! Tunnel rotation (SDD 4.7, D-SEC-03; SRD PSA-02, PSA-06): a pool proxy rotates its projected
+//! token make-before-break, dialing a second serving tunnel with the new token and the same
+//! replica ID and incarnation. When that tunnel attaches ([`PoolView::attach_proxy`]), the older
+//! one is not superseded: it is marked draining ([`MemberEnd::Rotated`], recorded per pool and
+//! replica ID), and its session hands the replica's registration to the new tunnel, so the
+//! replica stays routable through it with its in-flight count. The older tunnel takes no new
+//! request and its session closes it after its last stream, bounded by its token's expiry plus
+//! the maximum drain time (`tunnel::reverse::serve`). At most two serving tunnels of one replica
+//! ID and incarnation exist at once: a third ends the drain of the oldest
+//! ([`PoolProxy::draining_stopped`]). A higher incarnation supersedes as before, and ends a drain
+//! of an older incarnation too.
+//!
 //! Relay replicas and proxy replicas are kept apart by role ([`ReplicaRole`]): incarnation memory
 //! and admission locks are per role and replica ID. Replica IDs are self-declared (D-SEC-05 binds
 //! the pool, not the pod), so a serve identity that sends its relay's replica ID with a huge
@@ -165,9 +177,14 @@ pub(crate) enum ReplicaRole {
 /// Why a member's membership, or an attached proxy's registration, ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MemberEnd {
-    /// A newer connection of the same replica, with the same or a higher incarnation, took over
-    /// (a restart, or a reconnect of the same process).
+    /// A newer connection of the same replica took over: a higher incarnation (a restart), or,
+    /// for a relay member, the same one (a reconnect of the same process).
     Superseded,
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break; the older tunnel drains, never cut.
+    /// A newer serving tunnel of the same proxy replica and incarnation attached (a token
+    /// rotation, or a reconnect of the same process): this older tunnel drains. It takes no new
+    /// request, its registration moves to the newer tunnel, and its streams finish.
+    Rotated,
     /// A relay replica of the pool sent `withdraw`. For an attached proxy: its pool left the view
     /// (withdrawn), so its tunnel is no longer routed until the pool is announced again.
     Withdrawn,
@@ -274,6 +291,10 @@ pub(crate) struct PoolProxy {
     capacity: Mutex<BTreeMap<String, f64>>,
     /// The oldest value used for the replica per signal (D-API-06 view age).
     observed: Mutex<ViewObservations>,
+    /// Cancelled when this tunnel, draining after a rotation ([`MemberEnd::Rotated`]), must
+    /// close without waiting for its streams: a third tunnel of the replica and incarnation
+    /// attached, or a higher incarnation did (D-SEC-03).
+    drain_stop: CancellationToken,
 }
 
 /// [`PoolProxy::in_flight`] when the replica has no current report for every model.
@@ -293,7 +314,14 @@ impl PoolProxy {
             in_flight: AtomicU64::new(UNKNOWN_IN_FLIGHT),
             capacity: Mutex::new(BTreeMap::new()),
             observed: Mutex::new(ViewObservations::default()),
+            drain_stop: CancellationToken::new(),
         }
+    }
+
+    // D-SEC-03 (SRD PSA-06): at most two serving tunnels per replica ID and incarnation.
+    /// Cancelled when this tunnel's rotation drain must end now (see [`PoolView::attach_proxy`]).
+    pub(crate) fn draining_stopped(&self) -> &CancellationToken {
+        &self.drain_stop
     }
 
     // D-SG-23 (SRD MDL-20): the input capacity a drain removes.
@@ -415,8 +443,13 @@ pub(crate) struct AttachedProxy {
     pub(crate) proxy: Arc<PoolProxy>,
     /// The proxy replica's previous attachment (same replica ID, a lower incarnation, or the same
     /// one from an earlier handshake), for the caller to end before creating the new
-    /// registration.
+    /// registration, or, when [`Self::rotated`], to take its registration over.
     pub(crate) superseded: Option<Arc<PoolProxy>>,
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break.
+    /// Whether `superseded` has the same incarnation: a rotation. The caller ends it with
+    /// [`MemberEnd::Rotated`] and moves its registration to the new tunnel; it is recorded as
+    /// the replica's draining tunnel until its session calls [`PoolView::release_draining`].
+    pub(crate) rotated: bool,
     /// The pool's drain, updated whenever the pool view re-evaluates it to a new value.
     pub(crate) drain: watch::Receiver<Option<PoolDrain>>,
     /// The pool's region at the attachment (`PoolPrincipal::region`; empty when unknown); later
@@ -847,6 +880,10 @@ struct Departed {
 #[derive(Default)]
 struct PoolTable {
     pools: HashMap<String, PoolEntry>,
+    // D-SEC-03 (SRD PSA-06): the older tunnel of a rotation, per (pool ID, replica ID), while it
+    // drains; kept apart from the pool's entry so a drain outlives the pool leaving the view.
+    /// The serving tunnel each proxy replica is draining after a rotation, at most one.
+    draining: HashMap<(String, String), Arc<PoolProxy>>,
     departed: HashMap<String, Departed>,
     /// One per withdrawn pool, while held (D-PRL-02).
     tombstones: HashMap<String, Tombstone>,
@@ -1470,13 +1507,39 @@ impl PoolView {
             admission.replica_id,
             admission.incarnation,
         );
+        // A previous tunnel that is already ending (its session is closing it, or its pool
+        // left the view) does not drain: it has no registration to hand over.
+        let rotated = superseded.as_ref().is_some_and(|previous| {
+            previous.incarnation == admission.incarnation && previous.end_reason().is_none()
+        });
         let attached = AttachedProxy {
             proxy,
             superseded,
+            rotated,
             drain: pool.drain.subscribe(),
             region: pool.known.region.clone(),
             changes: pool.changes.subscribe(),
         };
+        // D-SEC-03 (SRD PSA-02, PSA-06): at most two serving tunnels per replica ID and
+        // incarnation. A rotation makes the attached tunnel the replica's draining one, so a
+        // tunnel already draining (the oldest of three) stops draining now; a drain of an older
+        // incarnation stops when a newer process attaches.
+        let key = (
+            admission.pool_id.to_owned(),
+            admission.replica_id.to_owned(),
+        );
+        let stopped = match &attached.superseded {
+            Some(previous) if rotated => table.draining.insert(key, previous.clone()),
+            _ => match table.draining.get(&key) {
+                Some(draining) if draining.incarnation < admission.incarnation => {
+                    table.draining.remove(&key)
+                }
+                _ => None,
+            },
+        };
+        if let Some(oldest) = stopped {
+            oldest.drain_stop.cancel();
+        }
         // D-SG-23 (SRD MDL-20): a pool held only by its proxies counts as serving.
         self.refresh_drain(&mut table, admission.pool_id);
         Ok(attached)
@@ -1541,6 +1604,32 @@ impl PoolView {
         };
         self.refresh_drain(&mut table, &proxy.pool_id);
         released
+    }
+
+    // D-SEC-03 (SRD PSA-06): a rotated tunnel's drain ended.
+    /// Forgets `proxy` as its replica's draining tunnel, if it still is (its session closed
+    /// it); a later rotation's tunnel is left alone.
+    pub(crate) fn release_draining(&self, proxy: &PoolProxy) {
+        let mut table = self.table.lock();
+        let key = (proxy.pool_id.clone(), proxy.replica_id.clone());
+        if table
+            .draining
+            .get(&key)
+            .is_some_and(|draining| draining.session == proxy.session)
+        {
+            table.draining.remove(&key);
+        }
+    }
+
+    /// Serving tunnels of `pool_id` draining after a rotation (D-SEC-03).
+    #[cfg(test)]
+    pub(crate) fn draining_count(&self, pool_id: &str) -> usize {
+        self.table
+            .lock()
+            .draining
+            .keys()
+            .filter(|(pool, _)| pool == pool_id)
+            .count()
     }
 
     // D-SG-23 (SRD SLO-07, MDL-20), D-API-06 (SRD OBS-05): every known pool with its attributes,
@@ -2888,6 +2977,93 @@ mod tests {
                 .superseded
                 .is_some_and(|old| Arc::ptr_eq(&old, &live.proxy))
         );
+    }
+
+    // D-SEC-03 (SRD PSA-02, PSA-06): a rotation records the older tunnel as the replica's draining
+    // one until its session releases it; a third tunnel stops the oldest drain; a previous tunnel
+    // that is already ending is not a rotation, so no end path leaves an entry behind.
+    #[tokio::test]
+    async fn rotation_drains_are_recorded_bounded_and_always_released() {
+        let (view, _drains) = view_with_drains(None, &[]);
+        let relay = view.admit(admission("p", "relay-a", 1), |_| false).unwrap();
+        announce_models(&view, &relay.member, "c1", &["m"]);
+        let tunnel = |accepted: u64| ProxyAdmission {
+            pool_id: "p",
+            replica_id: "px",
+            incarnation: 7,
+            routing_key: None,
+            accepted,
+        };
+        let first = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert!(!first.rotated);
+        let second = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert!(second.rotated);
+        assert_eq!(view.draining_count("p"), 1);
+        let third = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert!(third.rotated);
+        assert!(
+            first.proxy.draining_stopped().is_cancelled(),
+            "a third tunnel stops the oldest drain"
+        );
+        assert!(!second.proxy.draining_stopped().is_cancelled());
+        assert_eq!(
+            view.draining_count("p"),
+            1,
+            "at most one draining per replica"
+        );
+        // A stale release (the stopped oldest) leaves the current drain alone.
+        view.release_draining(&first.proxy);
+        assert_eq!(view.draining_count("p"), 1);
+        view.release_draining(&second.proxy);
+        assert_eq!(view.draining_count("p"), 0);
+
+        // The attached tunnel is already ending (its session is closing it) when a newer one of
+        // the same incarnation attaches: no drain is recorded.
+        let _ = third.proxy.take(MemberEnd::Left).await;
+        let fourth = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert!(!fourth.rotated);
+        assert!(
+            fourth
+                .superseded
+                .is_some_and(|previous| Arc::ptr_eq(&previous, &third.proxy))
+        );
+        assert_eq!(view.draining_count("p"), 0);
+
+        // A drain recorded just before the older tunnel started ending is released by its
+        // session's release, whatever ended it.
+        let fifth = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert!(fifth.rotated);
+        assert_eq!(view.draining_count("p"), 1);
+        let _ = fourth.proxy.take(MemberEnd::Left).await;
+        view.release_proxy(&fourth.proxy, LEASE);
+        view.release_draining(&fourth.proxy);
+        assert_eq!(view.draining_count("p"), 0);
+
+        // A newer process stops a drain of the older one.
+        let sixth = view
+            .attach_proxy(tunnel(view.next_tunnel_sequence()))
+            .unwrap();
+        assert_eq!(view.draining_count("p"), 1);
+        let restarted = view
+            .attach_proxy(ProxyAdmission {
+                incarnation: 8,
+                ..tunnel(view.next_tunnel_sequence())
+            })
+            .unwrap();
+        assert!(!restarted.rotated);
+        assert!(fifth.proxy.draining_stopped().is_cancelled());
+        assert_eq!(view.draining_count("p"), 0);
+        drop(sixth);
     }
 
     // D-PRL-09 (SRD PRL-04), roster removal: across relay replicas the newest roster wins; a proxy

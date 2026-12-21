@@ -223,6 +223,14 @@ struct Args {
     /// L2 pool path, local development only: a file holding the one token that authenticates --l2-feed-relay-account on the feed, instead of the TokenReview API. Rejected by --production-config-check
     #[arg(long, env = "PYLON_L2_FEED_STATIC_TOKEN_FILE", value_name = "PATH")]
     l2_feed_static_token_file: Option<String>,
+    /// L2 pool path: how often, in milliseconds, each tunnel reads --l2-token-file for a token the kubelet rotated; on a new token it dials a second tunnel to the same Stargate replica (same replica ID and incarnation) and Stargate drains the older one (make-before-break, D-SEC-03). 0 turns rotation off: a tunnel is then replaced only after Stargate closed it, at its token's expiry
+    #[arg(
+        long,
+        default_value_t = pylon_lib::l2::DEFAULT_TOKEN_ROTATION_CHECK.as_millis() as u64,
+        env = "PYLON_L2_TOKEN_ROTATION_CHECK_MS",
+        value_name = "MS"
+    )]
+    l2_token_rotation_check_ms: u64,
     /// L2 pool path: the header the pool declares for its backend's session router (D-PXY-08). Pylon puts the session key in it: the caller's own value there, else the caller's session key, else Stargate's conversation key. None by default; Pylon never picks an engine replica
     #[arg(long, env = "PYLON_L2_SESSION_HEADER", value_name = "HEADER")]
     l2_session_header: Option<String>,

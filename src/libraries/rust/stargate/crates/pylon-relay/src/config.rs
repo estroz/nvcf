@@ -310,13 +310,18 @@ impl RelayArgs {
                 );
             }
         };
-        let stargate_trust = match &stargate_pem {
-            Some(pem) => TlsTrust::from_pem(pem).map_err(pool_link)?,
-            None => TlsTrust::InsecureSkipVerify,
+        // D-SEC-02 (SRD SEC-L2-02, PSA-01): the CA bundles are files, re-read when they change,
+        // so a rotated CA needs no restart. The Stargate bundle read above also verifies the
+        // discovery seed, which is dialed with the bundle read at startup.
+        let stargate_trust = match (&self.stargate_ca, &stargate_pem) {
+            (Some(path), Some(_)) => TlsTrust::from_pem_file(path).map_err(pool_link)?,
+            _ => TlsTrust::InsecureSkipVerify,
         };
         let feed_trust = match (&self.feed_ca, self.feed_insecure) {
             (Some(path), false) => {
-                TlsTrust::from_pem(&read(path, "feed CA bundle")?).map_err(pool_link)?
+                // A missing file is reported as a read error, as before.
+                read(path, "feed CA bundle")?;
+                TlsTrust::from_pem_file(path).map_err(pool_link)?
             }
             (None, true) => {
                 tracing::warn!(

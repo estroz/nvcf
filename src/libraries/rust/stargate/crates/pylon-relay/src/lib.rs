@@ -54,10 +54,10 @@
 //! |---|---|---|
 //! | `L2_RELAY_DECLARATION` (`--declaration`) | `/etc/pylon/l2/pool.json` | The ConfigMap `pylon-<endpoint>-l2` the Pylons mount, mounted without `subPath` (D-DEP-11) |
 //! | `L2_RELAY_SEED` (`--seed`) | the operator's L2 discovery seed URL (`https://...`) | As the Pylons' `--l2-discovery-seed`; read with the Stargate token |
-//! | `L2_RELAY_STARGATE_CA` (`--stargate-ca`) | the L2 CA bundle file | As the Pylons' `--tls-cert-path`; also verifies an https seed |
+//! | `L2_RELAY_STARGATE_CA` (`--stargate-ca`) | the L2 CA bundle file | As the Pylons' `--tls-cert-path`; re-read when it changes (D-SEC-02); also verifies an https seed (as read at startup) |
 //! | `L2_RELAY_STARGATE_TOKEN` (`--stargate-token`) | projected token file, audience `stargate` | Re-read on every handshake and token refresh |
 //! | `L2_RELAY_FEED_TOKEN` (`--feed-token`) | projected token file, audience `l2-feed` | Presented to the Pylons' feed ports |
-//! | `L2_RELAY_FEED_CA` (`--feed-ca`) | the CA bundle that signs the Pylons' feed certificates | |
+//! | `L2_RELAY_FEED_CA` (`--feed-ca`) | the CA bundle that signs the Pylons' feed certificates | Re-read when it changes (D-SEC-02) |
 //! | `L2_RELAY_PROXY_SERVICE` (`--proxy-service`) | the Pylon Service's name | Its EndpointSlices are the roster |
 //! | `L2_RELAY_PROXY_NAMESPACE` (`--proxy-namespace`) | optional | Default `POD_NAMESPACE` |
 //! | `L2_RELAY_PROXY_SERVER_NAME` (`--proxy-server-name`) | optional | Default `<service>.<namespace>.svc`: the name on the feed certificate |

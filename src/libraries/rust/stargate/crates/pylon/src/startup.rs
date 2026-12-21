@@ -265,6 +265,10 @@ pub(crate) struct PoolPathStartup {
     pub(crate) replicas: PoolReplicas,
     pub(crate) replica_id: String,
     pub(crate) tls: TlsTrust,
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break rotation of the tunnels' token.
+    /// How often each tunnel checks the token file for a rotated token
+    /// (`--l2-token-rotation-check-ms`); `None` (0) turns make-before-break rotation off.
+    pub(crate) token_rotation_check: Option<Duration>,
     /// The accounting feed (`--l2-feed-*`); `None` without one.
     pub(crate) feed: Option<FeedStartup>,
     /// The header the pool declares for its backend's session router (D-PXY-08).
@@ -631,14 +635,11 @@ fn pool_path_from_args(
         !seeds.is_empty() || discovery_seed.is_some(),
         "the L2 pool path needs --l2-discovery-seed (the environment's seed), or --l2-seed"
     );
-    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the trust is explicit, as on the Dynamo frontend.
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the trust is explicit, as on the Dynamo frontend. The CA
+    // bundle is a file, read now and re-read when it changes, so a rotated L2 CA needs no restart.
     let tls = match (non_empty(&args.tls_cert_path), args.quic_insecure) {
-        (Some(path), false) => {
-            let pem = std::fs::read(path)
-                .with_context(|| format!("load the L2 trust bundle from {path}"))?;
-            TlsTrust::from_pem(&pem)
-                .with_context(|| format!("parse the L2 trust bundle from {path}"))?
-        }
+        (Some(path), false) => TlsTrust::from_pem_file(path)
+            .with_context(|| format!("load the L2 trust bundle from {path}"))?,
         (None, true) => TlsTrust::InsecureSkipVerify,
         (Some(_), true) => bail!(
             "the L2 pool path takes --tls-cert-path (the L2 CA bundle) or --quic-insecure, not both"
@@ -706,6 +707,9 @@ fn pool_path_from_args(
         replicas,
         replica_id,
         tls,
+        // D-SEC-03 (SRD PSA-06): 0 turns rotation off.
+        token_rotation_check: (args.l2_token_rotation_check_ms > 0)
+            .then(|| Duration::from_millis(args.l2_token_rotation_check_ms)),
         feed,
         session_header,
     }))
@@ -756,11 +760,9 @@ fn feed_from_args(
     let relay_account = account
         .parse::<ServiceAccountName>()
         .map_err(|error| anyhow::anyhow!("invalid --l2-feed-relay-account {account:?}: {error}"))?;
-    let cert = std::fs::read(cert_path)
-        .with_context(|| format!("load the L2 feed certificate from {cert_path}"))?;
-    let key =
-        std::fs::read(key_path).with_context(|| format!("load the L2 feed key from {key_path}"))?;
-    let tls = FeedServerTls::from_pem(&cert, &key)
+    // D-SEC-02 (SRD SEC-L2-02), D-PXY-15 (SRD PXY-07): the feed certificate and key are files,
+    // read now and re-read when they change, so a renewed certificate needs no restart.
+    let tls = FeedServerTls::from_files(cert_path, key_path)
         .with_context(|| format!("the L2 feed certificate {cert_path} or key {key_path}"))?;
     let (validator, static_token): (Arc<dyn FeedTokenValidator>, bool) = match static_token_file {
         Some(path) => {
@@ -1530,6 +1532,8 @@ fn pool_proxy_config(
 ) -> PoolProxyConfig {
     let mut client = TunnelClientConfig::new(pool.replica_id.clone(), pool.tls.clone());
     client.token = Some(TokenProvider::File(pool.token_file.clone().into()));
+    // D-SEC-03 (SRD PSA-02, PSA-06): make-before-break when the kubelet rotates the token.
+    client.token_rotation_check = pool.token_rotation_check;
     // D-PXY-15 (SRD PXY-07, PRL-07): the feed reports under the tunnel client's identity.
     let feed = pool.feed.as_ref().map(|feed| PoolFeed {
         config: FeedServerConfig::new(
@@ -2018,7 +2022,24 @@ mod tests {
             ]
         );
         assert_eq!(pool.replica_id, "uid-1");
-        assert!(matches!(pool.tls, TlsTrust::Roots(ref roots) if roots.len() == 1));
+        // D-SEC-02 (SRD SEC-L2-02): the CA bundle is a hot-reloaded file.
+        assert!(matches!(pool.tls, TlsTrust::RootsFile(ref bundle) if bundle.roots().len() == 1));
+        // D-SEC-03 (SRD PSA-06): rotation is on by default, and 0 turns it off.
+        assert_eq!(
+            pool.token_rotation_check,
+            Some(pylon_lib::l2::DEFAULT_TOKEN_ROTATION_CHECK)
+        );
+        let mut no_rotation = args.clone();
+        no_rotation.extend(strings(&["--l2-token-rotation-check-ms", "0"]));
+        assert_eq!(
+            try_plan(&no_rotation, &[("POD_UID", "uid-1")])
+                .unwrap()
+                .backend_tunnel
+                .pool()
+                .unwrap()
+                .token_rotation_check,
+            None
+        );
         let declaration = pool.declaration.as_ref().expect("the declaration was read");
         assert_eq!(declaration.models[0].name, "model-a");
         assert_eq!(declaration.routing_key.as_deref(), Some("team-a"));

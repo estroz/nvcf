@@ -98,7 +98,7 @@
 //! | Legacy | Pool path |
 //! |---|---|
 //! | `--inference-server-id` | the replica ID (`--l2-replica-id`, else `POD_UID`, else `HOSTNAME`, else `--inference-server-id`; `POD_UID` required with the feed) |
-//! | `--tls-cert-path` (trust anchor) | `TlsTrust::from_pem` |
+//! | `--tls-cert-path` (trust anchor, hot-reloaded) | `TlsTrust::from_pem_file` |
 //! | `--quic-insecure` | `TlsTrust::InsecureSkipVerify` |
 //! | `--stargate-address` and the WatchStargates v1 follower | `--l2-discovery-seed URL` (WatchStargates v2), a `DiscoveryConfig` |
 //! | `--grpc-tls-ca-cert-path` | the seed's trust (`SeedTrust::from_pem`), else `--tls-cert-path`'s bundle |
@@ -158,8 +158,8 @@ mod token_review;
 pub use crate::quic_http_tunnel::PylonTunnelHandler;
 pub use dynamo_pool_link::auth::TokenProvider;
 pub use dynamo_pool_link::client::{
-    BackoffConfig, QuicTransportSettings, ReplicaStatus, ReplicaTarget, TlsTrust,
-    TunnelClientConfig,
+    BackoffConfig, DEFAULT_TOKEN_ROTATION_CHECK, QuicTransportSettings, ReplicaStatus,
+    ReplicaTarget, TlsTrust, TunnelClientConfig,
 };
 pub use dynamo_pool_link::control::{
     ANNOUNCEMENT_STARGATE_ID_BYTES, DeclarationFileError, MAX_DECLARATION_FILE_BYTES,

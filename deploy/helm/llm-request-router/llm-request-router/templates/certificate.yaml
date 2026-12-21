@@ -18,6 +18,11 @@
 {{- include "llm-request-router.validateCertificateDnsNames" . }}
 {{- include "llm-request-router.validatePkiAllowedDomains" . }}
 {{- $issuerRef := $certificate.issuerRef | default dict -}}
+{{- /* SDD D-SEC-02 (CC-3, CC-12): any cert-manager issuer; Vault in NVIDIA deployments. */}}
+{{- $issuerKind := default "ClusterIssuer" $issuerRef.kind -}}
+{{- if and (not $issuerRef.group) (not (has $issuerKind (list "Issuer" "ClusterIssuer"))) -}}
+{{- fail (printf "llmRequestRouter.certificate.issuerRef.kind must be Issuer or ClusterIssuer, not %q (set issuerRef.group for an external issuer type)" $issuerKind) -}}
+{{- end }}
 {{- $dnsNames := include "llm-request-router.effectiveCertificateDnsNames" . | fromJsonArray }}
 {{- if empty $dnsNames -}}
 {{- fail "llmRequestRouter.certificate.dnsNames is required when certificate.enabled is true" -}}
@@ -39,7 +44,7 @@ spec:
   dnsNames:
     {{- $dnsNames | toYaml | nindent 4 }}
   issuerRef:
-    kind: {{ default "ClusterIssuer" $issuerRef.kind | quote }}
+    kind: {{ $issuerKind | quote }}
     name: {{ required "llmRequestRouter.certificate.issuerRef.name is required when certificate.enabled is true" $issuerRef.name | quote }}
     {{- with $issuerRef.group }}
     group: {{ . | quote }}

@@ -184,12 +184,53 @@ llmRequestRouter:
     # or a valid leftmost wildcard that matches one DNS label.
     advertisedHostnameTemplate: ""
 
+  # Stargate server certificate from cert-manager (SDD D-SEC-02; CC-3, CC-12).
+  # The pod reads tls.crt and tls.key from the Secret cert-manager writes and
+  # reloads them on renewal without a restart (see tls below).
   certificate:
     enabled: false
     secretName: ""
+    # The issuer: any cert-manager issuer, by kind and name. kind is Issuer (in
+    # the release namespace) or ClusterIssuer. For an external issuer type, also
+    # set group (for example awspca.cert-manager.io) and that type's kind.
     issuerRef:
       kind: ClusterIssuer
       name: ""
+      # group: cert-manager.io
+    # Optional lifetime and renewal window, passed to cert-manager as is.
+    # duration: 720h
+    # renewBefore: 240h
+    #
+    # NVIDIA deployments use cert-manager's Vault issuer on NVIDIA Vault PKI,
+    # with certificates of 30 days or less renewed at 2/3 of their lifetime.
+    # The Vault issuer is an ordinary Issuer or ClusterIssuer with a vault
+    # section, created outside this chart, for example:
+    #
+    #   apiVersion: cert-manager.io/v1
+    #   kind: ClusterIssuer
+    #   metadata:
+    #     name: nvidia-vault-pki
+    #   spec:
+    #     vault:
+    #       server: https://<vault address>
+    #       path: <pki mount>/sign/<role>
+    #       caBundle: <base64 CA bundle of the Vault server>
+    #       auth:
+    #         kubernetes:
+    #           role: <vault kubernetes auth role>
+    #           mountPath: /v1/auth/kubernetes
+    #           serviceAccountRef:
+    #             name: <issuer service account>
+    #
+    # and selected here with:
+    #
+    #   certificate:
+    #     enabled: true
+    #     issuerRef:
+    #       kind: ClusterIssuer
+    #       name: nvidia-vault-pki
+    #     duration: 720h     # 30 days
+    #     renewBefore: 240h  # renewed at 2/3 of the lifetime
     # Wildcards use the form *.example.internal and cover one label only.
     dnsNames: []
     usages:
@@ -362,6 +403,23 @@ llmRequestRouter:
     # sit next to them and the Secret must provide it under the ca.crt key.
     upstreamCaPath: ""
     quicInsecure: true
+    # FIPS images only (built with the stargate `fips` cargo feature, SDD
+    # D-SEC-02, CC-13): also offer the X25519MLKEM768 key exchange next to
+    # SecP256r1MLKEM768, P-256 and P-384. Off by default; enable only once
+    # Security accepts the hybrid. Default images offer it already and ignore
+    # this. Rendered as an environment variable.
+    allowX25519Mlkem768: false
+
+  # Audit events (SDD D-SEC-06, SEC-8): Stargate emits a CloudEvent for each
+  # applied drain and each break-glass drain change. sink log (default, OSS)
+  # writes a structured log line; sink http POSTs each event to httpUrl
+  # (Kratos Audit in NVIDIA deployments), with an optional bearer token file
+  # already mounted in the pod. Rendered as environment variables, so older
+  # Stargate images ignore them.
+  audit:
+    sink: log
+    httpUrl: ""
+    httpTokenPath: ""
 
   metrics:
     enabled: false

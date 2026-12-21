@@ -54,9 +54,10 @@ direct-registered backends with the trust bytes it read at startup. A renewal
 signed by an already-trusted root is unaffected. A CA change is not: restart the
 pod rather than waiting for it to converge.
 
-Stargate's relay trust has the same shape but cannot be reached in a supported
-deployment, since relaying requires `--enable-dev-peer-forwarding`, which is
-development-only. `stargate-k8s-router` already takes its WebTransport upstream
+Stargate's relay trust, used between replicas in reverse mode, follows the
+served identity: when the reverse listener reloads its certificate, the relay
+trust reloads from the same file. Relaying requires
+`--enable-dev-peer-forwarding`, which is development-only. `stargate-k8s-router` already takes its WebTransport upstream
 trust from a separate `--upstream-tls-cert-path`.
 
 ## Point Pylon at the root CA, not an intermediate

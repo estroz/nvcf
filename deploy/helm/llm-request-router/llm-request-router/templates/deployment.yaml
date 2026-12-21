@@ -247,6 +247,26 @@ spec:
             - name: STARGATE_ALLOW_UNAUTHENTICATED_POOLS
               value: "true"
             {{- end }}
+            {{- if dig "tls" "allowX25519Mlkem768" false .Values.llmRequestRouter }}
+            {{- /* SDD D-SEC-02 (CC-13): read by FIPS images only. */}}
+            - name: L2_TLS_ALLOW_X25519_MLKEM768
+              value: "true"
+            {{- end }}
+            {{- $audit := .Values.llmRequestRouter.audit | default dict }}
+            {{- $auditSink := default "log" $audit.sink }}
+            {{- if eq $auditSink "http" }}
+            {{- /* SDD D-SEC-06 (SEC-8): audit events to an HTTP collector. */}}
+            - name: STARGATE_AUDIT_SINK
+              value: "http"
+            - name: STARGATE_AUDIT_HTTP_URL
+              value: {{ required "llmRequestRouter.audit.httpUrl is required when audit.sink is http" $audit.httpUrl | quote }}
+            {{- with $audit.httpTokenPath }}
+            - name: STARGATE_AUDIT_HTTP_TOKEN_PATH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- else if ne $auditSink "log" }}
+            {{- fail (printf "llmRequestRouter.audit.sink must be log or http, not %q" $auditSink) }}
+            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.llmRequestRouter.service.httpPort }}

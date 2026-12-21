@@ -404,7 +404,7 @@ it; the production check rejects a non-loopback address.
 | `--allow-unauthenticated-v1-watch` | `STARGATE_ALLOW_UNAUTHENTICATED_V1_WATCH` | `false` | With the registry, serve the v1 list without a token |
 | `--max-watches-per-principal` | `STARGATE_MAX_WATCHES_PER_PRINCIPAL` | `256` | Concurrent streams per authenticated principal |
 | `--watch-client-token-path` | `STARGATE_WATCH_CLIENT_TOKEN_PATH` | unset | Token for this replica's outbound watches |
-| `--watch-client-ca-cert-path` | `STARGATE_WATCH_CLIENT_CA_CERT_PATH` | platform roots | Trust roots for `https` seeds |
+| `--watch-client-ca-cert-path` | `STARGATE_WATCH_CLIENT_CA_CERT_PATH` | platform roots | Trust roots for `https` seeds, re-read on every connection; a failed re-read keeps the last good bundle |
 | `--follow-peer-replica-state` | `STARGATE_FOLLOW_PEER_REPLICA_STATE` | `true` | Read local peers' own entries |
 | `--follow-remote-regions` | `STARGATE_FOLLOW_REMOTE_REGIONS` | `true` | Read the other regions' lists |
 | `--pool-coverage-grace-ms` | `STARGATE_POOL_COVERAGE_GRACE_MS` | `30000` | Coverage grace for unreached replicas; announcement and tunnel splits wait this plus `--pool-lease-ms` |

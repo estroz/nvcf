@@ -74,8 +74,9 @@ const FOLLOW_MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) struct WatchClient {
     /// Bearer token for sources that require a pool token.
     pub(crate) token: Option<AuthTokenProvider>,
-    /// Extra trust roots for `https` seeds; `None` uses the platform roots.
-    pub(crate) tls_ca_pem: Option<Vec<u8>>,
+    /// Trust roots file for `https` seeds, read on every open with a last-known-good copy
+    /// (D-SEC-02); `None` uses the platform roots.
+    pub(crate) tls_ca: Option<Arc<CaBundleFile>>,
     /// Servers send at least every `--watch-heartbeat-ms`. A stream that stayed up this long
     /// resets the backoff.
     pub(crate) heartbeat: Duration,
@@ -94,6 +95,82 @@ pub(crate) enum FollowUpdate {
     Unavailable,
 }
 
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): the CA bundle is a file re-read without a restart, and a
+// bad re-read keeps the last good bundle.
+/// A PEM CA bundle file read on every use, keeping the last bundle that parsed.
+///
+/// A read that fails (missing file, unreadable, no certificate, a section that does not parse)
+/// returns the last good bundle and logs a warning once per distinct failure; with no good
+/// bundle yet, it fails. A Kubernetes projected volume swaps files atomically, but a hand-edited
+/// or non-Kubernetes mount can be read half written, and a follower must not stop reconnecting
+/// for that.
+#[derive(Debug)]
+pub(crate) struct CaBundleFile {
+    path: std::path::PathBuf,
+    state: parking_lot::Mutex<CaBundleState>,
+}
+
+#[derive(Debug, Default)]
+struct CaBundleState {
+    last_good: Option<Vec<u8>>,
+    last_error: Option<String>,
+}
+
+impl CaBundleFile {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self {
+            path,
+            state: parking_lot::Mutex::default(),
+        }
+    }
+
+    /// The bundle now, or the last good one when this read fails.
+    pub(crate) async fn read(&self) -> anyhow::Result<Vec<u8>> {
+        let read = tokio::fs::read(&self.path)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|pem| validate_ca_bundle(&pem).map(|()| pem));
+        let mut state = self.state.lock();
+        match read {
+            Ok(pem) => {
+                state.last_good = Some(pem.clone());
+                state.last_error = None;
+                Ok(pem)
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                let Some(last_good) = state.last_good.clone() else {
+                    anyhow::bail!(
+                        "failed to read the watch client CA bundle {}: {error}",
+                        self.path.display()
+                    );
+                };
+                if state.last_error.as_deref() != Some(error.as_str()) {
+                    warn!(
+                        path = %self.path.display(),
+                        error = %error,
+                        "watch client CA bundle re-read failed; keeping the last good bundle"
+                    );
+                    state.last_error = Some(error);
+                }
+                Ok(last_good)
+            }
+        }
+    }
+}
+
+/// Fails when `pem` holds no certificate or a certificate section that does not parse.
+fn validate_ca_bundle(pem: &[u8]) -> anyhow::Result<()> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+
+    let certificates = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| anyhow::anyhow!("invalid PEM: {error}"))?;
+    anyhow::ensure!(!certificates.is_empty(), "the bundle holds no certificate");
+    Ok(())
+}
+
 impl WatchClient {
     async fn open(
         &self,
@@ -103,8 +180,11 @@ impl WatchClient {
         let mut endpoint =
             Endpoint::from_shared(url.to_owned())?.connect_timeout(FOLLOW_CONNECT_TIMEOUT);
         if url.starts_with("https://") {
-            let tls = match &self.tls_ca_pem {
-                Some(pem) => ClientTlsConfig::new().ca_certificate(Certificate::from_pem(pem)),
+            // D-SEC-02 (SRD SEC-L2-02, PSA-01): read the CA bundle at each open, so a rotated
+            // bundle applies to the next stream without a restart.
+            let tls = match &self.tls_ca {
+                Some(bundle) => ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(bundle.read().await?)),
                 None => ClientTlsConfig::new().with_enabled_roots(),
             };
             endpoint = endpoint.tls_config(tls)?;
@@ -249,6 +329,52 @@ pub(crate) async fn follow<Id: Clone + Send + 'static>(
 mod tests {
     use super::*;
 
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the CA bundle is re-read on every use; a bad re-read
+    // keeps the last good bundle, and a new good bundle replaces it.
+    #[tokio::test]
+    async fn the_ca_bundle_is_re_read_and_keeps_the_last_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ca.crt");
+        let (first, _) = stargate_tls::generate_self_signed_cert().unwrap();
+        let (second, _) = stargate_tls::generate_self_signed_cert().unwrap();
+
+        let bundle = CaBundleFile::new(path.clone());
+        assert!(
+            bundle.read().await.is_err(),
+            "no file and no good bundle yet"
+        );
+
+        std::fs::write(&path, &first).unwrap();
+        assert_eq!(bundle.read().await.unwrap(), first);
+
+        std::fs::write(&path, b"-----BEGIN CERTIFICATE-----\nnot base64").unwrap();
+        assert_eq!(
+            bundle.read().await.unwrap(),
+            first,
+            "a torn write keeps the last"
+        );
+        std::fs::write(&path, b"no certificate here").unwrap();
+        assert_eq!(
+            bundle.read().await.unwrap(),
+            first,
+            "an empty bundle keeps the last"
+        );
+
+        std::fs::write(&path, &second).unwrap();
+        assert_eq!(
+            bundle.read().await.unwrap(),
+            second,
+            "a rotated bundle applies"
+        );
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            bundle.read().await.unwrap(),
+            second,
+            "a missing file keeps the last"
+        );
+    }
+
     #[test]
     fn backoff_doubles_to_the_cap_with_jitter_and_resets() {
         let mut backoff = Backoff::new();
@@ -329,7 +455,7 @@ mod tests {
     fn client(open_timeout: Duration, heartbeat: Duration) -> Arc<WatchClient> {
         Arc::new(WatchClient {
             token: None,
-            tls_ca_pem: None,
+            tls_ca: None,
             heartbeat,
             idle_timeout: heartbeat * 3,
             open_timeout,

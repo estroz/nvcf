@@ -32,6 +32,10 @@ description = "The Pylon pool relay of L2: announces an OpenAI HTTP pool to ever
 [lints]
 workspace = true
 
+[features]
+# D-SEC-02 (SRD SEC-L2-02, PSA-01): FIPS mode (CC-13); see stargate-tls's `fips` feature.
+fips = ["stargate-tls/fips"]
+
 [[bin]]
 name = "pylon-relay"
 path = "src/main.rs"

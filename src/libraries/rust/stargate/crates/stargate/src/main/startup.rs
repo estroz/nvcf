@@ -385,12 +385,15 @@ pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStarg
         }),
         _ => None,
     };
-    let client_tls_ca_pem = args
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): read once here so a missing file fails at startup; the
+    // follower re-reads it on every connection.
+    let client_tls_ca_path = args
         .watch_client_ca_cert_path
         .as_ref()
         .map(|path| {
             std::fs::read(path)
                 .with_context(|| format!("failed to read --watch-client-ca-cert-path {path}"))
+                .map(|_| std::path::PathBuf::from(path))
         })
         .transpose()?;
     Ok(WatchStargatesConfig {
@@ -406,7 +409,7 @@ pub(super) fn watch_stargates_config_from_args(args: &Args) -> Result<WatchStarg
             .watch_client_token_path
             .as_ref()
             .map(|path| stargate_auth::AuthTokenProvider::File(path.into())),
-        client_tls_ca_pem,
+        client_tls_ca_path,
         follow_peer_replica_state: args.follow_peer_replica_state,
         follow_remote_regions: args.follow_remote_regions,
         pool_coverage_grace: Duration::from_millis(args.pool_coverage_grace_ms),

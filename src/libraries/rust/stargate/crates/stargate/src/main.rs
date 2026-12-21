@@ -568,7 +568,8 @@ struct Args {
     /// WatchStargates streams to other regions and local peers; re-read on every connection.
     #[arg(long, env = "STARGATE_WATCH_CLIENT_TOKEN_PATH", value_name = "PATH")]
     watch_client_token_path: Option<String>,
-    /// PEM trust roots for `https` remote Watch URLs; default: the platform roots.
+    /// PEM trust roots for `https` remote Watch URLs, re-read on every connection; default: the
+    /// platform roots.
     #[arg(long, env = "STARGATE_WATCH_CLIENT_CA_CERT_PATH", value_name = "PATH")]
     watch_client_ca_cert_path: Option<String>,
     /// Read each local peer's own WatchStargates entry so its state (warming, ready,
@@ -1005,7 +1006,7 @@ mod tests {
         assert_eq!(config.pool_coverage_grace, Duration::from_secs(30));
         // D-DSC-05 (SRD OBS-11): splits wait the grace plus one lease (30 s).
         assert_eq!(config.pool_split_grace, Duration::from_secs(60));
-        assert!(config.client_token.is_none() && config.client_tls_ca_pem.is_none());
+        assert!(config.client_token.is_none() && config.client_tls_ca_path.is_none());
         assert!(config.remote_regions.is_empty());
         assert_eq!(config.remote_startup_wait, Duration::from_secs(10));
         assert_eq!(

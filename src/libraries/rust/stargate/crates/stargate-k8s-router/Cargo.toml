@@ -26,6 +26,10 @@ description = "Kubernetes EndpointSlice router for backend-facing Stargate contr
 [lints]
 workspace = true
 
+[features]
+# D-SEC-02 (SRD SEC-L2-02, PSA-01): FIPS mode (CC-13); see stargate-tls's `fips` feature.
+fips = ["stargate-tls/fips"]
+
 [dependencies]
 anyhow = { workspace = true }
 async-stream = { workspace = true }

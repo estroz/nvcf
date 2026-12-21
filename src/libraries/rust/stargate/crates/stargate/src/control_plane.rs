@@ -101,8 +101,10 @@ pub struct WatchStargatesConfig {
     /// Bearer token this replica presents on its own outbound watches (other regions, local
     /// peers): `--watch-client-token-path`, re-read on every connection.
     pub client_token: Option<AuthTokenProvider>,
-    /// Trust roots for `https` remote seeds; `None` uses the platform roots.
-    pub client_tls_ca_pem: Option<Vec<u8>>,
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the CA bundle is a file re-read on every connection.
+    /// PEM trust roots file for `https` remote seeds (`--watch-client-ca-cert-path`), re-read on
+    /// every connection so a rotated CA bundle needs no restart; `None` uses the platform roots.
+    pub client_tls_ca_path: Option<std::path::PathBuf>,
     /// Read each local peer's own entry, so its state reaches this replica's list.
     pub follow_peer_replica_state: bool,
     /// Read the other regions' lists through their `--remote-region` seeds, so the v2
@@ -134,7 +136,7 @@ impl Default for WatchStargatesConfig {
             auth: WatchStargatesAuth::default(),
             max_watches_per_principal: DEFAULT_MAX_WATCHES_PER_PRINCIPAL,
             client_token: None,
-            client_tls_ca_pem: None,
+            client_tls_ca_path: None,
             follow_peer_replica_state: true,
             follow_remote_regions: true,
             pool_coverage_grace: DEFAULT_POOL_COVERAGE_GRACE,
@@ -299,7 +301,10 @@ impl StargateService {
             description: ReplicaDescription::resolve(&watch.list, config.reverse_tunnel.as_ref()),
             client: Arc::new(WatchClient {
                 token: watch.client_token.clone(),
-                tls_ca_pem: watch.client_tls_ca_pem.clone(),
+                tls_ca: watch
+                    .client_tls_ca_path
+                    .clone()
+                    .map(|path| Arc::new(replica_follower::CaBundleFile::new(path))),
                 heartbeat: config.watch_heartbeat_interval,
                 idle_timeout: config.watch_heartbeat_interval.saturating_mul(3),
                 open_timeout: replica_follower::FOLLOW_OPEN_TIMEOUT,

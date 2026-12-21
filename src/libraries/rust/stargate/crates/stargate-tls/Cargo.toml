@@ -26,6 +26,12 @@ description = "Shared QUIC TLS utilities for Stargate"
 [lints]
 workspace = true
 
+[features]
+# D-SEC-02 (SRD SEC-L2-02, PSA-01): FIPS mode (CC-13). Builds aws-lc-rs with its `fips` feature
+# (the aws-lc FIPS module) and makes `install_default_crypto_provider` install rustls's FIPS
+# provider with the FIPS-approved key exchange groups. Off by default.
+fips = ["rustls/fips"]
+
 [dependencies]
 anyhow = { workspace = true }
 quinn = { workspace = true }

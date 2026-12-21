@@ -17,10 +17,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use quinn::ClientConfig;
-use tracing::info;
 
 use stargate_protocol::TunnelTransportProtocol;
-use stargate_tls::ServerTlsIdentity;
 
 use super::ReverseTunnelLiveness;
 
@@ -37,20 +35,52 @@ pub(super) fn build_client_config(
     )
 }
 
-/// Builds the reverse listener's QUIC server config.
+/// Builds a reverse-listener QUIC server config for one fixed identity (tests).
 ///
-/// Every server config for the reverse listener, including the ones rebuilt on
-/// TLS reload, goes through here so the liveness settings survive rotation.
+/// The listener itself uses [`build_server_config_with_resolver`]; this applies the same
+/// liveness settings to a fixed identity.
+#[cfg(test)]
 pub(super) fn build_server_config(
-    tls_identity: &ServerTlsIdentity,
+    tls_identity: &stargate_tls::ServerTlsIdentity,
     tunnel_protocol: TunnelTransportProtocol,
     liveness: ReverseTunnelLiveness,
 ) -> Result<quinn::ServerConfig> {
-    if matches!(tls_identity, ServerTlsIdentity::SelfSigned) {
-        info!("no TLS cert/key provided, generating self-signed certificate");
-    }
     let mut config =
         stargate_tls::build_quic_server_config(tls_identity, tunnel_protocol.alpn_protocols())?;
+    config.transport_config(reverse_listener_transport(liveness)?);
+    Ok(config)
+}
+
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): the listener's certificate comes from a resolver that the TLS
+// reload task updates, so a renewed certificate file needs no restart and no new server config.
+/// Builds the reverse listener's QUIC server config around a certificate resolver.
+///
+/// The config is built once: a reload swaps the certified key inside `resolver`, so the ALPN
+/// and liveness settings set here hold for every connection, before and after a rotation.
+pub(super) fn build_server_config_with_resolver(
+    resolver: Arc<stargate_tls::ReloadingCertResolver>,
+    tunnel_protocol: TunnelTransportProtocol,
+    liveness: ReverseTunnelLiveness,
+) -> Result<quinn::ServerConfig> {
+    let mut config = stargate_tls::build_quic_server_config_with_resolver(
+        resolver,
+        tunnel_protocol.alpn_protocols(),
+    )?;
+    config.transport_config(reverse_listener_transport(liveness)?);
+    Ok(config)
+}
+
+/// Builds a QUIC client config that verifies peers with `verifier` (a trust that reloads).
+pub(super) fn build_client_config_with_verifier(
+    verifier: Arc<stargate_tls::ReloadingTrustVerifier>,
+    tunnel_protocol: TunnelTransportProtocol,
+) -> Result<ClientConfig> {
+    stargate_tls::build_quic_client_config_with_verifier(verifier, tunnel_protocol.alpn_protocols())
+}
+
+fn reverse_listener_transport(
+    liveness: ReverseTunnelLiveness,
+) -> Result<Arc<quinn::TransportConfig>> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(
         liveness
@@ -59,6 +89,5 @@ pub(super) fn build_server_config(
             .context("reverse tunnel max idle timeout must fit QUIC transport parameters")?,
     ));
     transport.keep_alive_interval(Some(liveness.keep_alive_interval));
-    config.transport_config(Arc::new(transport));
-    Ok(config)
+    Ok(Arc::new(transport))
 }

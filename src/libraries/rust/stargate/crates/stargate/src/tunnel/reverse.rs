@@ -32,7 +32,9 @@ use stargate_runtime::CriticalTaskGroup;
 
 use super::QuicHttpProxy;
 use super::connection::TunnelConnection;
-use super::endpoint::{build_client_config, build_server_config};
+use super::endpoint::{
+    build_client_config, build_client_config_with_verifier, build_server_config_with_resolver,
+};
 use super::http3::build_h3_client_connection;
 use super::raw_quic::RawQuicConnectionHandle;
 use crate::metrics::StargateMetrics;
@@ -255,8 +257,18 @@ impl QuicHttpProxy {
             .map_or(&self.config.server_tls_identity, |reloader| {
                 reloader.current_identity()
             });
-        let server_config = build_server_config(
+        // D-SEC-02 (SRD SEC-L2-02, PSA-01): one server config around a resolver; the reload task
+        // below swaps the certificate inside it when the mounted files change.
+        if matches!(
             initial_identity,
+            stargate_tls::ServerTlsIdentity::SelfSigned
+        ) {
+            info!("no TLS cert/key provided, generating self-signed certificate");
+        }
+        let resolver = stargate_tls::ReloadingCertResolver::from_identity(initial_identity)
+            .context("load reverse listener TLS identity")?;
+        let server_config = build_server_config_with_resolver(
+            resolver.clone(),
             self.config.tunnel_protocol,
             self.config.reverse_tunnel_liveness,
         )?;
@@ -274,14 +286,35 @@ impl QuicHttpProxy {
             .local_addr()
             .context("reverse listener local addr")?;
 
+        // D-SEC-02 (SRD SEC-L2-02, PSA-01): replicas forwarding to each other trust the served
+        // chain (`tls_cert_pem` is the reloader's certificate here), so that trust follows the
+        // mounted file too; otherwise a rotation would leave peers trusting a replaced chain
+        // until a restart.
+        let self_trust = match (
+            &self.config.server_identity_reloader,
+            self.config.quic_insecure,
+            self.config.tls_cert_pem.as_deref(),
+        ) {
+            (Some(_), false, Some(cert_pem)) => Some(
+                stargate_tls::ReloadingTrustVerifier::from_pem(cert_pem)
+                    .context("load reverse listener relay trust")?,
+            ),
+            _ => None,
+        };
+        let relay_client_config = match &self_trust {
+            Some(trust) => {
+                build_client_config_with_verifier(trust.clone(), self.config.tunnel_protocol)?
+            }
+            None => build_client_config(
+                self.config.tls_cert_pem.as_deref(),
+                self.config.quic_insecure,
+                self.config.tunnel_protocol,
+            )?,
+        };
         let relay_endpoints = Arc::new(
             forwarding::build_relay_endpoints(
                 forwarding::RelayEndpointConfig::default(),
-                build_client_config(
-                    self.config.tls_cert_pem.as_deref(),
-                    self.config.quic_insecure,
-                    self.config.tunnel_protocol,
-                )?,
+                relay_client_config,
             )
             .context("build relay endpoints")?,
         );
@@ -291,15 +324,13 @@ impl QuicHttpProxy {
             let status = metrics.tls_identity();
             status.set_validity(reloader.current_validity());
             metrics.refresh_tls_certificate_expiry();
-            let tunnel_protocol = self.config.tunnel_protocol;
-            let liveness = self.config.reverse_tunnel_liveness;
             let reload = stargate_tls::ServerIdentityReloadTask {
                 component: "stargate-reverse-listener",
                 reloader,
-                endpoint: endpoint.clone(),
-                build_server_config: Box::new(move |identity| {
-                    build_server_config(identity, tunnel_protocol, liveness)
-                }),
+                target: stargate_tls::ServerIdentityTarget::Resolver {
+                    resolver,
+                    self_trust,
+                },
                 poll_interval: self.config.tls_reload_interval,
                 status,
             };

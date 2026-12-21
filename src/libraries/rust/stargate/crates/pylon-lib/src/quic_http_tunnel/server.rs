@@ -132,10 +132,12 @@ pub async fn start_quic_http_tunnel(
     let reload = server_identity_reloader.map(|reloader| ServerIdentityReloadTask {
         component: "pylon",
         reloader,
-        endpoint: endpoint.clone(),
-        build_server_config: Box::new(move |identity| {
-            make_server_config(identity, tunnel_protocol)
-        }),
+        target: stargate_tls::ServerIdentityTarget::QuicEndpoint {
+            endpoint: endpoint.clone(),
+            build_server_config: Box::new(move |identity| {
+                make_server_config(identity, tunnel_protocol)
+            }),
+        },
         poll_interval: tls_reload_interval,
         status: metrics
             .as_ref()

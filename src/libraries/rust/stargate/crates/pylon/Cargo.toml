@@ -26,6 +26,10 @@ description = "Pylon CLI for QUIC HTTP tunnel and Stargate inference server regi
 [lints]
 workspace = true
 
+[features]
+# D-SEC-02 (SRD SEC-L2-02, PSA-01): FIPS mode (CC-13); see stargate-tls's `fips` feature.
+fips = ["stargate-tls/fips"]
+
 [[bin]]
 name = "pylon"
 path = "src/main.rs"

@@ -1522,7 +1522,7 @@ mod tests {
             description: ReplicaDescription::default(),
             client: Arc::new(WatchClient {
                 token: None,
-                tls_ca_pem: None,
+                tls_ca: None,
                 heartbeat: Duration::from_secs(5),
                 idle_timeout: Duration::from_secs(15),
                 open_timeout: Duration::from_secs(5),

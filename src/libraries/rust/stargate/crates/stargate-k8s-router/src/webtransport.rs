@@ -781,10 +781,12 @@ async fn server_identity_reload_task(
     stargate_tls::ServerIdentityReloadTask {
         component: "stargate-k8s-router-webtransport",
         reloader,
-        endpoint,
-        build_server_config: Box::new(move |identity| {
-            build_webtransport_server_config(identity, relay_config)
-        }),
+        target: stargate_tls::ServerIdentityTarget::QuicEndpoint {
+            endpoint,
+            build_server_config: Box::new(move |identity| {
+                build_webtransport_server_config(identity, relay_config)
+            }),
+        },
         poll_interval,
         status,
     }

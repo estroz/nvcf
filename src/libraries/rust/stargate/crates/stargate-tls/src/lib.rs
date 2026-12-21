@@ -13,6 +13,31 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Shared TLS for Stargate, Pylon and the router: QUIC client and server configs, the process
+//! crypto provider, and certificate files reloaded without a restart.
+//!
+//! Implements SDD 4.7, D-SEC-02 (SRD SEC-L2-02, PSA-01), with the compliance paths of SDD 4.2
+//! (D-SEC-09 points to them): certificates are files hot-reloaded on change, CC-3 and CC-12
+//! ([`resolver`], [`ServerIdentityReloadTask`]); FIPS mode, CC-13 ([`crypto`]).
+//!
+//! Design note: a listener reloads either through a rustls certificate resolver
+//! ([`ServerIdentityTarget::Resolver`], the SDD's design, used by Stargate's reverse tunnel
+//! listener) or by replacing the QUIC endpoint's whole server config
+//! ([`ServerIdentityTarget::QuicEndpoint`], kept for Pylon's direct listener and the router, which
+//! reloaded that way before the resolver existed). Both apply to new handshakes only.
+
+pub mod crypto;
+pub mod resolver;
+
+pub use crypto::{
+    ALLOW_X25519_MLKEM768_ENV, CryptoPolicy, FIPS_BUILD, active_crypto_provider, crypto_provider,
+    fips_kx_groups, try_install_crypto_provider,
+};
+pub use resolver::{
+    ReloadingCertResolver, ReloadingTrustVerifier, build_quic_client_config_with_verifier,
+    build_quic_server_config_with_resolver, certified_key,
+};
+
 use std::borrow::Cow;
 use std::fmt;
 use std::fs;
@@ -66,9 +91,14 @@ impl TlsReloadOutcome {
     }
 }
 
-// D-SEC-02 (SRD SEC-L2-02, PSA-01): one TLS crypto provider in every binary of the workspace.
+// D-SEC-02 (SRD SEC-L2-02, PSA-01): one TLS crypto provider in every binary of the workspace,
+// the FIPS provider in `fips` builds (CC-13).
 /// Installs aws-lc-rs as the process's default rustls crypto provider. Call it first in `main` of
 /// every binary that can open or accept TLS, before any TLS configuration or connection.
+///
+/// In a build with the `fips` feature this installs rustls's FIPS provider limited to the
+/// FIPS-approved key exchange groups, reading the [`ALLOW_X25519_MLKEM768_ENV`] switch
+/// ([`crypto`]). Default builds install aws-lc-rs's default provider, as before.
 ///
 /// rustls's `builder()`, quinn, reqwest and tonic all take the process default when one is
 /// installed. Without one, rustls's `builder()` panics when both providers are compiled in,
@@ -78,10 +108,21 @@ impl TlsReloadOutcome {
 /// fallback would use ring there.
 ///
 /// Returns `false` when a provider was already installed; that one stays.
+///
+/// # Panics
+///
+/// In a `fips` build, when the switch has an invalid value or the aws-lc module is not in FIPS
+/// mode: a FIPS build must not run with a provider outside FIPS mode, so it stops at startup.
 pub fn install_default_crypto_provider() -> bool {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .is_ok()
+    let installed = CryptoPolicy::from_env().and_then(try_install_crypto_provider);
+    match installed {
+        Ok(installed) => installed,
+        Err(error) if FIPS_BUILD => panic!("cannot install the FIPS crypto provider: {error:#}"),
+        // Default builds ignore the FIPS-only switch, so a bad value cannot stop them.
+        Err(_) => rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .is_ok(),
+    }
 }
 
 /// Generates a PEM self-signed certificate and key with SANs for `localhost` and `stargate`.
@@ -262,10 +303,73 @@ impl ServerIdentityReloader {
         self.commit(candidate);
         Ok(true)
     }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): a changed certificate file reaches new handshakes through
+    // the resolver, with no restart and no new server config.
+    /// Installs a valid changed identity in `resolver` for new handshakes, and its certificate
+    /// chain in `self_trust` when given.
+    ///
+    /// `self_trust` is for components whose peers serve this same identity (Stargate replicas
+    /// forwarding to each other trust the served chain), so a rotated chain stays trusted. Both
+    /// are built before either is swapped, so a failure changes neither and keeps the
+    /// last-known-good identity.
+    pub fn reload_resolver_if_changed(
+        &mut self,
+        resolver: &ReloadingCertResolver,
+        self_trust: Option<&ReloadingTrustVerifier>,
+    ) -> Result<bool> {
+        let Some(candidate) = self.load_candidate()? else {
+            return Ok(false);
+        };
+        let key = Arc::new(certified_key(&candidate.identity)?);
+        if let (Some(trust), ServerTlsIdentity::Provided { cert_pem, .. }) =
+            (self_trust, &candidate.identity)
+        {
+            trust.replace_from_pem(cert_pem)?;
+        }
+        resolver.replace(key);
+        self.commit(candidate);
+        Ok(true)
+    }
 }
 
 /// Rebuilds a QUIC server configuration from a validated server identity.
 pub type BuildServerConfig = Box<dyn Fn(&ServerTlsIdentity) -> Result<ServerConfig> + Send>;
+
+/// Where a reloaded server identity goes.
+pub enum ServerIdentityTarget {
+    /// Replace the endpoint's whole server config, rebuilt by `build_server_config`.
+    ///
+    /// `build_server_config` must reproduce the ALPN and transport settings the endpoint was
+    /// created with. Anything it omits is dropped for connections accepted after the reload.
+    QuicEndpoint {
+        endpoint: quinn::Endpoint,
+        build_server_config: BuildServerConfig,
+    },
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): the SDD's rustls certificate resolver.
+    /// Swap the certified key behind a resolver that the listener's configs share, and the
+    /// trust of `self_trust` when given (see
+    /// [`ServerIdentityReloader::reload_resolver_if_changed`]).
+    Resolver {
+        resolver: Arc<ReloadingCertResolver>,
+        self_trust: Option<Arc<ReloadingTrustVerifier>>,
+    },
+}
+
+impl ServerIdentityTarget {
+    fn reload_if_changed(&self, reloader: &mut ServerIdentityReloader) -> Result<bool> {
+        match self {
+            Self::QuicEndpoint {
+                endpoint,
+                build_server_config,
+            } => reloader.reload_quic_server_config_if_changed(endpoint, build_server_config),
+            Self::Resolver {
+                resolver,
+                self_trust,
+            } => reloader.reload_resolver_if_changed(resolver, self_trust.as_deref()),
+        }
+    }
+}
 
 /// Internal marker for a component that serves a generated self-signed identity.
 ///
@@ -340,14 +444,8 @@ pub struct ServerIdentityReloadTask {
     pub component: &'static str,
     /// Reloader owning the last-known-good identity.
     pub reloader: ServerIdentityReloader,
-    /// Endpoint whose server config is replaced for new handshakes.
-    pub endpoint: quinn::Endpoint,
-    /// Rebuilds the endpoint server config from a validated identity.
-    ///
-    /// This must reproduce the ALPN and transport settings the endpoint was
-    /// created with. Anything it omits is dropped for connections accepted after
-    /// the reload.
-    pub build_server_config: BuildServerConfig,
+    /// Where a changed identity is installed for new handshakes.
+    pub target: ServerIdentityTarget,
     /// Interval between polls of the mounted material.
     pub poll_interval: Duration,
     /// Expiry state shared with the expiry gauge and readiness.
@@ -367,8 +465,7 @@ impl ServerIdentityReloadTask {
         let Self {
             component,
             mut reloader,
-            endpoint,
-            build_server_config,
+            target,
             poll_interval,
             status,
         } = self;
@@ -386,9 +483,7 @@ impl ServerIdentityReloadTask {
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 _ = poll.tick() => {
-                    match reloader
-                        .reload_quic_server_config_if_changed(&endpoint, &build_server_config)
-                    {
+                    match target.reload_if_changed(&mut reloader) {
                         Ok(true) => {
                             status.set_validity(reloader.current_validity());
                             observe(TlsReloadOutcome::Success);
@@ -466,7 +561,7 @@ fn validate_server_identity_chain(identity: &ServerTlsIdentity) -> Result<()> {
             .context("failed to parse TLS chain trust anchor")?;
     let end_entity = webpki::EndEntityCert::try_from(&certificates[0])
         .context("failed to parse TLS leaf certificate")?;
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let provider = active_crypto_provider();
     end_entity
         .verify_for_usage(
             provider.signature_verification_algorithms.all,
@@ -647,7 +742,7 @@ pub fn build_quic_server_config_from_pem(
     )))
 }
 
-fn quic_client_config(tls: rustls::ClientConfig) -> Result<ClientConfig> {
+pub(crate) fn quic_client_config(tls: rustls::ClientConfig) -> Result<ClientConfig> {
     Ok(ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)?,
     )))
@@ -687,7 +782,7 @@ impl ServerCertVerifier for InsecureServerCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
+        active_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1002,10 +1097,12 @@ mod tests {
         let reload = ServerIdentityReloadTask {
             component: "test",
             reloader,
-            endpoint: server.clone(),
-            build_server_config: Box::new(|identity| {
-                build_quic_server_config(identity, Vec::new())
-            }),
+            target: ServerIdentityTarget::QuicEndpoint {
+                endpoint: server.clone(),
+                build_server_config: Box::new(|identity| {
+                    build_quic_server_config(identity, Vec::new())
+                }),
+            },
             poll_interval: Duration::from_millis(20),
             status: status.clone(),
         };
@@ -1032,6 +1129,125 @@ mod tests {
             .await
             .context("reload task did not stop on shutdown")?;
         joined.context("reload task panicked")??;
+        Ok(())
+    }
+
+    async fn connect_with_client(
+        server: &quinn::Endpoint,
+        client_config: ClientConfig,
+    ) -> Result<()> {
+        let mut client = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())?;
+        client.set_default_client_config(client_config);
+        let connecting = client.connect(server.local_addr()?, "localhost")?;
+        let incoming = server.accept().await.context("server endpoint closed")?;
+        let (client_connection, server_connection) = tokio::join!(connecting, incoming);
+        let client_connection = client_connection?;
+        let server_connection = server_connection?;
+        client_connection.close(0u32.into(), b"test complete");
+        server_connection.close(0u32.into(), b"test complete");
+        Ok(())
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): a changed certificate file reaches new handshakes through
+    // the rustls resolver, with no restart and no new server config; the served chain's trust
+    // follows it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolver_reload_serves_a_projected_replacement_without_a_new_server_config()
+    -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let root = test_dir();
+        let (first_cert, first_key) = generate_self_signed_cert().unwrap();
+        let (second_cert, second_key) = generate_self_signed_cert().unwrap();
+        install_projected_generation(root.path(), "..2026_01", &first_cert, &first_key);
+
+        let reloader =
+            ServerIdentityReloader::load(root.path().join("tls.crt"), root.path().join("tls.key"))?;
+        let resolver = ReloadingCertResolver::from_identity(reloader.current_identity())?;
+        let self_trust = ReloadingTrustVerifier::from_pem(&first_cert)?;
+        let server = quinn::Endpoint::server(
+            build_quic_server_config_with_resolver(resolver.clone(), Vec::new())?,
+            "127.0.0.1:0".parse().unwrap(),
+        )?;
+        let self_trust_client =
+            build_quic_client_config_with_verifier(self_trust.clone(), Vec::new())?;
+        connect_with_client(&server, self_trust_client.clone()).await?;
+        connect_with_trust(&server, &first_cert).await?;
+
+        let status = TlsIdentityStatus::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let (outcomes_tx, mut outcomes) = tokio::sync::mpsc::unbounded_channel();
+        let reload = ServerIdentityReloadTask {
+            component: "test",
+            reloader,
+            target: ServerIdentityTarget::Resolver {
+                resolver: resolver.clone(),
+                self_trust: Some(self_trust.clone()),
+            },
+            poll_interval: Duration::from_millis(20),
+            status: status.clone(),
+        };
+        let task = tokio::spawn(reload.run(shutdown.clone(), move |outcome| {
+            let _ = outcomes_tx.send(outcome);
+        }));
+
+        // A mismatched generation is rejected and the first identity keeps serving.
+        install_projected_generation(root.path(), "..2026_bad", &second_cert, &first_key);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcomes.recv())
+            .await
+            .context("reload task did not report the rejection")?
+            .context("reload task dropped the outcome channel")?;
+        assert_eq!(outcome, TlsReloadOutcome::Rejected);
+        connect_with_trust(&server, &first_cert).await?;
+
+        install_projected_generation(root.path(), "..2026_02", &second_cert, &second_key);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), outcomes.recv())
+            .await
+            .context("reload task did not report an outcome")?
+            .context("reload task dropped the outcome channel")?;
+        assert_eq!(outcome, TlsReloadOutcome::Success);
+
+        // Same endpoint, same server config: the resolver now serves the second certificate.
+        connect_with_trust(&server, &second_cert).await?;
+        assert!(connect_with_trust(&server, &first_cert).await.is_err());
+        // The client built before the reload trusts the new served chain without a rebuild.
+        connect_with_client(&server, self_trust_client).await?;
+        assert!(status.active_expiry_unix_seconds().is_some());
+
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .context("reload task did not stop on shutdown")?
+            .context("reload task panicked")??;
+        Ok(())
+    }
+
+    // D-SEC-02 (SRD SEC-L2-02, PSA-01): a replaced CA bundle applies to the next handshake of a
+    // client config built before the change; an invalid bundle keeps the one in force.
+    #[tokio::test]
+    async fn trust_verifier_replacement_applies_to_the_next_handshake() -> Result<()> {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (first_cert, first_key) = generate_self_signed_cert().unwrap();
+        let (second_cert, _) = generate_self_signed_cert().unwrap();
+        let server = quinn::Endpoint::server(
+            build_quic_server_config(
+                &ServerTlsIdentity::Provided {
+                    cert_pem: first_cert.clone(),
+                    key_pem: first_key,
+                },
+                Vec::new(),
+            )?,
+            "127.0.0.1:0".parse().unwrap(),
+        )?;
+        let trust = ReloadingTrustVerifier::from_pem(&second_cert)?;
+        let client = build_quic_client_config_with_verifier(trust.clone(), Vec::new())?;
+        assert!(connect_with_client(&server, client.clone()).await.is_err());
+
+        assert!(trust.replace_from_pem(b"not a bundle").is_err());
+        assert!(connect_with_client(&server, client.clone()).await.is_err());
+
+        trust.replace_from_pem(&first_cert)?;
+        connect_with_client(&server, client).await?;
         Ok(())
     }
 

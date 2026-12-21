@@ -210,10 +210,12 @@ async fn server_identity_reload_task(
     stargate_tls::ServerIdentityReloadTask {
         component: "stargate-k8s-router-quic",
         reloader,
-        endpoint,
-        build_server_config: Box::new(move |identity| {
-            build_router_server_config(identity, Vec::new(), relay_config)
-        }),
+        target: stargate_tls::ServerIdentityTarget::QuicEndpoint {
+            endpoint,
+            build_server_config: Box::new(move |identity| {
+                build_router_server_config(identity, Vec::new(), relay_config)
+            }),
+        },
         poll_interval,
         status,
     }

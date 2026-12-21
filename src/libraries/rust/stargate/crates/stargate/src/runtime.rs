@@ -120,6 +120,11 @@ pub struct StargateRuntimeConfig {
     /// Top-down drains: the drain ConfigMaps, or none (off), the break-glass maximum and the
     /// sync alert (SDD 3.4, D-SG-23).
     pub drains: DrainConfig,
+    /// Audit event sink for applied drains, break-glass changes and issuer registry changes
+    /// (SDD 4.7, D-SEC-06).
+    pub audit: crate::audit::AuditConfig,
+    /// The live issuer registry whose applied changes are audited, when one is configured.
+    pub audited_issuer_registry: Option<Arc<crate::auth::issuer_registry::IssuerRegistry>>,
 }
 
 /// Startup readiness warmup and stabilization configuration.
@@ -434,10 +439,25 @@ impl StargateRuntime {
         let (tasks, critical_failure_rx) = CriticalTaskGroup::new("stargate");
         // D-SG-23 (SRD MDL-07, RES-12): the drain set every control session enforces; no
         // Kubernetes client when `--drain-configmaps` is unset.
+        // D-SEC-06 (SRD PSA-04, PSA-12): applied drains and break-glass changes are audited.
+        let audit =
+            crate::audit::AuditEmitter::start(&self.config.audit, Some(metrics.clone()), &tasks)
+                .inspect_err(|_| tasks.begin_shutdown())
+                .context("failed to start the audit sink")?;
+        if let Some(registry) = &self.config.audited_issuer_registry {
+            tasks
+                .task_tracker()
+                .spawn(crate::audit::run_issuer_registry_audit(
+                    registry.subscribe(),
+                    audit.clone(),
+                    tasks.shutdown_signal(),
+                ));
+        }
         let drains = crate::drains::start(
             &self.config.drains,
             self.config.pool_control.default_drain_deadline,
             &metrics,
+            audit,
             &tasks,
         )
         .await
@@ -892,6 +912,8 @@ mod tests {
             pool_control: PoolControlConfig::default(),
             watch_stargates: WatchStargatesConfig::default(),
             drains: DrainConfig::default(),
+            audit: crate::audit::AuditConfig::default(),
+            audited_issuer_registry: None,
         }
     }
 

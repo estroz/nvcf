@@ -220,6 +220,9 @@ pub(crate) struct ReadOutcome {
     pub(crate) invalid: Vec<(String, String)>,
     /// Entries whose key left the ConfigMap.
     pub(crate) removed: Vec<String>,
+    /// Entries whose value changed in this read, valid or not: name, and whether the key is new
+    /// to this replica (D-SEC-06 audits break-glass edits from this).
+    pub(crate) edited: Vec<(String, bool)>,
 }
 
 /// Every entry of both ConfigMaps, as last read. See the module docs.
@@ -286,6 +289,9 @@ impl DrainTable {
                 if record.value_hash == Some(hash) {
                     continue;
                 }
+                outcome
+                    .edited
+                    .push((display_name(key).to_owned(), record.value_hash.is_none()));
                 record.value_hash = Some(hash);
                 let first_seen = record.first_seen_unix_ms.unwrap_or(now_unix_ms);
                 let parsed = entry_name(key)

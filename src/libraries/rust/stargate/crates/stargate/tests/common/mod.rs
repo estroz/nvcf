@@ -620,6 +620,8 @@ pub fn base_config(
         pool_control: stargate::proxy::PoolControlConfig::default(),
         watch_stargates: Default::default(),
         drains: Default::default(),
+        audit: Default::default(),
+        audited_issuer_registry: None,
     }
 }
 

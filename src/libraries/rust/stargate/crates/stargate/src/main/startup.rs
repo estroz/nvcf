@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use stargate::audit::{AuditConfig, AuditSinkConfig};
 use stargate::auth::issuer_registry::{IssuerRegistry, RegistryPolicy};
 use stargate::auth::jwks::{HttpJwksFetcher, JwksCache, system_clock};
 use stargate::auth::refusal::AuthRefusalMetrics;
@@ -118,6 +119,9 @@ pub(super) async fn runtime_from_args(mut args: Args) -> Result<RuntimeStartup> 
         // D-SEC-06 (SRD PSA-04) and D-SEC-08 (SRD PSA-13): with the registry
         // configured, pool auth fails closed and legacy tokens still work.
         (Some(issuer_auth), legacy) => {
+            // D-SEC-06 (SRD PSA-04, PSA-12): applied registry changes are audit events.
+            runtime_config.audited_issuer_registry =
+                Some(issuer_auth.projected.verifier().registry().clone());
             // D-SG-10 (SRD SEL-02, UC-5): pools' scopes come from the same live registry.
             if args.enforce_routing_scope {
                 let registry = issuer_auth.projected.verifier().registry().clone();
@@ -316,7 +320,52 @@ pub(super) fn runtime_config_from_args(
         pool_control: pool_control_config_from_args(args)?,
         watch_stargates: watch_stargates_config_from_args(args)?,
         drains: drain_config_from_args(args)?,
+        audit: audit_config_from_args(args)?,
+        audited_issuer_registry: None,
     })
+}
+
+// D-SEC-06 (SRD PSA-04, PSA-12): the audit sink is a setting; `log` by default.
+/// Reads the audit settings (SDD 4.7, D-SEC-06): the sink (`log`, or `http` with a URL and an
+/// optional token file), the queue bound and POST timeout, and the event source
+/// `/l2/stargate/<region>/<pod name>` (each part left out when unset).
+pub(super) fn audit_config_from_args(args: &Args) -> Result<AuditConfig> {
+    let url = args
+        .audit_http_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
+    let sink = match args.audit_sink.as_str() {
+        "log" => {
+            ensure!(url.is_none(), "--audit-http-url needs --audit-sink http");
+            AuditSinkConfig::Log
+        }
+        "http" => AuditSinkConfig::Http {
+            url: url
+                .context("--audit-sink http needs --audit-http-url")?
+                .to_owned(),
+            token_path: args.audit_http_token_path.as_ref().map(Into::into),
+        },
+        other => bail!("--audit-sink must be log or http, not {other:?}"),
+    };
+    let mut source = "/l2/stargate".to_owned();
+    for part in [Some(args.region.as_str()), args.pod_name.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        source.push('/');
+        source.push_str(part);
+    }
+    let config = AuditConfig {
+        sink,
+        source,
+        queue_capacity: args.audit_queue_capacity,
+        http_timeout: Duration::from_millis(args.audit_http_timeout_ms),
+    };
+    config.validate().map_err(anyhow::Error::msg)?;
+    Ok(config)
 }
 
 /// Reads `--debug-listen-addr`: the restricted operator listener for `/debug/state`, or `None`
@@ -723,6 +772,19 @@ pub(super) fn production_config_violations(args: &Args) -> Vec<&'static str> {
         violations.push(
             "--debug-listen-addr is not a loopback address: /debug/state has no authentication \
              of its own and must stay inside the Pod",
+        );
+    }
+    // D-SEC-06 (SRD PSA-04, PSA-12): the audit sink's bearer token crosses TLS only.
+    if args.audit_sink == "http"
+        && args.audit_http_token_path.is_some()
+        && !args
+            .audit_http_url
+            .as_deref()
+            .is_some_and(|url| url.trim().starts_with("https://"))
+    {
+        violations.push(
+            "--audit-http-url must use https:// when --audit-http-token-path is set, so the \
+             audit token crosses TLS",
         );
     }
     // D-SEC-07 (SRD PSA-11): the model allowlist's test escape hatch never runs in production.

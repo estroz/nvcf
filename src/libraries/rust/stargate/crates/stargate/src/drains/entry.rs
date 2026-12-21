@@ -115,6 +115,24 @@ pub(crate) struct DrainSelector {
 }
 
 impl DrainSelector {
+    // D-SEC-06 (SRD PSA-04, PSA-12): what an audited drain selected.
+    /// The selector as audit event data: each set field as a list, unset fields left out.
+    pub(crate) fn audit_json(&self) -> serde_json::Value {
+        let mut fields = serde_json::Map::new();
+        for (name, values) in [
+            ("pools", &self.pools),
+            ("clusters", &self.clusters),
+            ("regions", &self.regions),
+            ("models", &self.models),
+            ("routingKeys", &self.routing_keys),
+        ] {
+            if !values.is_empty() {
+                fields.insert(name.to_owned(), serde_json::json!(values));
+            }
+        }
+        serde_json::Value::Object(fields)
+    }
+
     // D-SG-23 (SRD MDL-07, UC-3): values ORed within a field, set fields ANDed; a model match
     // drains the whole pool.
     /// Whether this selector selects `pool`.

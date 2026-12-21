@@ -42,6 +42,11 @@
 //!   event or bookmark, and when a watch call ends cleanly, so it backs a staleness alert even
 //!   while the ConfigMaps do not change. Each entry is logged when it applies, changes and
 //!   ends, with its name and reason (the SDD's audit line).
+//! - Audit events (SDD 4.7, D-SEC-06; SRD PSA-04, PSA-12): the same transitions, an entry's
+//!   removal, and every edit of a break-glass entry after the first read are also emitted as
+//!   CloudEvents to the audit sink ([`crate::audit`]). Edits seen by the first read are the
+//!   baseline this replica starts from, not edits, so a restart does not replay them; the entries
+//!   in force at that read are still emitted as applied, since this replica applies them then.
 //!
 //! With `--drain-configmaps` unset the feature is off: no Kubernetes client starts, readiness
 //! is unchanged and no pool drains ([`Drains::disabled`]). In both cases the pool's own
@@ -68,6 +73,7 @@ use tokio::sync::watch as channel;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use crate::audit::{AuditEmitter, AuditEventKind};
 use crate::metrics::StargateMetrics;
 
 pub(crate) use entry::{PoolAttributes, rfc3339};
@@ -175,6 +181,8 @@ pub(crate) struct DrainSettings {
     pub(crate) breakglass_max: Duration,
     /// ConfigMap names per source, for `/debug/state`; empty for a feed.
     pub(crate) configmaps: [String; 2],
+    /// Where applied drains and break-glass changes are audited (D-SEC-06).
+    pub(crate) audit: AuditEmitter,
 }
 
 #[derive(Default)]
@@ -213,6 +221,7 @@ struct Inner {
     metrics: Option<Arc<StargateMetrics>>,
     /// Each entry's value in force as last logged, for the apply, change and end log lines.
     logged: Mutex<LoggedEntries>,
+    audit: AuditEmitter,
 }
 
 // D-SG-23 (SRD MDL-07, DSC-11, RES-12, UC-3): the replica's drain set, held whatever the pools
@@ -250,6 +259,7 @@ impl Drains {
                 default_deadline: Duration::ZERO,
                 breakglass_max: Duration::ZERO,
                 configmaps: Default::default(),
+                audit: AuditEmitter::disabled(),
             },
             None,
         );
@@ -299,6 +309,7 @@ impl Drains {
                 sources: Default::default(),
                 metrics,
                 logged: Mutex::new(BTreeMap::new()),
+                audit: settings.audit,
             }),
         }
     }
@@ -375,9 +386,13 @@ impl Drains {
             return;
         }
         let now = unix_now_ms();
+        let was_synced = self.inner.sources[source.index()]
+            .synced
+            .load(Ordering::Acquire);
         {
             let mut table = self.inner.table.lock();
             let outcome = table.read(source, read, now);
+            self.audit_read(source, &outcome, was_synced);
             for (name, error) in &outcome.invalid {
                 warn!(
                     source = source.label(),
@@ -470,6 +485,63 @@ impl Drains {
         self.publish_entry_metrics(&snapshot, now);
     }
 
+    // D-SEC-06 (SRD PSA-04, PSA-12): removals of either source and break-glass edits are audit
+    // events; edits seen by a source's first read are the baseline, not edits.
+    fn audit_read(&self, source: DrainSourceKind, outcome: &set::ReadOutcome, was_synced: bool) {
+        for name in &outcome.removed {
+            self.inner.audit.emit(
+                AuditEventKind::DrainRemoved,
+                format!("{}/{name}", source.label()),
+                serde_json::json!({"source": source.label(), "drain": name}),
+            );
+        }
+        if source != DrainSourceKind::BreakGlass || !was_synced {
+            return;
+        }
+        for (name, added) in &outcome.edited {
+            let error = outcome
+                .invalid
+                .iter()
+                .find(|(invalid, _)| invalid == name)
+                .map(|(_, error)| error.clone());
+            self.inner.audit.emit(
+                AuditEventKind::BreakGlassEdited,
+                format!("{}/{name}", source.label()),
+                serde_json::json!({
+                    "source": source.label(),
+                    "drain": name,
+                    "action": if *added { "added" } else { "modified" },
+                    "valid": error.is_none(),
+                    "error": error,
+                    "configmap": self.inner.configmaps[source.index()],
+                }),
+            );
+        }
+    }
+
+    // D-SEC-06 (SRD PSA-04, PSA-12): an applied drain as an audit event.
+    fn audit_transition(
+        &self,
+        kind: AuditEventKind,
+        entry: &set::EntryView,
+        applied: &DrainEntry,
+        version: u64,
+    ) {
+        self.inner.audit.emit(
+            kind,
+            format!("{}/{}", entry.source.label(), entry.name),
+            serde_json::json!({
+                "source": entry.source.label(),
+                "drain": entry.name,
+                "reason": applied.reason,
+                "selector": applied.selector.audit_json(),
+                "deadline": applied.deadline_unix_ms.map(rfc3339),
+                "endsAt": applied.ends_at_unix_ms.map(rfc3339),
+                "setVersion": version,
+            }),
+        );
+    }
+
     fn publish_entry_metrics(&self, snapshot: &DrainSnapshot, now_unix_ms: u64) {
         let Some(metrics) = &self.inner.metrics else {
             return;
@@ -499,28 +571,52 @@ impl Drains {
                 .filter(|applied| applied.in_force(now_unix_ms));
             let previously_applied = logged.get(&key).and_then(Option::as_ref);
             match (previously_applied, applies) {
-                (None, Some(applied)) => info!(
-                    source = entry.source.label(),
-                    drain = %entry.name,
-                    reason = %applied.reason,
-                    deadline = applied.deadline_unix_ms.map(rfc3339),
-                    ends_at = applied.ends_at_unix_ms.map(rfc3339),
-                    "drain entry in force"
-                ),
-                (Some(before), Some(applied)) if before != applied => info!(
-                    source = entry.source.label(),
-                    drain = %entry.name,
-                    reason = %applied.reason,
-                    deadline = applied.deadline_unix_ms.map(rfc3339),
-                    ends_at = applied.ends_at_unix_ms.map(rfc3339),
-                    "drain entry changed"
-                ),
-                (Some(before), None) if entry.applied.is_some() => info!(
-                    source = entry.source.label(),
-                    drain = %entry.name,
-                    reason = %before.reason,
-                    "drain entry ended at its endsAt"
-                ),
+                (None, Some(applied)) => {
+                    info!(
+                        source = entry.source.label(),
+                        drain = %entry.name,
+                        reason = %applied.reason,
+                        deadline = applied.deadline_unix_ms.map(rfc3339),
+                        ends_at = applied.ends_at_unix_ms.map(rfc3339),
+                        "drain entry in force"
+                    );
+                    self.audit_transition(
+                        AuditEventKind::DrainApplied,
+                        entry,
+                        applied,
+                        snapshot.version,
+                    );
+                }
+                (Some(before), Some(applied)) if before != applied => {
+                    info!(
+                        source = entry.source.label(),
+                        drain = %entry.name,
+                        reason = %applied.reason,
+                        deadline = applied.deadline_unix_ms.map(rfc3339),
+                        ends_at = applied.ends_at_unix_ms.map(rfc3339),
+                        "drain entry changed"
+                    );
+                    self.audit_transition(
+                        AuditEventKind::DrainChanged,
+                        entry,
+                        applied,
+                        snapshot.version,
+                    );
+                }
+                (Some(before), None) if entry.applied.is_some() => {
+                    info!(
+                        source = entry.source.label(),
+                        drain = %entry.name,
+                        reason = %before.reason,
+                        "drain entry ended at its endsAt"
+                    );
+                    self.audit_transition(
+                        AuditEventKind::DrainEnded,
+                        entry,
+                        before,
+                        snapshot.version,
+                    );
+                }
                 _ => {}
             }
             current.insert(key, applies.cloned());
@@ -664,6 +760,7 @@ pub(crate) async fn start(
     config: &DrainConfig,
     default_deadline: Duration,
     metrics: &Arc<StargateMetrics>,
+    audit: AuditEmitter,
     tasks: &CriticalTaskGroup,
 ) -> anyhow::Result<Drains> {
     let Some(source) = &config.source else {
@@ -683,6 +780,7 @@ pub(crate) async fn start(
             default_deadline,
             breakglass_max: config.breakglass_max,
             configmaps,
+            audit,
         },
         Some(metrics.clone()),
     );
@@ -773,8 +871,22 @@ pub(crate) mod tests {
                 default_deadline,
                 breakglass_max: DEFAULT_BREAKGLASS_MAX,
                 configmaps: ["l2-drains".to_owned(), "l2-drains-breakglass".to_owned()],
+                audit: AuditEmitter::disabled(),
             },
             metrics,
+        )
+    }
+
+    /// [`enabled`] auditing to `audit`.
+    pub(crate) fn enabled_with_audit(default_deadline: Duration, audit: AuditEmitter) -> Drains {
+        Drains::new(
+            DrainSettings {
+                default_deadline,
+                breakglass_max: DEFAULT_BREAKGLASS_MAX,
+                configmaps: ["l2-drains".to_owned(), "l2-drains-breakglass".to_owned()],
+                audit,
+            },
+            None,
         )
     }
 
@@ -1050,5 +1162,111 @@ pub(crate) mod tests {
         for task in tasks {
             task.await.unwrap();
         }
+    }
+
+    // D-SEC-06 (SRD PSA-04, PSA-12): applied drains and break-glass changes reach the audit
+    // sink; a source's first read is the baseline, not an edit.
+    #[tokio::test]
+    async fn applied_drains_and_break_glass_changes_are_audited() {
+        use crate::audit::{AuditConfig, AuditEmitter, CloudEvent};
+
+        let (audit, mut queue) = AuditEmitter::with_test_queue(
+            &AuditConfig {
+                source: "/l2/stargate/r1/sg-0".to_owned(),
+                ..AuditConfig::default()
+            },
+            None,
+        );
+        let drains = enabled_with_audit(Duration::from_secs(300), audit);
+        let ends_at = unix_now_ms() + 3_600_000;
+        let mut drain_events = || {
+            let mut events: Vec<CloudEvent> = Vec::new();
+            while let Ok(event) = queue.try_recv() {
+                events.push(event);
+            }
+            events
+                .into_iter()
+                .map(|event| (event.event_type, event.subject, event.data))
+                .collect::<Vec<_>>()
+        };
+
+        drains.apply_read(
+            DrainSourceKind::Managed,
+            Some(&configmap(&[(
+                "upgrade",
+                entry_yaml("{clusters: [c1]}", None, None),
+            )])),
+        );
+        drains.apply_read(
+            DrainSourceKind::BreakGlass,
+            Some(&configmap(&[(
+                "bg1",
+                entry_yaml("{regions: [r1]}", None, Some(ends_at)),
+            )])),
+        );
+        let events = drain_events();
+        let kinds: Vec<(&str, &str)> = events
+            .iter()
+            .map(|(kind, subject, _)| (*kind, subject.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("com.nvidia.l2.stargate.drain.applied", "managed/upgrade"),
+                ("com.nvidia.l2.stargate.drain.applied", "breakglass/bg1"),
+            ],
+            "the first reads apply both entries and are not break-glass edits"
+        );
+        let applied = &events[0].2;
+        assert_eq!(applied["source"], "managed");
+        assert_eq!(applied["drain"], "upgrade");
+        assert_eq!(applied["reason"], "test drain");
+        assert_eq!(applied["selector"], serde_json::json!({"clusters": ["c1"]}));
+        assert_eq!(applied["deadline"], serde_json::Value::Null);
+        assert!(applied["setVersion"].as_u64().is_some());
+
+        // An edit (bg1's reason), an addition and an invalid addition to the break-glass set.
+        let edited = entry_yaml("{regions: [r1]}", None, Some(ends_at))
+            .replace("test drain", "INC-42 widen");
+        drains.apply_read(
+            DrainSourceKind::BreakGlass,
+            Some(&configmap(&[
+                ("bg1", edited),
+                ("bg2", entry_yaml("{clusters: [c2]}", None, Some(ends_at))),
+                ("bad", "select: {}\n".to_owned()),
+            ])),
+        );
+        let events = drain_events();
+        let find = |kind: &str, subject: &str| {
+            events
+                .iter()
+                .find(|(event_kind, event_subject, _)| {
+                    *event_kind == kind && event_subject == subject
+                })
+                .map(|(_, _, data)| data.clone())
+                .unwrap_or_else(|| panic!("no {kind} for {subject}: {events:?}"))
+        };
+        let edit = "com.nvidia.l2.stargate.drain.breakglass_edited";
+        assert_eq!(find(edit, "breakglass/bg1")["action"], "modified");
+        let added = find(edit, "breakglass/bg2");
+        assert_eq!(added["action"], "added");
+        assert_eq!(added["valid"], true);
+        assert_eq!(added["configmap"], "l2-drains-breakglass");
+        let bad = find(edit, "breakglass/bad");
+        assert_eq!(bad["valid"], false);
+        assert!(bad["error"].as_str().is_some());
+        assert_eq!(
+            find("com.nvidia.l2.stargate.drain.changed", "breakglass/bg1")["reason"],
+            "INC-42 widen"
+        );
+        find("com.nvidia.l2.stargate.drain.applied", "breakglass/bg2");
+        assert_eq!(events.len(), 5, "{events:?}");
+
+        // A removal from either set is audited.
+        drains.apply_read(DrainSourceKind::Managed, Some(&configmap(&[])));
+        let events = drain_events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, "com.nvidia.l2.stargate.drain.removed");
+        assert_eq!(events[0].1, "managed/upgrade");
     }
 }

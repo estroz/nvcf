@@ -150,6 +150,8 @@ define_stargate_metrics! {
         proxy_replica_penalties_total("proxy_replica_penalties_total", "Proxy replicas penalised for a window after a replica-level refusal, by model and retry reason", ["model", "reason"]);
         // D-SG-23 (SRD RES-12): inference requests refused before the drain set was enforced.
         l2_drain_gate_refusals_total("l2_drain_gate_refusals_total", "Inference requests answered 503 drains_not_synced because the drain set was not yet read and applied to every pool", []);
+        // D-SEC-06 (SRD PSA-04, PSA-12): audit events by sink and result; drops are counted here.
+        l2_audit_events_total("l2_audit_events_total", "Audit events (CloudEvents) by sink (log, http) and result (emitted, delivered, dropped_queue_full, dropped_sink_error)", ["sink", "result"]);
     }
     histograms {
         proxy_replay_buffer_bytes("proxy_replay_buffer_bytes", "Bytes currently retained for proxied request body replay", ["model"], [0.0, 1024.0, 4096.0, 16_384.0, 65_536.0, 262_144.0, 1_048_576.0, 4_194_304.0, 16_777_216.0, 67_108_864.0]);
@@ -335,6 +337,7 @@ impl StargateMetrics {
         GenericCounter<AtomicU64>, l2_drain_watch_errors_total(source: &str) => [source];
         GenericCounter<AtomicU64>, proxy_replica_penalties_total(model: &str, reason: &str) => [model, reason];
         GenericCounter<AtomicU64>, l2_drain_gate_refusals_total() => [];
+        GenericCounter<AtomicU64>, l2_audit_events_total(sink: &str, result: &str) => [sink, result];
         Histogram, proxy_replay_buffer_bytes(model: &str) => [model];
         Histogram, proxy_duration_seconds(routing_key: Option<&str>, model: &str, inference_server_id: &str) => [routing_key.unwrap_or(""), model, inference_server_id];
         Histogram, routing_duration_seconds(routing_key: Option<&str>, model: &str) => [routing_key.unwrap_or(""), model];

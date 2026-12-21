@@ -704,6 +704,41 @@ struct Args {
         value_name = "MS"
     )]
     drain_sync_alert_ms: u64,
+    /// Where audit events (CloudEvents for applied drains and break-glass drain changes) go:
+    /// `log` (a structured log line, target `stargate::audit`) or `http` (POST to
+    /// `--audit-http-url`; Kratos Audit in NVIDIA deployments). SDD 4.7, D-SEC-06.
+    #[arg(
+        long,
+        default_value = "log",
+        value_parser = ["log", "http"],
+        env = "STARGATE_AUDIT_SINK",
+        value_name = "SINK"
+    )]
+    audit_sink: String,
+    /// The collector URL of the `http` audit sink.
+    #[arg(long, env = "STARGATE_AUDIT_HTTP_URL", value_name = "URL")]
+    audit_http_url: Option<String>,
+    /// Bearer token file for the `http` audit sink, re-read on every POST.
+    #[arg(long, env = "STARGATE_AUDIT_HTTP_TOKEN_PATH", value_name = "PATH")]
+    audit_http_token_path: Option<String>,
+    /// Audit events the `http` sink holds while it posts; newer events are dropped and counted
+    /// in `stargate_l2_audit_events_total` when it is full.
+    #[arg(
+        long,
+        default_value_t = stargate::audit::DEFAULT_AUDIT_QUEUE_CAPACITY,
+        env = "STARGATE_AUDIT_QUEUE_CAPACITY",
+        value_name = "EVENTS"
+    )]
+    audit_queue_capacity: usize,
+    /// Deadline of one audit POST; a POST past it drops its event.
+    #[arg(
+        long,
+        default_value_t = stargate::audit::DEFAULT_AUDIT_HTTP_TIMEOUT.as_millis() as u64,
+        value_parser = parse_nonzero_millis,
+        env = "STARGATE_AUDIT_HTTP_TIMEOUT_MS",
+        value_name = "MS"
+    )]
+    audit_http_timeout_ms: u64,
 }
 
 #[tokio::main]
@@ -855,13 +890,58 @@ mod tests {
     use stargate_tls::ServerTlsIdentity;
 
     use super::startup::{
-        DiscoveryAndForwarding, WorkerAuthStartup, bind_reverse_tunnel_from_args,
-        drain_config_from_args, make_discovery_with_resolver_and_addresses, make_resolver,
-        pool_control_config_from_args, proxy_retry_config_from_args,
-        proxy_transport_config_from_args, runtime_config_from_args,
+        DiscoveryAndForwarding, WorkerAuthStartup, audit_config_from_args,
+        bind_reverse_tunnel_from_args, drain_config_from_args,
+        make_discovery_with_resolver_and_addresses, make_resolver, pool_control_config_from_args,
+        proxy_retry_config_from_args, proxy_transport_config_from_args, runtime_config_from_args,
         watch_stargates_config_from_args, worker_auth_startup_from_args,
     };
     use super::*;
+
+    // D-SEC-06 (SRD PSA-04, PSA-12): the audit sink defaults to the structured log; `http`
+    // needs a URL; the event source names the region and the pod.
+    #[test]
+    fn audit_flags_build_the_audit_config() {
+        use stargate::audit::AuditSinkConfig;
+
+        let config = audit_config_from_args(&parse_args("")).expect("log by default");
+        assert_eq!(config.sink, AuditSinkConfig::Log);
+        assert_eq!(config.queue_capacity, 1024);
+        assert_eq!(config.http_timeout, Duration::from_secs(5));
+
+        let config = audit_config_from_args(&parse_args(
+            "--region r1 --pod-name sg-0 --audit-sink http \
+             --audit-http-url https://kratos.example/v1/events \
+             --audit-http-token-path /var/run/audit/token --audit-queue-capacity 16 \
+             --audit-http-timeout-ms 2000",
+        ))
+        .expect("http sink");
+        assert_eq!(
+            config.sink,
+            AuditSinkConfig::Http {
+                url: "https://kratos.example/v1/events".to_owned(),
+                token_path: Some("/var/run/audit/token".into()),
+            }
+        );
+        assert_eq!(config.source, "/l2/stargate/r1/sg-0");
+        assert_eq!(config.queue_capacity, 16);
+        assert_eq!(config.http_timeout, Duration::from_secs(2));
+
+        for (args, expected) in [
+            ("--audit-sink http", "--audit-http-url"),
+            ("--audit-http-url http://a.example/x", "--audit-sink http"),
+            ("--audit-queue-capacity 0", "capacity"),
+            ("--audit-queue-capacity 65537", "from 1 to 65536"),
+            (
+                "--audit-sink http --audit-http-url ftp://a.example/x",
+                "http or https",
+            ),
+        ] {
+            let error = audit_config_from_args(&parse_args(args)).expect_err(args);
+            assert_error_contains(&error, expected);
+        }
+        assert_parse_error("--audit-sink kafka", "--audit-sink");
+    }
 
     // D-SG-23 (SRD MDL-07, RES-12): drains are off without `--drain-configmaps`; with it, both
     // names and a namespace are required; the break-glass maximum and sync alert default to
@@ -1388,6 +1468,29 @@ mod tests {
              --require-upstream-auth --enforce-routing-scope",
         );
         assert!(super::startup::production_config_violations(&legacy_only).is_empty());
+
+        // D-SEC-06 (SRD PSA-04, PSA-12): an audit token never crosses plaintext HTTP.
+        let base = "--issuer-registry-path /x --require-upstream-auth --enforce-routing-scope \
+                    --audit-sink http";
+        let plaintext_token = parse_args(&format!(
+            "{base} --audit-http-url http://kratos.example/v1/events \
+             --audit-http-token-path /var/run/audit/token"
+        ));
+        let violations = super::startup::production_config_violations(&plaintext_token);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("--audit-http-url must use https://"));
+        for allowed in [
+            format!(
+                "{base} --audit-http-url https://kratos.example/v1/events \
+                 --audit-http-token-path /var/run/audit/token"
+            ),
+            format!("{base} --audit-http-url http://collector.local/events"),
+        ] {
+            assert!(
+                super::startup::production_config_violations(&parse_args(&allowed)).is_empty(),
+                "{allowed}"
+            );
+        }
     }
 
     // D-API-06, D-SEC-09 (SRD OBS-05, SEC-L2-09): `/debug/state` has its own listener,

@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod audit;
 pub mod auth;
 pub(crate) mod control_plane;
 pub mod discovery;

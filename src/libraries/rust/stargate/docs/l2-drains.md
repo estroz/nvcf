@@ -419,6 +419,7 @@ Prefix `stargate_`. The `source` label is `managed` or `breakglass`.
 | `l2_drain_gate_refusals_total` | Counter | none | Inference requests answered `503 drains_not_synced` because the set was not yet enforced (direct traffic to an unsynced replica); exists, at 0, also with the feature off |
 | `l2_drain_sync_overdue` | Gauge | none | 1 while the first read is later than `--drain-sync-alert-ms` |
 | `l2_models_without_capacity` | Gauge | none | Models whose every pool in this replica's view that a relay member or an attached proxy holds drains (the MDL-20 alert input) |
+| `l2_audit_events_total` | Counter | `sink`, `result` | Audit events by sink (`log`, `http`) and result: `emitted` (logged or queued), `delivered` (the `http` sink answered 2xx), `dropped_queue_full`, `dropped_sink_error` |
 | `pool_control_frames_total` | Counter | `frame`, `result` | Control frames by type. For `frame="drain"`: `result` is `sent`, `error` (the write failed and the session ended) or `rejected` (a relay sent a `drain` frame, which is a protocol violation) |
 
 Per pool and per model, the drain state, the drained shares and the capacity
@@ -552,6 +553,37 @@ per model; `drain frame sent` at debug; `failed to write a drain frame` at warn;
 `drain set enforced: the synced set applies to every pool in the view`; and
 `drain ConfigMaps not read in time` at error. The author of a managed entry is in
 git history; of a break-glass entry, in the Kubernetes audit log.
+
+Audit events (SEC-8, SDD D-SEC-06): each replica also emits these changes as
+CloudEvents 1.0 (structured JSON) to its audit sink. Types, all prefixed
+`com.nvidia.l2.stargate.drain.`: `applied`, `changed`, `ended` and `removed`
+for entries of either source, and `breakglass_edited` for every added or
+modified break-glass entry, valid or not (`data.action`, `data.valid`,
+`data.error`). The subject is `<source>/<name>`, the source
+`/l2/stargate/<region>/<pod>`. A replica's first read of a ConfigMap is its
+baseline: entries in force then are emitted as `applied`, but not as
+break-glass edits, so a restart does not replay edits. Every replica emits its
+own events; deduplicate on `type` and `subject`.
+
+| Flag (env) | Default | Meaning |
+| --- | --- | --- |
+| `--audit-sink` (`STARGATE_AUDIT_SINK`) | `log` | `log`: a structured line per event, target `stargate::audit`, field `event`. `http`: POST each event |
+| `--audit-http-url` (`STARGATE_AUDIT_HTTP_URL`) | none | Collector URL of the `http` sink (Kratos Audit in NVIDIA deployments) |
+| `--audit-http-token-path` (`STARGATE_AUDIT_HTTP_TOKEN_PATH`) | none | Bearer token file, re-read on every POST |
+| `--audit-queue-capacity` (`STARGATE_AUDIT_QUEUE_CAPACITY`) | 1024 | Events the `http` sink holds (at most 65,536); when full, new events are dropped |
+| `--audit-http-timeout-ms` (`STARGATE_AUDIT_HTTP_TIMEOUT_MS`) | 5000 | Deadline of one POST |
+
+The `http` sink is bounded: one queue and one sender, one attempt per event. A
+full queue or a failed POST drops the event, counts it in
+`l2_audit_events_total` and logs a warning; the drain path never waits for the
+sink. Logs show the URL without userinfo or query. With
+`--production-config-check`, a token file requires an `https://` URL.
+
+The same sink also receives `com.nvidia.l2.stargate.issuer_registry.applied`
+when a changed issuer registry is applied at run time: the revisions, the
+clusters added and removed (ID and issuer URL), the clusters whose entry
+changed, and the namespaces added and removed (`<cluster>/<namespace>`). The
+file loaded at startup is the baseline, not an event.
 
 ## Enforcement in Stargate
 

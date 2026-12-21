@@ -502,9 +502,8 @@ The `InferenceEndpoint` fields:
   announces a feature only when backend kind `openai_http` supports it and
   the platform allows it (`l2.allowedFeatures` of the chart). `L2Accepted`
   names every requested feature that is dropped. `openai_http` pools support
-  `kv_aware_selection`; not `stateful_responses`, because Pylon reaches its
-  engine through a ClusterIP Service and cannot keep a conversation on one
-  engine replica.
+  `kv_aware_selection`. `stateful_responses` is not an L2 feature: Stargate
+  refuses every request that needs stored state.
 - Optional `l2.weight`: the pool's traffic weight, 0 to 100, for a gradual
   ramp. Unset means 100.
 

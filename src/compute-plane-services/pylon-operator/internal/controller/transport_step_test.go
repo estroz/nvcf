@@ -167,14 +167,14 @@ func TestTransportStepRendersThePool(t *testing.T) {
 func TestTransportStepNamesDroppedFeatures(t *testing.T) {
 	objs := healthyObjects()
 	ep := inferenceEndpoint(1)
-	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{l2.FeatureStatefulResponses, l2.FeatureKVAwareSelection, l2.FeatureTokenInput, "from_the_future"}}
+	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"stateful_responses", l2.FeatureKVAwareSelection, l2.FeatureTokenInput, "from_the_future"}}
 	objs[0] = ep
 	f := newFixture(t, withObjects(objs...))
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Accepted, metav1.ConditionTrue, "FeaturesDropped",
 		`Pool spark-berlin/models/pylon-llama declared in ConfigMap "pylon-llama-l2", generation 1796346000000: `+
 			`routing key "tenant-a", model "meta/llama-3.1-8b-instruct", features kv_aware_selection, weight unset (100); `+
-			`requested features not turned on: stateful_responses (not supported by backend kind openai_http), `+
+			`requested features not turned on: stateful_responses (not a known L2 feature), `+
 			`token_input (not supported by backend kind openai_http), from_the_future (not a known L2 feature)`)
 	assert.Contains(t, f.declaration(), `"features":["kv_aware_selection"]`)
 	assert.Equal(t, []string{l2.FeatureKVAwareSelection}, f.endpoint().Status.L2.Features)
@@ -183,7 +183,7 @@ func TestTransportStepNamesDroppedFeatures(t *testing.T) {
 	f = newFixture(t, withObjects(objs...), withConfig(func(c *config.Config) { c.L2.AllowedFeatures = nil }))
 	f.mustReconcile()
 	assert.Contains(t, f.declaration(), `"features":[]`)
-	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "features none, weight unset (100); requested features not turned on: stateful_responses (not supported by backend kind openai_http), kv_aware_selection (not allowed by the platform)")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Accepted).Message, "features none, weight unset (100); requested features not turned on: stateful_responses (not a known L2 feature), kv_aware_selection (not allowed by the platform)")
 }
 
 // D-DEP-08 (SRD MDL-13): without the namespace's routing key label, no pool

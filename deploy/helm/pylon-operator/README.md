@@ -250,10 +250,9 @@ Owners write only the `InferenceEndpoint`, with an optional `spec.l2`
    announces a feature only when backend kind `openai_http` supports it, the
    platform allows it and the owner requested it. `L2Accepted` names every
    requested feature that is dropped, with the reason. `openai_http` pools
-   support `kv_aware_selection`, which works at pool level. They do not
-   support `stateful_responses`: Pylon reaches its engine through a ClusterIP
-   Service and cannot keep a conversation on the engine replica that holds
-   its Responses state.
+   support `kv_aware_selection`, which works at pool level.
+   `stateful_responses` is no longer an L2 feature (Stargate refuses every
+   request that needs stored state); a request for it is dropped as unknown.
 
 ## CRD and RBAC
 

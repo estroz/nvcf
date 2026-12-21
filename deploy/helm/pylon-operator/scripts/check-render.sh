@@ -319,7 +319,7 @@ render "${tuned_manifest}" \
   --set transport.replicas=2 \
   --set transport.terminationGracePeriodSeconds=120 \
   --set-json l2.inputTPSCapacity=2.5 \
-  --set 'l2.allowedFeatures={kv_aware_selection,stateful_responses}' \
+  --set 'l2.allowedFeatures={kv_aware_selection,token_input}' \
   --set l2.removalTimeout=30s \
   --set l2.feedNetworkPolicy=true \
   --set-string l2.feedListen='[::]:4434' \
@@ -336,7 +336,7 @@ tuned_args="$(args_of "${tuned_manifest}")"
 has_arg "${tuned_args}" "--transport-replicas=2" || fail "transport.replicas must reach --transport-replicas"
 has_arg "${tuned_args}" "--transport-termination-grace-period-seconds=120" || fail "transport.terminationGracePeriodSeconds must reach --transport-termination-grace-period-seconds"
 has_arg "${tuned_args}" "--l2-input-tps-capacity=2.5" || fail "l2.inputTPSCapacity must reach --l2-input-tps-capacity"
-has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,stateful_responses" || fail "l2.allowedFeatures must render a comma list"
+has_arg "${tuned_args}" "--l2-allowed-features=kv_aware_selection,token_input" || fail "l2.allowedFeatures must render a comma list"
 has_arg "${tuned_args}" "--l2-removal-timeout=30s" || fail "l2.removalTimeout must reach --l2-removal-timeout"
 has_arg "${tuned_args}" "--l2-feed-network-policy" || fail "l2.feedNetworkPolicy must reach --l2-feed-network-policy"
 printf '%s\n' "${tuned_args}" | grep -qxF -- '--l2-feed-listen=[::]:4434' || fail "l2.feedListen must reach --l2-feed-listen"

@@ -56,6 +56,24 @@ import (
 // one; the operator never writes one) and the poolHello size check, which
 // MaxDeclarationBytes bounds well below.
 
+// poolLinkFeatures is pool-link's Feature::ALL, in order. It still has
+// stateful_responses, which the operator no longer knows (D-SG-06, l2.go):
+// pool-link parses the name in existing declarations and ignores it, so the
+// copy keeps pool-link's list rather than the operator's.
+var poolLinkFeatures = []string{
+	FeatureKVAwareSelection,
+	FeatureTokenInput,
+	FeatureMidStreamMigration,
+	poolLinkFeatureStatefulResponses,
+	FeatureRenderedRequests,
+}
+
+// poolLinkFeatureStatefulResponses is pool-link's name, kept here only so the
+// copy parses existing declarations as pool-link does.
+const poolLinkFeatureStatefulResponses = "stateful_responses"
+
+func poolLinkKnownFeature(name string) bool { return contains(poolLinkFeatures, name) }
+
 // Wire limits from pool-link's wire/control.rs.
 const (
 	poolLinkMaxModels           = 1024
@@ -149,7 +167,7 @@ func poolLinkParse(text, backendKind string) (poolLinkParsed, error) {
 		p.Models = append(p.Models, *m.Name)
 	}
 	for _, name := range f.Features {
-		if KnownFeature(name) {
+		if poolLinkKnownFeature(name) {
 			if !contains(p.Features, name) {
 				p.Features = append(p.Features, name)
 			}
@@ -158,7 +176,7 @@ func poolLinkParse(text, backendKind string) (poolLinkParsed, error) {
 		}
 	}
 	var ordered []string
-	for _, k := range knownFeatures {
+	for _, k := range poolLinkFeatures {
 		if contains(p.Features, k) {
 			ordered = append(ordered, k)
 		}
@@ -208,7 +226,7 @@ func TestPoolLinkCopyAcceptsTheFixtures(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, poolLinkParsed{
 		BackendKind:     "dynamo",
-		Features:        []string{FeatureKVAwareSelection, FeatureStatefulResponses},
+		Features:        []string{FeatureKVAwareSelection, poolLinkFeatureStatefulResponses},
 		UnknownFeatures: []string{"from_the_future"},
 		RoutingKey:      ptr.To("team-a"),
 		Models:          []string{"model-a", "model-b"},
@@ -239,7 +257,7 @@ func TestPoolLinkCopyAcceptsTheFixtures(t *testing.T) {
                 "weight": 40
             }`, BackendKind)
 	require.NoError(t, err)
-	assert.Equal(t, []string{FeatureKVAwareSelection, FeatureStatefulResponses}, pylon.Features)
+	assert.Equal(t, []string{FeatureKVAwareSelection, poolLinkFeatureStatefulResponses}, pylon.Features)
 	assert.Nil(t, pylon.Generation)
 
 	// The deprecated drain keys are accepted and ignored, alone or together:

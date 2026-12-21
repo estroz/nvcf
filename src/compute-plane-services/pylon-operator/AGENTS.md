@@ -235,9 +235,10 @@ directives here.
   `TASK_SHUTDOWN_TIMEOUT` (5 s) for the pool link's tasks, then up to 5 s
   more for Pylon's other tasks, stopped in parallel. Keep it above them
   when Pylon changes them.
-- `openai_http` pools support only `kv_aware_selection`. `stateful_responses`
-  is not supported while Pylon reaches its engine through a ClusterIP Service
-  (SDD Q-10); see `l2.supportedFeatures`.
+- `openai_http` pools support only `kv_aware_selection`; see
+  `l2.supportedFeatures`. `stateful_responses` is not an L2 feature (SDD
+  D-SG-06: Stargate refuses stateful requests); the operator drops it as
+  unknown, and pool-link still parses it in old declarations.
 - Withdrawal evidence, per relay pod (`membership.Sample.Left`): with the
   relay's withdrawal gauges (`l2_relay_withdrawn*`), a pod has left when it
   exports no relay series, withdrew at exactly the generation being withdrawn

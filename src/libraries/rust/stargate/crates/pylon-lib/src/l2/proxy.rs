@@ -1859,6 +1859,10 @@ mod tests {
         .unwrap();
         let declaration = parsed.declaration;
         assert_eq!(declaration.backend_kind, BackendKind::OpenAiHttp);
+        // D-SG-06 (SRD ING-12): `stateful_responses` is no longer an L2 feature (the operator
+        // drops it; Stargate refuses stateful requests and does not use it). Pylon has no
+        // feature list of its own: it parses with pool-link's, which still names it, so an
+        // existing declaration that lists it keeps loading and the name is ignored.
         assert_eq!(
             declaration.features,
             [Feature::KvAwareSelection, Feature::StatefulResponses]

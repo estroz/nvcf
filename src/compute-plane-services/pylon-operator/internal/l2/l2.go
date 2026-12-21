@@ -115,21 +115,27 @@ const (
 )
 
 // Feature names, pool-link's names.rs wire names, in its Feature::ALL order.
+//
+// D-SG-06 (SRD ING-12): stateful_responses is not an L2 feature in Phase 2:
+// Stargate refuses every request that needs stored state and no pool declares
+// state, so the operator no longer knows the name. pool-link still parses it
+// in existing pool.json files, and Stargate does not use it;
+// an InferenceEndpoint that still requests it reconciles as before, with the
+// name dropped as not a known L2 feature.
 const (
 	FeatureKVAwareSelection   = "kv_aware_selection"
 	FeatureTokenInput         = "token_input"
 	FeatureMidStreamMigration = "mid_stream_migration"
-	FeatureStatefulResponses  = "stateful_responses"
 	FeatureRenderedRequests   = "rendered_requests"
 )
 
-// knownFeatures is pool-link's Feature::ALL, in order. The declaration lists
-// features in this order.
+// knownFeatures is pool-link's Feature::ALL, in order, without
+// stateful_responses (see above). The declaration lists features in this
+// order.
 var knownFeatures = []string{
 	FeatureKVAwareSelection,
 	FeatureTokenInput,
 	FeatureMidStreamMigration,
-	FeatureStatefulResponses,
 	FeatureRenderedRequests,
 }
 
@@ -143,11 +149,6 @@ var knownFeatures = []string{
 //     inside, and any engine with a prefix cache benefits from it.
 //
 // Not supported:
-//   - stateful_responses: Pylon reaches its engine through a ClusterIP
-//     Service (D-DEP-09), so it cannot keep a conversation on the engine
-//     replica that holds its Responses state; with per-replica stores, a
-//     previous_response_id would be lost on another replica (SDD D-PXY-08,
-//     Appendix B Q-10). Coordinator decision 2026-12-06.
 //   - token_input: needs the Dynamo frontend's nvext token_data handling.
 //   - mid_stream_migration and rendered_requests: P2, implemented by no pool
 //     proxy.

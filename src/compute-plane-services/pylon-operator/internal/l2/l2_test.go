@@ -54,7 +54,7 @@ var teamA = map[string]string{RoutingKeyLabel: "tenant-a", "kubernetes.io/metada
 // D-DEP-16 (SRD BKD-05, BKD-07, UC-7): supported x platform-allowed x
 // owner-requested, and every drop is named with its reason.
 func TestFeatures(t *testing.T) {
-	all := []string{FeatureKVAwareSelection, FeatureTokenInput, FeatureMidStreamMigration, FeatureStatefulResponses, FeatureRenderedRequests}
+	all := []string{FeatureKVAwareSelection, FeatureTokenInput, FeatureMidStreamMigration, FeatureRenderedRequests}
 	tests := []struct {
 		name        string
 		requested   []string
@@ -84,14 +84,14 @@ func TestFeatures(t *testing.T) {
 			wantDropped: []DroppedFeature{{FeatureKVAwareSelection, DropNotAllowed}},
 		},
 		{
-			// Coordinator decision: Pylon reaches its engine through a
-			// ClusterIP Service, so it cannot keep Responses state on one
-			// engine replica (SDD Q-10).
-			name:        "stateful_responses is not supported behind a ClusterIP Service",
-			requested:   []string{FeatureStatefulResponses},
-			allowed:     all,
+			// D-SG-06 (SRD ING-12): stateful_responses is no longer an L2
+			// feature; a request for it is dropped as unknown, even when the
+			// platform's allow-list still names it.
+			name:        "stateful_responses is no longer a feature",
+			requested:   []string{"stateful_responses"},
+			allowed:     append([]string{"stateful_responses"}, all...),
 			wantEnabled: []string{},
-			wantDropped: []DroppedFeature{{FeatureStatefulResponses, DropUnsupported}},
+			wantDropped: []DroppedFeature{{"stateful_responses", DropUnknown}},
 		},
 		{
 			name:        "a feature requested twice is announced once",
@@ -241,13 +241,13 @@ func TestRenderAt(t *testing.T) {
 func TestRenderGolden(t *testing.T) {
 	ep := endpoint()
 	ep.Spec.ModelName = "meta/llama-3.1-8b-instruct<&>"
-	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{FeatureStatefulResponses, FeatureKVAwareSelection, FeatureTokenInput}, Weight: ptr.To[int32](40)}
-	got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection, FeatureStatefulResponses})
+	ep.Spec.L2 = &pylonv1alpha1.L2Spec{Features: []string{"stateful_responses", FeatureKVAwareSelection, FeatureTokenInput}, Weight: ptr.To[int32](40)}
+	got, refusal := Render(ep, teamA, []string{FeatureKVAwareSelection, "stateful_responses"})
 	require.Nil(t, refusal)
 	want := `{"backend_kind":"openai_http","features":["kv_aware_selection"],"routing_key":"tenant-a",` +
 		`"models":[{"name":"meta/llama-3.1-8b-instruct<&>"}],"weight":40,"generation":1796342400000}` + "\n"
 	assert.Equal(t, want, got.JSON)
-	assert.Equal(t, []DroppedFeature{{FeatureStatefulResponses, DropUnsupported}, {FeatureTokenInput, DropUnsupported}}, got.Dropped)
+	assert.Equal(t, []DroppedFeature{{"stateful_responses", DropUnknown}, {FeatureTokenInput, DropUnsupported}}, got.Dropped)
 	assert.Equal(t, Declaration{
 		BackendKind: "openai_http",
 		Features:    []string{FeatureKVAwareSelection},

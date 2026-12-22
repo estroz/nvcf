@@ -15,12 +15,13 @@
 
 use std::time::Instant;
 
-use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use dynamo_pool_link::headers::CALLER_CREDENTIAL_HEADERS;
+use dynamo_pool_link::refusal::{ErrorCode, ErrorOrigin, OpenAiError};
 use stargate_protocol::common::{connection_header_names, is_hop_by_hop_header};
 use stargate_protocol::tunnel_contract::{
-    HEADER_STARGATE_EXPECTED_QUEUE_MS, is_internal_control_header,
+    HEADER_MODEL, HEADER_REQUEST_ID, HEADER_STARGATE_EXPECTED_QUEUE_MS, is_internal_control_header,
 };
 use tracing::{Span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -29,7 +30,9 @@ use crate::routing_state::RegistrationGeneration;
 use crate::telemetry::inject_trace_context;
 use crate::tunnel::ResponseHeaderTimeout;
 
-use super::{HEADER_ROUTING_METHOD, ProxyAppState};
+use super::anthropic_error::AnthropicErrorBody;
+use super::sse_framer::SseFramer;
+use super::{HEADER_ROUTING_METHOD, OpenAiProxyEndpoint, ProxyAppState};
 
 pub(super) struct UpstreamStreamingResponse {
     pub(super) status: StatusCode,
@@ -49,6 +52,14 @@ pub(super) async fn proxy_via_quic_streaming(
     request_body: impl FnOnce() -> Result<Body, StatusCode> + Send,
 ) -> Result<UpstreamStreamingResponse, StatusCode> {
     let inference_server_id = registration.inference_server_id();
+    // D-SG-01 (SRD ING-03): what a broken stream's error event names.
+    let header_text = |name: &str| {
+        forwarded_headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let (request_id, model) = (header_text(HEADER_REQUEST_ID), header_text(HEADER_MODEL));
     if Instant::now() >= deadline {
         warn!(inference_server_id = %inference_server_id, "first-byte deadline passed before the attempt");
         return Err(StatusCode::GATEWAY_TIMEOUT);
@@ -89,14 +100,27 @@ pub(super) async fn proxy_via_quic_streaming(
     // span to attach its request context to a mid-stream failure log.
     let attempt_span = Span::current();
 
-    // D-SG-01 (SRD ING-02, ING-03): each chunk is yielded as it arrives from the tunnel, with no
-    // buffering. A tunnel failure after the head is yielded as an error, which aborts the caller's
-    // body (never a clean end); an SSE `event: error` in the caller's format is not built.
+    // D-SG-01 (SRD ING-02, ING-03): each chunk is yielded as it arrives from the tunnel. A
+    // successful SSE stream is forwarded complete lines at a time ([`SseFramer`]: only an
+    // incomplete trailing line waits for its line end), so a tunnel failure ends it with an
+    // `event: error` in the caller's format ([`broken_stream_error_event`]), after an empty line
+    // that dispatches an open event with complete lines only; the incomplete line is dropped;
+    // never `[DONE]`. On any other response a failure is yielded as an error, which aborts the
+    // caller's body (never a clean end). D-SEC-03 (SRD PSA-06): so do the streams of a tunnel
+    // Stargate closes because its pool's identity or issuer was revoked.
+    let mut framer = sse_framer_for(status, &headers);
+    let anthropic = path_and_query.split('?').next() == Some(OpenAiProxyEndpoint::MESSAGES.path);
     // D-SG-05 (SRD ING-10): dropping this body (caller gone) drops the tunnel streams; the pool
     // proxy sees the stop and cancels the engine request. No explicit `Cancelled` code is sent.
     let body = Body::from_stream(async_stream::stream! {
         while let Some(chunk) = body_stream.recv_body().await.transpose() {
             let failed = chunk.is_err();
+            if let (Ok(bytes), Some(framer)) = (&chunk, framer.as_mut()) {
+                if let Some(events) = framer.push(bytes) {
+                    yield Ok(events);
+                }
+                continue;
+            }
             if let Err(error) = &chunk {
                 // A mid-stream failure is the only router-side signal that an
                 // in-flight request died with its backend.
@@ -110,10 +134,26 @@ pub(super) async fn proxy_via_quic_streaming(
                     )
                 });
             }
+            // The event ends the body: a transport error right after it would make the HTTP
+            // server drop the event unsent.
+            if failed && let Some(framer) = framer.as_mut() {
+                let prefix = framer.break_prefix();
+                yield Ok(broken_stream_error_event(
+                    anthropic,
+                    prefix,
+                    request_id.as_deref(),
+                    model.as_deref(),
+                ));
+                break;
+            }
             yield chunk.map_err(|error| std::io::Error::other(error.to_string()));
             if failed {
                 break;
             }
+        }
+        // A clean end: an incomplete trailing line goes out as the engine sent it.
+        if let Some(rest) = framer.as_mut().and_then(SseFramer::finish) {
+            yield Ok(rest);
         }
     });
 
@@ -122,6 +162,75 @@ pub(super) async fn proxy_via_quic_streaming(
         headers,
         body,
     })
+}
+
+// D-SG-01 (SRD ING-02, ING-03): only successful event streams are framed.
+/// The framer of a response with `status` and `headers`: one for a successful server-sent event
+/// stream, none for anything else (its bytes pass unframed).
+fn sse_framer_for(status: StatusCode, headers: &HeaderMap) -> Option<SseFramer> {
+    (status.is_success() && is_event_stream(headers)).then(SseFramer::default)
+}
+
+/// Whether a response head announces a server-sent event stream.
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .trim_start()
+                .get(..17)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+/// The message of a broken stream's error event.
+pub(super) const BROKEN_STREAM_MESSAGE: &str =
+    "The response stream from the serving pool ended before it was complete.";
+
+// D-SG-01 (SRD ING-03), D-API-03 (SRD ING-06): the error event in the caller's format.
+/// The SSE error event that ends a stream broken after acceptance: `event: error`, whose data is
+/// the L2 error object in the caller's format: the Anthropic form for `/v1/messages`
+/// (`anthropic`), the OpenAI form otherwise. The code is `upstream_unreachable` (the pool's
+/// stream was lost), the origin `l2`. Built only when a stream breaks.
+///
+/// `prefix` goes first: what [`SseFramer::break_prefix`] says the caller needs to dispatch an
+/// open event (an empty line) before the error event, so the two are never merged.
+pub(super) fn broken_stream_error_event(
+    anthropic: bool,
+    prefix: &[u8],
+    request_id: Option<&str>,
+    model: Option<&str>,
+) -> Bytes {
+    let code = ErrorCode::UpstreamUnreachable;
+    let data = if anthropic {
+        AnthropicErrorBody::new(
+            code.status(),
+            Some(code.error_type()),
+            code.as_str(),
+            BROKEN_STREAM_MESSAGE,
+            "l2",
+            model,
+            request_id.unwrap_or_default(),
+        )
+        .to_vec()
+    } else {
+        OpenAiError {
+            message: BROKEN_STREAM_MESSAGE,
+            error_type: code.error_type(),
+            param: "",
+            code: code.as_str(),
+            origin: ErrorOrigin::L2,
+            request_id,
+            model,
+        }
+        .to_body()
+    };
+    let mut event = prefix.to_vec();
+    event.extend_from_slice(b"event: error\ndata: ");
+    event.extend_from_slice(&data);
+    event.extend_from_slice(b"\n\n");
+    Bytes::from(event)
 }
 
 // D-API-02 (SRD ING-11): every `x-stargate-*` header of the caller is dropped on entry
@@ -449,5 +558,82 @@ mod tests {
         let attempt_body = replay_body.body_for_attempt().unwrap();
         let attempt_bytes = axum::body::to_bytes(attempt_body, 1024).await.unwrap();
         assert_eq!(attempt_bytes, "still-available");
+    }
+
+    // D-SG-01 (SRD ING-03), D-API-03 (SRD ING-06), D-SEC-03 (SRD PSA-06): a stream broken after
+    // acceptance ends with an SSE error event in the caller's format, picked from the path.
+    #[test]
+    fn broken_stream_error_event_takes_the_callers_format() {
+        let parse = |event: &axum::body::Bytes| {
+            let text = std::str::from_utf8(event).unwrap();
+            assert!(text.starts_with("event: error\ndata: "), "{text:?}");
+            assert!(text.ends_with("\n\n"), "{text:?}");
+            let data = text
+                .trim()
+                .strip_prefix("event: error\ndata: ")
+                .expect("one data line");
+            serde_json::from_str::<serde_json::Value>(data).unwrap()
+        };
+        let openai = parse(&super::broken_stream_error_event(
+            false,
+            b"",
+            Some("req-1"),
+            Some("gpt"),
+        ));
+        assert_eq!(openai["error"]["code"], "upstream_unreachable");
+        assert_eq!(openai["error"]["origin"], "l2");
+        assert_eq!(openai["error"]["type"], "server_error");
+        assert_eq!(openai["error"]["request_id"], "req-1");
+        assert_eq!(openai["error"]["model"], "gpt");
+        assert_eq!(openai["error"]["message"], super::BROKEN_STREAM_MESSAGE);
+
+        let anthropic = parse(&super::broken_stream_error_event(
+            true,
+            b"",
+            Some("req-2"),
+            None,
+        ));
+        assert_eq!(anthropic["type"], "error");
+        assert_eq!(anthropic["error"]["type"], "api_error");
+        assert_eq!(anthropic["error"]["code"], "upstream_unreachable");
+        assert_eq!(anthropic["error"]["origin"], "l2");
+        assert_eq!(anthropic["request_id"], "req-2");
+        assert!(anthropic["error"].get("model").is_none());
+    }
+
+    #[test]
+    fn only_event_streams_get_the_error_event() {
+        let with = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static(value),
+            );
+            super::is_event_stream(&headers)
+        };
+        assert!(with("text/event-stream"));
+        assert!(with("Text/Event-Stream; charset=utf-8"));
+        assert!(!with("application/json"));
+        assert!(!super::is_event_stream(&HeaderMap::new()));
+    }
+
+    // D-SG-01 (SRD ING-02, ING-03): only a successful event stream is framed; an error response
+    // and a non-SSE response pass unframed.
+    #[test]
+    fn only_successful_event_streams_are_framed() {
+        let sse = |value: &'static str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                HeaderValue::from_static(value),
+            );
+            headers
+        };
+        assert!(super::sse_framer_for(StatusCode::OK, &sse("text/event-stream")).is_some());
+        assert!(
+            super::sse_framer_for(StatusCode::SERVICE_UNAVAILABLE, &sse("text/event-stream"))
+                .is_none()
+        );
+        assert!(super::sse_framer_for(StatusCode::OK, &sse("application/json")).is_none());
     }
 }

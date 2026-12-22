@@ -311,10 +311,8 @@ async fn start_breaking_engine() -> (SocketAddr, JoinHandle<()>) {
 }
 
 // D-SG-01 (SRD ING-03): a stream that breaks after the pool accepted the request must not end as
-// a complete stream. Today Stargate has no way to say so inside the stream (it ends the body with
-// a transport error, not an `event: error`), so this asserts only the part that holds: the caller
-// does not see a clean end of stream, and never sees `[DONE]`. The SSE error event itself is not
-// built; see VERIFY-REPORT.md.
+// a complete stream: it ends with an SSE `event: error` carrying the L2 error object in the
+// caller's format (OpenAI here), never with `[DONE]`.
 #[tokio::test]
 async fn a_stream_that_breaks_after_acceptance_is_not_a_clean_end() {
     let (engine_addr, engine) = start_breaking_engine().await;
@@ -324,20 +322,24 @@ async fn a_stream_that_breaks_after_acceptance_is_not_a_clean_end() {
     let mut response = chain.chat("req-break").send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut text = String::new();
-    let end = loop {
+    loop {
         match tokio::time::timeout(Duration::from_secs(10), response.chunk()).await {
             Ok(Ok(Some(chunk))) => text.push_str(&String::from_utf8_lossy(&chunk)),
-            Ok(Ok(None)) => break Ok(()),
-            Ok(Err(error)) => break Err(error.to_string()),
+            Ok(Ok(None) | Err(_)) => break,
             Err(_) => panic!("the broken stream neither ended nor failed; got {text:?}"),
         }
-    };
+    }
     assert!(text.contains("before the break"), "got {text:?}");
     assert!(!text.contains("[DONE]"));
     assert!(
-        end.is_err() || text.contains("event: error"),
+        text.contains("event: error\ndata: {\"error\":"),
         "a broken stream ended as a normal, complete stream: {text:?}"
     );
+    assert!(
+        text.contains("\"code\":\"upstream_unreachable\""),
+        "{text:?}"
+    );
+    assert!(text.contains("\"origin\":\"l2\""), "{text:?}");
     chain.shutdown().await;
 }
 

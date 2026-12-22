@@ -3498,6 +3498,7 @@ dependencies = [
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
+ "memchr",
  "moka",
  "opentelemetry",
  "opentelemetry_sdk",

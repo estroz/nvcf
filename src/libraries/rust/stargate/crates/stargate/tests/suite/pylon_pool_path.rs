@@ -57,7 +57,8 @@
 //!   replica the list adds and drain one that turns draining.
 //! - D-SEC-03 (PSA-02, PSA-06): a rotated Pylon token file starts a second tunnel; Stargate drains
 //!   the older one, whose long stream finishes there, while new requests use the new tunnel; the
-//!   older tunnel closes after its last stream.
+//!   older tunnel closes after its last stream. An identity that leaves the issuer registry has
+//!   its tunnel closed at once, and the stream on it ends with an SSE error event (D-SG-01).
 //! - D-SG-04 (ING-08, SEL-08): a `draining` refusal is retried on a sibling replica of the same
 //!   pool first, and on another pool only when the pool has none left.
 //! - D-PXY-03, D-SG-04, D-PRL-09, D-PXY-06 (PXY-04, OVL-03, ING-08, SEL-08, PRL-04, PXY-09),
@@ -178,6 +179,8 @@ fn unix_secs(time: SystemTime) -> u64 {
 struct TestIssuer {
     key: EcdsaKeyPair,
     dir: tempfile::TempDir,
+    /// Every registry an authenticator was built on, reloaded by [`Self::revoke_pool`].
+    registries: parking_lot::Mutex<Vec<Arc<IssuerRegistry>>>,
 }
 
 impl TestIssuer {
@@ -220,7 +223,41 @@ clusters:
         );
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("registry.yaml"), registry).unwrap();
-        Self { key, dir }
+        Self {
+            key,
+            dir,
+            registries: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Removes the identities of the pool whose proxies run as `pool_account` (its proxies'
+    /// `serve` identity and its relay's, which may not outlive the account it publishes for)
+    /// from the registry file and reloads every registry built on it: the pool's identities
+    /// leave trust (D-SEC-03, D-SEC-06).
+    fn revoke_pool(&self, pool_account: &str) {
+        let mut text = std::fs::read_to_string(self.registry_path()).unwrap();
+        let relay = relay_account(pool_account);
+        for entry in [
+            format!("          - service_account: {pool_account}\n            rights: [serve]\n"),
+            format!(
+                "          - service_account: {relay}\n            rights: [publish]\n            \
+                 publishes_for: {pool_account}\n"
+            ),
+        ] {
+            assert!(text.contains(&entry), "{text}");
+            text = text.replace(&entry, "");
+        }
+        std::fs::write(self.registry_path(), text).unwrap();
+        for registry in self.registries.lock().iter() {
+            let outcome = registry.reload();
+            assert!(
+                !matches!(
+                    outcome,
+                    stargate::auth::issuer_registry::ReloadOutcome::Rejected
+                ),
+                "{outcome:?}"
+            );
+        }
     }
 
     fn registry_path(&self) -> PathBuf {
@@ -260,6 +297,7 @@ clusters:
     /// the pinned JWKS, no leeway, and fast revalidation.
     fn authenticator(&self) -> Arc<PoolAuthenticator> {
         let registry = IssuerRegistry::load(self.registry_path()).unwrap();
+        self.registries.lock().push(registry.clone());
         let clock = system_clock();
         let keys = JwksCache::new(Arc::new(HttpJwksFetcher::default()), clock.clone());
         keys.follow_registry(&registry);
@@ -1398,6 +1436,76 @@ async fn a_rotated_pylon_token_drains_the_old_tunnel_after_its_last_stream() {
     assert_eq!(next.served_by.as_deref(), Some("replica-a"));
     assert!(replica.connected());
     fixture.chat("after-the-old-tunnel").await.assert_complete();
+    relay.stop().await;
+    fixture.shutdown().await;
+}
+
+// D-SEC-03 (SRD PSA-06), D-SEC-06 (SRD PSA-12), D-SG-01 (SRD ING-03): when a Pylon's identity
+// leaves the issuer registry, Stargate closes its tunnel at once (within the revalidation
+// interval, here 200 ms, far below 30 s), and the stream running on it ends with an SSE error
+// event in the caller's format, never with `[DONE]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_pylon_tunnel_closes_and_its_stream_ends_with_an_error_event() {
+    let fixture = Fixture::start("sg-pool-revoked").await;
+    let declaration = fixture.declaration("pool.json", pool_declaration(json!({})));
+    let replica = Replica::start(
+        &fixture,
+        "replica-a",
+        &declaration,
+        ReplicaOptions {
+            token_delay: Duration::from_millis(1000),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await;
+    replica.wait_ready().await;
+    let mut relay = PoolRelay::start(
+        &fixture,
+        "relay-a",
+        POOL_A_SA,
+        &declaration,
+        &replica.engine.url(),
+        at(&fixture),
+        &[&replica],
+    );
+    relay.wait_members(1).await;
+    fixture
+        .wait_offered("replica-a offered", &["replica-a"])
+        .await;
+    let long = tokio::spawn({
+        let (client, http_addr) = (fixture.client.clone(), fixture.http_addr);
+        async move { chat_with(&client, http_addr, "revoked-stream").await }
+    });
+    eventually("the stream reaches the engine", || async {
+        match replica.engine.in_flight() {
+            1 => Ok(()),
+            other => Err(format!("{other} in flight")),
+        }
+    })
+    .await;
+
+    fixture.issuer.revoke_pool(POOL_A_SA);
+    let revoked_at = std::time::Instant::now();
+    let long = tokio::time::timeout(Duration::from_secs(3), long)
+        .await
+        .expect("the stream ends well before the engine finishes it")
+        .unwrap();
+    assert!(revoked_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(long.status, 200);
+    assert!(!long.body.contains("[DONE]"), "{}", long.body);
+    assert!(
+        long.body.contains("event: error\ndata: {\"error\":"),
+        "{}",
+        long.body
+    );
+    assert!(
+        long.body.contains("\"code\":\"upstream_unreachable\""),
+        "{}",
+        long.body
+    );
+    fixture
+        .wait_offered("the revoked replica is not offered", &[])
+        .await;
     relay.stop().await;
     fixture.shutdown().await;
 }

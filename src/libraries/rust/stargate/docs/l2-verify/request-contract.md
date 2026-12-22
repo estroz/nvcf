@@ -6,7 +6,11 @@ only comments (tags), tests, and one test-only visibility change (`http_proxy::t
 
 Test names: `RC` = `stargate/tests/suite/request_contract.rs` (new), `BIT` =
 `stargate/src/http_proxy/body_inspection_tests.rs`, `RCT` =
-`stargate/src/http_proxy/body_inspection_tests/request_contract_tests.rs`.
+`stargate/src/http_proxy/body_inspection_tests/request_contract_tests.rs`, `PPP` =
+`stargate/tests/suite/pylon_pool_path.rs`.
+
+Update (W8, branch `l2/stargate-ck2-rotation`): the SSE error event of a broken stream (ING-03)
+was built; rows marked "(W8)" changed.
 
 Update (B2b, branch `l2/request-gaps`): the request-contract gaps of this pass were built and the
 rows below changed accordingly: caller credential stripping (SEC-L2-07), UUIDv7 request ID and
@@ -19,7 +23,7 @@ upstream-identity salt, and `x-routing-scope` (D-SG-10, see `selection-overload.
 | SRD | Status | Code | Test | Notes |
 |---|---|---|---|---|
 | ING-02 | MET | `stargate/src/http_proxy/upstream.rs:proxy_via_quic_streaming` (stream yields each tunnel chunk as it arrives); Pylon relay `pylon-lib/src/quic_http_tunnel/core.rs:relay_upstream_response` | `RC:streamed_chunks_reach_the_caller_before_the_engine_finishes` | The engine is held until the caller has read chunk 1, so a buffering hop fails the test. The final usage chunk and `[DONE]` pass. Tested on raw QUIC (default tunnel protocol) only. |
-| ING-03 | PARTIAL | same stream: a tunnel error after the head is yielded as an `io::Error`, so the caller's body aborts | `RC:a_stream_that_breaks_after_acceptance_is_not_a_clean_end` | Done: never a clean end (the caller's read fails, no `[DONE]`). Missing: the SSE `event: error` carrying an OpenAI or Anthropic error object. Tested only for an engine that cuts the connection mid-body; a lost tunnel connection or Pylon crash is not tested. |
+| ING-03 | MET (W8) | same stream: a tunnel error after the head of a successful SSE response ends the body with `event: error` carrying the L2 error object in the caller's format (`upstream.rs:broken_stream_error_event`, Anthropic on `/v1/messages`, OpenAI otherwise; code `upstream_unreachable`, origin `l2`); any other response's body aborts with an `io::Error` | `RC:a_stream_that_breaks_after_acceptance_is_not_a_clean_end`; `PPP:a_revoked_pylon_tunnel_closes_and_its_stream_ends_with_an_error_event` (a tunnel Stargate closes); `upstream.rs:broken_stream_error_event_takes_the_callers_format` | Never a clean end: no `[DONE]`, the error event ends the stream. SSE responses are forwarded complete lines at a time (`http_proxy/sse_framer.rs:SseFramer`, linear work, keep-alive comments and CR-only streams not delayed): a stream that broke mid-line drops the incomplete line, and an open event is ended by an empty line before the error, so the caller never sees a truncated `data:` line (`sse_framer.rs` tests); a line over 1 MiB is forwarded unheld and then ended before the error. A Pylon crash is not tested separately (the same path as a lost tunnel). |
 
 ## D-SG-02 Request ID and W3C trace context end to end
 
@@ -110,7 +114,7 @@ credentials unconditionally, as SDD 0.67 decided. Open: 1 (doc), 4, 5, 10, 11, 1
 7. `x-request-timeout-ms` and per-model defaults for wait budget and first-byte deadline (ING-09): add both to the model's load-balancer config, resolve in `prepare_proxy_request`, cap by the global limits, and pass the first-byte value to `QuicHttpProxy` per request.
 8. Missing `x-input-tokens`: estimate from body length (needs the prefetch of D-PERF-01), count `input_tokens_estimated`.
 9. Strip or refuse caller credentials other than the gateway token on the OpenAI routes (SEC-L2-07): apply pool-link `CALLER_CREDENTIAL_HEADERS` in `prepare_forwarded_headers` once the gateway contract is agreed; today this would break callers that pass an engine key.
-10. SSE `event: error` on a broken stream (ING-03): in the body stream of `proxy_via_quic_streaming`, on a chunk error emit an error event in the format picked from the request path, then end the body cleanly after it.
+10. Done (W8): SSE `event: error` on a broken stream (ING-03).
 11. Explicit `StreamStopCode::Cancelled` on abandon (ING-10), plus HTTP/3 cancel on stop: reset the send half and stop the receive half with the code before dropping in `StreamingBody`.
 12a. Fold the uncapped `x-stargate-max-wait-ms` retry budget into the capped wait budget (or cap it at the same limit) when the per-model default lands (ING-09, OVL-04).
 12. Bound the number of waiting requests (OVL-04) with a semaphore on the routing wait and a `stargate_overloaded` refusal.

@@ -32,6 +32,8 @@ fips = ["stargate-tls/fips"]
 
 [dependencies]
 futures = { workspace = true }
+# D-SG-01 (SRD ING-02): the SSE line framer scans each byte once.
+memchr = { workspace = true }
 flume = { workspace = true }
 hickory-resolver = { workspace = true }
 rand = { workspace = true }

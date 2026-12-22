@@ -52,6 +52,7 @@ mod routing;
 mod routing_method_drift_tests;
 mod run;
 mod scope;
+mod sse_framer;
 mod stateful;
 mod trace;
 mod unread_body;

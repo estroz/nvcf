@@ -106,6 +106,9 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		return nil
 	}
 	routable := membership.Routable(snap, st, rc.Now())
+	// D-DEP-12 (SRD MDL-16, MDL-02): a gap in the proxy part shorter than the
+	// hold-down keeps the persisted L2Routable, with no event.
+	routable, held := membership.HoldProxyPart(snap, rc.Condition(pylonv1alpha1.ConditionL2Routable), routable, rc.Now())
 	if inWindow {
 		switch {
 		case routable.Status == metav1.ConditionTrue, snap.ConfigurationRefused():
@@ -115,7 +118,7 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 			s.redeclarations.close(ep.UID)
 		case routable.Status == metav1.ConditionUnknown, routable.Reason == pylonv1alpha1.L2RoutableReasonPoolWithdrawnByStargate:
 		default:
-			pending(rc, window, fmt.Sprintf("the relay pods have not rejoined in the latest read (%s: %s)", routable.Reason, routable.Message))
+			pending(rc, window, fmt.Sprintf("the latest read does not show the pool routable (%s: %s)", routable.Reason, routable.Message))
 			s.setCounts(ep, snap)
 			rc.RequeueAfter(min(s.reader.NextScrape(rc.Config.ScrapeInterval), window.at.Add(RedeclarationGrace).Sub(rc.Now())))
 			return nil
@@ -132,7 +135,12 @@ func (s *membershipStep) Run(ctx context.Context, rc *ReconcileContext) error {
 		}
 	}
 	s.setCounts(ep, snap)
-	rc.RequeueAfter(s.reader.NextScrape(rc.Config.ScrapeInterval))
+	next := s.reader.NextScrape(rc.Config.ScrapeInterval)
+	if !held.IsZero() {
+		// The hold-down ends at a set time.
+		next = min(next, max(held.Sub(rc.Now()), time.Second))
+	}
+	rc.RequeueAfter(next)
 	return nil
 }
 

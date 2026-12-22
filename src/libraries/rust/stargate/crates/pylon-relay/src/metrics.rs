@@ -22,7 +22,8 @@
 //! role (Pylon's own series now report serving connectivity only). Every value is read at scrape
 //! time from the [`Relay`], the tunnels, the replica-list follower and the engine checks; every
 //! series exists, at zero, from the start (the discovery series only with a discovery seed).
-//! Labels are bounded; no series carries a Stargate ID, a region, a proxy replica or a model.
+//! Labels are bounded; no series carries a Stargate ID, a region or a proxy replica, and only
+//! `l2_relay_model_ready` carries a model, one series per declared model.
 //!
 //! Compatibility kept: the `l2_relay_*` series are the Dynamo relay's (ai-dynamo/dynamo
 //! `lib/global/l2-relay/src/metrics.rs`), name for name and label for label (names from pool-link
@@ -36,7 +37,8 @@
 //! | `l2_relay_withdrawn` | gauge | `cause` | 1 for the current withdrawal cause, 0 for the others |
 //! | `l2_relay_withdrawn_generation` | gauge | none | The withdrawn generation, 0 while not withdrawn |
 //! | `l2_relay_ready` | gauge | none | 1 once ready (a declaration read and a member of a Stargate replica) |
-//! | `l2_relay_proxies` | gauge | `state` | The feed's coverage: `expected`, `connected`, `fresh` |
+//! | `l2_relay_proxies` | gauge | `state` | The feed's coverage: `expected`, `connected`, `fresh`; and `ready`, the Pylons connected and ready for at least one declared model (`Relay::ready_proxies`) |
+//! | `l2_relay_model_ready` | gauge | `model` | Per declared model, 1 when a Pylon is connected and ready for it (`Relay::model_readiness`) |
 //! | `l2_relay_roster_known` | gauge | none | 1 once the proxy roster is known |
 //! | `l2_relay_tunnels` | gauge | `state` | Tunnels to Stargate replicas by state |
 //! | `l2_relay_discovery_status` | gauge | `status` | 1 for where the replica-list follower stands |
@@ -48,8 +50,9 @@ use dynamo_pool_link::control::REFUSAL_CODES;
 use dynamo_pool_link::discovery::{DiscoveryStatus, TunnelState};
 use dynamo_pool_link::relay::metrics::{
     DISCOVERY_LISTED_REPLICAS, DISCOVERY_STATUS, DROPPED_ENTRIES_TOTAL, EVENTS_TOTAL,
-    MEMBER_STATES, PROXIES, PROXY_STATES, READY, RELAY_EVENTS, ROSTER_KNOWN, STARGATE_REPLICAS,
-    TUNNELS, WITHDRAWN, WITHDRAWN_GENERATION, member_state_label, relay_event_values,
+    MEMBER_STATES, MODEL_READY, PROXIES, PROXY_READY_STATE, PROXY_STATES, READY, RELAY_EVENTS,
+    ROSTER_KNOWN, STARGATE_REPLICAS, TUNNELS, WITHDRAWN, WITHDRAWN_GENERATION, member_state_label,
+    relay_event_values,
 };
 use dynamo_pool_link::relay::{Relay, WithdrawalCause};
 use prometheus::core::{Collector, Desc};
@@ -145,6 +148,7 @@ struct Families {
     withdrawn_generation: IntGauge,
     ready: IntGauge,
     proxies: IntGaugeVec,
+    model_ready: IntGaugeVec,
     roster_known: IntGauge,
     tunnels: IntGaugeVec,
     discovery: Option<(IntGaugeVec, IntGauge)>,
@@ -193,9 +197,16 @@ impl Families {
             Opts::new(PROXIES, "Pool proxy replicas the L2 relay's feed covers"),
             &["state"],
         )?;
-        for state in PROXY_STATES {
+        for state in PROXY_STATES.into_iter().chain([PROXY_READY_STATE]) {
             proxies.with_label_values(&[state]);
         }
+        let model_ready = IntGaugeVec::new(
+            Opts::new(
+                MODEL_READY,
+                "Per declared model, 1 when a Pylon is connected and ready for it",
+            ),
+            &["model"],
+        )?;
         let roster_known = IntGauge::new(ROSTER_KNOWN, "Whether the proxy roster is known")?;
         let tunnels = IntGaugeVec::new(
             Opts::new(TUNNELS, "L2 relay tunnels to Stargate replicas by state"),
@@ -241,6 +252,7 @@ impl Families {
             withdrawn_generation,
             ready,
             proxies,
+            model_ready,
             roster_known,
             tunnels,
             discovery,
@@ -257,6 +269,7 @@ impl Families {
             &self.withdrawn_generation,
             &self.ready,
             &self.proxies,
+            &self.model_ready,
             &self.roster_known,
             &self.tunnels,
             &self.engine,
@@ -356,6 +369,21 @@ impl RelayMetrics {
                 .proxies
                 .with_label_values(&[state])
                 .set(count(value));
+        }
+        // D-DEP-12 (SRD MDL-16, MDL-02): the pylon-operator's L2Routable needs a member relay pod
+        // and at least one Pylon connected and ready for the model. pool-link counts only Pylons
+        // whose feed is connected, so the ready count never exceeds the connected count and no
+        // model is ready while no Pylon is connected; the clamps below only keep this scrape
+        // consistent with `coverage`, read a moment earlier.
+        families
+            .proxies
+            .with_label_values(&[PROXY_READY_STATE])
+            .set(count(self.relay.ready_proxies().min(coverage.connected)));
+        for (model, ready) in self.relay.model_readiness() {
+            families
+                .model_ready
+                .with_label_values(&[model.as_str()])
+                .set(i64::from(ready && coverage.connected > 0));
         }
         families
             .roster_known

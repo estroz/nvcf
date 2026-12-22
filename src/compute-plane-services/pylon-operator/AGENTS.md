@@ -422,11 +422,26 @@ Reasons, in order (the order both operators share, SDD D-DEP-12):
   holds a withdrawal of that generation. The transition emits one Warning
   event. The operator does not raise the generation on its own (SDD D-DEP-12);
   the platform restores the pool by removing and restoring the routing key label
-  once the withdrawal finished, or the owner by recreating the endpoint. Else
-  True `Member` when any relay pod is known to be a member of any Stargate
-  replica, also while `Ready` is False (the relay announces the pool whatever
-  the engine does; Stargate never routes to a Pylon without a tunnel; the
-  message reports the feed's coverage); else `NoReplicas` when no relay
+  once the withdrawal finished, or the owner by recreating the endpoint. Else,
+  when any relay pod is known to be a member of any Stargate replica, the
+  Pylon part (`membership.proxyVerdict`, from the member pods'
+  `l2_relay_proxies`, `Snapshot.MemberFeed`: per pod `ready`, or `connected`
+  from a relay without the `ready` state, then the largest): True `Member`
+  when a Pylon is connected to the relay's feed and ready for a declared
+  model (pool-link `Relay::ready_proxies`), naming the declared models no
+  Pylon is ready for (`l2_relay_model_ready`, at most five); else
+  `ProxyNotConnected` (no connected Pylon; the message tells a roster the
+  relay has not listed yet, `l2_relay_roster_known` 0, from an empty one) or
+  `ModelNotReady` (connected, none ready: a backend outage reads False here),
+  Unknown `Pending` for `membership.NotAppliedGrace` after `graceStart`, then
+  False with a Warning. Outside that grace a gap must hold for
+  `membership.ProxyHoldDown` (1 minute, dated by the Poller from its first
+  read, `Snapshot.ProxyMissingSince`) before it replaces a True or Unknown
+  L2Routable (`membership.HoldProxyPart`; the persisted condition stands, no
+  event); recovery is at once. Without `l2_relay_proxies` (an older relay) or while
+  the Pylons are rendered without their feed (`transport.State.FeedChecked`
+  and not `FeedCertificate`) it stays True `Member` and the message says the
+  Pylon part is not known; else `NoReplicas` when no relay
   pod runs; else Unknown `MetricsUnavailable` while a running pod's membership
   is unknown; else `NotMember` when a pod reports a configuration refusal
   (`not_authorized`, `routing_key_conflict`, `invalid_announcement`,

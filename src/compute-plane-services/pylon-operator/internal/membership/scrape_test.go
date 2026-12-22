@@ -60,6 +60,7 @@ l2_relay_discovery_listed_replicas 4
 l2_relay_proxies{state="expected"} 2
 l2_relay_proxies{state="connected"} 2
 l2_relay_proxies{state="fresh"} 1
+l2_relay_proxies{state="ready"} 1
 # TYPE l2_relay_ready gauge
 l2_relay_ready 1
 # TYPE pylon_relay_engine_checks_total counter
@@ -81,7 +82,7 @@ func TestParse(t *testing.T) {
 		Refusals:     map[string]int64{"not_authorized": 1},
 		Listed:       ptr.To[int64](4),
 		Withdrawal:   &Withdrawal{},
-		Feed:         &Feed{Expected: 2, Connected: 2, Fresh: 1},
+		Feed:         &Feed{Expected: 2, Connected: 2, Fresh: 1, Ready: ptr.To[int64](1)},
 	}, s)
 	assert.EqualValues(t, 4, s.Tracked())
 	assert.False(t, s.covers(), "a member of 2 of 4 tracked")
@@ -118,6 +119,25 @@ func TestParseVariants(t *testing.T) {
 			name: "a count is capped, NaN and negative read as 0",
 			text: "l2_relay_stargate_replicas{state=\"member\"} 1e12\nl2_relay_stargate_replicas{state=\"joining\"} NaN\nl2_relay_stargate_replicas{state=\"unresponsive\"} -3\n",
 			want: Sample{Relay: true, Member: maxCount},
+		},
+		{
+			// D-DEP-12 (SRD MDL-16, MDL-02): the ready state is the proxy part
+			// of L2Routable; a relay from before it reports none.
+			name: "the feed without the ready state, from a relay from before it",
+			text: "l2_relay_proxies{state=\"expected\"} 1\nl2_relay_proxies{state=\"connected\"} 1\nl2_relay_proxies{state=\"fresh\"} 1\n",
+			want: Sample{Feed: &Feed{Expected: 1, Connected: 1, Fresh: 1}},
+		},
+		{
+			name: "the roster-known gauge and the per-model readiness, names capped",
+			text: "l2_relay_proxies{state=\"connected\"} 1\nl2_relay_roster_known 0\n" +
+				"l2_relay_model_ready{model=\"a\"} 1\nl2_relay_model_ready{model=\"b\"} 0\nl2_relay_model_ready{model=\"" + strings.Repeat("x", 300) + "\"} 0\n",
+			want: Sample{Feed: &Feed{Connected: 1, RosterKnown: ptr.To(false),
+				Models: map[string]bool{"a": true, "b": false, strings.Repeat("x", maxModelNameBytes): false}}},
+		},
+		{
+			name: "the feed's ready state",
+			text: "l2_relay_proxies{state=\"connected\"} 2\nl2_relay_proxies{state=\"ready\"} 0\n",
+			want: Sample{Feed: &Feed{Connected: 2, Ready: ptr.To[int64](0)}},
 		},
 		{
 			name: "a relay without the withdrawal gauges has none",

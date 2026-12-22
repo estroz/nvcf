@@ -314,10 +314,25 @@ pod is a member of every Stargate replica it tracks (and of as many as its
 replica list names), else `Partial`, whose message gives the best count and
 cannot name the missing replicas. `status.l2.stargates` is the largest number
 of replicas that count one relay pod a member, and `status.l2.replicas` lists
-the relay pods. A relay is a member whatever the backend does, and a Pylon whose
-tunnel has not connected yet does not change it: the `Member` message reports
-the feed's coverage (how many Pylons the relay reads fresh), and `Ready`
-reports the backend.
+the relay pods. A relay is a member whatever the backend does, but `L2Routable`
+is `True` only when a relay pod is a member and at least one Pylon is connected
+to the relay's feed and ready for the model (`l2_relay_proxies` states
+`connected` and `ready`, read from the member relay pods). With a member and no
+connected Pylon the reason is `ProxyNotConnected` (the message says whether the
+relay has not listed the Pylons' endpoints yet, `l2_relay_roster_known` 0, or
+the roster is empty); with connected Pylons none of which reports the model
+ready (a backend outage, for example) it is `ModelNotReady`, naming the model
+(`l2_relay_model_ready`). Both read `Pending` for three minutes from the later
+of the generation's declaration and the earliest start of a relay pod, then
+`False` with a Warning, and their messages say which part is missing. Outside
+that grace a gap must last a minute, read after read, before it replaces a
+`True` or `Unknown` `L2Routable`; a shorter gap (a feed reconnect, a rolled
+Pylon not read yet) changes nothing and emits no Event, and recovery is
+reported at once. A relay from before the `ready` state is judged by
+`connected` alone, and one without
+`l2_relay_proxies`, or Pylons rendered without their feed (the feed
+certificate Secret is missing), keep `Member` with a message saying the Pylon
+part is not known. `Ready` reports the backend.
 
 A failed scrape does not make a pool look withdrawn: a pod's last reading
 stands in for three scrape intervals, after which `L2Routable` and
@@ -327,7 +342,7 @@ relay pods on 8080, for example through a NetworkPolicy.
 
 `L2Routable` takes the first reason that applies: `NotAccepted` (the
 declaration is refused, from the refusal on), `PoolWithdrawnByStargate`,
-`Member`, `NoReplicas`, `MetricsUnavailable`, `NotMember` for a
+`Member` (or, with a member, `ProxyNotConnected` or `ModelNotReady`), `NoReplicas`, `MetricsUnavailable`, `NotMember` for a
 configuration refusal, `DeclarationNotApplied` and `Pending`, `ProxyNotRunning`,
 then `NotMember`. The names are the Dynamo operator's: `NoReplicas` replaces
 `TransportPodsNotRunning`, and `ProxyNotRunning` replaces `ProxyNotStarted`

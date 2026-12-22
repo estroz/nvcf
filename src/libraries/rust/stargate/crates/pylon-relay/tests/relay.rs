@@ -33,6 +33,7 @@
 #[path = "common/stargate.rs"]
 mod stargate;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
@@ -308,6 +309,8 @@ async fn the_relay_announces_publishes_withdraws_and_rejoins() {
         "l2_relay_ready 1",
         "l2_relay_roster_known 1",
         "l2_relay_proxies{state=\"expected\"} 0",
+        "l2_relay_proxies{state=\"ready\"} 0",
+        "l2_relay_model_ready{model=\"model-a\"} 0",
         "l2_relay_tunnels{state=\"connected\"} 1",
         "l2_relay_withdrawn{cause=\"deleted\"} 0",
         "pylon_relay_engine_checks_total{result=\"unhealthy\"} 0",
@@ -654,6 +657,12 @@ async fn a_pylon_feed_reaches_stargate_through_the_relay() {
     let view = relay.handle.relay().view();
     assert!(view.proxies[PYLON_ID].fresh);
     assert_eq!(view.proxies[PYLON_ID].incarnation, Some(PYLON_INCARNATION));
+    // D-DEP-12 (SRD MDL-16, MDL-02): Pylon is connected and ready for the model.
+    assert_eq!(relay.handle.relay().ready_proxies(), 1);
+    assert_eq!(
+        relay.handle.relay().model_readiness(),
+        BTreeMap::from([("model-a".to_owned(), true)])
+    );
     assert!(pylon.feed().unwrap().stats().accepted >= 1);
 
     // D-PXY-06 (SRD PXY-09, MDL-09): Pylon's SIGTERM reaches Stargate as draining, before its
@@ -671,6 +680,8 @@ async fn a_pylon_feed_reaches_stargate_through_the_relay() {
         pylon_tunnel.close_reason().is_none(),
         "the draining report reached Stargate before Pylon's tunnel closed"
     );
+    // D-DEP-12 (SRD MDL-16, MDL-02): a draining Pylon is not ready for the model.
+    assert_eq!(relay.handle.relay().ready_proxies(), 0);
     within(pylon_tunnel.closed()).await;
     within(stopping).await.unwrap();
     shutdown.cancel();

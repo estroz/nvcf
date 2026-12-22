@@ -34,9 +34,10 @@ const (
 	// message names every requested feature that the pool does not announce.
 	ConditionL2Accepted ConditionType = "L2Accepted"
 	// ConditionL2Routable is True when at least one relay pod is a member of
-	// at least one Stargate replica, read from the relay pods'
-	// l2_relay_stargate_replicas metric (D-PRL-09: announcement and
-	// membership are the relay's).
+	// at least one Stargate replica and at least one Pylon is connected to
+	// the relay's feed and ready for the model, read from the relay pods'
+	// l2_relay_stargate_replicas and l2_relay_proxies metrics (D-PRL-09:
+	// announcement and membership are the relay's; D-DEP-12).
 	ConditionL2Routable ConditionType = "L2Routable"
 	// ConditionL2Coverage is True when one relay pod is a member of every
 	// Stargate replica it tracks.
@@ -122,8 +123,23 @@ type L2RoutableReason string
 
 const (
 	// L2RoutableReasonMember: at least one relay pod is a member of at least
-	// one Stargate replica.
+	// one Stargate replica, and at least one Pylon is connected to the
+	// relay's feed and ready for the model (or the relay cannot tell, which
+	// the message says: a relay from before the l2_relay_proxies series, or
+	// Pylons rendered without their feed).
 	L2RoutableReasonMember L2RoutableReason = "Member"
+	// L2RoutableReasonProxyNotConnected: a relay pod is a member, but no
+	// Pylon is connected to the relay's feed (none in its roster, or none
+	// reachable), three minutes after the pool could start (Pending before).
+	// Shared with the Dynamo operator.
+	L2RoutableReasonProxyNotConnected L2RoutableReason = "ProxyNotConnected"
+	// L2RoutableReasonModelNotReady: a relay pod is a member and Pylons are
+	// connected to its feed, but none reports the model ready (or the
+	// relay's pool-wide readiness says not ready), with the same grace as
+	// ProxyNotConnected. Shared with the Dynamo operator. ProxyNotConnected
+	// and ModelNotReady replace a True L2Routable only after the gap lasted
+	// one minute.
+	L2RoutableReasonModelNotReady L2RoutableReason = "ModelNotReady"
 	// L2RoutableReasonPoolWithdrawnByStargate: a running relay pod
 	// withdrew the pool because a Stargate replica refused the declared
 	// generation as withdrawn (it holds a withdrawal of it). No pod rejoins

@@ -213,16 +213,123 @@ func relayBody(member, joining int, refused map[string]int, listed int) string {
 	return body
 }
 
+// feedBody is the relay's l2_relay_proxies: expected Pylons in the roster,
+// connected of them connected (and fresh), ready of them ready for the model.
+func feedBody(expected, connected, ready int) string {
+	return "# TYPE l2_relay_proxies gauge\n" +
+		fmt.Sprintf("l2_relay_proxies{state=\"expected\"} %d\n", expected) +
+		fmt.Sprintf("l2_relay_proxies{state=\"connected\"} %d\n", connected) +
+		fmt.Sprintf("l2_relay_proxies{state=\"fresh\"} %d\n", connected) +
+		fmt.Sprintf("l2_relay_proxies{state=\"ready\"} %d\n", ready)
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): a member relay is not enough: L2Routable is
+// True only once a Pylon is connected to the relay's feed and ready for the
+// model. A starting pool reads Pending, without a Warning, for the grace;
+// then ProxyNotConnected or ModelNotReady with one Warning each. Read
+// through the real scrape.
+func TestMembershipStepNeedsAConnectedReadyPylon(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	f.pylon.set(relayBody(1, 0, nil, 1) + feedBody(2, 0, 0))
+	f.mustReconcile()
+	declaredAt := f.endpoint().Status.L2.DeclaredAt
+	require.NotNil(t, declaredAt)
+
+	f.now = declaredAt.Add(RedeclarationGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message,
+		"none of the 2 Pylon pods in the relay's roster is connected to its feed")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message,
+		"L2Routable is False with reason ProxyNotConnected if none is by "+declaredAt.Add(membership.NotAppliedGrace).UTC().Format(time.RFC3339))
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionUnknown, "Pending", "")
+	assert.Empty(t, conditionEvents(f.events(), "ProxyNotConnected"))
+
+	f.now = declaredAt.Add(membership.NotAppliedGrace)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ProxyNotConnected", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "The relay is a member, but none of the 2 Pylon pods")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionFalse, "NotRoutable", "L2Routable is False with reason ProxyNotConnected")
+	assert.Len(t, conditionEvents(f.events(), "ProxyNotConnected"), 1)
+	gauge, _ := f.l2RoutableGauge("models/llama")
+	assert.Equal(t, 0.0, gauge)
+
+	// A Pylon connects, but its engine does not serve the model yet.
+	f.pylon.set(relayBody(1, 0, nil, 1) + feedBody(2, 1, 0))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ModelNotReady", "")
+	assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "1 of 2 Pylon pods are connected to the relay's feed, but none reports the model ready")
+	assert.Len(t, conditionEvents(f.events(), "ModelNotReady"), 1)
+
+	// It serves the model: routable.
+	f.pylon.set(relayBody(1, 0, nil, 1) + feedBody(2, 1, 1))
+	f.now = f.now.Add(time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
+		"1 of 1 relay pods are members of at least one Stargate replica (the best is a member of 1); "+
+			"the relay's feed reads 1 of 2 expected Pylon pods connected, 1 fresh, 1 ready for the model")
+	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates", "")
+	gauge, _ = f.l2RoutableGauge("models/llama")
+	assert.Equal(t, 1.0, gauge)
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): a single 15 s gap in the proxy part neither
+// flips L2Routable nor emits an event; a gap longer than the hold-down does,
+// with one Warning; recovery is at once. Read through the real scrape.
+func TestMembershipStepHoldsAShortProxyGap(t *testing.T) {
+	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
+	ready, gap := relayBody(1, 0, nil, 1)+feedBody(1, 1, 1), relayBody(1, 0, nil, 1)+feedBody(1, 0, 0)
+	f.pylon.set(ready)
+	f.mustReconcile()
+	f.now = f.endpoint().Status.L2.DeclaredAt.Add(time.Hour)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	f.events()
+
+	// One read without a connected Pylon, then a ready one.
+	f.pylon.set(gap)
+	f.now = f.now.Add(15 * time.Second)
+	res := f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	assert.LessOrEqual(t, res.RequeueAfter, membership.ProxyHoldDown, "requeued within the hold-down")
+	f.pylon.set(ready)
+	f.now = f.now.Add(15 * time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	assert.Empty(t, conditionEvents(f.events(), "ProxyNotConnected", "Member", "NotRoutable"), "no flip, no event")
+
+	// A gap that outlasts the hold-down.
+	f.pylon.set(gap)
+	start := f.now.Add(15 * time.Second)
+	for f.now = start; f.now.Before(start.Add(membership.ProxyHoldDown)); f.now = f.now.Add(15 * time.Second) {
+		f.mustReconcile()
+		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	}
+	assert.Empty(t, conditionEvents(f.events(), "ProxyNotConnected"))
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionFalse, "ProxyNotConnected", "")
+	assert.Len(t, conditionEvents(f.events(), "ProxyNotConnected"), 1)
+
+	// Recovery is at once.
+	f.pylon.set(ready)
+	f.now = f.now.Add(15 * time.Second)
+	f.mustReconcile()
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", "")
+	assert.Len(t, conditionEvents(f.events(), "Member"), 1)
+}
+
 // D-DEP-12 (SRD MDL-16, MDL-02, OBS-11): L2Routable, L2Coverage and
 // status.l2 from the relay's l2_relay_stargate_replicas, scraped from the
 // relay pod (membership is the relay's, D-PRL-09).
 func TestMembershipStepFromRelayMetrics(t *testing.T) {
 	f := newFixture(t, withObjects(append(healthyObjects(), relayPod("pylon-llama-l2-relay-abc12")...)...))
-	f.pylon.set(relayBody(2, 0, nil, 2))
+	f.pylon.set(relayBody(2, 0, nil, 2) + feedBody(1, 1, 1))
 	res := f.mustReconcile()
 	assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, res, "requeued within the scrape interval")
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
-		"1 of 1 relay pods are members of at least one Stargate replica (the best is a member of 2)")
+		"1 of 1 relay pods are members of at least one Stargate replica (the best is a member of 2); "+
+			"the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model")
 	f.assertCondition(pylonv1alpha1.ConditionL2Coverage, metav1.ConditionTrue, "AllStargates",
 		"Relay pod pylon-llama-l2-relay-abc12 is a member of all 2 Stargate replicas it tracks")
 	got := f.endpoint().Status.L2
@@ -500,7 +607,7 @@ func TestFirstDeclarationIsPending(t *testing.T) {
 	declaredAt := f.endpoint().Status.L2.DeclaredAt
 	require.NotNil(t, declaredAt)
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending",
-		fmt.Sprintf("The pool was declared at generation %d at %s; the relay pods have not rejoined in the latest read (NoReplicas: "+
+		fmt.Sprintf("The pool was declared at generation %d at %s; the latest read does not show the pool routable (NoReplicas: "+
 			"Relay Deployment \"pylon-llama-l2-relay\" has no running pods (2 desired), so nothing announces the pool; check its pods and events). "+
 			"L2Routable reports what the pods show once a read shows a member, at the latest at %s",
 			testGeneration, declaredAt.UTC().Format(time.RFC3339), declaredAt.Add(RedeclarationGrace).UTC().Format(time.RFC3339)))

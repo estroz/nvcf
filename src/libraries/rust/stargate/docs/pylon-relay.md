@@ -132,7 +132,8 @@ HTTP port 8080 (the only listener):
 | `l2_relay_withdrawn` | `cause` | 1 for the current withdrawal cause (`deleted`, `refused`, `undeclared`) |
 | `l2_relay_withdrawn_generation` | none | The withdrawn generation, 0 while not withdrawn |
 | `l2_relay_ready` | none | 1 once ready |
-| `l2_relay_proxies` | `state` | The feed's coverage: `expected`, `connected`, `fresh` |
+| `l2_relay_proxies` | `state` | The feed's coverage: `expected`, `connected`, `fresh`; and `ready`, the Pylons whose feed is connected and whose fresh report gives a declared model active while the pool-wide status of that model is not inactive (pool-link's `Relay::ready_proxies`), at most the connected count (the pylon-operator's `L2Routable` needs one, D-DEP-12) |
+| `l2_relay_model_ready` | `model` | Per declared model, 1 when a connected Pylon is ready for it; the pylon-operator names the declared models at 0 |
 | `l2_relay_roster_known` | none | 1 once the roster is known |
 | `l2_relay_tunnels` | `state` | Tunnels to Stargate replicas by state |
 | `l2_relay_discovery_status`, `l2_relay_discovery_listed_replicas` | `status` / none | The replica-list follower |

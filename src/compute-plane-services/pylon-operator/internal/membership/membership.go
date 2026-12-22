@@ -59,11 +59,23 @@ limitations under the License.
 // best count and cannot name the missing replicas, and status.l2.stargates
 // is the largest number of replicas that count one relay pod a member.
 //
-// Design note: L2Routable is the relay's membership. A Pylon that has not
-// connected its tunnel yet, or an engine that is down, does not change it
-// (the relay announces the pool whatever the engine does, and Stargate never
-// routes to a Pylon without a tunnel); the Member message reports the feed's
-// coverage (l2_relay_proxies), and Ready reports the backend.
+// Design note (SDD 5, D-DEP-12): L2Routable is the relay's membership plus
+// the proxy part: at least one Pylon connected to the relay's feed and ready
+// for a declared model, from the member relay pods' l2_relay_proxies
+// (connected, and ready: connected, a fresh report that gives a declared
+// model active, the pool-wide readiness not "not ready" for it; per pod,
+// connected stands in for a relay from before ready, then the largest across
+// pods). Without it the reason is ProxyNotConnected or ModelNotReady, Pending
+// for the same grace as the other bounded reasons; outside that grace a gap
+// must last ProxyHoldDown before it replaces a True or Unknown L2Routable
+// (HoldProxyPart), and recovery is at once. The declared models no Pylon is
+// ready for (l2_relay_model_ready) are named. The relay sees its feed connections, not the Pylons'
+// tunnels to Stargate, so "connected" is the feed's connection; a Pylon
+// reports the model active only once it serves (D-PXY-05). A relay without
+// the series (older than it) or Pylons rendered without their feed keep the
+// membership-only meaning, which the Member message says (compatibility kept
+// with relays from before the ready state: they are judged by the connected
+// count alone). Ready reports the backend.
 package membership
 
 import (
@@ -89,6 +101,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	pylonv1alpha1 "github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/api/v1alpha1"
 	"github.com/NVIDIA/nvcf/src/compute-plane-services/pylon-operator/internal/metrics"
@@ -162,6 +175,12 @@ func (p Pod) Known() bool { return p.Scraped || p.Reused }
 type Snapshot struct {
 	// Pods are the relay pods not in a terminal phase, sorted by name.
 	Pods []Pod
+	// ProxyMissingSince is when the current gap in the proxy part began: the
+	// start of the first read, of the reads since without a break, whose
+	// member relay pods read no Pylon connected and ready (ProxyMissing).
+	// Zero when this read shows one, or shows no feed. The Poller sets it;
+	// HoldProxyPart reads it.
+	ProxyMissingSince time.Time
 }
 
 // Running is the number of running pods.
@@ -656,15 +675,19 @@ func graceStart(pods []Pod, st transport.State) (since time.Time, ok bool) {
 }
 
 // D-DEP-12 (SRD MDL-16, MDL-02): routable means at least one relay pod is a
-// member of at least one Stargate replica.
+// member of at least one Stargate replica and at least one Pylon is connected
+// to the relay's feed and ready for the model.
 //
 // Routable applies the reasons of L2Routable in order, the order both
 // operators share (SDD D-DEP-12):
 //   - PoolWithdrawnByStargate when a running relay pod withdrew because
 //     Stargate refused the declared generation (st.Generation) as withdrawn;
-//   - Member when any pod is known to be a member of any Stargate replica,
-//     whatever the backend does (Ready False with L2Routable True is the
-//     shape of a backend outage);
+//   - when any pod is known to be a member of any Stargate replica, the
+//     proxy part (proxyVerdict): Member when a Pylon is connected to the
+//     relay's feed and ready for the model, else ProxyNotConnected or
+//     ModelNotReady (Unknown with Pending until NotAppliedGrace after
+//     graceStart, then False). A backend outage therefore makes L2Routable
+//     False with ModelNotReady once the Pylons report the model inactive;
 //   - NoReplicas when no relay pod runs;
 //   - Unknown with MetricsUnavailable while a running pod's membership is
 //     unknown, since that pod may be the member;
@@ -710,20 +733,14 @@ func Routable(s Snapshot, st transport.State, now time.Time) Verdict[pylonv1alph
 		if unknown := s.Unknown(); unknown > 0 {
 			msg += fmt.Sprintf("; the membership of %d is unknown", unknown)
 		}
-		if feed := s.feedMessage(); feed != "" {
-			msg += "; " + feed
-		}
+		tail := ""
 		if refusals != "" {
-			msg += "; " + refusals
+			tail += "; " + refusals
 		}
 		if pods := s.NotApplied(st.Generation); len(pods) > 0 {
-			msg += fmt.Sprintf("; relay pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
+			tail += fmt.Sprintf("; relay pods %s have not applied the declaration at generation %d", names(pods), st.Generation)
 		}
-		return Verdict[pylonv1alpha1.L2RoutableReason]{
-			Status:  metav1.ConditionTrue,
-			Reason:  pylonv1alpha1.L2RoutableReasonMember,
-			Message: msg,
-		}
+		return proxyVerdict(s, st, now, msg, tail)
 	case s.Running() == 0:
 		return Verdict[pylonv1alpha1.L2RoutableReason]{
 			Status: metav1.ConditionFalse,
@@ -858,19 +875,191 @@ func notMemberRefused(s Snapshot, refusals string) Verdict[pylonv1alpha1.L2Routa
 	}
 }
 
-// feedMessage describes the feed's coverage in the best known relay pod: how
-// many Pylons it expects and reads fresh. Empty without the series.
-func (s Snapshot) feedMessage() string {
-	var best *Feed
+// D-DEP-12 (SRD MDL-16, MDL-02): L2Routable is True only when the relay is a
+// member and at least one Pylon is connected to its feed and ready for a
+// declared model; the reason says which part is missing.
+//
+// proxyVerdict is L2Routable while a relay pod is a member, from the feeds of
+// the member pods (MemberFeed); head and tail describe the membership (the
+// counts, then the refusals and the pods that have not applied the
+// declaration), and the feed's part goes between them. In order:
+//   - Member while the Pylons run without their feed (st.FeedChecked and not
+//     st.FeedCertificate) or no member pod exports ProxiesSeries: the proxy
+//     part cannot be judged, and the message says so;
+//   - Member when a Pylon is connected and ready for a declared model, with
+//     the feed's counts and the declared models no Pylon is ready for;
+//   - ProxyNotConnected when no Pylon is connected to the feed (the message
+//     tells a roster the relay has not listed yet from an empty one), and
+//     ModelNotReady when Pylons are connected but none is ready: Unknown with
+//     Pending until NotAppliedGrace after graceStart (without a bound while
+//     no start is known), so a starting pool emits no Warning, then False.
+//     The membership step holds a previous True or Unknown for ProxyHoldDown
+//     (HoldProxyPart).
+func proxyVerdict(s Snapshot, st transport.State, now time.Time, head, tail string) Verdict[pylonv1alpha1.L2RoutableReason] {
+	member := func(feed string) Verdict[pylonv1alpha1.L2RoutableReason] {
+		return Verdict[pylonv1alpha1.L2RoutableReason]{Status: metav1.ConditionTrue, Reason: pylonv1alpha1.L2RoutableReasonMember, Message: head + "; " + feed + tail}
+	}
+	membership := head + tail
+	feed, reported := s.MemberFeed()
+	switch {
+	case st.FeedChecked && !st.FeedCertificate:
+		return member(fmt.Sprintf("the Pylons run without their accounting feed (Secret %s%s is missing), "+
+			"so whether a Pylon is connected and ready for the model is not known here", st.DeploymentName, transport.FeedCertificateSecretSuffix))
+	case !reported:
+		return member(fmt.Sprintf("the relay does not report its Pylons (%s), so whether a Pylon is connected and ready for the model is not known here",
+			ProxiesSeries))
+	}
+	notReady := ""
+	if len(feed.NotReady) > 0 {
+		notReady = "; declared models no Pylon is ready for yet: " + boundedNames(feed.NotReady, maxNamedModels)
+	}
+	var reason pylonv1alpha1.L2RoutableReason
+	var missing string
+	switch {
+	case feed.Ready > 0:
+		ready := fmt.Sprintf("%d ready for the model", feed.Ready)
+		if !feed.ReadyReported {
+			ready = "readiness for the model not reported by this relay"
+		}
+		return member(fmt.Sprintf("the relay's feed reads %d of %d expected Pylon pods connected, %d fresh, %s%s",
+			feed.Connected, feed.Expected, feed.Fresh, ready, notReady))
+	case feed.Connected == 0 && feed.RosterUnknown:
+		reason = pylonv1alpha1.L2RoutableReasonProxyNotConnected
+		missing = fmt.Sprintf("the relay has not listed the Pylons' endpoints yet, so it reads no Pylon. "+
+			"Check the relay's Role and RoleBinding %s (EndpointSlices get, list and watch) and the relay pods' logs", st.RelayDeploymentName)
+	case feed.Connected == 0 && feed.Expected == 0:
+		reason = pylonv1alpha1.L2RoutableReasonProxyNotConnected
+		missing = fmt.Sprintf("the relay's roster lists no Pylon pod: Service %q has no ready endpoint, so no Pylon serves the pool. "+
+			"Check the transport Deployment %q and its pods", st.DeploymentName, st.DeploymentName)
+	case feed.Connected == 0:
+		reason = pylonv1alpha1.L2RoutableReasonProxyNotConnected
+		missing = fmt.Sprintf("none of the %d Pylon pods in the relay's roster is connected to its feed, so none is known to serve the pool. "+
+			"Check the Pylons' feed listener (UDP %d), the feed certificate Secret %s%s, the feed NetworkPolicy and the relay pods' logs",
+			feed.Expected, transport.FeedPort, st.DeploymentName, transport.FeedCertificateSecretSuffix)
+	default:
+		reason = pylonv1alpha1.L2RoutableReasonModelNotReady
+		missing = fmt.Sprintf("%d of %d Pylon pods are connected to the relay's feed, but none reports the model ready%s. Check the backend (the Ready condition)",
+			feed.Connected, feed.Expected, notReady)
+	}
+	since, ok := graceStart(s.Pods, st)
+	if !ok {
+		// No declaration time and no relay start known (see graceStart): no
+		// bound applies yet.
+		return pendingVerdict(fmt.Sprintf("%s; %s", membership, missing))
+	}
+	if until := since.Add(NotAppliedGrace); now.Before(until) {
+		return pendingVerdict(fmt.Sprintf("%s; %s. L2Routable is False with reason %s if none is by %s",
+			membership, missing, reason, until.UTC().Format(time.RFC3339)))
+	}
+	return Verdict[pylonv1alpha1.L2RoutableReason]{
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: fmt.Sprintf("The relay is a member, but %s (%s)", missing, membership),
+	}
+}
+
+// FeedView is what the member relay pods read of the Pylons, combined
+// (MemberFeed).
+type FeedView struct {
+	// Expected, Connected and Fresh are the largest counts among the member
+	// pods.
+	Expected, Connected, Fresh int64
+	// Ready is the largest ready count, where a pod from before the ready
+	// state counts its connected Pylons (its earlier meaning), so a rolling
+	// relay upgrade never reads an old pod's connections against a new pod's
+	// readiness.
+	Ready int64
+	// ReadyReported is true when a member pod exports the ready state.
+	ReadyReported bool
+	// RosterUnknown is true when no member pod has listed the Pylons'
+	// endpoints and at least one says so (l2_relay_roster_known 0).
+	RosterUnknown bool
+	// NotReady are the declared models no member pod reads a ready Pylon
+	// for, sorted; nil from relays without ModelReadySeries.
+	NotReady []string
+}
+
+// MemberFeed combines the feeds of the running relay pods, with a known
+// reading, that are members of a Stargate replica: every relay pod dials the
+// same roster, so the best one counts. reported is false when none of them
+// exports ProxiesSeries.
+func (s Snapshot) MemberFeed() (view FeedView, reported bool) {
+	rosterKnown, rosterUnknown := false, false
+	models := map[string]bool{}
 	for _, p := range s.Pods {
-		if p.Known() && p.Sample.Feed != nil && (best == nil || p.Sample.Feed.Fresh > best.Fresh) {
-			best = p.Sample.Feed
+		f := p.Sample.Feed
+		if !p.Running || !p.Known() || p.Sample.Member == 0 || f == nil {
+			continue
+		}
+		reported = true
+		view.Expected = max(view.Expected, f.Expected)
+		view.Connected = max(view.Connected, f.Connected)
+		view.Fresh = max(view.Fresh, f.Fresh)
+		view.Ready = max(view.Ready, ptr.Deref(f.Ready, f.Connected))
+		view.ReadyReported = view.ReadyReported || f.Ready != nil
+		if f.RosterKnown != nil {
+			rosterKnown = rosterKnown || *f.RosterKnown
+			rosterUnknown = rosterUnknown || !*f.RosterKnown
+		}
+		for model, ready := range f.Models {
+			models[model] = models[model] || ready
 		}
 	}
-	if best == nil {
-		return ""
+	view.RosterUnknown = rosterUnknown && !rosterKnown
+	for _, model := range slices.Sorted(maps.Keys(models)) {
+		if !models[model] {
+			view.NotReady = append(view.NotReady, model)
+		}
 	}
-	return fmt.Sprintf("the relay's feed reads %d of %d expected Pylon pods fresh", best.Fresh, best.Expected)
+	return view, reported
+}
+
+// ProxyMissing reports whether the member relay pods report their Pylons and
+// none is connected and ready for a declared model: the proxy part of
+// L2Routable is missing in this read. The Poller dates the gap from it.
+func (s Snapshot) ProxyMissing() bool {
+	view, reported := s.MemberFeed()
+	return reported && view.Ready == 0
+}
+
+// maxNamedModels caps the model names quoted in a message.
+const maxNamedModels = 5
+
+// boundedNames lists names, at most limit of them, then how many more.
+func boundedNames(names []string, limit int) string {
+	if len(names) <= limit {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:limit], ", "), len(names)-limit)
+}
+
+// ProxyHoldDown is how long the proxy part of L2Routable must stay missing,
+// read after read, before ProxyNotConnected or ModelNotReady replaces a True
+// or Unknown L2Routable: about four reads at 15 s. The feed is relay-internal
+// (a reconnect after a blip, a rolled Pylon not dialed yet, a stalled
+// report), while Stargate keeps routing over the Pylons' own tunnels.
+const ProxyHoldDown = time.Minute
+
+// D-DEP-12 (SRD MDL-16, MDL-02): a gap in the proxy part shorter than the
+// hold-down neither flips L2Routable nor emits an event; recovery is at once.
+//
+// HoldProxyPart returns the L2Routable verdict to report for the computed v
+// and the persisted previous condition (nil when absent), and, while it
+// holds, until when. It holds when v is False with reason ProxyNotConnected
+// or ModelNotReady, previous is True or Unknown, and the proxy part has been
+// missing for less than ProxyHoldDown (from s.ProxyMissingSince, the first
+// read of the current gap): previous stands, with its reason and message.
+// Otherwise it returns v and a zero until. The start grace (Pending) is not
+// affected, and a gap that spans it is already older than the hold-down when
+// it ends.
+func HoldProxyPart(s Snapshot, previous *metav1.Condition, v Verdict[pylonv1alpha1.L2RoutableReason], now time.Time) (Verdict[pylonv1alpha1.L2RoutableReason], time.Time) {
+	proxyReason := v.Reason == pylonv1alpha1.L2RoutableReasonProxyNotConnected || v.Reason == pylonv1alpha1.L2RoutableReasonModelNotReady
+	until := s.ProxyMissingSince.Add(ProxyHoldDown)
+	if v.Status != metav1.ConditionFalse || !proxyReason || previous == nil || previous.Status == metav1.ConditionFalse ||
+		s.ProxyMissingSince.IsZero() || !now.Before(until) {
+		return v, time.Time{}
+	}
+	return Verdict[pylonv1alpha1.L2RoutableReason]{Status: previous.Status, Reason: pylonv1alpha1.L2RoutableReason(previous.Reason), Message: previous.Message}, until
 }
 
 // names lists pod names, at most maxListed of them.

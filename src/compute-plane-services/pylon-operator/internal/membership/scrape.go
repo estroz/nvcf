@@ -29,6 +29,7 @@ import (
 
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
+	"k8s.io/utils/ptr"
 
 	dto "github.com/prometheus/client_model/go"
 
@@ -62,8 +63,20 @@ const (
 	// relay follows; present only with a discovery seed.
 	ListedSeries = "l2_relay_discovery_listed_replicas"
 	// ProxiesSeries is the feed's coverage by StateLabel: expected (the
-	// roster), connected and fresh Pylons.
+	// roster), connected and fresh Pylons, and ready: connected, with a fresh
+	// report that gives every declared model active, while the pool-wide
+	// readiness does not mark a model not ready (pool-link
+	// relay::metrics::PROXY_READY_STATE). A relay from before ready exports
+	// the first three only.
 	ProxiesSeries = "l2_relay_proxies"
+	// RosterKnownSeries is 1 once the relay has listed the Pylons' endpoints
+	// (its roster), 0 before.
+	RosterKnownSeries = "l2_relay_roster_known"
+	// ModelReadySeries is a gauge per ModelLabel, one series per declared
+	// model: 1 when a Pylon is connected and ready for it.
+	ModelReadySeries = "l2_relay_model_ready"
+	// ModelLabel is the declared model of ModelReadySeries.
+	ModelLabel = "model"
 	// RefusalLabel is the refusal code of a not-member answer; empty
 	// otherwise.
 	RefusalLabel = "refusal"
@@ -142,7 +155,28 @@ type Feed struct {
 	// Expected is the Pylons in the roster, Connected those with an open
 	// feed connection and Fresh those whose report is fresh.
 	Expected, Connected, Fresh int64
+	// D-DEP-12 (SRD MDL-16, MDL-02): the proxy part of L2Routable.
+	//
+	// Ready is the Pylons connected and ready for a declared model; nil from
+	// a relay from before the ready state, which reports only the
+	// connection.
+	Ready *int64
+	// RosterKnown is RosterKnownSeries: false while the relay has not listed
+	// the Pylons' endpoints; nil from a relay without it.
+	RosterKnown *bool
+	// Models is ModelReadySeries: per declared model, whether a Pylon is
+	// connected and ready for it; nil from a relay without it. At most
+	// maxModelSeries entries, names cut to maxModelNameBytes.
+	Models map[string]bool
 }
+
+const (
+	// maxModelSeries caps the ModelReadySeries series read from one relay
+	// pod: the image that serves the metrics may be the tenant's.
+	maxModelSeries = 1024
+	// maxModelNameBytes caps a model name read from a label.
+	maxModelNameBytes = 256
+)
 
 // Sample is what one scrape of a relay pod reports. Each count is a number
 // of Stargate replicas.
@@ -280,6 +314,26 @@ func Parse(r io.Reader) (Sample, error) {
 				s.Feed.Connected += count(m)
 			case "fresh":
 				s.Feed.Fresh += count(m)
+			case "ready":
+				s.Feed.Ready = ptr.To(ptr.Deref(s.Feed.Ready, 0) + count(m))
+			}
+		}
+		if known := families[RosterKnownSeries]; known != nil && len(known.GetMetric()) > 0 {
+			v, ok := value(known.GetMetric()[0])
+			s.Feed.RosterKnown = ptr.To(ok && v > 0)
+		}
+		if models := families[ModelReadySeries]; models != nil {
+			s.Feed.Models = map[string]bool{}
+			for _, m := range models.GetMetric() {
+				name := label(m, ModelLabel)
+				if len(name) > maxModelNameBytes {
+					name = name[:maxModelNameBytes]
+				}
+				if _, found := s.Feed.Models[name]; !found && len(s.Feed.Models) >= maxModelSeries {
+					continue
+				}
+				v, ok := value(m)
+				s.Feed.Models[name] = s.Feed.Models[name] || (ok && v > 0)
 			}
 		}
 	}

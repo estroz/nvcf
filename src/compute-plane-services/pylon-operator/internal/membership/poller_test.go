@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -364,4 +365,25 @@ func TestPollerStop(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 	_, _, ok := p.Latest(context.Background(), otherKey, otherTarget, time.Hour)
 	assert.False(t, ok, "the queued read never ran")
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): the gap in the proxy part counts from its
+// first read and ends at a read that shows a ready Pylon; a read without a
+// feed is no gap.
+func TestPollerDatesTheProxyGap(t *testing.T) {
+	read := func(connected, ready int64) Snapshot {
+		return snapshot(relay("a", Sample{Member: 1, Feed: &Feed{Expected: 1, Connected: connected, Fresh: connected, Ready: ptr.To(ready)}}))
+	}
+	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	st := &polled{}
+	at := func(snap Snapshot, offset time.Duration) time.Time {
+		st.dateGap(&snap, t0.Add(offset))
+		return snap.ProxyMissingSince
+	}
+	assert.True(t, at(read(1, 1), 0).IsZero())
+	assert.Equal(t, t0.Add(15*time.Second), at(read(0, 0), 15*time.Second))
+	assert.Equal(t, t0.Add(15*time.Second), at(read(1, 0), 30*time.Second), "the gap keeps its start")
+	assert.True(t, at(read(1, 1), 45*time.Second).IsZero(), "a ready read ends it")
+	assert.True(t, at(snapshot(relay("a", Sample{Member: 1})), time.Minute).IsZero(), "no feed is no gap")
+	assert.Equal(t, t0.Add(75*time.Second), at(read(0, 0), 75*time.Second), "a new gap starts afresh")
 }

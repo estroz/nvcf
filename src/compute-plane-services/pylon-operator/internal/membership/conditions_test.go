@@ -60,6 +60,7 @@ func verdict(status metav1.ConditionStatus, reason pylonv1alpha1.L2RoutableReaso
 // D-DEP-12 (SRD MDL-16, MDL-02): each L2Routable reason, in the order both
 // operators share.
 func TestRoutable(t *testing.T) {
+	const noFeed = "; the relay does not report its Pylons (l2_relay_proxies), so whether a Pylon is connected and ready for the model is not known here"
 	const notMember = "No relay pod is a member of a Stargate replica"
 	const hint = ". Stargate's reason is in the relay pods' logs; check the namespace's routing key, the pool's model and the relay's service account " +
 		"(publishes_for the Pylons' account) in Stargate's issuer registry"
@@ -72,19 +73,20 @@ func TestRoutable(t *testing.T) {
 			name: "member, whatever the backend does",
 			snap: snapshot(relay("a", Sample{Member: 2, NotMember: 1}), relay("b", Sample{NotMember: 3})),
 			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
-				"1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 2); Stargate replicas refused 4 announcements: without a refusal code (4)"),
+				"1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 2)"+noFeed+"; Stargate replicas refused 4 announcements: without a refusal code (4)"),
 		},
 		{
 			name: "a member settles it while another pod is unknown, which the message says",
 			snap: snapshot(relay("a", Sample{Member: 1}), unknownRelay("b")),
 			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
-				"1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the membership of 1 is unknown"),
+				"1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the membership of 1 is unknown"+noFeed),
 		},
 		{
-			name: "the feed's coverage is reported",
+			name: "the feed's coverage is reported; a relay from before the ready state is judged by the connection",
 			snap: snapshot(relay("a", Sample{Member: 1, Feed: &Feed{Expected: 3, Connected: 3, Fresh: 2}}), relay("b", Sample{Member: 1, Feed: &Feed{Expected: 3, Fresh: 1}})),
 			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
-				"2 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the relay's feed reads 2 of 3 expected Pylon pods fresh"),
+				"2 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); "+
+					"the relay's feed reads 3 of 3 expected Pylon pods connected, 2 fresh, readiness for the model not reported by this relay"),
 		},
 		{
 			name: "no relay pod runs",
@@ -127,6 +129,204 @@ func TestRoutable(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			assert.Equal(t, tt.want, Routable(tt.snap, state, later))
+		})
+	}
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): L2Routable True needs a member relay pod and
+// at least one Pylon connected to the relay's feed and ready for the model;
+// the reason says which part is missing.
+func TestRoutableProxies(t *testing.T) {
+	const membership = "1 of 1 relay pods are members of at least one Stargate replica (the best is a member of 1)"
+	feed := func(expected, connected int64, ready *int64) *Feed {
+		return &Feed{Expected: expected, Connected: connected, Fresh: connected, Ready: ready}
+	}
+	withoutFeed := state
+	withoutFeed.FeedChecked, withoutFeed.FeedCertificate = true, false
+	withFeed := state
+	withFeed.FeedChecked, withFeed.FeedCertificate = true, true
+	tests := []struct {
+		name string
+		snap Snapshot
+		st   transport.State
+		now  time.Time
+		want Verdict[pylonv1alpha1.L2RoutableReason]
+	}{
+		{
+			name: "member with one connected Pylon ready for the model",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(2, 1, ptr.To[int64](1))})),
+			st:   withFeed, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				membership+"; the relay's feed reads 1 of 2 expected Pylon pods connected, 1 fresh, 1 ready for the model"),
+		},
+		{
+			name: "member with zero connected Pylons",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(2, 0, ptr.To[int64](0))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected,
+				"The relay is a member, but none of the 2 Pylon pods in the relay's roster is connected to its feed, so none is known to serve the pool. "+
+					"Check the Pylons' feed listener (UDP 4434), the feed certificate Secret pylon-llama-l2-feed-tls, the feed NetworkPolicy and the relay pods' logs ("+membership+")"),
+		},
+		{
+			name: "member whose roster lists no Pylon",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(0, 0, ptr.To[int64](0))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected,
+				`The relay is a member, but the relay's roster lists no Pylon pod: Service "pylon-llama" has no ready endpoint, so no Pylon serves the pool. `+
+					`Check the transport Deployment "pylon-llama" and its pods (`+membership+")"),
+		},
+		{
+			name: "member with connected Pylons, none ready for the model",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(2, 2, ptr.To[int64](0))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonModelNotReady,
+				"The relay is a member, but 2 of 2 Pylon pods are connected to the relay's feed, but none reports the model ready. "+
+					"Check the backend (the Ready condition) ("+membership+")"),
+		},
+		{
+			name: "zero connected within the grace is Pending, never False",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(2, 0, ptr.To[int64](0))})),
+			st:   state, now: declaredAt.Add(time.Minute),
+			want: verdict(metav1.ConditionUnknown, pylonv1alpha1.L2RoutableReasonPending,
+				membership+"; none of the 2 Pylon pods in the relay's roster is connected to its feed, so none is known to serve the pool. "+
+					"Check the Pylons' feed listener (UDP 4434), the feed certificate Secret pylon-llama-l2-feed-tls, the feed NetworkPolicy and the relay pods' logs. "+
+					"L2Routable is False with reason ProxyNotConnected if none is by 2026-12-07T12:03:00Z"),
+		},
+		{
+			name: "the best member pod counts",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(1, 0, ptr.To[int64](0))}), relay("b", Sample{Member: 1, Feed: feed(1, 1, ptr.To[int64](1))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				"2 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model"),
+		},
+		{
+			name: "a Pylon read only by a relay pod that is no member does not count",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(1, 0, ptr.To[int64](0))}), relay("b", Sample{Joining: 1, Feed: feed(1, 1, ptr.To[int64](1))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected,
+				"The relay is a member, but none of the 1 Pylon pods in the relay's roster is connected to its feed, so none is known to serve the pool. "+
+					"Check the Pylons' feed listener (UDP 4434), the feed certificate Secret pylon-llama-l2-feed-tls, the feed NetworkPolicy and the relay pods' logs "+
+					"(1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1))"),
+		},
+		{
+			name: "a rolling relay upgrade: an old pod's connection counts as ready beside a new pod that has not dialed yet",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(1, 1, nil)}), relay("b", Sample{Member: 1, Feed: feed(1, 0, ptr.To[int64](0))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				"2 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model"),
+		},
+		{
+			name: "a roster the relay has not listed yet is named as such",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: withRoster(feed(0, 0, ptr.To[int64](0)), false)})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected,
+				"The relay is a member, but the relay has not listed the Pylons' endpoints yet, so it reads no Pylon. "+
+					"Check the relay's Role and RoleBinding pylon-llama-l2-relay (EndpointSlices get, list and watch) and the relay pods' logs ("+membership+")"),
+		},
+		{
+			name: "a listed, empty roster has no ready endpoint",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: withRoster(feed(0, 0, ptr.To[int64](0)), true)})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected,
+				`The relay is a member, but the relay's roster lists no Pylon pod: Service "pylon-llama" has no ready endpoint, so no Pylon serves the pool. `+
+					`Check the transport Deployment "pylon-llama" and its pods (`+membership+")"),
+		},
+		{
+			name: "a declared model added while another is routed: routable, the new one named",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: withModels(feed(1, 1, ptr.To[int64](1)), map[string]bool{"a": true, "b": false})})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				membership+"; the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model; declared models no Pylon is ready for yet: b"),
+		},
+		{
+			name: "never-served models do not block; the names are bounded",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: withModels(feed(1, 1, ptr.To[int64](1)),
+				map[string]bool{"a": true, "m1": false, "m2": false, "m3": false, "m4": false, "m5": false, "m6": false})})),
+			st: state, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				membership+"; the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model; declared models no Pylon is ready for yet: m1, m2, m3, m4, m5 and 1 more"),
+		},
+		{
+			name: "the model not ready: ModelNotReady naming it",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: withModels(feed(1, 1, ptr.To[int64](0)), map[string]bool{"llama": false})})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonModelNotReady,
+				"The relay is a member, but 1 of 1 Pylon pods are connected to the relay's feed, but none reports the model ready; declared models no Pylon is ready for yet: llama. "+
+					"Check the backend (the Ready condition) ("+membership+")"),
+		},
+		{
+			name: "Pylons rendered without their feed: the proxy part is not known",
+			snap: snapshot(relay("a", Sample{Member: 1, Feed: feed(2, 0, ptr.To[int64](0))})),
+			st:   withoutFeed, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				membership+"; the Pylons run without their accounting feed (Secret pylon-llama-l2-feed-tls is missing), so whether a Pylon is connected and ready for the model is not known here"),
+		},
+		{
+			name: "refusals follow the feed's part",
+			snap: snapshot(relay("a", Sample{Member: 1, NotMember: 1, Refusals: map[string]int64{RefusalOther: 1}, Feed: feed(1, 1, ptr.To[int64](1))})),
+			st:   state, now: later,
+			want: verdict(metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember,
+				membership+"; the relay's feed reads 1 of 1 expected Pylon pods connected, 1 fresh, 1 ready for the model; Stargate replicas refused 1 announcements: other (1)"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, Routable(tt.snap, tt.st, tt.now))
+		})
+	}
+}
+
+func withRoster(f *Feed, known bool) *Feed {
+	f.RosterKnown = &known
+	return f
+}
+
+func withModels(f *Feed, models map[string]bool) *Feed {
+	f.Models = models
+	return f
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): a gap in the proxy part shorter than
+// ProxyHoldDown keeps the persisted L2Routable (True or Unknown); a longer one,
+// a False one already, or no gap date reports it; recovery is not held.
+func TestHoldProxyPart(t *testing.T) {
+	missing := snapshot(relay("a", Sample{Member: 1, Feed: &Feed{Expected: 1, Ready: ptr.To[int64](0)}}))
+	ready := snapshot(relay("a", Sample{Member: 1, Feed: &Feed{Expected: 1, Connected: 1, Fresh: 1, Ready: ptr.To[int64](1)}}))
+	trueBefore := &metav1.Condition{Status: metav1.ConditionTrue, Reason: "Member", Message: "before"}
+	pendingBefore := &metav1.Condition{Status: metav1.ConditionUnknown, Reason: "Pending", Message: "starting"}
+	falseBefore := &metav1.Condition{Status: metav1.ConditionFalse, Reason: "NotMember"}
+	tests := []struct {
+		name       string
+		snap       Snapshot
+		gap        time.Duration
+		previous   *metav1.Condition
+		wantStatus metav1.ConditionStatus
+		wantReason pylonv1alpha1.L2RoutableReason
+		wantHeld   bool
+	}{
+		{"one 15 s gap after True: held", missing, 15 * time.Second, trueBefore, metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember, true},
+		{"a gap just short of the hold-down: held", missing, ProxyHoldDown - time.Second, trueBefore, metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember, true},
+		{"a gap of the hold-down: reported", missing, ProxyHoldDown, trueBefore, metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected, false},
+		{"a Pending start grace is held too", missing, 15 * time.Second, pendingBefore, metav1.ConditionUnknown, pylonv1alpha1.L2RoutableReasonPending, true},
+		{"already False: reported at once", missing, 15 * time.Second, falseBefore, metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected, false},
+		{"no persisted condition: reported", missing, 15 * time.Second, nil, metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected, false},
+		{"no gap date: reported", missing, 0, trueBefore, metav1.ConditionFalse, pylonv1alpha1.L2RoutableReasonProxyNotConnected, false},
+		{"recovery is not held", ready, 0, falseBefore, metav1.ConditionTrue, pylonv1alpha1.L2RoutableReasonMember, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := tt.snap
+			if tt.gap > 0 {
+				snap.ProxyMissingSince = later.Add(-tt.gap)
+			}
+			got, until := HoldProxyPart(snap, tt.previous, Routable(snap, state, later), later)
+			assert.Equal(t, tt.wantStatus, got.Status, got.Message)
+			assert.Equal(t, tt.wantReason, got.Reason)
+			assert.Equal(t, tt.wantHeld, !until.IsZero())
+			if tt.wantHeld {
+				assert.Equal(t, tt.previous.Message, got.Message)
+				assert.Equal(t, snap.ProxyMissingSince.Add(ProxyHoldDown), until)
+			}
 		})
 	}
 }

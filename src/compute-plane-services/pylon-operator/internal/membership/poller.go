@@ -67,6 +67,23 @@ type polled struct {
 	// epoch counts Invalidate calls; a read records its result only when no
 	// Invalidate came since it began.
 	epoch uint64
+	// proxyMissingSince is Snapshot.ProxyMissingSince of the latest read.
+	proxyMissingSince time.Time
+}
+
+// D-DEP-12 (SRD MDL-16, MDL-02): the gap in the proxy part counts from its
+// first read, for the hold-down (HoldProxyPart).
+//
+// dateGap sets snap.ProxyMissingSince from st's last gap and the read begun
+// at started, and remembers it. p.mu must be held.
+func (st *polled) dateGap(snap *Snapshot, started time.Time) {
+	switch {
+	case !snap.ProxyMissing():
+		st.proxyMissingSince = time.Time{}
+	case st.proxyMissingSince.IsZero():
+		st.proxyMissingSince = started
+	}
+	snap.ProxyMissingSince = st.proxyMissingSince
 }
 
 // NewPoller returns a Poller over o.
@@ -97,11 +114,24 @@ func (p *Poller) Latest(ctx context.Context, key types.NamespacedName, t Target,
 			log.FromContext(ctx).Error(err, "Reading the relay pods' membership failed")
 			return Snapshot{}, time.Time{}, false
 		}
+		p.mu.Lock()
+		p.target(key).dateGap(&snap, at)
+		p.mu.Unlock()
 		return snap, at, true
 	}
 	now := p.Observer.now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	st := p.target(key)
+	if !st.running && (st.started.IsZero() || now.Sub(st.started) >= maxAge) {
+		st.running, st.started = true, now
+		go p.read(key, t, st, now, st.epoch)
+	}
+	return st.snap, st.at, st.ok
+}
+
+// target returns key's entry, created when missing. p.mu must be held.
+func (p *Poller) target(key types.NamespacedName) *polled {
 	if p.targets == nil {
 		p.targets = map[types.NamespacedName]*polled{}
 	}
@@ -110,11 +140,7 @@ func (p *Poller) Latest(ctx context.Context, key types.NamespacedName, t Target,
 		st = &polled{}
 		p.targets[key] = st
 	}
-	if !st.running && (st.started.IsZero() || now.Sub(st.started) >= maxAge) {
-		st.running, st.started = true, now
-		go p.read(key, t, st, now, st.epoch)
-	}
-	return st.snap, st.at, st.ok
+	return st
 }
 
 // read runs one Observer read for key and records it, unless the endpoint
@@ -149,6 +175,7 @@ func (p *Poller) read(key types.NamespacedName, t Target, st *polled, started ti
 	st.running = false
 	current := p.targets[key] == st && st.epoch == epoch
 	if err == nil && current {
+		st.dateGap(&snap, started)
 		st.snap, st.at, st.ok = snap, started, true
 	}
 	notify := p.Notify
@@ -179,7 +206,7 @@ func (p *Poller) Invalidate(key types.NamespacedName) {
 		return
 	}
 	st.epoch++
-	st.snap, st.at, st.ok, st.started = Snapshot{}, time.Time{}, false, time.Time{}
+	st.snap, st.at, st.ok, st.started, st.proxyMissingSince = Snapshot{}, time.Time{}, false, time.Time{}, time.Time{}
 }
 
 // Forget drops what the Poller knows about an endpoint that is gone.

@@ -744,7 +744,7 @@ func TestRedeclarationIsPending(t *testing.T) {
 		f.now = f.now.Add(time.Second)
 		assert.Equal(t, reconcile.Result{RequeueAfter: scrapeInterval}, f.mustReconcile())
 		f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionUnknown, "Pending", "")
-		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "the relay pods have not rejoined in the latest read (NoReplicas: ")
+		assert.Contains(t, f.condition(pylonv1alpha1.ConditionL2Routable).Message, "the latest read does not show the pool routable (NoReplicas: ")
 		m.set(withdrawn("", 0))
 		f.now = f.now.Add(time.Second)
 		f.mustReconcile()
@@ -1064,12 +1064,12 @@ func TestDeclarationNotAppliedClockIgnoresTuning(t *testing.T) {
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
 	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member",
-		fmt.Sprintf(`1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); Stargate replicas refused 1 announcements: without a refusal code (1); relay pods pylon-llama-a have not applied the declaration at generation %d`, testGeneration))
+		fmt.Sprintf(`1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the relay does not report its Pylons (l2_relay_proxies), so whether a Pylon is connected and ready for the model is not known here; Stargate replicas refused 1 announcements: without a refusal code (1); relay pods pylon-llama-a have not applied the declaration at generation %d`, testGeneration))
 
 	// Being deleted, it is not named.
 	snap.Pods[0].Terminating = true
 	m.set(snap)
 	f.now = f.now.Add(time.Second)
 	f.mustReconcile()
-	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", `1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); Stargate replicas refused 1 announcements: without a refusal code (1)`)
+	f.assertCondition(pylonv1alpha1.ConditionL2Routable, metav1.ConditionTrue, "Member", `1 of 2 relay pods are members of at least one Stargate replica (the best is a member of 1); the relay does not report its Pylons (l2_relay_proxies), so whether a Pylon is connected and ready for the model is not known here; Stargate replicas refused 1 announcements: without a refusal code (1)`)
 }
